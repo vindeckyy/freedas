@@ -750,6 +750,38 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Stored memories with their ids, newest and most confident first. The
+    /// id is what `memory show` and `memory forget` take.
+    pub fn list_memories(
+        &self,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String)>> {
+        let conn = self.lock();
+        let mut stmt = match project_id {
+            Some(_pid) => conn.prepare(
+                "SELECT id, kind, text FROM memories WHERE project_id = ?1 OR scope = 'user' \
+                 ORDER BY confidence DESC, created_at DESC LIMIT ?2",
+            )?,
+            None => conn.prepare(
+                "SELECT id, kind, text FROM memories ORDER BY confidence DESC, created_at DESC LIMIT ?1",
+            )?,
+        };
+        let rows = match project_id {
+            Some(pid) => stmt
+                .query_map(params![pid, limit_i64(limit)], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, SqlError>>()?,
+            None => stmt
+                .query_map(params![limit_i64(limit)], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, SqlError>>()?,
+        };
+        Ok(rows)
+    }
+
     pub fn recall_memory(&self, project_id: Option<&str>, limit: usize) -> Result<Vec<String>> {
         let conn = self.lock();
         let rows = if let Some(pid) = project_id {
@@ -773,6 +805,19 @@ impl Db {
         project_id: Option<&str>,
         query: &str,
         limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        self.recall_memory_fts_with(project_id, query, limit, true)
+    }
+
+    /// Relevance-ranked recall. With `fallback` the most confident records
+    /// stand in when the query matches nothing; a search wants the strict
+    /// answer, because records that do not match are not results.
+    pub fn recall_memory_fts_with(
+        &self,
+        project_id: Option<&str>,
+        query: &str,
+        limit: usize,
+        fallback: bool,
     ) -> Result<Vec<(String, String)>> {
         let conn = self.lock();
         let (scope_clause, limit_param) = match project_id {
@@ -811,6 +856,9 @@ impl Db {
             };
             if !rows.is_empty() {
                 return Ok(rows);
+            }
+            if !fallback {
+                return Ok(Vec::new());
             }
         }
         // Fallback: most confident recent records.

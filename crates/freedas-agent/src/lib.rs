@@ -154,7 +154,11 @@ fn agent_dirs(project_root: &Path, trust_project: bool) -> Vec<(PathBuf, bool)> 
 /// Fence operator-visible provenance around repository-sourced prompt text so
 /// the model can tell agent-file content from built-in instructions.
 fn fence_untrusted(id: &str, body: &str) -> String {
-    format!("[untrusted project agent file: {id}]\n{body}\n[end of project agent file]")
+    freedas_core::fence::fenced(
+        &format!("[untrusted project agent file: {id}]"),
+        "[end of project agent file]",
+        body,
+    )
 }
 
 /// Whether a deny `resource` pattern covers an allow/ask `resource` pattern.
@@ -229,12 +233,15 @@ pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> 
             }
             if let Some(existing) = agents.iter_mut().find(|a| a.id == custom.id) {
                 if custom.disabled {
-                    if !existing.builtin || trusted_source {
-                        // A project file can never strip a built-in agent;
-                        // `disable:` still works for global files and for
-                        // removing other custom ids.
-                        agents.retain(|a| a.id != custom.id || a.builtin);
+                    if !existing.builtin {
+                        // A custom agent can be removed by a later file with
+                        // the same id.
+                        agents.retain(|a| a.id != custom.id);
+                    } else if trusted_source {
+                        // The operator's own file may remove a built-in.
+                        agents.retain(|a| a.id != custom.id);
                     }
+                    // A project file can never strip a built-in agent.
                     continue;
                 }
                 if !custom.description.is_empty() {
@@ -431,6 +438,19 @@ fn split_entry(part: &str) -> Option<(String, String)> {
     None
 }
 
+/// The frontmatter keys an agent file may set. A key outside this list
+/// inside an open `permission:` block is a malformed permission entry.
+const FRONTMATTER_KEYS: &[&str] = &[
+    "description",
+    "mode",
+    "model",
+    "label",
+    "disable",
+    "permission",
+    "metadata",
+    "name",
+];
+
 /// Parse the `permission:` block: scalar (`edit: deny`) and nested map
 /// (`bash:\n  "*": ask` or `bash: {"*": "ask"}`) forms. Malformed blocks are
 /// an error so a typo cannot silently grant a permission.
@@ -453,6 +473,7 @@ fn parse_permission_rules(text: &str) -> Result<Vec<PermissionRule>, String> {
             continue;
         }
         if indent == 0 {
+            let was_in_permission = in_permission;
             current = None;
             action_indent = None;
             in_permission = false;
@@ -460,6 +481,13 @@ fn parse_permission_rules(text: &str) -> Result<Vec<PermissionRule>, String> {
                 continue;
             };
             if key.trim() != "permission" {
+                if was_in_permission && !FRONTMATTER_KEYS.contains(&key.trim()) {
+                    // The permission block is still open and this line is not
+                    // a frontmatter key: an entry that is not indented. The
+                    // contract is that a malformed block is an error, because
+                    // dropping it would grant the permission silently.
+                    return Err(format!("permission entry must be indented — {t}"));
+                }
                 continue;
             }
             let value = unquote(value);

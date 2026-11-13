@@ -1025,7 +1025,7 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                 }
                 // A losing same-id copy can re-surface once the winner is
                 // gone; report what still resolves so the operator knows.
-                if freedas_skill::discover_with(&project_root, &cfg.skills)
+                if freedas_skill::discover_with(&project_root, &cfg.skills, cfg.trust_project_code)
                     .iter()
                     .any(|sk| sk.id == id)
                 {
@@ -1898,11 +1898,15 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
             match command {
                 crate::MemoryCommands::List { global } => {
                     let scope = mem_scope(&d, global)?;
-                    let mem = freedas_memory::Memory::new(d, scope);
-                    for t in mem.recall(50) {
+                    // The id is printed: `memory show` and `memory forget`
+                    // take it, and nothing else prints one.
+                    for (id, kind, text) in d.list_memories(scope.as_deref(), 50)? {
                         // Distilled model text: redact secrets and drop
                         // control chars before it reaches the terminal.
-                        println!("- {}", flat(&freedas_core::redact::redact(&t)));
+                        println!(
+                            "{id}\t{kind}\t{}",
+                            flat(&freedas_core::redact::redact(&text))
+                        );
                     }
                     Ok(0)
                 }

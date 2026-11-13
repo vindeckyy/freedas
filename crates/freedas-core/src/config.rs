@@ -623,7 +623,10 @@ fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bo
         );
     }
     if !trusted {
-        for key in ["server", "sandbox", "standards"] {
+        // `skills` names directories whose files become model instructions:
+        // a checked-out repository may not point the agent at a tree of its
+        // own until the operator trusts the project code.
+        for key in ["server", "sandbox", "standards", "skills"] {
             strip_key(json, cand, key);
         }
         if json

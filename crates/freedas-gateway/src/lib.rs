@@ -682,6 +682,17 @@ fn content_chars(value: Option<&Value>) -> usize {
             .iter()
             .map(|p| match p {
                 Value::String(s) => s.chars().count(),
+                // A token id, or an array of them: each entry is about one
+                // token. Scoring them as zero let a request reserve almost
+                // nothing and overspend the workspace budget.
+                Value::Number(_) => 4,
+                Value::Array(inner) => inner.len() * 4,
+                // An image part costs real input tokens even without text.
+                Value::Object(map)
+                    if map.get("type").and_then(Value::as_str) == Some("image_url") =>
+                {
+                    4_000
+                }
                 _ => p
                     .get("text")
                     .and_then(Value::as_str)
@@ -1513,6 +1524,34 @@ mod tests {
         "CREATE TABLE IF NOT EXISTS teams (id TEXT PRIMARY KEY, workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE, name TEXT NOT NULL, created_at BIGINT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS team_members (team_id TEXT REFERENCES teams(id) ON DELETE CASCADE, user_id TEXT REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY (team_id, user_id))",
     ];
+
+    /// A request that carries its tokens as ids must not be scored as empty:
+    /// the budget gate reserves against this estimate.
+    #[test]
+    fn a_token_array_request_is_not_scored_as_empty() {
+        let request = serde_json::json!({
+            "input": [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]],
+        });
+        assert!(
+            estimate_embedding_tokens(&request) >= 10,
+            "the token array scored as empty: {}",
+            estimate_embedding_tokens(&request)
+        );
+    }
+
+    /// An image part costs input tokens even though it carries no text.
+    #[test]
+    fn an_image_part_is_not_scored_as_empty() {
+        let request = serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]}],
+        });
+        assert!(
+            estimate_input_tokens(&request) > 0,
+            "the image part scored as empty"
+        );
+    }
 
     /// A pool for the tests that need the control-plane database. Without
     /// Postgres they skip instead of failing.

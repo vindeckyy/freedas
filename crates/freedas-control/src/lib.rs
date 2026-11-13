@@ -375,6 +375,10 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The largest amount the money columns hold: NUMERIC(12,6) keeps six
+/// decimals and twelve digits.
+pub const MAX_MONEY_USD: f64 = 999_999.999999;
+
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", ulid::Ulid::new())
 }
@@ -4752,9 +4756,11 @@ async fn device_approve(
         .await;
         match chosen {
             Ok(Some(id)) => {
+                // The code is claimed only while it is still pending: a
+                // second approval must not rebind it to another account.
                 let approved = sqlx::query(
                     "UPDATE device_codes SET user_id = $1, workspace_id = $2, approved = TRUE
-                     WHERE device_code = $3",
+                     WHERE device_code = $3 AND approved = FALSE",
                 )
                 .bind(&user_id)
                 .bind(&id)
@@ -4762,7 +4768,13 @@ async fn device_approve(
                 .execute(&state.pool)
                 .await;
                 match approved {
-                    Ok(_) => {}
+                    Ok(res) if res.rows_affected() == 1 => {}
+                    Ok(_) => {
+                        return invalid(
+                            StatusCode::CONFLICT,
+                            "This device code was already approved.",
+                        );
+                    }
                     Err(_) => return invalid(StatusCode::INTERNAL_SERVER_ERROR, "Database error."),
                 }
                 audit(&state.pool, Some(&id), Some(&user_id), "login.device", None)

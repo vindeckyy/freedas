@@ -290,6 +290,14 @@ impl RelayState {
     /// Next server `seq` for a session; the server is the seq authority.
     fn next_seq(&self, session_id: &str) -> u64 {
         let mut seqs = self.seqs.lock().expect("seq lock poisoned");
+        if !seqs.contains_key(session_id) && seqs.len() >= MAX_SESSIONS_TRACKED {
+            // A client can name any session id: the table of counters must
+            // not grow without bound.
+            let Some(oldest) = seqs.keys().next().cloned() else {
+                return 0;
+            };
+            seqs.remove(&oldest);
+        }
         let entry = seqs.entry(session_id.to_owned()).or_insert(0);
         *entry = entry.saturating_add(1).max(1);
         *entry
@@ -317,6 +325,13 @@ impl RelayState {
             event: event.clone(),
         };
         let mut history = self.history.lock().expect("history lock poisoned");
+        if !history.contains_key(session_id) && history.len() >= MAX_SESSIONS_TRACKED {
+            // The same bound as the seen-fingerprint table: a client that
+            // invents session ids must not be able to grow the server.
+            if let Some(oldest) = history.keys().next().cloned() {
+                history.remove(&oldest);
+            }
+        }
         let entry = history.entry(session_id.clone()).or_default();
         entry.push_back((seq, stored));
         while entry.len() > MAX_HISTORY_PER_SESSION {

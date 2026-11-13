@@ -1423,6 +1423,7 @@ async fn list_agents() -> Json<Value> {
 }
 
 async fn list_commands(State(s): State<AppState>) -> Json<Value> {
+    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_default();
     let mut out = Vec::new();
     let trusted = project_content_trusted(&s);
     let dirs = [
@@ -1449,7 +1450,9 @@ async fn list_commands(State(s): State<AppState>) -> Json<Value> {
             }
         }
     }
-    for skill in freedas_skill::discover(&s.paths.project_root) {
+    for skill in
+        freedas_skill::discover_with(&s.paths.project_root, &cfg.skills, cfg.trust_project_code)
+    {
         out.push(json!({
             "name": skill.id,
             "description": skill.description,
@@ -1509,6 +1512,7 @@ async fn post_command(
     // Resolve the named command the same way /command lists it.
     let mut resolved: Option<ResolvedCommand> = None;
     let trusted = project_content_trusted(&s);
+    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_default();
     for dir in [
         trusted.then(|| s.paths.project_root.join(".freedas").join("commands")),
         Some(s.paths.config_dir.join("commands")),
@@ -1549,9 +1553,10 @@ async fn post_command(
         }
     }
     if resolved.is_none()
-        && let Some(skill) = freedas_skill::discover(&s.paths.project_root)
-            .into_iter()
-            .find(|sk| sk.id == body.name)
+        && let Some(skill) =
+            freedas_skill::discover_with(&s.paths.project_root, &cfg.skills, cfg.trust_project_code)
+                .into_iter()
+                .find(|sk| sk.id == body.name)
     {
         resolved = Some(ResolvedCommand {
             body: skill.body,

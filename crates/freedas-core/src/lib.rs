@@ -3,6 +3,7 @@
 pub mod config;
 pub mod error;
 pub mod event;
+pub mod fence;
 pub mod id;
 pub mod paths;
 pub mod redact;

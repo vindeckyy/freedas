@@ -530,7 +530,7 @@ fn discover_commands(
             }
         }
     }
-    for s in freedas_skill::discover_with(project_root, extra_skill_dirs) {
+    for s in freedas_skill::discover_with(project_root, extra_skill_dirs, trust_project) {
         out.push(SlashCommand {
             name: s.id.clone(),
             description: s.description.clone(),

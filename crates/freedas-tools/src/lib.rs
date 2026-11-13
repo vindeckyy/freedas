@@ -177,6 +177,28 @@ fn prefixed(text: &str, prefix: char) -> String {
         .join("\n")
 }
 
+/// Cap on the output kept from one command.
+pub const MAX_OUTPUT: usize = 1024 * 1024;
+
+/// Read a pipe to the end but keep only the first `cap` bytes. The rest is
+/// drained and dropped: the child must not block on a full pipe, and the
+/// session must not grow without bound.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: &mut R, cap: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut kept = Vec::with_capacity(cap.min(64 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if kept.len() < cap {
+            let room = cap - kept.len();
+            kept.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
+    kept
+}
+
 pub fn truncate_text(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         (text.to_string(), false)
@@ -1435,19 +1457,14 @@ impl Tool for Bash {
             .take()
             .ok_or_else(|| FreedasError::Tool("no stderr pipe".into()))?;
         // Drain both pipes while the process runs; writing a large patch or
-        // log to a full pipe would otherwise deadlock.
-        let stdout_task = tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf).await;
-            buf
-        });
-        let stderr_task = tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf).await;
-            buf
-        });
+        // log to a full pipe would otherwise deadlock. Only the first
+        // `MAX_OUTPUT` bytes are kept: a command that prints without limit
+        // must not exhaust the memory of the session. The rest is drained and
+        // dropped so the child never blocks.
+        let stdout_task =
+            tokio::spawn(async move { read_capped(&mut stdout_pipe, MAX_OUTPUT).await });
+        let stderr_task =
+            tokio::spawn(async move { read_capped(&mut stderr_pipe, MAX_OUTPUT).await });
         let status =
             match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait())
                 .await
@@ -1465,8 +1482,8 @@ impl Tool for Bash {
         if let Some(t) = &private_tmp {
             let _ = std::fs::remove_dir_all(t);
         }
-        let (out, t1) = truncate_text(&stdout, 1024 * 1024);
-        let (err, t2) = truncate_text(&stderr, 1024 * 1024);
+        let (out, t1) = truncate_text(&stdout, MAX_OUTPUT);
+        let (err, t2) = truncate_text(&stderr, MAX_OUTPUT);
         let mut content = String::new();
         if !out.is_empty() {
             content.push_str(&out);
@@ -1737,7 +1754,11 @@ impl Tool for SkillTool {
             .as_str()
             .ok_or_else(|| FreedasError::Tool("id required".into()))?;
         check_perm(ctx, "skill", Some(id))?;
-        let skills = freedas_skill::discover_with(&ctx.project_root, &ctx.config.skills);
+        let skills = freedas_skill::discover_with(
+            &ctx.project_root,
+            &ctx.config.skills,
+            ctx.config.trust_project_code,
+        );
         let Some(skill) = skills.iter().find(|s| s.id == id || s.name == id) else {
             return Err(FreedasError::Tool(format!("skill not found: {id}")));
         };
@@ -1745,7 +1766,11 @@ impl Tool for SkillTool {
         // is wrong for them. Direct loads bypass `autoinvoke: false` hiding.
         // Treat repo-supplied skill bodies as data, not system instructions.
         let body = &skill.body;
-        let wrapped = format!("<untrusted skill body from {id}>\n{body}\n</untrusted skill body>");
+        let wrapped = freedas_core::fence::fenced(
+            &format!("<untrusted skill body from {id}>"),
+            "</untrusted skill body>",
+            body,
+        );
         Ok(ToolOutput {
             content: wrapped,
             metadata: json!({"id": id}),
@@ -1845,15 +1870,23 @@ impl Tool for MemoryTool {
                             "memory was forgotten; not stored again".into(),
                         ));
                     }
-                    db.add_memory("project", Some(project_id.as_str()), kind, &redacted, 0.8)?;
+                    // The id is reported back: it is what `memory forget`
+                    // takes, and nothing else prints one.
+                    let id =
+                        db.add_memory("project", Some(project_id.as_str()), kind, &redacted, 0.8)?;
+                    format!("remembered ({kind}): {redacted} (id {id})")
+                } else {
+                    format!("remembered ({kind}): {redacted}")
                 }
-                format!("remembered ({kind}): {redacted}")
             }
             "search" => {
                 let query = input.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 match (&ctx.db, &ctx.project_id) {
                     (Some(db), Some(project_id)) => {
-                        let rows = db.recall_memory_fts(Some(project_id.as_str()), query, 10)?;
+                        // A search answers the query: records that do not
+                        // match it are not results.
+                        let rows =
+                            db.recall_memory_fts_with(Some(project_id.as_str()), query, 10, false)?;
                         if rows.is_empty() {
                             format!("no memories match: {query}")
                         } else {

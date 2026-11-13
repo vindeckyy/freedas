@@ -28,6 +28,26 @@ pub struct Pull {
     pub url: String,
 }
 
+/// A repository name is `owner/name` and nothing else. The name lands in an
+/// outbound API path, so a `..` or a query fragment must not be able to
+/// steer it.
+pub fn valid_repo(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let name = parts.next().unwrap_or_default();
+    parts.next().is_none()
+        && !owner.is_empty()
+        && !name.is_empty()
+        && owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        && !owner.starts_with('.')
+        && !name.starts_with('.')
+}
+
 /// List a repository's pull requests. `state` other than
 /// `open|closed|all` means `open`. Entries missing required fields are skipped.
 pub async fn list_pulls(
@@ -41,6 +61,9 @@ pub async fn list_pulls(
         "open" | "closed" | "all" => state,
         _ => "open",
     };
+    if !valid_repo(repo) {
+        return Err(format!("github: invalid repository name: {repo}"));
+    }
     let response = client
         .get(url(
             api_base,
@@ -180,6 +203,10 @@ pub async fn post_review(
     summary: &str,
     findings: &[Finding],
 ) -> Result<Option<String>, String> {
+    if !valid_repo(repo) {
+        return Err(format!("github: invalid repository name: {repo}"));
+    }
+
     let mut body = summary.to_owned();
     let elsewhere: Vec<&Finding> = findings.iter().filter(|f| f.line == 0).collect();
     if !elsewhere.is_empty() {
@@ -254,6 +281,10 @@ pub async fn submit_approval(
     risk: f32,
     policy: &ReviewPolicy,
 ) -> Result<(), String> {
+    if !valid_repo(repo) {
+        return Err(format!("github: invalid repository name: {repo}"));
+    }
+
     let auto = policy.auto_approve.clone().unwrap_or(AutoApprove {
         min_confidence: None,
         max_risk: None,
@@ -281,6 +312,10 @@ pub async fn create_check_run(
     conclusion: &str,
     summary: &str,
 ) -> Result<(), String> {
+    if !valid_repo(repo) {
+        return Err(format!("github: invalid repository name: {repo}"));
+    }
+
     let payload = serde_json::json!({
         "name": "freedas/review",
         "head_sha": head_sha,
@@ -311,6 +346,10 @@ pub async fn request_reviewers(
     pr: i64,
     reviewer: &str,
 ) -> Result<(), String> {
+    if !valid_repo(repo) {
+        return Err(format!("github: invalid repository name: {repo}"));
+    }
+
     let response = client
         .post(url(
             api_base,

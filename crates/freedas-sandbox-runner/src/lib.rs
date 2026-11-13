@@ -353,6 +353,33 @@ pub async fn settle(
             .unwrap_or((0, 0.0));
         return Ok(Billing { seconds, cost_usd });
     }
+    // Release the creation-time minimum before the compute debit. The
+    // control plane reserved the minimum when the sandbox was created; a
+    // settlement that only adds the compute row charges both.
+    let reserved: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(delta_usd), 0)::float8 FROM wallet_ledger
+         WHERE workspace_id = $1 AND ref = $2 AND reason = 'sandbox_reserve'",
+    )
+    .bind(&sandbox.workspace_id)
+    .bind(&sandbox.id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let reserved = (reserved * 1e6).round() / 1e6;
+    if reserved > 0.0 {
+        sqlx::query(
+            "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, ref, created_at)
+             VALUES ($1, $2, $3::numeric, 'sandbox_reserve_release', $4, $5)",
+        )
+        .bind(new_id("led"))
+        .bind(&sandbox.workspace_id)
+        .bind(format!("{reserved:.6}"))
+        .bind(&sandbox.id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     if cost > 0.0 {
         sqlx::query(
             "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, ref, created_at)

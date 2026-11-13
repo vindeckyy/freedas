@@ -12,6 +12,34 @@ use tokio_util::sync::CancellationToken;
 /// Total budget for all gate commands; a stuck test run must not hang a session.
 pub const GATE_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Cap on the output kept from one gate command.
+const MAX_GATE_OUTPUT: usize = 1024 * 1024;
+
+/// Read a pipe to the end but keep only the first `cap` bytes. The rest is
+/// drained and dropped: the child must not block on a full pipe, and the
+/// session must not grow without bound.
+async fn read_capped<R>(reader: Option<R>, cap: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let Some(mut reader) = reader else {
+        return Vec::new();
+    };
+    let mut kept = Vec::with_capacity(cap.min(64 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if kept.len() < cap {
+            let room = cap - kept.len();
+            kept.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
+    kept
+}
+
 #[derive(Debug, Default)]
 pub struct GateResult {
     pub passed: bool,
@@ -188,7 +216,7 @@ async fn run_gate_with_budget(
             gate_cmd.env(k, v);
         }
         let spawned = gate_cmd.spawn();
-        let child = match spawned {
+        let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
                 failures.push(format!("`{cmd}` could not run: {e}"));
@@ -196,34 +224,51 @@ async fn run_gate_with_budget(
             }
         };
         let pid = child.id();
+        // The output is capped: a gate command that prints without limit must
+        // not be able to exhaust the memory of the session. The rest of the
+        // stream is drained so the child never blocks on a full pipe.
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let out_task = tokio::spawn(async move { read_capped(stdout, MAX_GATE_OUTPUT).await });
+        let err_task = tokio::spawn(async move { read_capped(stderr, MAX_GATE_OUTPUT).await });
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 kill_group(pid);
+                out_task.abort();
+                err_task.abort();
                 failures.push(format!("`{cmd}` cancelled"));
                 break;
             }
-            waited = tokio::time::timeout(remaining, child.wait_with_output()) => match waited {
-                Ok(Ok(o)) if o.status.success() => {}
-                Ok(Ok(o)) => {
-                    let out = String::from_utf8_lossy(&o.stdout);
+            waited = tokio::time::timeout(remaining, child.wait()) => match waited {
+                Ok(Ok(status)) => {
+                    let o = out_task.await.unwrap_or_default();
+                    let e = err_task.await.unwrap_or_default();
+                    if status.success() {
+                        continue;
+                    }
+                    let out = String::from_utf8_lossy(&o);
                     let out = out.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
                     let out = freedas_core::redact::redact(&out);
-                    let err = String::from_utf8_lossy(&o.stderr);
+                    let err = String::from_utf8_lossy(&e);
                     let err = err.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
                     let err = freedas_core::redact::redact(&err);
                     failures.push(format!(
                         "`{cmd}` failed (exit {}):\nstdout:\n{out}\nstderr:\n{err}",
-                        o.status.code().unwrap_or(-1)
+                        status.code().unwrap_or(-1)
                     ));
                     break;
                 }
                 Ok(Err(e)) => {
+                    out_task.abort();
+                    err_task.abort();
                     failures.push(format!("`{cmd}` could not run: {e}"));
                     break;
                 }
                 Err(_) => {
                     kill_group(pid);
+                    out_task.abort();
+                    err_task.abort();
                     failures.push(format!(
                         "`{cmd}` timed out after {}s",
                         budget.as_secs()

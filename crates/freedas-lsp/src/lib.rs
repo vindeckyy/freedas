@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 /// Server binaries we know how to talk to.
@@ -318,14 +318,36 @@ impl Conn {
         let mut len = None;
         let mut header_bytes = 0usize;
         loop {
-            let mut line = String::new();
-            let n = self.reader.read_line(&mut line).await.ok()?;
+            // Read one byte at a time: `read_line` would grow the buffer with
+            // the whole line before the cap could stop it, and a server that
+            // never sends a newline would allocate without bound.
+            let mut byte = [0u8; 1];
+            let n = self.reader.read(&mut byte).await.ok()?;
             if n == 0 {
                 return None;
             }
             header_bytes += n;
             if header_bytes > MAX_HEADER_BYTES {
                 return None;
+            }
+            let mut line = String::new();
+            if byte[0] != b'\n' {
+                line.push(byte[0] as char);
+                loop {
+                    let mut byte = [0u8; 1];
+                    let n = self.reader.read(&mut byte).await.ok()?;
+                    if n == 0 {
+                        break;
+                    }
+                    header_bytes += n;
+                    if header_bytes > MAX_HEADER_BYTES {
+                        return None;
+                    }
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0] as char);
+                }
             }
             let line = line.trim_end();
             if line.is_empty() {
