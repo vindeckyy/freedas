@@ -1172,35 +1172,6 @@ fn rooted(root: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
-/// Whole-string glob with `*` and `?`, mirroring the permission rule engine.
-fn acp_glob_match(pattern: &str, value: &str) -> bool {
-    fn inner(p: &[char], v: &[char]) -> bool {
-        if p.is_empty() {
-            return v.is_empty();
-        }
-        match p[0] {
-            '*' => {
-                for i in 0..=v.len() {
-                    if inner(&p[1..], &v[i..]) {
-                        return true;
-                    }
-                }
-                false
-            }
-            '?' => !v.is_empty() && inner(&p[1..], &v[1..]),
-            c => {
-                if v.is_empty() {
-                    return false;
-                }
-                c == v[0] && inner(&p[1..], &v[1..])
-            }
-        }
-    }
-    let p: Vec<char> = pattern.chars().collect();
-    let v: Vec<char> = value.chars().collect();
-    inner(&p, &v)
-}
-
 /// Catastrophic deny list mirror (tools `catastrophic_hit` plus the shared
 /// parser list): `rm -rf /`, `mkfs*`, `dd of=/dev/*`, fork bombs, and the
 /// `rm -rf ~` form the shared parser misses.
@@ -1271,6 +1242,8 @@ fn acp_catastrophic_hit(command: &str) -> Option<String> {
 }
 
 /// Only an explicit non-`*` `bash` allow rule overrides a catastrophic hit.
+/// The match is literal: a convenience rule like `rm *` must not re-permit
+/// `rm -rf /`, which is what the shared permission crate requires too.
 fn acp_explicit_bash_allow(ctx: &ToolContext, command: &str) -> bool {
     let session = ctx.session_rules.lock().expect("rules").clone();
     ctx.config
@@ -1280,9 +1253,9 @@ fn acp_explicit_bash_allow(ctx: &ToolContext, command: &str) -> bool {
         .chain(session.iter())
         .any(|rule| {
             rule.action == "bash"
-                && rule.resource != "*"
-                && rule.effect == "allow"
-                && acp_glob_match(&rule.resource, command)
+                && rule.effect.eq_ignore_ascii_case("allow")
+                && !rule.resource.contains(['*', '?'])
+                && rule.resource == command
         })
 }
 

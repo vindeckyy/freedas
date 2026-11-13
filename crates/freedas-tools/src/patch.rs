@@ -428,10 +428,10 @@ fn diff_targets(diff: &str) -> Vec<String> {
     let lines: Vec<&str> = diff.lines().collect();
     let mut out = Vec::new();
     let push = |raw: &str, out: &mut Vec<String>| {
-        if let Some(path) = strip_diff_path(raw)
-            && !out.contains(&path)
-        {
-            out.push(path);
+        for path in target_variants(raw) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
         }
     };
     let mut i = 0;
@@ -464,6 +464,29 @@ fn diff_targets(diff: &str) -> Vec<String> {
             .or_else(|| line.strip_prefix("rename to "))
         {
             push(raw, &mut out);
+        }
+    }
+    out
+}
+
+/// The paths one diff header can name. `strip_diff_path` normalizes the
+/// `a/`/`b/` convention, but `patch -p1` strips the first component of the
+/// header whatever it is called: a header `x/secret.rs` is written as
+/// `secret.rs`. The file that is written is the one `patch` picks, so both
+/// spellings are checked.
+fn target_variants(raw: &str) -> Vec<String> {
+    let Some(primary) = strip_diff_path(raw) else {
+        return Vec::new();
+    };
+    let mut out = vec![primary];
+    let raw_path = raw.split('\t').next().unwrap_or(raw).trim();
+    if let Some((_, rest)) = raw_path.split_once('/')
+        && !rest.is_empty()
+        && rest != "dev/null"
+    {
+        let rest = rest.to_string();
+        if !out.contains(&rest) {
+            out.push(rest);
         }
     }
     out
@@ -824,6 +847,40 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "old\n");
+    }
+
+    #[tokio::test]
+    async fn patch_checks_the_file_it_actually_writes() {
+        // `patch -p1` strips the first component of the header, so a header
+        // `x/secret.rs` is written as `secret.rs`. The file that is written
+        // must be the file that was checked.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        std::fs::write(root.join("secret.rs"), "old\n").unwrap();
+        std::fs::write(root.join("x/secret.rs"), "old\n").unwrap();
+        let mut c = ctx(&root);
+        c.config
+            .permission
+            .rules
+            .push(freedas_core::config::PermissionRule::new(
+                "edit",
+                &root.join("secret.rs").to_string_lossy(),
+                "deny",
+            ));
+        let diff = "--- x/secret.rs\n+++ x/secret.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let err = PatchTool
+            .execute(&json!({ "diff": diff }), &c)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("secret.rs")).unwrap(),
+            "old\n"
+        );
     }
 
     #[tokio::test]

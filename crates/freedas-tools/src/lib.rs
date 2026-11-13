@@ -378,6 +378,26 @@ fn normalize_lexical(path: &Path) -> Option<PathBuf> {
 }
 
 fn canonicalize_lenient(abs: &Path) -> PathBuf {
+    canonicalize_lenient_depth(abs, 0)
+}
+
+/// Canonicalize what exists and keep the missing tail. A symlink is resolved
+/// even when its target does not exist: the shell follows it on write, so a
+/// dangling link must not read as a path inside the project.
+fn canonicalize_lenient_depth(abs: &Path, depth: usize) -> PathBuf {
+    if depth > 8 {
+        return abs.to_path_buf();
+    }
+    if let Ok(link) = std::fs::read_link(abs) {
+        let base = abs.parent().unwrap_or_else(|| Path::new("/"));
+        let joined = if link.is_absolute() {
+            link
+        } else {
+            base.join(link)
+        };
+        let normalized = normalize_lexical(&joined).unwrap_or(joined);
+        return canonicalize_lenient_depth(&normalized, depth + 1);
+    }
     let mut existing = abs.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
@@ -3153,6 +3173,29 @@ mod tests {
             matches!(err, FreedasError::PermissionAsked { .. }),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_through_a_dangling_symlink_stays_inside_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let outside = dir.path().join("evil.txt");
+        std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+        let mut c = test_ctx(&root, false);
+        c.config.sandbox.mode = "off".into();
+        // The shell follows the link, so the write lands outside the project:
+        // it must ask instead of passing as an in-project edit.
+        let err = Bash
+            .execute(&json!({"command": "echo pwn > out"}), &c)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionAsked { .. }),
+            "{err:?}"
+        );
+        assert!(!outside.exists(), "the write landed outside the project");
     }
 
     #[tokio::test]
