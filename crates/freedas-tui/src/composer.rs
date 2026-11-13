@@ -1,3 +1,7 @@
+/// The largest draft the composer keeps. A prompt is a prompt: a paste of
+/// megabytes must not make every frame re-wrap the whole text.
+pub(crate) const MAX_COMPOSER_CHARS: usize = 100_000;
+
 #[derive(Default)]
 pub(crate) struct Composer {
     text: String,
@@ -49,9 +53,17 @@ impl Composer {
         self.cursor += 1;
     }
 
+    /// A draft is a prompt, not a file: the composer keeps a bounded
+    /// length so a large paste cannot make every frame re-wrap megabytes of
+    /// text.
     pub(crate) fn insert_str(&mut self, s: &str) {
+        let room = MAX_COMPOSER_CHARS.saturating_sub(self.char_count());
+        if room == 0 {
+            return;
+        }
+        let s: String = s.chars().take(room).collect();
         let at = self.byte_idx(self.cursor);
-        self.text.insert_str(at, s);
+        self.text.insert_str(at, &s);
         self.cursor += s.chars().count();
     }
 
@@ -124,13 +136,12 @@ impl Composer {
         }
     }
 
+    /// Kill from the cursor to the end of the line. At the end of the line
+    /// this is a no-op: killing the newline would join the lines.
     pub(crate) fn kill_to_end(&mut self) {
         let end = self.line_end();
         if end > self.cursor {
             let (from, to) = (self.byte_idx(self.cursor), self.byte_idx(end));
-            self.text.replace_range(from..to, "");
-        } else if self.cursor < self.char_count() {
-            let (from, to) = (self.byte_idx(self.cursor), self.byte_idx(self.cursor + 1));
             self.text.replace_range(from..to, "");
         }
     }
@@ -227,6 +238,35 @@ pub(crate) fn cursor_row_col(text: &str, cursor: usize, width: usize) -> (usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_draft_is_bounded() {
+        let mut c = Composer::default();
+        c.insert_str(&"x".repeat(MAX_COMPOSER_CHARS * 2));
+        assert!(
+            c.text().chars().count() <= MAX_COMPOSER_CHARS,
+            "the draft grew past the cap"
+        );
+    }
+
+    #[test]
+    fn kill_to_end_at_the_end_of_a_line_keeps_the_newline() {
+        let mut c = Composer::default();
+        c.set("one\ntwo");
+        // The cursor sits at the end of the first line: killing to the end
+        // is a no-op, not the deletion of the newline.
+        for _ in 0..4 {
+            c.left();
+        }
+        c.kill_to_end();
+        assert_eq!(c.text(), "one\ntwo");
+        // In the middle of a line it still kills the rest of the line.
+        c.set("one two");
+        c.home();
+        c.right();
+        c.kill_to_end();
+        assert_eq!(c.text(), "o");
+    }
 
     #[test]
     fn backspace_at_zero_is_noop() {

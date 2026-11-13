@@ -23,7 +23,8 @@ use cell::Cell;
 use composer::{Composer, cursor_row_col, wrapped_height};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyModifiers, MouseEventKind,
+    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use freedas_core::config::{Config, PermissionMode};
@@ -261,12 +262,22 @@ impl Transcript {
 fn init_terminal() -> Terminal<CrosstermBackend<std::io::Stdout>> {
     let terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    // The kitty keyboard protocol tells the terminal to report the modifier
+    // of a key, so Shift+Enter is a newline and Enter sends. Only the
+    // disambiguation mode is asked for: reporting event types would also
+    // deliver key releases, which the loop does not act on. Terminals that do
+    // not know the protocol ignore the sequence and keep working.
+    let _ = execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     terminal
 }
 
 fn restore_terminal() {
     let _ = execute!(
         std::io::stdout(),
+        PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
         DisableMouseCapture
     );
@@ -476,6 +487,9 @@ pub fn run_with_opts(opts: TuiOptions) -> std::io::Result<()> {
     restore_terminal();
     result
 }
+
+/// How many sessions the picker shows and `/sessions` searches.
+const SESSION_LIST_LIMIT: usize = 200;
 
 /// One slash command, resolved from built-ins, `.freedas/commands/*.md`,
 /// skills, and MCP prompts.
@@ -748,7 +762,7 @@ fn open_picker(
         popup::Kind::Sessions => popup::Picker::new(
             kind,
             "Sessions",
-            db.list_sessions(project_id, 200)
+            db.list_sessions(project_id, SESSION_LIST_LIMIT)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|s| {
@@ -1279,6 +1293,11 @@ fn event_loop(
     let mut shortcuts_open = false;
     let mut help_open = false;
     let mut help_scroll: u16 = 0;
+    // Whether the completion list was drawn last frame: a list that cannot
+    // be drawn must not own the keys.
+    let mut completion_visible = false;
+    // How many sessions the picker shows and `/sessions` searches: one
+    // window, so a session in the picker is always reachable by name.
     let mut settings: Option<config_panel::Panel> = None;
     let mut help_text = help_lines(&commands);
     let mut search: Option<(String, usize)> = None;
@@ -1345,6 +1364,7 @@ fn event_loop(
         Credits(Result<serde_json::Value, String>),
         Orgs(Result<serde_json::Value, String>),
         Review(Result<freedas_review::ReviewResult, String>),
+        Update(Result<String, String>),
     }
     let mut bg_pending: Option<mpsc::Receiver<BgDone>> = None;
     let mut bg_worker: Option<std::thread::JoinHandle<()>> = None;
@@ -1710,6 +1730,15 @@ fn event_loop(
                 .filter(|_| completions && file_dismissed.as_deref() != Some(draft))
                 .map(|(_, _, query)| popup::rank(&query, &file_items, popup::MENU_ROWS))
                 .filter(|picks| !picks.is_empty());
+            // The key handler and the renderer must agree on whether the
+            // list exists: an invisible list must not swallow Enter.
+            completion_visible = match (&slash_picks, &file_picks) {
+                (Some(picks), _) => popup::completion_visible(chunks[3], area.height, picks.len()),
+                (None, Some(picks)) => {
+                    popup::completion_visible(chunks[3], area.height, picks.len())
+                }
+                _ => false,
+            };
             if let Some(picks) = &slash_picks {
                 popup::draw_completion(f, chunks[3], &slash_items, picks, slash_selected);
             } else if let Some(picks) = &file_picks {
@@ -1783,7 +1812,8 @@ fn event_loop(
                 view::draw_shortcuts(f, area);
             }
             if help_open {
-                view::draw_help(f, area, &help_text, help_scroll);
+                let max = view::draw_help(f, area, &help_text, help_scroll);
+                help_scroll = help_scroll.min(max);
             }
             if let Some((query, selected)) = &search {
                 let found = search_matches(&history, query);
@@ -1798,6 +1828,14 @@ fn event_loop(
             if transcript_open {
                 let overlay =
                     transcript.display_lines(&live, (area.width.saturating_sub(2)).max(1) as usize);
+                // The scroll is clamped to the content: the "jump to the top"
+                // sentinel must become a real offset, or the next page down
+                // would stay pinned at the top.
+                let max_scroll = overlay
+                    .len()
+                    .saturating_sub(area.height as usize)
+                    .min(u16::MAX as usize) as u16;
+                transcript_scroll = transcript_scroll.min(max_scroll);
                 view::draw_transcript_overlay(f, area, &overlay, transcript_scroll);
             }
             if let Some(panel) = &settings {
@@ -2120,6 +2158,14 @@ fn event_loop(
                             }
                             Err(e) => transcript.push(format!("org: {e}")),
                         },
+                        BgDone::Update(result) => match result {
+                            Ok(text) => {
+                                for line in text.lines() {
+                                    transcript.push(line.to_string());
+                                }
+                            }
+                            Err(e) => transcript.push(format!("upgrade failed: {e}")),
+                        },
                         BgDone::Review(result) => match result {
                             Ok(review) => {
                                 transcript
@@ -2192,6 +2238,11 @@ fn event_loop(
                     _ => {}
                 },
                 Event::Key(key) => {
+                    // A terminal that reports key releases must not make the
+                    // loop act twice for one press.
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     let running = run_started.is_some();
                     // One modal owns the keyboard; precedence, top first:
@@ -2617,7 +2668,27 @@ fn event_loop(
                                                     }
                                                 }
                                             } else {
-                                                variant = None;
+                                                // The model has no variant: the
+                                                // old one must not come back
+                                                // on the next start.
+                                                match save_setting(
+                                                    &paths,
+                                                    "variant",
+                                                    serde_json::Value::Null,
+                                                ) {
+                                                    Ok(next) => {
+                                                        reload_into(
+                                                            &mut cfg,
+                                                            &mut runner,
+                                                            &paths,
+                                                            &db,
+                                                            next,
+                                                        );
+                                                        variant = None;
+                                                    }
+                                                    Err(e) => transcript
+                                                        .push(format!("variant not cleared: {e}")),
+                                                }
                                             }
                                         }
                                         if !failed {
@@ -2732,7 +2803,7 @@ fn event_loop(
                             .filter(|_| file_dismissed.as_deref() != Some(draft.as_str()))
                             .map(|(_, _, query)| popup::rank(&query, &file_items, popup::MENU_ROWS))
                             .filter(|picks| !picks.is_empty());
-                        if slash.is_some() || file.is_some() {
+                        if (slash.is_some() || file.is_some()) && completion_visible {
                             match key.code {
                                 KeyCode::Esc => {
                                     slash_dismissed = Some(draft);
@@ -2899,8 +2970,12 @@ fn event_loop(
                                         transcript.push("new session".into());
                                     }
                                     "sessions" | "resume" | "continue" => {
-                                        let sessions =
-                                            db.list_sessions(&project_id, 20).unwrap_or_default();
+                                        // The same window the session picker
+                                        // shows: a session outside it exists
+                                        // but could not be reached.
+                                        let sessions = db
+                                            .list_sessions(&project_id, SESSION_LIST_LIMIT)
+                                            .unwrap_or_default();
                                         let mut it = args.split_whitespace();
                                         let verb = it.next().unwrap_or("");
                                         let target = it.next().unwrap_or("");
@@ -2982,6 +3057,13 @@ fn event_loop(
                                                             == Some(target)
                                                         {
                                                             current_session = None;
+                                                            // The deleted session must
+                                                            // not stay on screen: the
+                                                            // view would splice the
+                                                            // next run into it.
+                                                            transcript.clear();
+                                                            last_message = None;
+                                                            context_pct = None;
                                                             let dropped = drop_queued_for_session(
                                                                 &mut queue, None,
                                                             );
@@ -3538,26 +3620,38 @@ fn event_loop(
                                         }
                                     }
                                     "update" => {
-                                        let exe = std::env::current_exe().unwrap_or_default();
-                                        match std::process::Command::new(&exe)
-                                            .arg("upgrade")
-                                            .output()
-                                        {
-                                            Ok(o) => {
-                                                let text = String::from_utf8_lossy(&o.stdout);
-                                                for line in text.lines() {
-                                                    transcript.push(line.to_string());
-                                                }
-                                                if !o.status.success() {
-                                                    transcript.push(format!(
-                                                        "upgrade failed: {}",
-                                                        String::from_utf8_lossy(&o.stderr).trim()
-                                                    ));
-                                                }
-                                            }
-                                            Err(e) => {
-                                                transcript.push(format!("upgrade failed: {e}"))
-                                            }
+                                        // The upgrade downloads and installs:
+                                        // it runs in the background so the
+                                        // terminal stays responsive.
+                                        if bg_pending.is_some() {
+                                            transcript
+                                                .push("busy — background task running".into());
+                                        } else {
+                                            let (tx, rx) = mpsc::channel();
+                                            bg_pending = Some(rx);
+                                            bg_worker = Some(std::thread::spawn(move || {
+                                                let exe =
+                                                    std::env::current_exe().unwrap_or_default();
+                                                let result = std::process::Command::new(&exe)
+                                                    .arg("upgrade")
+                                                    .output()
+                                                    .map(|o| {
+                                                        let mut lines =
+                                                            String::from_utf8_lossy(&o.stdout)
+                                                                .to_string();
+                                                        if !o.status.success() {
+                                                            lines.push_str(&format!(
+                                                                "upgrade failed: {}",
+                                                                String::from_utf8_lossy(&o.stderr)
+                                                                    .trim()
+                                                            ));
+                                                        }
+                                                        lines
+                                                    })
+                                                    .map_err(|e| e.to_string());
+                                                let _ = tx.send(BgDone::Update(result));
+                                            }));
+                                            transcript.push("upgrading…".into());
                                         }
                                     }
                                     "review" => {

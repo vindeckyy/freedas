@@ -599,7 +599,10 @@ pub(crate) fn draw_permission(
 }
 
 /// Scrollable `/help` panel: grouped commands and every custom command/skill.
-pub(crate) fn draw_help(f: &mut Frame, area: Rect, lines: &[String], scroll: u16) {
+/// Draw the help panel. Returns the largest scroll offset it can show, so
+/// the caller can clamp its scroll: the "jump to the end" sentinel has to
+/// become a real offset, or the next page up would stay at the bottom.
+pub(crate) fn draw_help(f: &mut Frame, area: Rect, lines: &[String], scroll: u16) -> u16 {
     let block = overlay_block("Help");
     let inner = block.inner(area);
     f.render_widget(Clear, area);
@@ -612,6 +615,7 @@ pub(crate) fn draw_help(f: &mut Frame, area: Rect, lines: &[String], scroll: u16
         .collect();
     let max = (text.len().min(u16::MAX as usize) as u16).saturating_sub(inner.height);
     f.render_widget(Paragraph::new(text).scroll((scroll.min(max), 0)), inner);
+    max
 }
 
 pub(crate) fn draw_shortcuts(f: &mut Frame, area: Rect) {

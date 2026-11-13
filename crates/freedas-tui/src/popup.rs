@@ -234,6 +234,17 @@ fn draw_rows(f: &mut Frame, area: Rect, lines: &[Line<'static>], selected: usize
     f.render_widget(Paragraph::new(rows), area);
 }
 
+/// Would the completion list fit above the composer? The key handler and
+/// the renderer must agree: a list that cannot be drawn must not own the
+/// keys, or Enter would complete an invisible list instead of sending the
+/// prompt.
+pub(crate) fn completion_visible(anchor: Rect, area_height: u16, shown: usize) -> bool {
+    let height = (shown as u16 + 2)
+        .min(anchor.y.saturating_sub(1))
+        .min(area_height);
+    height >= 3
+}
+
 /// Slash and `@` completion list, drawn just above the composer.
 pub(crate) fn draw_completion(
     f: &mut Frame,
@@ -250,7 +261,7 @@ pub(crate) fn draw_completion(
     let height = (shown as u16 + 2)
         .min(anchor.y.saturating_sub(1))
         .min(f.area().height);
-    if height < 3 {
+    if !completion_visible(anchor, f.area().height, shown) {
         return;
     }
     let rect =
