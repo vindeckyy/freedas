@@ -1628,11 +1628,15 @@ fn capture_from(
             })?
             .collect::<std::result::Result<Vec<_>, SqlError>>()?;
     }
+    // Usage rows carry no message id, so they are captured by time alone.
+    // The boundary's rowid belongs to the messages table and must not be
+    // compared against the usage table's own rowid space: that dropped the
+    // usage of a removed turn (or kept the usage of one that stayed).
     let usage: Vec<UsageRecord> = {
         let mut stmt = tx.prepare(
-            "SELECT id, session_id, workspace_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at FROM usage WHERE session_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3)) ORDER BY created_at, rowid",
+            "SELECT id, session_id, workspace_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at FROM usage WHERE session_id = ?1 AND created_at >= ?2 ORDER BY created_at, rowid",
         )?;
-        stmt.query_map(params![session_id, at, rowid], |r| {
+        stmt.query_map(params![session_id, at], |r| {
             Ok(UsageRecord {
                 id: r.get(0)?,
                 session_id: r.get(1)?,

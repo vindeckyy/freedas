@@ -54,6 +54,8 @@ When active, `bash` runs inside `sandbox-exec` (macOS) or `bubblewrap` (Linux): 
 - Process plugins are trusted executables; they run only after `FREEDAS_PLUGIN_TRUST=1` records the file hash, and again when the hash changes. Environment is cleared except a small allowlist.
 - MCP servers get the same permission rules as built-in tools (`<server>_<tool>` actions), a 5 MiB/timeout budget, and OAuth tokens stored like provider credentials. Remote URLs are checked against loopback/private/link-local/metadata hosts, and project-layer `mcp` entries only connect in a trusted project.
 - Project-supplied agents, skills, slash commands, plugins, and config execute only when the project is trusted (`trust_project_code` or `FREEDAS_TRUST_PROJECT_CODE=1`); untrusted layers are skipped and privileged keys are stripped.
+- Permission rules from an untrusted project layer can only narrow the posture (`ask`, `deny`). A repository cannot widen it, and it cannot replace the operator's rules.
+- Untrusted content (instructions, agent files, skills, stored memories) is fenced, and the fence cannot be closed by the content itself.
 
 ## Audit and retention
 

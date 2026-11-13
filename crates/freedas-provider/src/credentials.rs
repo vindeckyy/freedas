@@ -12,6 +12,9 @@ pub fn credentials_path(data_dir: &Path) -> PathBuf {
 /// callers do not silently replace it on the next write.
 pub fn load(data_dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
     let path = credentials_path(data_dir);
+    // The file holds every provider key: a mode that lets other users read
+    // it is repaired on the way in, not only on the way out.
+    repair_mode(&path);
     match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| {
             std::io::Error::new(
@@ -23,6 +26,25 @@ pub fn load(data_dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
         Err(e) => Err(e),
     }
 }
+
+/// Make the credential file private again. A file that another user can read
+/// is a leak; the write path already hardens it, so the read path must too.
+#[cfg(unix)]
+fn repair_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(not(unix))]
+fn repair_mode(_path: &Path) {}
 
 /// Write via a 0600 temp file, fsync, then rename, so a crash cannot leave a
 /// half-written or world-readable credential file.
@@ -57,7 +79,12 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return write_outcome;
     }
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        // The temp file holds the secrets: a failed rename must not leave it
+        // behind.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     #[cfg(unix)]
     if let Ok(dir) = std::fs::File::open(parent) {
         let _ = dir.sync_all();
@@ -77,14 +104,28 @@ fn write_all(data_dir: &Path, all: &BTreeMap<String, String>) -> std::io::Result
 }
 
 pub fn store(data_dir: &Path, provider: &str, api_key: &str) -> std::io::Result<()> {
-    let mut all = load(data_dir)?;
-    all.insert(provider.to_string(), api_key.to_string());
-    write_all(data_dir, &all)
+    update(data_dir, |all| {
+        all.insert(provider.to_string(), api_key.to_string());
+    })
 }
 
 pub fn remove(data_dir: &Path, provider: &str) -> std::io::Result<()> {
+    update(data_dir, |all| {
+        all.remove(provider);
+    })
+}
+
+/// Read, change, and write the credential map under a lock. Two stores that
+/// run at the same time must not lose each other's key: the read-modify-
+/// write is the whole file, so it needs to be one critical section.
+fn update(
+    data_dir: &Path,
+    change: impl FnOnce(&mut BTreeMap<String, String>),
+) -> std::io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load(data_dir)?;
-    all.remove(provider);
+    change(&mut all);
     write_all(data_dir, &all)
 }
 
@@ -518,6 +559,47 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_world_readable_credential_file_is_repaired_on_read() {
+        let dir = temp_dir();
+        let path = credentials_path(&dir);
+        std::fs::write(&path, r#"{"anthropic":"sk-ant"}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _ = load(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the credential file stayed readable by others");
+        }
+    }
+
+    #[test]
+    fn concurrent_stores_keep_every_key() {
+        let dir = temp_dir();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                store(&dir, &format!("provider{i}"), "key").unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let all = load(&dir).unwrap();
+        for i in 0..8 {
+            assert!(
+                all.contains_key(&format!("provider{i}")),
+                "a concurrent store lost a key: {all:?}"
+            );
+        }
     }
 
     #[test]

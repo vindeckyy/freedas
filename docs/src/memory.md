@@ -54,6 +54,9 @@ freedas memory forget <id>     # project records only; --global for user scope
 freedas memory export          # write all records to stdout
 ```
 
+`list` prints `id`, `kind`, and the text of every record, one per line: the
+id is what `show` and `forget` take.
+
 Commands are scoped to the current project by default — `forget` refuses to
 delete another project's records without `--global` — and `list`/`show`
 output passes through the redactor. Deleting a record leaves a tombstone so

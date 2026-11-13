@@ -656,7 +656,9 @@ pub fn apply_plan(project_root: &Path, entries: &[PlanEntry]) -> std::io::Result
             };
             // A source embedding our own marker syntax would nest sections
             // inside other sections or wedge the file: quarantine, don't merge.
-            if c.contains("freedas:sync:") {
+            // The init markers count too: an unbalanced one disables the
+            // `/init` command for the project.
+            if c.contains("freedas:sync:") || c.contains("freedas:init:") {
                 eprintln!(
                     "freedas sync: {key} embeds sync markers; skipped to avoid nested sections"
                 );

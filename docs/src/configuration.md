@@ -18,9 +18,13 @@ Lowest to highest:
 
 `FREEDAS_DISABLE_PROJECT_CONFIG=1` skips step 5. `FREEDAS_CONFIG`
 replaces steps 2-5 with one file. In an untrusted project layer,
-`trust_project_code` (always), `server`, `sandbox`, `standards`,
+`trust_project_code` (always), `server`, `sandbox`, `standards`, `skills`,
 `permission_mode: bypass`, and `{env:}`/`{file:}` under sensitive keys are
 ignored until `trust_project_code` is set in a global layer.
+
+Permission rules from an untrusted project layer may narrow the posture
+(`ask`, `deny`) but never widen it: a repository cannot turn an ask into an
+allow, and it cannot drop the operator's own rules.
 
 Merge rules: objects deep-merge; arrays (such as `instructions`, `skills`,
 `plugin`) concatenate; scalars replace; `permission` rules append so the last
