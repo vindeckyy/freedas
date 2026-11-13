@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use freedas_core::{FreedasError, Result};
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolContext, ToolOutput, check_perm_with_preview, resolve_path_as};
+use crate::{Tool, ToolContext, ToolOutput, resolve_path_as};
 use std::path::{Path, PathBuf};
 
 /// `patch`: apply a unified diff. Input: `{diff}` (required) or `{path, diff}`
@@ -79,7 +79,11 @@ impl Tool for PatchTool {
         let mut target_hashes: Vec<(PathBuf, String)> = Vec::new();
         for t in &targets {
             let abs = resolve_path_as(ctx, t, "edit")?;
-            check_perm_with_preview(ctx, "edit", Some(t), Some(&preview))?;
+            // The target must land inside the project: `patch -p1` honours
+            // `../` in a header, so an escaping diff would write outside the
+            // tree. Containment is checked before the write, not after it.
+            crate::require_inside_project(ctx, &abs, t)?;
+            crate::check_perm_path(ctx, "edit", t, &abs, Some(&preview))?;
             if let Ok(bytes) = tokio::fs::read(&abs).await {
                 let h = crate::hash_bytes(&bytes);
                 if crate::is_stale(ctx, &abs, &h) {
@@ -164,7 +168,10 @@ impl Tool for ApplyPatchTool {
                 )));
             }
             let abs = resolve_path_as(ctx, path, "edit")?;
-            check_perm_with_preview(ctx, "edit", Some(path), Some(&preview))?;
+            // Containment before the write: the generated unified diff keeps
+            // the `../` spelling, and the `patch` binary honours it.
+            crate::require_inside_project(ctx, &abs, path)?;
+            crate::check_perm_path(ctx, "edit", path, &abs, Some(&preview))?;
             if let Ok(bytes) = tokio::fs::read(&abs).await {
                 let h = crate::hash_bytes(&bytes);
                 if crate::is_stale(ctx, &abs, &h) {
@@ -756,6 +763,67 @@ mod tests {
             project_id: None,
             prefetch: None,
         }
+    }
+
+    #[tokio::test]
+    async fn apply_patch_must_not_write_outside_the_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let patch = "*** Begin Patch\n*** Add File: ../escaped.txt\n+pwned\n*** End Patch\n";
+        let res = ApplyPatchTool
+            .execute(&json!({ "patch": patch }), &ctx(&root))
+            .await;
+        assert!(res.is_err(), "the patch was accepted: {res:?}");
+        assert!(
+            !root.parent().unwrap().join("escaped.txt").exists(),
+            "apply_patch wrote outside the project root"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_unified_diff_must_not_write_outside_the_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let diff = "--- a/../escaped.txt\n+++ b/../escaped.txt\n@@ -0,0 +1 @@\n+pwned\n";
+        let res = PatchTool
+            .execute(&json!({ "diff": diff }), &ctx(&root))
+            .await;
+        assert!(res.is_err(), "the patch was accepted: {res:?}");
+        assert!(
+            !root.parent().unwrap().join("escaped.txt").exists(),
+            "patch wrote outside the project root"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_honours_absolute_path_deny_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let f = root.join("secret.rs");
+        std::fs::write(&f, "old\n").unwrap();
+        let mut c = ctx(&root);
+        c.config
+            .permission
+            .rules
+            .push(freedas_core::config::PermissionRule::new(
+                "edit",
+                &f.to_string_lossy(),
+                "deny",
+            ));
+        let diff = "--- a/secret.rs\n+++ b/secret.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let err = PatchTool
+            .execute(&json!({ "diff": diff }), &c)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { .. }),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "old\n");
     }
 
     #[tokio::test]

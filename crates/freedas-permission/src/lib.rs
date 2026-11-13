@@ -599,7 +599,10 @@ pub fn scan_shell(command: &str) -> ShellScan {
     if !words.is_empty() {
         scan.commands.push(words.join(" "));
     }
-    let commands = scan.commands.clone();
+    // The analysis pass works on the raw text, quotes intact: a quoted path
+    // with a space stays one operand, and an inline shell payload keeps its
+    // own quoting instead of being cut at the first space.
+    let commands = split_simple_commands(command);
     for (idx, cmd) in commands.iter().enumerate() {
         // `echo payload | sh` / `| bash` executes its stdin; fail closed even
         // when the payload itself looks benign.
@@ -624,41 +627,60 @@ pub fn scan_shell(command: &str) -> ShellScan {
                 scan.dynamic.push(hit);
             }
         }
-        let parts: Vec<&str> = cmd.split_whitespace().collect();
-        let Some(first) = parts.first() else { continue };
-        if WRITE_WORDS.contains(first) {
-            for w in &parts[1..] {
+        // Unwrap wrappers (`sudo`, `env FOO=1`, `/bin/rm`) so the payload
+        // command is the one whose operands are read and written. Without
+        // this, `sudo cat .env` looks like an unknown command and the read
+        // never reaches the `read` rules.
+        let (tokens, nested) = strip_wrappers(shell_tokens(cmd));
+        if let Some(inner) = &nested {
+            // `bash -c 'payload'`: the payload's own targets must be visible
+            // to the write/read rules, not hidden behind the wrapper.
+            let sub = scan_shell(inner);
+            scan.writes.extend(sub.writes);
+            scan.reads.extend(sub.reads);
+            scan.needs_ask = true;
+            if !scan.dynamic.iter().any(|d| d == "inline shell payload") {
+                scan.dynamic.push("inline shell payload".to_string());
+            }
+        }
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let first = base_name(first);
+        let args = &tokens[1..];
+        if WRITE_WORDS.contains(&first) {
+            for w in args {
                 if !w.starts_with('-') {
                     push_target(&mut scan, w, true);
                 }
             }
         }
-        if READ_WORDS.contains(first) {
+        if READ_WORDS.contains(&first) {
             let mut seen_pattern = false;
             let mut skip_next = false;
-            for w in &parts[1..] {
+            for w in args {
                 if skip_next {
                     skip_next = false;
                     continue;
                 }
                 if w.starts_with('-') {
-                    if matches!(*first, "head" | "tail") && matches!(*w, "-n" | "-c") {
+                    if matches!(first, "head" | "tail") && matches!(w.as_str(), "-n" | "-c") {
                         skip_next = true;
                     }
                     continue;
                 }
-                if matches!(*first, "head" | "tail") && w.parse::<u64>().is_ok() {
+                if matches!(first, "head" | "tail") && w.parse::<u64>().is_ok() {
                     continue;
                 }
-                if PATTERN_FIRST.contains(first) && !seen_pattern {
+                if PATTERN_FIRST.contains(&first) && !seen_pattern {
                     seen_pattern = true;
                     continue;
                 }
                 push_target(&mut scan, w, false);
             }
         }
-        if *first == "cd"
-            && let Some(target) = parts.get(1)
+        if first == "cd"
+            && let Some(target) = args.first()
         {
             scan.commands.push(format!("cd {target}"));
         }
@@ -951,6 +973,21 @@ fn is_root_operand(arg: &str) -> bool {
     parts.is_empty() || parts == ["*"]
 }
 
+/// True when the operand is exactly the user's home directory (`~`, `$HOME`,
+/// `${HOME}`) and not a path under it. `rm -rf "$HOME"` is the home-directory
+/// wipe that the literal `/` check misses.
+fn expands_to_home(arg: &str) -> bool {
+    let Ok(home) = std::env::var("HOME") else {
+        return false;
+    };
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return false;
+    }
+    let expanded = expand_vars(arg).unwrap_or_else(|| arg.to_string());
+    expanded.trim_end_matches('/') == home
+}
+
 /// Symbolic or octal chmod mode that opens files to everyone: `777*`,
 /// `a+rwx`, `o+w`, `ugo=rwx`, bare `+w`. Recursive chmod with one of these on
 /// `/` is the `rm -rf /` of permissions.
@@ -1033,7 +1070,10 @@ fn check_tokens(t: &[String]) -> Option<String> {
         "rm" => {
             let force = args.iter().any(|a| a == "--force") || has_short_flag(args, 'f');
             let no_preserve = args.iter().any(|a| a == "--no-preserve-root");
-            if recursive && force && target_root {
+            // `rm -rf ~` and `rm -rf "$HOME"` wipe the home directory. The
+            // literal `/` check misses both spellings.
+            let home = args.iter().any(|a| expands_to_home(a));
+            if recursive && force && (target_root || home) {
                 Some("rm -rf /".into())
             } else if recursive && force && no_preserve {
                 Some("rm -rf --no-preserve-root /".into())
@@ -1130,6 +1170,33 @@ fn check_tokens(t: &[String]) -> Option<String> {
     }
 }
 
+/// Fork bomb in any spelling. The canonical `:(){ :|:& };:` is one instance;
+/// a renamed function (`bomb(){ bomb|bomb& };bomb`) is the same bomb, so the
+/// body — a pipe and an ampersand inside `name(){...}` — is what counts.
+fn fork_bomb(command: &str) -> bool {
+    let compact: String = command.chars().filter(|c| !c.is_whitespace()).collect();
+    let chars: Vec<char> = compact.chars().collect();
+    let mut i = 0;
+    while i + 3 < chars.len() {
+        if chars[i] == '(' && chars[i + 1] == ')' && chars[i + 2] == '{' {
+            let mut j = i + 3;
+            while j < chars.len() && chars[j] != '}' {
+                j += 1;
+            }
+            if j < chars.len() {
+                let body: String = chars[i + 3..j].iter().collect();
+                if body.contains('|') && body.contains('&') {
+                    return true;
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn catastrophic_inner(command: &str, depth: u8) -> Option<String> {
     // Depth-exceeded used to silently allow; fail closed instead. The cap is
     // raised (was 4) so legitimate nesting still resolves.
@@ -1137,8 +1204,7 @@ fn catastrophic_inner(command: &str, depth: u8) -> Option<String> {
         return Some("deeply-nested shell invocation".into());
     }
     // Fork bombs survive tokenization; match the compacted text.
-    let compact: String = command.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains(":(){:|:&};:") {
+    if fork_bomb(command) {
         return Some(":(){ :|:& };:".into());
     }
     // Process substitution bodies execute; check them as nested commands.
@@ -1199,6 +1265,15 @@ pub fn permission_for_shell(
     // File operands of read commands follow the `read` rules, so `cat .env`
     // asks exactly like the `read` tool does.
     resources.extend(scan.reads.iter().map(|r| ("read".into(), r.clone())));
+    // Write operands are edits: `rm notes.txt` must meet the same `edit`
+    // rules the write tool uses instead of slipping through as an unknown
+    // command with no resource to check.
+    resources.extend(scan.writes.iter().map(|w| ("edit".into(), w.clone())));
+    // A catastrophic command is denied outright. Only an explicit allow for
+    // this exact command re-permits it.
+    if catastrophic_match(command).is_some() && !explicit_bash_allow(config, command, agent_rules) {
+        return Ok(Effect::Deny);
+    }
     if scan.needs_ask {
         // Check if an explicit rule allows the dynamic command; otherwise ask.
         let effect = combine(&resources, config, agent_rules);
@@ -1292,6 +1367,84 @@ mod tests {
     fn scanner_marks_unresolved_paths_ask() {
         let s = scan_shell("cat \"$UNSET_VAR_XYZ/file\"");
         assert!(s.needs_ask);
+    }
+
+    #[test]
+    fn scanner_unwraps_wrappers_before_extracting_targets() {
+        // `sudo cat .env` must still be a read of `.env`.
+        let s = scan_shell("sudo cat .env");
+        assert!(
+            s.reads.iter().any(|r| r.ends_with(".env")),
+            "reads: {:?}",
+            s.reads
+        );
+        // A path-qualified binary is the same command.
+        let s = scan_shell("/bin/rm -rf build");
+        assert!(
+            s.writes.iter().any(|w| w.ends_with("build")),
+            "writes: {:?}",
+            s.writes
+        );
+        // An env assignment in front is a wrapper, not an operand.
+        let s = scan_shell("env FOO=1 cat .env");
+        assert!(
+            s.reads.iter().any(|r| r.ends_with(".env")),
+            "reads: {:?}",
+            s.reads
+        );
+    }
+
+    #[test]
+    fn scanner_sees_targets_inside_an_inline_shell_payload() {
+        let s = scan_shell("bash -c 'cat .env'");
+        assert!(
+            s.reads.iter().any(|r| r.ends_with(".env")),
+            "reads: {:?}",
+            s.reads
+        );
+        assert!(s.needs_ask);
+    }
+
+    #[test]
+    fn rm_of_the_home_directory_is_catastrophic() {
+        for cmd in [
+            "rm -rf ~",
+            "rm -rf \"$HOME\"",
+            "rm -rf $HOME",
+            "rm -rf ${HOME}",
+        ] {
+            assert!(catastrophic_match(cmd).is_some(), "{cmd}");
+        }
+        // A path under the home directory is not the home directory.
+        assert!(catastrophic_match("rm -rf ~/project/build").is_none());
+    }
+
+    #[test]
+    fn a_renamed_fork_bomb_is_catastrophic() {
+        assert!(catastrophic_match("bomb(){ bomb|bomb& };bomb").is_some());
+        assert!(catastrophic_match(":(){ :|:& };:").is_some());
+        // A plain function definition is not a bomb.
+        assert!(catastrophic_match("greet(){ echo hi; };greet").is_none());
+    }
+
+    #[test]
+    fn permission_for_shell_denies_a_catastrophic_command() {
+        let cfg = Config::default();
+        assert_eq!(
+            permission_for_shell(&cfg, "rm -rf /", &[]).unwrap(),
+            Effect::Deny
+        );
+    }
+
+    #[test]
+    fn permission_for_shell_checks_write_targets() {
+        // `rm .env` is a write, so it meets the `edit` rules the write tool
+        // uses instead of slipping through as an unknown command.
+        let cfg = config_with(vec![rule("edit", "*.env", "deny")]);
+        assert_eq!(
+            permission_for_shell(&cfg, "rm .env", &[]).unwrap(),
+            Effect::Deny
+        );
     }
 
     #[test]

@@ -441,8 +441,29 @@ fn persistable_remember(action: &str, resource: &str) -> bool {
 }
 
 fn has_git_component(path: &Path) -> bool {
+    // Case-insensitive: macOS and Windows volumes are case-insensitive by
+    // default, so `.GIT/hooks/pre-commit` is the same directory as
+    // `.git/hooks/pre-commit` and would run on the next commit.
     path.components()
-        .any(|c| c.as_os_str() == std::ffi::OsStr::new(".git"))
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+}
+
+/// A patch target must land inside the project root. The external-directory
+/// rule is an *ask* (`--auto` approves it), but the patch tools treat an
+/// out-of-project target as a hard error — so that check has to run before
+/// the write, not after it. The plans-dir bypass stays exempt.
+pub(crate) fn require_inside_project(ctx: &ToolContext, abs: &Path, display: &str) -> Result<()> {
+    if bypassed(ctx, "edit") {
+        return Ok(());
+    }
+    let root = canonical_root(ctx);
+    if !abs.starts_with(&root) {
+        return Err(FreedasError::PermissionDenied {
+            action: "edit".into(),
+            resource: display.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// `bypass` is set by the plan-agent plans-dir exception. Only file tools may
@@ -981,10 +1002,13 @@ fn has_glob(path: &str) -> bool {
 
 /// In-order commands with the cwd in effect for each, after applying `cd`
 /// targets. Duplicates are dropped because the scanner repeats `cd` lines.
-fn track_commands(commands: &[String], start: &Path) -> (Vec<(String, PathBuf)>, PathBuf) {
+/// The third value is `true` when a `cd` target could not be resolved
+/// statically: the caller must then treat the command as dynamic.
+fn track_commands(commands: &[String], start: &Path) -> (Vec<(String, PathBuf)>, PathBuf, bool) {
     let mut cwd = start.to_path_buf();
     let mut seen: Vec<&str> = Vec::new();
     let mut out = Vec::new();
+    let mut unresolved = false;
     for command in commands {
         if seen.contains(&command.as_str()) {
             continue;
@@ -992,20 +1016,85 @@ fn track_commands(commands: &[String], start: &Path) -> (Vec<(String, PathBuf)>,
         seen.push(command);
         let parts: Vec<&str> = command.split_whitespace().collect();
         if parts.first() == Some(&"cd") {
-            if let Some(target) = parts.get(1) {
-                let p = Path::new(target);
-                let joined = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    cwd.join(p)
-                };
-                cwd = normalize_lexical(&joined).unwrap_or(joined);
-            }
+            let target = parts.get(1).copied();
+            // `cd` with no argument goes home.
+            let joined = match target {
+                Some(t) => match expand_shell_path(t, &cwd) {
+                    Some(p) => {
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            cwd.join(p)
+                        }
+                    }
+                    None => {
+                        unresolved = true;
+                        continue;
+                    }
+                },
+                None => match std::env::var("HOME") {
+                    Ok(h) => PathBuf::from(h),
+                    Err(_) => {
+                        unresolved = true;
+                        continue;
+                    }
+                },
+            };
+            cwd = normalize_lexical(&joined).unwrap_or(joined);
             continue;
         }
         out.push((command.clone(), cwd.clone()));
     }
-    (out, cwd)
+    (out, cwd, unresolved)
+}
+
+/// Expand `~` and `$VAR`/`${VAR}` in a shell path operand the way the shell
+/// does. `$PWD` resolves to the tracked cwd, not the process environment, so
+/// `cd $PWD/..` lands where the shell lands. `None` when a variable is
+/// unknown: the caller must fail closed instead of guessing.
+fn expand_shell_path(target: &str, cwd: &Path) -> Option<PathBuf> {
+    let mut out = String::new();
+    let mut chars = target.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '~' if out.is_empty() && matches!(chars.peek(), None | Some('/') | Some('\\')) => {
+                out.push_str(&std::env::var("HOME").ok()?);
+            }
+            '$' => {
+                let braced = chars.peek() == Some(&'{');
+                if braced {
+                    chars.next();
+                }
+                let mut name = String::new();
+                while let Some(&n) = chars.peek() {
+                    if n.is_ascii_alphanumeric() || n == '_' {
+                        name.push(n);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if braced {
+                    if chars.peek() == Some(&'}') {
+                        chars.next();
+                    } else {
+                        return None;
+                    }
+                }
+                if name.is_empty() {
+                    return None;
+                }
+                let value = if name == "PWD" {
+                    cwd.to_string_lossy().to_string()
+                } else {
+                    std::env::var(&name).ok()?
+                };
+                out.push_str(&value);
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(PathBuf::from(out))
 }
 
 /// Strip quotes and collapse whitespace for deny-list matching.
@@ -1097,7 +1186,7 @@ impl Tool for Bash {
             Some(c) => resolve_path_as(ctx, c, "bash")?,
             None => ctx.cwd.clone(),
         };
-        let (sequenced, final_cwd) = track_commands(&scan.commands, &cwd);
+        let (sequenced, final_cwd, unresolved_cd) = track_commands(&scan.commands, &cwd);
         let root = canonical_root(ctx);
         // Resolve every extracted subcommand, read target and write target:
         // any deny denies, any ask asks. Writes become `edit` checks inside
@@ -1188,8 +1277,9 @@ impl Tool for Bash {
         let rules = rules_for(ctx);
         let mut effect = combine(&resources, &ctx.config, &rules);
         // Dynamic constructs the scanner cannot resolve statically always ask
-        // unless a rule already denied the command.
-        let dynamic = scan.needs_ask || unresolved_reads;
+        // unless a rule already denied the command. An unresolved `cd` target
+        // is such a construct: the write targets after it cannot be placed.
+        let dynamic = scan.needs_ask || unresolved_reads || unresolved_cd;
         if dynamic && effect == Effect::Allow {
             effect = Effect::Ask;
         }
@@ -1429,12 +1519,15 @@ impl Tool for Glob {
             .compile_matcher();
         let root = canonical_root(ctx);
         let mut out = Vec::new();
+        let mut truncated = false;
+        let mut walked = 0usize;
         for entry in ignore::WalkBuilder::new(&ctx.project_root)
             .hidden(false)
             .filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"))
             .build()
             .take(5000)
         {
+            walked += 1;
             if let Ok(entry) = entry {
                 let p = entry.path();
                 if !p.is_file() {
@@ -1461,19 +1554,38 @@ impl Tool for Glob {
                 }
             }
             if out.len() >= 200 {
+                truncated = true;
                 break;
             }
+        }
+        if walked >= 5000 {
+            // The walk itself was capped: there may be more files.
+            truncated = true;
         }
         // The pattern is not the resource; every returned file is read.
         for rel in &out {
             check_perm(ctx, "read", Some(rel))?;
         }
         Ok(ToolOutput {
-            content: out.join("\n"),
+            content: out
+                .iter()
+                .map(|p| escape_path(p))
+                .collect::<Vec<_>>()
+                .join("\n"),
             metadata: json!({"count": out.len()}),
-            truncated: false,
+            truncated,
         })
     }
+}
+
+/// A file name may contain a newline, which would split one result into two
+/// lines and let a crafted name look like another file (or another grep
+/// hit) in the model's context. Escape the control characters that break
+/// line-oriented output.
+fn escape_path(path: &str) -> String {
+    path.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 pub struct Grep;
@@ -1502,14 +1614,32 @@ impl Tool for Grep {
             regex::Regex::new(pattern).map_err(|e| FreedasError::Tool(format!("regex: {e}")))?;
         check_perm(ctx, "read", Some(pattern))?;
         let root = canonical_root(ctx);
+        // The search root follows the `path` argument when given: a model that
+        // asks for `src/` must not get hits from `tests/`.
+        let search_root = match input.get("path").and_then(|v| v.as_str()) {
+            Some(p) => {
+                let abs = resolve_path_as(ctx, p, "read")?;
+                if !abs.starts_with(&root) {
+                    return Err(FreedasError::PermissionDenied {
+                        action: "read".into(),
+                        resource: p.to_string(),
+                    });
+                }
+                abs
+            }
+            None => ctx.project_root.clone(),
+        };
         let mut lines = Vec::new();
         let mut matched: Vec<String> = Vec::new();
-        for entry in ignore::WalkBuilder::new(&ctx.project_root)
+        let mut truncated = false;
+        let mut walked = 0usize;
+        for entry in ignore::WalkBuilder::new(&search_root)
             .hidden(false)
             .filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"))
             .build()
             .take(5000)
         {
+            walked += 1;
             if let Ok(entry) = entry {
                 let p = entry.path();
                 if !p.is_file() {
@@ -1537,7 +1667,7 @@ impl Tool for Grep {
                     let mut hit = false;
                     for (i, line) in text.lines().enumerate() {
                         if re.is_match(line) {
-                            lines.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+                            lines.push(format!("{}:{}: {}", escape_path(&rel), i + 1, line.trim()));
                             hit = true;
                         }
                     }
@@ -1547,8 +1677,12 @@ impl Tool for Grep {
                 }
             }
             if lines.len() >= 200 {
+                truncated = true;
                 break;
             }
+        }
+        if walked >= 5000 {
+            truncated = true;
         }
         // Permission is per file, not per pattern: a search must not surface a
         // file the `read` tool would refuse.
@@ -1558,7 +1692,7 @@ impl Tool for Grep {
         Ok(ToolOutput {
             content: lines.join("\n"),
             metadata: json!({"count": lines.len()}),
-            truncated: false,
+            truncated,
         })
     }
 }
@@ -2941,10 +3075,27 @@ mod tests {
             "make".to_string(),
             "cd sub".to_string(),
         ];
-        let (sequenced, cwd) = track_commands(&commands, Path::new("/p"));
+        let (sequenced, cwd, unresolved) = track_commands(&commands, Path::new("/p"));
         assert_eq!(cwd, Path::new("/p/sub"));
         assert_eq!(sequenced.len(), 1);
         assert_eq!(sequenced[0].1, Path::new("/p/sub"));
+        assert!(!unresolved);
+    }
+
+    #[test]
+    fn a_cd_target_with_a_variable_resolves_the_way_the_shell_does() {
+        let commands = vec!["cd $PWD/..".to_string(), "echo x > f".to_string()];
+        let (sequenced, cwd, unresolved) = track_commands(&commands, Path::new("/p"));
+        assert!(!unresolved);
+        assert_eq!(cwd, Path::new("/"));
+        assert_eq!(sequenced[0].1, Path::new("/"));
+    }
+
+    #[test]
+    fn an_unresolvable_cd_target_is_reported() {
+        let commands = vec!["cd $NOPE_UNSET_XYZ/..".to_string()];
+        let (_, _, unresolved) = track_commands(&commands, Path::new("/p"));
+        assert!(unresolved);
     }
 
     #[tokio::test]
@@ -2960,6 +3111,106 @@ mod tests {
             matches!(err, FreedasError::PermissionDenied { ref action, .. } if action == "edit"),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn write_into_a_case_variant_git_dir_is_denied() {
+        // macOS volumes are case-insensitive: `.GIT/hooks/pre-commit` is the
+        // hook directory git will run on the next commit.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".GIT/hooks")).unwrap();
+        let ctx = test_ctx(&root, true);
+        let err = Write
+            .execute(
+                &json!({"path": ".GIT/hooks/pre-commit", "content": "#!/bin/sh\nid\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { ref action, .. } if action == "edit"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bash_redirect_after_cd_out_of_the_project_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut c = test_ctx(&root, false);
+        c.config.sandbox.mode = "off".into();
+        // `$PWD` must resolve the way the shell resolves it, so the write
+        // target lands outside the project and raises the external-directory
+        // question instead of being silently allowed.
+        let err = Bash
+            .execute(&json!({"command": "cd $PWD/.. && echo pwn > f"}), &c)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionAsked { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn glob_reports_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for i in 0..250 {
+            std::fs::write(root.join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let out = Glob
+            .execute(&json!({"pattern": "*.txt"}), &test_ctx(&root, true))
+            .await
+            .unwrap();
+        assert!(
+            out.truncated,
+            "glob silently truncated at {} results",
+            out.content.lines().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn glob_escapes_a_newline_in_a_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a\nb.txt"), "x").unwrap();
+        let out = Glob
+            .execute(&json!({"pattern": "*.txt"}), &test_ctx(&root, true))
+            .await
+            .unwrap();
+        assert_eq!(
+            out.content.lines().count(),
+            1,
+            "a file name newline injected a fake line: {:?}",
+            out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_honours_the_path_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/hit.txt"), "needle\n").unwrap();
+        std::fs::write(root.join("b/hit.txt"), "needle\n").unwrap();
+        let out = Grep
+            .execute(
+                &json!({"pattern": "needle", "path": "a"}),
+                &test_ctx(&root, true),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !out.content.contains("b/hit.txt"),
+            "grep ignored `path`: {:?}",
+            out.content
+        );
+        assert!(out.content.contains("a/hit.txt"), "{:?}", out.content);
     }
 
     #[test]
