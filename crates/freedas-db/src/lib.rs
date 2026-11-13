@@ -1212,6 +1212,31 @@ impl Db {
         Ok(rows)
     }
 
+    /// Add or replace one todo row of a session.
+    pub fn put_todo(
+        &self,
+        session_id: &str,
+        id: &str,
+        content: &str,
+        status: &str,
+        priority: &str,
+    ) -> Result<()> {
+        self.lock().execute(
+            "INSERT OR REPLACE INTO todos (session_id, id, content, status, priority) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, id, content, status, priority],
+        )?;
+        Ok(())
+    }
+
+    /// Remove one todo row. Returns false when the session had no such row.
+    pub fn delete_todo(&self, session_id: &str, id: &str) -> Result<bool> {
+        let n = self.lock().execute(
+            "DELETE FROM todos WHERE session_id = ?1 AND id = ?2",
+            params![session_id, id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn list_todo_rows(&self, session_id: &str) -> Result<Vec<TodoRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(

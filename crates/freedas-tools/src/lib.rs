@@ -1789,28 +1789,97 @@ impl Tool for TodoTool {
         "Manage the session todo list"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"action":{"type":"string","enum":["add","update","list"]},"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string"}},"required":["action"],"additionalProperties":false})
+        json!({"type":"object","properties":{"action":{"type":"string","enum":["add","update","list","remove"]},"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]},"priority":{"type":"string","enum":["low","medium","high"]}},"required":["action"],"additionalProperties":false})
     }
     fn permission_action(&self) -> &str {
         "read"
     }
+    /// The task list of the session: the model keeps track of a multi-step
+    /// job in the same place the server and the exports read it from.
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let action = input["action"]
             .as_str()
             .ok_or_else(|| FreedasError::Tool("action required".into()))?;
         check_perm(ctx, "read", Some("todo"))?;
-        let _ = ctx;
+        let Some(db) = &ctx.db else {
+            return Err(FreedasError::Tool(
+                "the todo list needs session storage".into(),
+            ));
+        };
+        let session_id = ctx.session_id.clone();
+        let id_of = || {
+            input
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let content_of = || {
+            input
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
         let content = match action {
-            "add" => format!(
-                "added todo {}",
-                input.get("content").and_then(|v| v.as_str()).unwrap_or("")
-            ),
-            "update" => format!(
-                "updated todo {}",
-                input.get("id").and_then(|v| v.as_str()).unwrap_or("")
-            ),
-            "list" => "todo list requires session storage; see server API".to_string(),
-            other => format!("unknown action: {other}"),
+            "add" => {
+                let text = content_of()
+                    .ok_or_else(|| FreedasError::Tool("add needs a `content` field".into()))?;
+                let id = id_of().unwrap_or_else(|| format!("todo_{}", ulid::Ulid::new()));
+                let status = input
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pending");
+                let priority = input
+                    .get("priority")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("medium");
+                db.put_todo(&session_id, &id, &text, status, priority)?;
+                format!("added {id}: {text}")
+            }
+            "update" => {
+                let id = id_of()
+                    .ok_or_else(|| FreedasError::Tool("update needs an `id` field".into()))?;
+                let rows = db.list_todo_rows(&session_id)?;
+                let Some(row) = rows.iter().find(|r| r.id == id) else {
+                    return Err(FreedasError::Tool(format!("no todo {id}")));
+                };
+                let status = input
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&row.status);
+                let text = content_of().unwrap_or_else(|| row.content.clone());
+                let priority = input
+                    .get("priority")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&row.priority);
+                db.put_todo(&session_id, &id, &text, status, priority)?;
+                format!("updated {id}: {status}")
+            }
+            "remove" => {
+                let id = id_of()
+                    .ok_or_else(|| FreedasError::Tool("remove needs an `id` field".into()))?;
+                if db.delete_todo(&session_id, &id)? {
+                    format!("removed {id}")
+                } else {
+                    return Err(FreedasError::Tool(format!("no todo {id}")));
+                }
+            }
+            "list" => {
+                let rows = db.list_todo_rows(&session_id)?;
+                if rows.is_empty() {
+                    "the todo list is empty".to_string()
+                } else {
+                    rows.iter()
+                        .map(|r| format!("[{}] {} — {}", r.status, r.id, r.content))
+                        .collect::<Vec<_>>()
+                        .join(
+                            "
+",
+                        )
+                }
+            }
+            other => return Err(FreedasError::Tool(format!("unknown action: {other}"))),
         };
         Ok(ToolOutput {
             content,
@@ -1929,8 +1998,34 @@ impl Tool for QuestionTool {
             .as_str()
             .ok_or_else(|| FreedasError::Tool("question required".into()))?;
         check_perm(ctx, "question", Some(q))?;
+        // The question reaches the user through the approval channel. A run
+        // without an interactive user gets an honest answer instead of a
+        // question that was never asked.
+        let body = match input.get("options").and_then(|v| v.as_array()) {
+            Some(options) if !options.is_empty() => {
+                let mut body = q.to_string();
+                for option in options.iter().filter_map(|v| v.as_str()) {
+                    body.push_str("\n- ");
+                    body.push_str(option);
+                }
+                body
+            }
+            _ => q.to_string(),
+        };
+        let content = match &ctx.approver {
+            Some(approver) => match approver.ask_preview("question", q, Some(&body)) {
+                PermissionReply::Once | PermissionReply::Always => {
+                    format!("the user was asked: {q}")
+                }
+                PermissionReply::Reject => format!("the user declined to answer: {q}"),
+            },
+            None => format!(
+                "no interactive user is available, so the question was not answered: {q}. \
+                 Continue with the best assumption and say what you assumed."
+            ),
+        };
         Ok(ToolOutput {
-            content: format!("Question for user: {q}"),
+            content,
             metadata: json!({}),
             truncated: false,
         })
@@ -2976,6 +3071,39 @@ mod tests {
                 "{target}: {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_todo_list_is_real() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Arc::new(freedas_db::Db::memory().unwrap());
+        let project_id = db.ensure_project(&root).unwrap();
+        let mut ctx = test_ctx(&root, true);
+        ctx.db = Some(db.clone());
+        ctx.project_id = Some(project_id.clone());
+        let session_id = db.create_session(&project_id, "build", "t", None).unwrap();
+        ctx.session_id = session_id.clone();
+
+        let out = TodoTool
+            .execute(&json!({"action": "add", "content": "write the test"}), &ctx)
+            .await
+            .unwrap();
+        assert!(out.content.contains("write the test"), "{}", out.content);
+        let listed = TodoTool
+            .execute(&json!({"action": "list"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            listed.content.contains("write the test"),
+            "{}",
+            listed.content
+        );
+        // The server and the exports read the same rows.
+        let rows = db.list_todo_rows(&session_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content, "write the test");
+        assert_eq!(rows[0].status, "pending");
     }
 
     #[tokio::test]
