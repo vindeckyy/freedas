@@ -2070,6 +2070,12 @@ impl Runner {
                     }
                 }
             }
+            if final_text.trim().is_empty() {
+                // The summary call failed or said nothing: the answer must
+                // say the run was cut short instead of presenting an empty
+                // or mid-run narration as the result.
+                final_text = "The step budget ran out before the run finished, and no summary could be fetched.".to_string();
+            }
             blocked.push("max_steps: step budget exhausted".into());
         }
         // Distill memory from the finished session. Explicit requests only;

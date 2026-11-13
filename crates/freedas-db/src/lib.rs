@@ -88,6 +88,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
                 [],
             )?;
+        } else {
+            // A database that has the FTS table but lost its triggers (a
+            // half-applied migration) indexes nothing: rebuild so the rows
+            // are findable again.
+            let triggers: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('memories_ai', 'memories_ad', 'memories_au')",
+                [],
+                |r| r.get(0),
+            )?;
+            if triggers < 3 {
+                conn.execute(
+                    "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
+                    [],
+                )?;
+            }
         }
     }
     if version < 2 {
@@ -2141,6 +2156,17 @@ pub fn scrub_text(text: &str, home: &str) -> String {
     scrub_env_assignments(&replaced)
 }
 
+/// A key that names a credential: an environment variable shape (`API_KEY`,
+/// `DB_PASSWORD`) with a sensitive word in it.
+fn sensitive_env_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let shaped = key.contains('_') || key.chars().all(|c| !c.is_ascii_lowercase());
+    shaped
+        && ["key", "secret", "token", "password", "passwd", "credential"]
+            .iter()
+            .any(|w| lower.contains(w))
+}
+
 pub fn scrub_env_assignments(text: &str) -> String {
     text.split('\n')
         .map(|line| {
@@ -2158,7 +2184,11 @@ pub fn scrub_env_assignments(text: &str) -> String {
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-            if env_like {
+            // Only a value that looks like a secret is redacted: an ordinary
+            // `registry=https://…` line is not one, and dropping it would
+            // quietly lose content from every export.
+            if env_like && (sensitive_env_key(key) || freedas_core::redact::redact(value) != value)
+            {
                 let indent = &line[..line.len() - trimmed.len()];
                 format!("{indent}{key}=[REDACTED]")
             } else {
@@ -2367,6 +2397,21 @@ mod tests {
             .unwrap();
         assert!(db.usage_totals(Some(30), None, None).unwrap().is_empty());
         assert_eq!(db.usage_totals(Some(60), None, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_export_scrubber_keeps_ordinary_values() {
+        // A URL or a version is not a secret: the export must keep it.
+        let out = scrub_env_assignments("registry=https://registry.npmjs.org/\nversion=1.0\n");
+        assert!(
+            out.contains("registry=https://registry.npmjs.org/"),
+            "{out}"
+        );
+        assert!(out.contains("version=1.0"), "{out}");
+        // A credential is still redacted.
+        let out = scrub_env_assignments("API_KEY=sk-proj-abcd1234efgh5678ijkl\n");
+        assert!(!out.contains("sk-proj-abcd1234efgh5678ijkl"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
     }
 
     #[test]

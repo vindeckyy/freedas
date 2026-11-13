@@ -1317,11 +1317,15 @@ async fn github_webhook(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
+    // The dedupe row and the review row are written in one transaction: a
+    // crash between them used to mark the delivery as seen without queuing
+    // the review, and GitHub's retry was answered with "duplicate".
+    let mut tx = state.pool.begin().await.map_err(internal)?;
     if !delivery.is_empty() {
         let now = now_ms();
         let _ = sqlx::query("DELETE FROM webhook_deliveries WHERE received_at < $1")
             .bind(now - 86_400_000)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await;
         let fresh = sqlx::query(
             "INSERT INTO webhook_deliveries (id, received_at) VALUES ($1, $2)
@@ -1329,11 +1333,12 @@ async fn github_webhook(
         )
         .bind(&delivery)
         .bind(now)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?
         .rows_affected();
         if fresh == 0 {
+            tx.rollback().await.map_err(internal)?;
             return Ok(Json(json!({ "ok": true, "status": "duplicate" })));
         }
     }
@@ -1358,12 +1363,14 @@ async fn github_webhook(
         // An unlinked installation has no workspace to bill or show the review
         // in, so it is ignored rather than queued ownerless.
         let Some(workspace_id) = workspace_id else {
+            tx.commit().await.map_err(internal)?;
             return Ok(Json(json!({ "ok": true, "status": "ignored" })));
         };
 
         let (automatic, include_drafts, filters) =
             webhook_policy(&state.pool, Some(&workspace_id)).await?;
         if !policy_triggers(&automatic, payload["action"].as_str().unwrap_or_default()) {
+            tx.commit().await.map_err(internal)?;
             return Ok(Json(json!({ "ok": true, "status": "ignored" })));
         }
         // A skipped review keeps its row so the dashboard can explain why the
@@ -1391,10 +1398,11 @@ async fn github_webhook(
         .bind(status)
         .bind(author)
         .bind(now_ms())
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?
         .rows_affected();
+        tx.commit().await.map_err(internal)?;
         if inserted > 0 {
             audit(
                 &state.pool,
