@@ -97,7 +97,10 @@ fn is_secret_key(key: &str) -> bool {
         || k.contains("privatekey")
         || k.contains("credential")
         || k.contains("authorization")
-        || k.contains("auth")
+        // `auth` on its own, not inside a word: `author` is not a secret.
+        || k == "auth"
+        || k.starts_with("auth_")
+        || k.ends_with("_auth")
         || k.contains("cookie")
         || k.contains("session")
 }
@@ -136,6 +139,19 @@ pub fn redact_value(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_keeps_a_name_that_only_looks_secret() {
+        // `author` is not a credential: the old key match wiped it.
+        assert_eq!(
+            redact_value(&serde_json::json!({"author": "Jane Doe"}))["author"],
+            "Jane Doe"
+        );
+        assert_eq!(
+            redact_value(&serde_json::json!({"authorization": "Bearer abc"}))["authorization"],
+            "[REDACTED]"
+        );
+    }
 
     #[test]
     fn redacts_common_secrets() {

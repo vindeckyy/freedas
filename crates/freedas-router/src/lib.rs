@@ -455,13 +455,16 @@ pub fn select_with(
     // The effective floor never drops below the operator's `quality_floor`,
     // and keyword-derived classes never drop below KEYWORD_CLASS_MIN_FLOOR:
     // prompt text can only steer a step to a bounded-cheap class.
-    let mut floor = (class.floor() + 0.05 * escalations as f32)
-        .max(ctx.quality_floor.unwrap_or(0.0))
+    let min_floor = ctx
+        .quality_floor
+        .unwrap_or(0.0)
         .max(if class_is_keyword_derived(ctx, class) {
             KEYWORD_CLASS_MIN_FLOOR
         } else {
             0.0
-        })
+        });
+    let mut floor = (class.floor() + 0.05 * escalations as f32)
+        .max(min_floor)
         .min(1.0);
 
     // Never explore or select a model the remaining balance cannot cover.
@@ -489,15 +492,24 @@ pub fn select_with(
             .filter(|c| c.quality >= floor)
             .collect();
         ranked.sort_by(compare_candidates);
-        if !ranked.is_empty() || floor <= 0.0 {
+        // The floor may relax to make a step runnable, but never below the
+        // operator's floor or the keyword-derived bound.
+        if !ranked.is_empty() || floor <= min_floor {
             break;
         }
-        floor = (floor - 0.05).max(0.0);
+        floor = (floor - 0.05).max(min_floor);
     }
     let primary = ranked.first().copied().unwrap_or_else(|| {
+        // No model meets the floor. The floor is a quality bar, not a
+        // budget: take the closest model, not the cheapest one.
         *pool
             .iter()
-            .min_by(|a, b| compare_candidates(a, b))
+            .max_by(|a, b| {
+                a.quality
+                    .partial_cmp(&b.quality)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.cost.total_cmp(&a.cost))
+            })
             .expect("candidate pool is non-empty")
     });
     if let Some(remaining) = ctx.workspace_remaining_usd
@@ -587,6 +599,32 @@ mod tests {
             tier: "mid".into(),
             variants: vec![],
         }
+    }
+
+    #[test]
+    fn the_quality_floor_prefers_a_better_model_over_a_cheaper_one() {
+        let cat = vec![
+            model("strong", true, 1_000_000, 0.90, 1.0, 1.0),
+            model("weak", true, 1_000_000, 0.20, 0.01, 0.01),
+        ];
+        let mut c = ctx();
+        c.quality_floor = Some(0.80);
+        let d = select_with(&c, &cat, &[], "fix this", false).unwrap();
+        assert_eq!(d.model, "test/strong");
+        assert!(d.effective_quality >= 0.80, "{d:?}");
+    }
+
+    #[test]
+    fn a_floor_no_model_meets_still_runs_with_the_closest_model() {
+        let cat = vec![
+            model("better", true, 1_000_000, 0.65, 0.5, 0.5),
+            model("cheapest", true, 1_000_000, 0.10, 0.01, 0.01),
+        ];
+        let mut c = ctx();
+        c.quality_floor = Some(0.80);
+        let d = select_with(&c, &cat, &[], "fix this", false).unwrap();
+        // Nothing meets the floor: the closest model runs, not the cheapest.
+        assert_eq!(d.model, "test/better");
     }
 
     #[test]

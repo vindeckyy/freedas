@@ -88,12 +88,14 @@ fn control_url(p: &Paths) -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
+/// Build the runner from the config the command already loaded. Loading it
+/// again here ignored `FREEDAS_DISABLE_PROJECT_CONFIG`, so the documented
+/// kill switch did nothing on the run path.
 fn runner(
     p: &Paths,
-    _project_root: PathBuf,
     d: Arc<Db>,
+    cfg: config::Config,
 ) -> Result<freedas_session::Runner, Box<dyn std::error::Error>> {
-    let cfg = config::load(p, false)?;
     Ok(freedas_session::Runner::new(
         d,
         p.clone(),
@@ -367,7 +369,7 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
             let project_display = project_root.display().to_string();
             let prompt_excerpt: String = prompt.chars().take(200).collect();
             let started_at = freedas_core::paths::now_ms();
-            let runner_inst = runner(&p, project_root.clone(), d.clone())?;
+            let runner_inst = runner(&p, d.clone(), cfg.clone())?;
             let run = runner_inst
                 .run_task_opts(
                     freedas_session::RunOpts {
@@ -1665,7 +1667,6 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
             })
             .await
             .map_err(|e| scrub_url(&e, &url))?;
-            eprintln!("event stream closed");
             Ok(0)
         }
         Some(Commands::Pr { number }) => {
@@ -2702,7 +2703,7 @@ async fn attach_run(opts: AttachRun) -> Result<i32, Box<dyn std::error::Error>> 
     }
     let prompt_url = format!("{base}/session/{session_id}/message");
     let prompt_client = client.clone();
-    let prompt_task = tokio::spawn(async move {
+    let mut prompt_task = tokio::spawn(async move {
         freedas_server::client::request(&prompt_client, &prompt_url, "POST", Some(&body)).await
     });
     let mut buffer = String::new();
@@ -2713,17 +2714,45 @@ async fn attach_run(opts: AttachRun) -> Result<i32, Box<dyn std::error::Error>> 
     // Set when the server ends the run; an EOF without it means the stream
     // dropped mid-run and the transcript below is truncated, not finished.
     let mut saw_idle = false;
+    let mut prompt_finished = false;
     'outer: loop {
         // The server sends SSE keep-alives; a silent connection is dead.
-        let chunk =
-            match tokio::time::timeout(std::time::Duration::from_secs(300), resp.chunk()).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => break,
-                Ok(Err(e)) => {
-                    return Err(format!("attach: {}", scrub_url(&e.to_string(), &base)).into());
+        let chunk = tokio::select! {
+            // The prompt POST answers as soon as the server accepts the run.
+            // A rejection (409: the session is already running) means no
+            // event will ever arrive, so waiting for the stream would hang
+            // until the read timeout.
+            joined = &mut prompt_task, if !prompt_finished => {
+                prompt_finished = true;
+                let message = match joined {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) => Some(format!("attach: prompt failed: {}", scrub_url(&e, &base))),
+                    Err(e) => Some(format!("attach: prompt task failed: {e}")),
+                };
+                if let Some(message) = message {
+                    if json_mode {
+                        println!("{}", serde_json::json!({
+                            "type": "session.error",
+                            "sessionID": session_id,
+                            "error": message,
+                        }));
+                    }
+                    return Err(message.into());
                 }
-                Err(_) => return Err("attach: timed out waiting for server events".into()),
-            };
+                // The prompt was accepted; keep reading the stream.
+                continue;
+            }
+            res = tokio::time::timeout(std::time::Duration::from_secs(300), resp.chunk()) => {
+                match res {
+                    Ok(Ok(Some(chunk))) => chunk,
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => {
+                        return Err(format!("attach: {}", scrub_url(&e.to_string(), &base)).into());
+                    }
+                    Err(_) => return Err("attach: timed out waiting for server events".into()),
+                }
+            }
+        };
         buffer.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(idx) = buffer.find("\n\n") {
             let frame = buffer[..idx].to_string();
@@ -2819,13 +2848,16 @@ async fn attach_run(opts: AttachRun) -> Result<i32, Box<dyn std::error::Error>> 
     // The prompt POST returns as soon as the run is accepted; a failure here
     // means the server never started it. JSON mode still ends the stream with
     // session.error so consumers don't mistake a dead prompt for a truncated pipe.
-    let prompt_error =
+    let prompt_error = if prompt_finished {
+        None
+    } else {
         match tokio::time::timeout(std::time::Duration::from_secs(30), prompt_task).await {
             Ok(Ok(Ok(_))) => None,
             Ok(Ok(Err(e))) => Some(format!("attach: prompt failed: {}", scrub_url(&e, &base))),
             Ok(Err(e)) => Some(format!("attach: prompt task failed: {e}")),
             Err(_) => Some("attach: prompt request did not complete".to_string()),
-        };
+        }
+    };
     if let Some(message) = prompt_error {
         if json_mode {
             println!(

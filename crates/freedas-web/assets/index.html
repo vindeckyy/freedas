@@ -950,6 +950,9 @@ async function loadMessages(id) {
     banner("error", "Could not load this transcript: " + err.message, "Retry", () => loadMessages(id));
     return;
   }
+  // The user may have switched sessions while this fetch was in flight: a
+  // stale transcript must not replace the one that is open now.
+  if (state.current !== id) return;
   transcript.replaceChildren();
   state.hasMessages = messages.some((m) => m.info.role === "user");
   $("undo").disabled = !state.hasMessages;
@@ -1022,6 +1025,7 @@ function collapsible(label, text) {
 async function loadUsage(id) {
   try {
     const u = await api(`/session/${id}/usage`);
+    if (state.current !== id) return;
     state.usage = u;
     const parts = [];
     if (u.inputTokens || u.outputTokens) {
@@ -1394,6 +1398,8 @@ function connect() {
       setStatus(event.status === "busy" ? "running" : "idle");
     } else if (event.type === "session.idle") {
       setStatus("idle");
+      // The prompt is written by the runner, so it may only appear now.
+      if (state.current) await loadMessages(state.current);
     } else if (event.type === "session.reverted") {
       if (state.current) {
         await Promise.all([loadMessages(state.current), loadUsage(state.current)]);
@@ -1414,6 +1420,8 @@ function connect() {
       } else {
         banner("error", "Run failed: " + error);
       }
+      // A failed run still wrote the prompt: refetch so it shows up.
+      if (state.current) await loadMessages(state.current);
     }
   };
 }
@@ -1465,6 +1473,15 @@ async function answerPermission(response) {
   try {
     await replyPermission(request, response);
   } catch (err) {
+    if (err.status === 404) {
+      // The ask is gone: another client answered it, or the run ended.
+      // That is a final answer, not a failure to retry, and the modal must
+      // not stay open with no way out.
+      permActive = null;
+      $("perm-dialog").close();
+      showNextPermission();
+      return;
+    }
     // Keep the modal open so the answer can be retried.
     error.textContent = "Could not send the answer: " + apiErrorMessage(err);
     error.hidden = false;

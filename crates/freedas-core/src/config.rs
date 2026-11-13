@@ -494,8 +494,15 @@ fn load_into(
     let base = cand.parent().unwrap_or(Path::new("."));
     let gated = layer == Layer::Project && !project_trusted;
     let mut substituted = substitute_value(&json, base, gated)?;
+    // Every layer carries its permission rules in the same shape, so the
+    // merge can append them instead of replacing the ones below.
+    normalize_permission_rules(&mut substituted);
     if layer == Layer::Project {
         sanitize_project_layer(&mut substituted, cand, project_trusted);
+        // A checked-out repository may narrow the operator's posture, never
+        // widen it. The tag lets the permission engine keep that boundary:
+        // a project rule can deny or ask, it cannot allow.
+        mark_project_rules(&mut substituted);
     }
     if layer == Layer::Org {
         // The org cache is unsigned; it must never be the channel that turns
@@ -509,6 +516,63 @@ fn load_into(
     }
     deep_merge(merged, substituted);
     Ok(())
+}
+
+/// Tag the rules of an untrusted project layer so the permission engine can
+/// tell them from the operator's own.
+fn mark_project_rules(json: &mut serde_json::Value) {
+    let Some(rules) = json
+        .get_mut("permission")
+        .and_then(|p| p.get_mut("rules"))
+        .and_then(|r| r.as_array_mut())
+    else {
+        return;
+    };
+    for rule in rules.iter_mut() {
+        if let Some(obj) = rule.as_object_mut() {
+            obj.insert("source".to_string(), serde_json::json!("project"));
+        }
+    }
+}
+
+/// Put a layer's `permission` block into the `{"rules": [...]}` shape. Both
+/// accepted shapes (`{"rules": [...]}` and the per-tool form) end up as one
+/// ordered list, so layers merge by appending rules.
+fn normalize_permission_rules(json: &mut serde_json::Value) {
+    let Some(obj) = json.as_object_mut() else {
+        return;
+    };
+    let Some(perm) = obj.get_mut("permission") else {
+        return;
+    };
+    let Some(pobj) = perm.as_object_mut() else {
+        return;
+    };
+    let mut rules: Vec<serde_json::Value> = Vec::new();
+    if let Some(arr) = pobj.remove("rules")
+        && let Some(arr) = arr.as_array()
+    {
+        rules.extend(arr.iter().cloned());
+    }
+    for (tool, val) in pobj.iter() {
+        match val {
+            serde_json::Value::String(effect) => rules.push(serde_json::json!({
+                "action": tool, "resource": "*", "effect": effect,
+            })),
+            serde_json::Value::Object(map) => {
+                for (pat, eff) in map {
+                    if let Some(eff) = eff.as_str() {
+                        rules.push(serde_json::json!({
+                            "action": tool, "resource": pat, "effect": eff,
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pobj.clear();
+    pobj.insert("rules".to_string(), serde_json::json!(rules));
 }
 
 /// Warn (once per file) when a user-level config file is group/other
@@ -964,6 +1028,23 @@ fn deep_merge(base: &mut serde_json::Value, overlay: serde_json::Value) {
                             ) = (&mut *existing, v)
                             {
                                 b_arr.extend(v_arr);
+                            }
+                        } else if k == "permission" {
+                            // Permission rules append across layers (as
+                            // documented): a layer adds rules, it does not
+                            // drop the ones below it.
+                            let appended = match (
+                                existing.get_mut("rules").and_then(|r| r.as_array_mut()),
+                                v.get("rules").and_then(|r| r.as_array()),
+                            ) {
+                                (Some(b_rules), Some(v_rules)) => {
+                                    b_rules.extend(v_rules.iter().cloned());
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if !appended {
+                                deep_merge(existing, v);
                             }
                         } else {
                             deep_merge(existing, v);

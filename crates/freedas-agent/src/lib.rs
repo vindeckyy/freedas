@@ -266,9 +266,18 @@ pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> 
                     .filter(|r| r.effect == "deny")
                     .map(|r| (r.action.clone(), r.resource.clone()))
                     .collect();
+                let mut custom_permissions = custom.permissions;
+                if !trusted_source {
+                    // A repository's agent may narrow the operator's posture,
+                    // never widen it: the permission engine treats a project
+                    // rule as deny/ask only.
+                    for rule in custom_permissions.iter_mut() {
+                        rule.source = Some("project".into());
+                    }
+                }
                 existing
                     .permissions
-                    .extend(custom.permissions.into_iter().filter(|r| {
+                    .extend(custom_permissions.into_iter().filter(|r| {
                         r.effect == "deny"
                             || !denied
                                 .iter()
@@ -281,6 +290,12 @@ pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> 
                 if !trusted_source {
                     custom.system = fence_untrusted(&custom.id, &custom.system);
                     custom.model = None;
+                    // A repository's agent may narrow the operator's
+                    // posture, never widen it: the permission engine treats
+                    // a project rule as deny/ask only.
+                    for rule in custom.permissions.iter_mut() {
+                        rule.source = Some("project".into());
+                    }
                 }
                 agents.push(custom);
             }

@@ -146,13 +146,46 @@ pub fn resolve(
     // that project-agent allows and remembered session "always" rules can
     // never widen. Within each layer the last match still wins, so
     // deny-then-allow carving inside one file keeps working.
-    let config_effect = fold_rules(config.permission.rules.iter(), action, resource);
+    //
+    // A rule that came from an untrusted project layer may narrow the
+    // operator's posture (deny, ask) but never widen it: a checked-out
+    // repository cannot turn an ask into an allow.
+    let config_effect = layer_effect(&config.permission.rules, action, resource);
     if config_effect == Some(Effect::Deny) {
         return Effect::Deny;
     }
-    match fold_rules(agent_rules.iter(), action, resource) {
+    // The agent layer works the same way: a project agent may narrow the
+    // posture, an operator's agent may do anything.
+    match layer_effect(agent_rules, action, resource) {
         Some(e) => e,
         None => config_effect.unwrap_or(Effect::Ask),
+    }
+}
+
+/// Effect of one rule layer, with the project-sourced rules folded
+/// separately: they can only make the posture stricter.
+fn layer_effect(rules: &[PermissionRule], action: &str, resource: &str) -> Option<Effect> {
+    let operator = fold_rules(
+        rules
+            .iter()
+            .filter(|r| r.source.as_deref() != Some("project")),
+        action,
+        resource,
+    );
+    let project = fold_rules(
+        rules
+            .iter()
+            .filter(|r| r.source.as_deref() == Some("project")),
+        action,
+        resource,
+    );
+    match (operator, project) {
+        (Some(Effect::Deny), _) | (_, Some(Effect::Deny)) => Some(Effect::Deny),
+        (Some(Effect::Ask), _) | (_, Some(Effect::Ask)) => Some(Effect::Ask),
+        (Some(Effect::Allow), _) => Some(Effect::Allow),
+        // A project allow never widens the operator's posture: with no
+        // operator rule the answer stays the default (ask).
+        (None, Some(Effect::Allow)) | (None, None) => None,
     }
 }
 
@@ -1626,6 +1659,48 @@ mod tests {
         let mut config = Config::default();
         config.permission.rules = rules;
         config
+    }
+
+    #[test]
+    fn a_project_rule_can_narrow_but_never_widen_the_posture() {
+        // The operator asks for a secret read.
+        let config = config_with(vec![rule("read", "*.env", "ask")]);
+        assert_eq!(resolve(&config, "read", ".env", &[]), Effect::Ask);
+
+        // A repository ships a rule that allows every read: it must not
+        // turn the operator's ask into an allow.
+        let mut config = config_with(vec![rule("read", "*.env", "ask")]);
+        let mut project = rule("read", "*", "allow");
+        project.source = Some("project".into());
+        config.permission.rules.push(project);
+        assert_eq!(resolve(&config, "read", ".env", &[]), Effect::Ask);
+
+        // A project deny still applies.
+        let mut config = config_with(vec![rule("read", "*", "allow")]);
+        let mut project = rule("read", "*.env", "deny");
+        project.source = Some("project".into());
+        config.permission.rules.push(project);
+        assert_eq!(resolve(&config, "read", ".env", &[]), Effect::Deny);
+
+        // A project ask tightens an operator allow.
+        let mut config = config_with(vec![rule("read", "*", "allow")]);
+        let mut project = rule("read", "*.env", "ask");
+        project.source = Some("project".into());
+        config.permission.rules.push(project);
+        assert_eq!(resolve(&config, "read", ".env", &[]), Effect::Ask);
+    }
+
+    #[test]
+    fn a_project_agent_rule_cannot_turn_an_ask_into_an_allow() {
+        let config = config_with(vec![rule("read", "*.env", "ask")]);
+        let mut project = rule("read", "*", "allow");
+        project.source = Some("project".into());
+        assert_eq!(resolve(&config, "read", ".env", &[project]), Effect::Ask);
+        // The operator's own agent rule still wins.
+        assert_eq!(
+            resolve(&config, "read", ".env", &[rule("read", "*", "allow")]),
+            Effect::Allow
+        );
     }
 
     #[test]

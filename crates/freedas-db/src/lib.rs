@@ -530,6 +530,9 @@ impl Db {
         let n = tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
         tx.commit()?;
         let deleted = n > 0;
+        // Release the connection before pruning: the prune takes the same
+        // mutex, and holding it here deadlocked every session delete.
+        drop(conn);
         if deleted && let Some(pid) = project_id.as_deref() {
             self.prune_snapshot_repo_if_empty(pid);
         }
@@ -792,7 +795,7 @@ impl Db {
                  JOIN memories_fts f ON f.rowid = m.rowid \
                  WHERE memories_fts MATCH ?1 {scope_clause} \
                  ORDER BY bm25(memories_fts) - m.confidence * 2.0 \
-                   - MAX(0.0, 1.0 - (julianday('now') * 86400000.0 - m.created_at) / 2592000000.0) \
+                   - MAX(0.0, 1.0 - (strftime('%s', 'now') * 1000.0 - m.created_at) / 2592000000.0) \
                  LIMIT {limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -2287,6 +2290,42 @@ mod tests {
             .unwrap();
         assert!(db.usage_totals(Some(30), None, None).unwrap().is_empty());
         assert_eq!(db.usage_totals(Some(60), None, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_recency_term_of_the_memory_ranking_is_live() {
+        let db = Db::memory().unwrap();
+        db.add_memory("project", None, "fact", "the router picks a model", 0.5)
+            .unwrap();
+        // The recency term mixed the Julian and the Unix epoch, so it was
+        // zero for every row and recency never affected the ranking.
+        let v: f64 = db
+            .lock()
+            .query_row(
+                "SELECT MAX(0.0, 1.0 - (strftime('%s', 'now') * 1000.0 - created_at) / 2592000000.0) \
+                 FROM memories",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(v > 0.0, "the recency term is dead: {v}");
+    }
+
+    #[test]
+    fn delete_session_does_not_deadlock() {
+        let db = Db::memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+        let sid = db.create_session(&pid, "build", "t", None).unwrap();
+        // The delete used to hold the connection mutex and take it again to
+        // prune the snapshot repo: the call never returned.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(db.delete_session(&sid));
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(done.is_ok(), "delete_session hung");
+        assert!(done.unwrap().unwrap());
     }
 
     #[test]

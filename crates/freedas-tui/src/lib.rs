@@ -4194,14 +4194,22 @@ fn event_loop(
                         }
                         KeyCode::Char('k') if ctrl => {
                             if composer.is_empty() {
-                                picker = Some(open_picker(
-                                    popup::Kind::Sessions,
-                                    &db,
-                                    &project_id,
-                                    &project_root,
-                                    &cfg,
-                                    &disabled_mcps,
-                                ));
+                                if running {
+                                    // Switching sessions mid-run would splice
+                                    // the running answer into the transcript of
+                                    // the session that is opened next.
+                                    transcript
+                                        .push("session switching waits for the current run".into());
+                                } else {
+                                    picker = Some(open_picker(
+                                        popup::Kind::Sessions,
+                                        &db,
+                                        &project_id,
+                                        &project_root,
+                                        &cfg,
+                                        &disabled_mcps,
+                                    ));
+                                }
                             } else {
                                 composer.kill_to_end();
                             }

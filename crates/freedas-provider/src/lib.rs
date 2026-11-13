@@ -817,6 +817,8 @@ pub mod openai_compatible {
         output_bytes: u64,
         usage_emitted: bool,
         finished: bool,
+        /// An error was already reported for this turn.
+        errored: bool,
     }
 
     impl OpenAiHandler {
@@ -917,6 +919,7 @@ pub mod openai_compatible {
             let v = match serde_json::from_str::<serde_json::Value>(data) {
                 Ok(v) => v,
                 Err(e) => {
+                    self.errored = true;
                     out.push(Ok(ChatEvent::Error(ProviderError {
                         kind: "decode".into(),
                         status: None,
@@ -1020,7 +1023,23 @@ pub mod openai_compatible {
 
         fn end(&mut self) -> Vec<Result<ChatEvent, ProviderError>> {
             let mut out = Vec::new();
-            self.finish(&mut out, "stop");
+            if self.errored {
+                // The turn already failed; the truncated end adds nothing.
+                return out;
+            }
+            if !self.finished {
+                // The connection ended before the provider finished the
+                // turn: a truncated answer must not pass for a complete one,
+                // and a half-streamed tool call must not run with empty
+                // arguments.
+                out.push(Err(ProviderError {
+                    kind: "stream".into(),
+                    status: None,
+                    message: "provider closed the stream before the turn ended".into(),
+                    retryable: true,
+                }));
+                return out;
+            }
             self.emit_estimated_usage(&mut out);
             out
         }
@@ -1128,6 +1147,7 @@ pub mod openai_compatible {
                 output_bytes: 0,
                 usage_emitted: false,
                 finished: false,
+                errored: false,
             };
             let resp = send_with_retry(&cancel, || {
                 self.with_headers(
@@ -1171,6 +1191,8 @@ pub mod anthropic {
     }
 
     struct AnthropicHandler {
+        /// An error was already reported for this turn.
+        errored: bool,
         model: ModelRef,
         estimated_input: u64,
         blocks: BTreeMap<u64, ToolBlock>,
@@ -1382,6 +1404,7 @@ pub mod anthropic {
                     self.finish(&mut out, "stop");
                 }
                 Some("error") => {
+                    self.errored = true;
                     let error = &v["error"];
                     let ty = error
                         .get("type")
@@ -1408,6 +1431,21 @@ pub mod anthropic {
 
         fn end(&mut self) -> Vec<Result<ChatEvent, ProviderError>> {
             let mut out = Vec::new();
+            if self.errored {
+                // The turn already failed; the truncated end adds nothing.
+                return out;
+            }
+            if !self.finished {
+                // The stream ended before `message_stop`: the turn is
+                // truncated, and its half-streamed tool calls must not run.
+                out.push(Err(ProviderError {
+                    kind: "stream".into(),
+                    status: None,
+                    message: "provider closed the stream before the turn ended".into(),
+                    retryable: true,
+                }));
+                return out;
+            }
             for (_, block) in std::mem::take(&mut self.blocks) {
                 if !block.tool {
                     continue;
@@ -1541,6 +1579,7 @@ pub mod anthropic {
                 body.insert("temperature".into(), serde_json::json!(temperature));
             }
             let handler = AnthropicHandler {
+                errored: false,
                 output_exact: false,
                 model: request.model.clone(),
                 estimated_input: estimate_input_tokens(&request),
@@ -1601,6 +1640,8 @@ pub mod gemini {
     }
 
     struct GeminiHandler {
+        /// An error was already reported for this turn.
+        errored: bool,
         model: ModelRef,
         estimated_input: u64,
         next_call: u64,
@@ -1656,6 +1697,7 @@ pub mod gemini {
                 }
             };
             if let Some(error) = v.get("error") {
+                self.errored = true;
                 let message = error
                     .get("message")
                     .and_then(|m| m.as_str())
@@ -1753,13 +1795,22 @@ pub mod gemini {
 
         fn end(&mut self) -> Vec<Result<ChatEvent, ProviderError>> {
             let mut out = Vec::new();
-            self.emit_usage(&mut out);
-            if !self.finished {
-                out.push(Ok(ChatEvent::Finish {
-                    reason: "stop".into(),
-                }));
-                self.finished = true;
+            if self.errored {
+                // The turn already failed; the truncated end adds nothing.
+                return out;
             }
+            if !self.finished {
+                // The stream ended before the candidate finished: the turn is
+                // truncated, not complete.
+                out.push(Err(ProviderError {
+                    kind: "stream".into(),
+                    status: None,
+                    message: "provider closed the stream before the turn ended".into(),
+                    retryable: true,
+                }));
+                return out;
+            }
+            self.emit_usage(&mut out);
             out
         }
     }
@@ -1875,6 +1926,7 @@ pub mod gemini {
                 serde_json::Value::Object(generation),
             );
             let handler = GeminiHandler {
+                errored: false,
                 model: request.model.clone(),
                 estimated_input: estimate_input_tokens(&request),
                 next_call: 0,
@@ -2070,8 +2122,23 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
             use tokio::io::AsyncWriteExt;
             let (mut socket, _) = listener.accept().await.unwrap();
+            // Read the request first: closing before the request is complete
+            // would fail the send instead of the stream.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
             let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
                 .await;

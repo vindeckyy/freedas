@@ -90,7 +90,7 @@ impl AppState {
             bus,
             aborts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_perms: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            events: EventLog::default(),
+            events: EventLog::new(),
             config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -122,22 +122,39 @@ fn session_for(s: &AppState, id: &str) -> Result<Option<freedas_db::SessionFull>
 /// last 10,000 events in memory only; there is no DB-backed replay for older
 /// events. When `since` predates the retained window, `replay_since` prepends
 /// a `server.gap` marker so the client knows it missed history.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 struct EventLog {
     inner: Arc<std::sync::Mutex<EventLogInner>>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct EventLogInner {
+    /// Ids start at the process start time, so they keep growing across a
+    /// restart. A cursor from the previous process is then older than every
+    /// id this one issues: the client replays instead of going blind.
+    base: u64,
     next: u64,
     entries: std::collections::VecDeque<(u64, Value)>,
 }
 
 impl EventLog {
+    fn new() -> Self {
+        // A million ids per second: far more than the log can hold, and
+        // small enough that the ids stay exact in a JavaScript number.
+        let base = (freedas_core::paths::now_ms() / 1000).max(0) as u64 * 1_000_000;
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(EventLogInner {
+                base,
+                next: 0,
+                entries: std::collections::VecDeque::new(),
+            })),
+        }
+    }
+
     fn push(&self, mut value: Value) -> Value {
         let mut inner = self.inner.lock().expect("event log");
         inner.next += 1;
-        let id = inner.next;
+        let id = inner.base + inner.next;
         if let Value::Object(map) = &mut value {
             map.insert("id".into(), json!(id));
         }
@@ -843,8 +860,10 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
             s.emit(json!({"type": "session.updated", "sessionID": id, "title": title}));
         }
     }
-    // The runner records the user message itself; the reply streams on the bus.
-    s.emit(json!({"type": "message.updated", "sessionID": id}));
+    // The runner records the user message itself. The event that tells the
+    // clients to refetch is emitted with the first progress chunk, which
+    // comes after the message row exists: emitting it here would make every
+    // client refetch a transcript that does not have the prompt yet.
 
     // Run the agent for this session and stream events on the bus.
     let db = s.db.clone();
@@ -909,7 +928,18 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                         let bus = bus.clone();
                         let events = events.clone();
                         let session_id = session_id.clone();
+                        let announced =
+                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                         std::sync::Arc::new(move |chunk: String| {
+                            // The first progress chunk means the runner wrote
+                            // the user message: the transcript has it now.
+                            if !announced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                emit(
+                                    &bus,
+                                    &events,
+                                    json!({"type": "message.updated", "sessionID": session_id}),
+                                );
+                            }
                             if chunk.starts_with('\u{1}') {
                                 emit(
                                     &bus,
@@ -1899,6 +1929,27 @@ mod tests {
         assert!(text.contains("permission.asked"), "{text}");
         assert!(text.contains("perm_1"), "{text}");
         assert!(text.contains("git push"), "{text}");
+    }
+
+    /// A client that reconnects with a cursor from a previous server process
+    /// must still receive the new events. The ids used to restart at 1, so
+    /// every new event was below the client's cursor and silently dropped.
+    #[tokio::test]
+    async fn a_cursor_from_a_previous_process_does_not_blind_the_client() {
+        let (_dir, db, paths) = setup();
+        let state = AppState::new(db, paths);
+        let emitter = state.clone();
+        let mut headers = HeaderMap::new();
+        headers.insert("last-event-id", "42".parse().expect("id"));
+        let response = sse_events(State(state), headers).await.into_response();
+        let mut stream = response.into_body().into_data_stream();
+        // The connected frame comes first.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await;
+        emitter.emit(json!({"type": "message.part.delta", "text": "after restart"}));
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await;
+        let frame = next.expect("the event was dropped").expect("a frame");
+        let text = String::from_utf8_lossy(&frame.expect("bytes")).to_string();
+        assert!(text.contains("after restart"), "{text}");
     }
 
     /// A client that already received the ask must not be asked again.

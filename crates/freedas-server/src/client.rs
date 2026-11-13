@@ -135,7 +135,10 @@ pub async fn stream_events(base: &str, on_event: impl AsyncFn(Value)) -> Result<
             }
         }
     }
-    Ok(())
+    // The server closes the stream when it goes away. That is a dropped
+    // connection, not a finished run: the caller must not report success
+    // for a transcript that stops mid-way.
+    Err("event stream closed".to_string())
 }
 
 #[cfg(test)]
