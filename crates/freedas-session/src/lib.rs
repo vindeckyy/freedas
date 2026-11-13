@@ -981,6 +981,10 @@ impl Runner {
         // Text of the most recent step; earlier narration is not repeated.
         let mut final_text = String::new();
         let mut edited_files: u32 = 0;
+        // A gate that failed and was not fixed yet: the run may not report
+        // success while the checks are red.
+        let mut gate_pending = false;
+        let mut gate_summary: Option<String> = None;
         let mut gate_attempts: u32 = 0;
         let mut tool_calls_total: u32 = 0;
         let mut failure_count: u32 = 0;
@@ -991,7 +995,11 @@ impl Runner {
         // local estimate still fits, then retries the step once per run.
         let mut force_compact = false;
         let mut overflow_retried = false;
-        let mut failures: HashMap<(String, String), u32> = HashMap::new();
+        // Consecutive failures of one identical call: the loop guard.
+        let mut last_failed: Option<(String, String)> = None;
+        let mut consecutive_failures: u32 = 0;
+        // Whether this step had a failing tool call.
+        let mut step_failed = false;
         // Read hashes live for the whole run: a read in one step must satisfy
         // the stale-read check for a write in a later step.
         let read_hashes: Arc<Mutex<HashMap<PathBuf, String>>> = Arc::default();
@@ -1105,7 +1113,13 @@ impl Runner {
                 force_compact = false;
                 let keep = compaction_split(&messages, 8, 4);
                 if keep > 0 {
-                    let head = messages[..keep].to_vec();
+                    let mut head = messages[..keep].to_vec();
+                    // A second compaction must not drop the first summary:
+                    // the original request lives in it. Fold it into the new
+                    // summary so the newest one still carries it.
+                    if let Some(prev) = compaction_note.as_deref() {
+                        head.insert(0, ChatMessage::new("user", prev.to_string()));
+                    }
                     // An empty head is not worth a model call.
                     if head.iter().any(|m| !m.content.trim().is_empty()) {
                         let (summary, usage) = summarize_messages(
@@ -1389,12 +1403,27 @@ impl Runner {
                 );
             }
             tool_calls_total += tool_calls.len() as u32;
+            // A step without a failing call clears the failure state: the
+            // router escalates on *consecutive* failures, so one flaky tool
+            // call must not pin the rest of the run to the debug tier.
+            if !step_failed {
+                failure_count = 0;
+                last_error = None;
+            }
+            step_failed = false;
             if tool_calls.is_empty() {
                 // The visible reply is already persisted as a text part.
+                // Keep it in the request context as well: the gate nudge and
+                // the next step must see what the model just said.
+                if !buf.final_text.trim().is_empty() {
+                    messages.push(ChatMessage::new("assistant", buf.final_text.clone()));
+                }
                 // Standards gate: runs once an edit batch ends without more
                 // tool calls. A failure becomes a synthetic user message and
                 // re-enters the loop until max_attempts, instead of erroring.
-                if self.config.standards.enabled && edited_files > 0 {
+                // A gate that already failed keeps the run from reporting
+                // success: the checks are still red.
+                if self.config.standards.enabled && (edited_files > 0 || gate_pending) {
                     let commands = freedas_standards::gate_commands(&project_root, &self.paths);
                     if commands.is_empty()
                         && let Some(p) = &progress
@@ -1429,12 +1458,16 @@ impl Runner {
                         // Counted edits are now gated; a later idle turn
                         // must not re-run the same check.
                         edited_files = 0;
-                        if gate.passed
-                            && let Some(p) = &progress
-                        {
-                            p("\u{1}standards gate passed".into());
+                        if gate.passed {
+                            gate_pending = false;
+                            gate_summary = None;
+                            if let Some(p) = &progress {
+                                p("\u{1}standards gate passed".into());
+                            }
                         }
                         if !gate.passed {
+                            gate_pending = true;
+                            gate_summary = Some(gate.summary.clone());
                             gate_attempts += 1;
                             // A failed gate is a failed routing outcome.
                             if self.config.router.learn && !gateway_mode && pinned.is_none() {
@@ -1474,6 +1507,15 @@ impl Runner {
                 // even with no tool calls left.
                 if cancel.is_cancelled() {
                     run_error = Some(FreedasError::Cancelled);
+                    break;
+                }
+                // The checks are still red and the model stopped without
+                // fixing them: the run did not succeed.
+                if gate_pending {
+                    run_error = Some(FreedasError::Other(format!(
+                        "standards gate failed: {}",
+                        gate_summary.unwrap_or_else(|| "unknown failure".into())
+                    )));
                     break;
                 }
                 completed = true;
@@ -1520,6 +1562,10 @@ impl Runner {
             // keeps tool context even when a call is denied or bridged.
             macro_rules! persist_result {
                 ($call_id:expr, $name:expr, $text:expr) => {{
+                    // One tool result must not fill the context on its own:
+                    // a megabyte of build output would overflow the window
+                    // and kill the run. The model can read the file again.
+                    let text = cap_tool_result(&$text);
                     if let Ok(tm) = self.db.add_message(
                         &session_id,
                         "tool",
@@ -1529,7 +1575,7 @@ impl Runner {
                         // (cat .env, leaked keys) must not land in plaintext
                         // transcripts/exports. The in-context copy keeps the
                         // original so the model sees what actually happened.
-                        let stored = freedas_core::redact::redact(&$text);
+                        let stored = freedas_core::redact::redact(&text);
                         let _ = self.db.add_part(
                             &session_id,
                             &tm,
@@ -1540,7 +1586,7 @@ impl Runner {
                     }
                     messages.push(ChatMessage {
                         tool_call_id: Some($call_id.to_string()),
-                        ..ChatMessage::new("tool", $text)
+                        ..ChatMessage::new("tool", text)
                     });
                 }};
             }
@@ -1585,6 +1631,32 @@ impl Runner {
                             continue 'tool;
                         }
                     }
+                }
+                // Arguments that are not a JSON object cannot be a tool call:
+                // the model streamed invalid JSON (the provider hands the raw
+                // text over). Report it as a tool failure so the model can see
+                // what it sent and try again, instead of ending the run.
+                if !args.is_object() {
+                    let raw = match &args {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    let text = format!(
+                        "invalid tool arguments for {name}: expected a JSON object, got {}",
+                        if raw.chars().count() > 500 {
+                            let head: String = raw.chars().take(500).collect();
+                            format!("{head}…")
+                        } else {
+                            raw
+                        }
+                    );
+                    if let Some(p) = &progress {
+                        p(tool_result_event(name, false, &text, None));
+                    }
+                    persist_result!(call_id, name, text.clone());
+                    last_error = Some(text);
+                    failure_count += 1;
+                    continue 'tool;
                 }
                 // Subagent spawn: recurse one level with its own session.
                 if name == "task" {
@@ -1760,13 +1832,21 @@ impl Runner {
                             // capture and the write are one critical section.
                             if !snapshot_done {
                                 snapshot_done = true;
-                                self.snapshot_for_message(
-                                    &project_root,
-                                    &session_id,
-                                    &user_msg,
-                                    &cancel,
-                                )
-                                .await?;
+                                // The snapshot is best effort: undo is
+                                // unavailable without it, but a broken
+                                // repository must not end the run before the
+                                // edit lands.
+                                if let Err(e) = self
+                                    .snapshot_for_message(
+                                        &project_root,
+                                        &session_id,
+                                        &user_msg,
+                                        &cancel,
+                                    )
+                                    .await
+                                {
+                                    blocked.push(format!("snapshot unavailable: {e}"));
+                                }
                             }
                             Some(guard)
                         } else {
@@ -1826,10 +1906,19 @@ impl Runner {
                                 result_text = format!("tool error: {e}");
                                 last_error = Some(format!("{name}: {e}"));
                                 failure_count += 1;
+                                step_failed = true;
+                                // The same call failing again and again is a
+                                // loop, not progress. The guard counts
+                                // consecutive failures of one call, so a
+                                // different command starts a fresh budget.
                                 let key = (name.clone(), args.to_string());
-                                let count = failures.entry(key).or_insert(0);
-                                *count += 1;
-                                if *count >= 3 && !auto {
+                                if last_failed.as_ref() == Some(&key) {
+                                    consecutive_failures += 1;
+                                } else {
+                                    last_failed = Some(key);
+                                    consecutive_failures = 1;
+                                }
+                                if consecutive_failures >= 3 {
                                     run_error = Some(FreedasError::PermissionAsked {
                                         action: "loop".into(),
                                         resource: format!("{name} keeps failing"),
@@ -1860,7 +1949,10 @@ impl Runner {
                     p(tool_result_event(name, ok, &result_text, diff.as_deref()));
                 }
                 persist_result!(call_id, name, result_text);
-                if name == "write" || name == "edit" || name == "patch" || name == "apply_patch" {
+                // Only a change that landed counts toward the gate: a denied
+                // or failed edit left the tree alone, and gating it would
+                // report pre-existing breakage as the run's own.
+                if ok && matches!(name.as_str(), "write" | "edit" | "patch" | "apply_patch") {
                     edited_files += 1;
                 }
             }
@@ -3049,6 +3141,26 @@ fn tool_result_event(tool: &str, ok: bool, output: &str, diff: Option<&str>) -> 
 }
 
 /// Cap `s` at `max` characters (never splits UTF-8) with a marker.
+/// Cap on one tool result in the request context. Big enough for real build
+/// and test output, small enough that one result cannot overflow the window.
+const MAX_TOOL_RESULT: usize = 100_000;
+
+/// Trim a tool result to the context cap and say what was cut, so the model
+/// knows the output is partial and can ask for the rest.
+fn cap_tool_result(text: &str) -> String {
+    if text.len() <= MAX_TOOL_RESULT {
+        return text.to_string();
+    }
+    let mut cut = MAX_TOOL_RESULT;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}\n[truncated at {MAX_TOOL_RESULT} characters; read the file or rerun with a smaller scope for the rest]",
+        &text[..cut]
+    )
+}
+
 fn clamp_chars(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}\n... (truncated)", &s[..i]),
@@ -3391,6 +3503,127 @@ mod tests {
         let root = std::env::temp_dir();
         let fetched = fetch_instructions(&registry, &root, &cfg, "http://127.0.0.1:9/secret").await;
         assert!(fetched.is_empty(), "loopback fetch must be refused");
+    }
+
+    #[tokio::test]
+    async fn a_failed_gate_does_not_end_as_a_successful_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let db = Arc::new(Db::memory().unwrap());
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        // The gate runs the configured commands; this one always fails.
+        std::fs::write(
+            paths.config_dir.join("freedas.json"),
+            r#"{"standards":{"commands":["false"]}}"#,
+        )
+        .unwrap();
+        let runner = Runner::new(
+            db.clone(),
+            paths,
+            Config::default(),
+            freedas_catalog::builtin_catalog(),
+        );
+        let res = runner
+            .run_task(
+                root.clone(),
+                "build",
+                Some("fake/fake-1".into()),
+                "WRITE:a.txt:hello",
+                true,
+                false,
+                None,
+                None,
+            )
+            .await;
+        let err = match res {
+            Ok(_) => panic!("the run reported success with failing checks"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("standards gate"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_assistants_own_turn_stays_in_the_request_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let db = Arc::new(Db::memory().unwrap());
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_dir.join("freedas.json"),
+            r#"{"standards":{"commands":["false"]}}"#,
+        )
+        .unwrap();
+        let runner = Runner::new(
+            db.clone(),
+            paths,
+            Config::default(),
+            freedas_catalog::builtin_catalog(),
+        );
+        // The fake provider dumps the request context when it reads a gate
+        // nudge. The model's own turn must be in it: the nudge asks it to
+        // fix failures it cannot see without that turn.
+        let seen: Arc<std::sync::Mutex<String>> = Arc::default();
+        let sink = seen.clone();
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("fake/fake-1".into()),
+                    prompt: "WRITE:a.txt:hello".into(),
+                    auto: true,
+                    manual: false,
+                    workspace: None,
+                    session_id: None,
+                    title: None,
+                    variant: None,
+                    depth: 0,
+                    parent_id: None,
+                    review_mode: false,
+                    progress: Some(Arc::new(move |chunk: String| {
+                        sink.lock().unwrap().push_str(&chunk);
+                    })),
+                    headless: true,
+                    mcp_disabled: Vec::new(),
+                    approver: None,
+                    session_rules: Default::default(),
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert!(res.is_err(), "the gate should fail");
+        let text = seen.lock().unwrap().clone();
+        assert!(
+            text.contains("assistant: Fake response."),
+            "the assistant turn is missing from the request: {text}"
+        );
+    }
+
+    #[test]
+    fn a_tool_result_is_capped_for_the_context() {
+        let big = "x".repeat(MAX_TOOL_RESULT + 5000);
+        let capped = cap_tool_result(&big);
+        assert!(capped.len() < MAX_TOOL_RESULT + 200, "{}", capped.len());
+        assert!(capped.contains("[truncated at"), "{capped}");
+        let small = "short".to_string();
+        assert_eq!(cap_tool_result(&small), small);
     }
 
     #[tokio::test]

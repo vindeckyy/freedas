@@ -189,16 +189,19 @@ pub fn http_client() -> reqwest::Client {
 
 const MAX_ERROR_BODY: usize = 2048;
 
-/// Raw provider bodies land in user-visible errors; cap them.
+/// Raw provider bodies land in user-visible errors; cap them and take the
+/// secrets out. A provider that echoes the request (or the key it was
+/// given) in its error body must not put it in the transcript.
 pub fn truncate_body(body: &str) -> String {
-    if body.len() <= MAX_ERROR_BODY {
-        return body.to_string();
+    let redacted = freedas_core::redact::redact(body);
+    if redacted.len() <= MAX_ERROR_BODY {
+        return redacted;
     }
     let mut end = MAX_ERROR_BODY;
-    while !body.is_char_boundary(end) {
+    while !redacted.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}… [truncated {} bytes]", &body[..end], body.len())
+    format!("{}… [truncated {} bytes]", &redacted[..end], redacted.len())
 }
 
 /// Statuses worth another attempt. Auth and context overflow never are.
@@ -373,15 +376,20 @@ pub(crate) async fn send_with_retry(
             return Err(cancelled_error());
         }
         let mut retry_at = None;
-        let error = match build().send().await {
-            Ok(resp) if resp.status().is_success() => return Ok(resp),
-            Ok(resp) => {
-                retry_at = retry_after(&resp);
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                http_error(status, &body)
-            }
-            Err(e) => network_error(&e),
+        let error = tokio::select! {
+            // A cancelled run must not wait for a request that is already in
+            // flight: the socket would stay open until the read timeout.
+            _ = cancel.cancelled() => return Err(cancelled_error()),
+            resp = build().send() => match resp {
+                Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) => {
+                    retry_at = retry_after(&resp);
+                    let status = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    http_error(status, &body)
+                }
+                Err(e) => network_error(&e),
+            },
         };
         if !error.retryable || attempt >= MAX_ATTEMPTS {
             return Err(error);
@@ -509,12 +517,19 @@ pub(crate) fn sse_stream(
                 .await;
                 match next {
                     Either::Left((Some(Ok(event)), _)) => queue.extend(handler.event(&event.data)),
-                    Either::Left((Some(Err(e)), _)) => queue.push_back(Err(ProviderError {
-                        kind: "stream".into(),
-                        status: None,
-                        message: truncate_body(&e.to_string()),
-                        retryable: true,
-                    })),
+                    Either::Left((Some(Err(e)), _)) => {
+                        // The transport broke: the turn is truncated. Ending
+                        // the stream here keeps the handler from reporting a
+                        // finished turn (and completing half-streamed tool
+                        // calls with empty arguments) after the failure.
+                        queue.push_back(Err(ProviderError {
+                            kind: "stream".into(),
+                            status: None,
+                            message: truncate_body(&e.to_string()),
+                            retryable: true,
+                        }));
+                        ended = true;
+                    }
                     Either::Left((None, _)) => {
                         ended = true;
                         queue.extend(handler.end());
@@ -639,6 +654,16 @@ pub mod fake {
                 events.push(Ok(ChatEvent::TextDelta(request.system.join("\n"))));
             } else if let Some(rest) = last.strip_prefix("ECHO:") {
                 events.push(Ok(ChatEvent::TextDelta(rest.to_string())));
+            } else if last.contains("[untrusted gate output") {
+                // Test-only: dump the request context, so a test can see what
+                // the model was given after a failed standards gate.
+                let dump = request
+                    .messages
+                    .iter()
+                    .map(|m| format!("{}: {}", m.role, m.content))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                events.push(Ok(ChatEvent::TextDelta(dump)));
             } else {
                 events.push(Ok(ChatEvent::TextDelta("Fake response.".into())));
             }
@@ -737,6 +762,52 @@ pub mod openai_compatible {
         id: String,
         name: String,
         args: String,
+        /// The id was announced in a `ToolCallStart`; it must not change
+        /// afterwards, or the end event no longer matches the start.
+        announced: bool,
+    }
+
+    impl OpenAiHandler {
+        /// Key of the call a streamed chunk belongs to. The `index` field is
+        /// the correlation key; without it the call `id` is, and without that
+        /// the tool name is. A chunk that names a different call must not
+        /// merge into the one in flight: two calls would become one call with
+        /// concatenated arguments.
+        fn key_for(&mut self, call: &serde_json::Value) -> u64 {
+            if let Some(i) = call.get("index").and_then(|i| i.as_u64()) {
+                return i;
+            }
+            if let Some(id) = call
+                .get("id")
+                .and_then(|i| i.as_str())
+                .filter(|i| !i.is_empty())
+            {
+                if let Some((k, _)) = self.calls.iter().find(|(_, c)| c.id == id) {
+                    return *k;
+                }
+                return self.next_key();
+            }
+            if let Some(name) = call
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .filter(|n| !n.is_empty())
+            {
+                if let Some((k, _)) = self.calls.iter().find(|(_, c)| c.name == name) {
+                    return *k;
+                }
+                return self.next_key();
+            }
+            // Neither index, id, nor name: keep the single open call.
+            if self.calls.len() == 1 {
+                return *self.calls.keys().next().expect("one call");
+            }
+            self.next_key()
+        }
+
+        fn next_key(&self) -> u64 {
+            self.calls.keys().copied().max().map(|m| m + 1).unwrap_or(0)
+        }
     }
 
     struct OpenAiHandler {
@@ -764,15 +835,17 @@ pub mod openai_compatible {
                 }
                 match serde_json::from_str(trimmed) {
                     Ok(args) => out.push(Ok(ChatEvent::ToolCallEnd { id: call.id, args })),
-                    Err(e) => out.push(Ok(ChatEvent::Error(ProviderError {
-                        kind: "invalid_tool_call".into(),
-                        status: None,
-                        message: truncate_body(&format!(
-                            "invalid tool arguments for {}: {e}",
-                            call.name
-                        )),
-                        retryable: false,
-                    }))),
+                    // The arguments are not valid JSON. End the call with the
+                    // raw text so the run can report it back to the model and
+                    // let it retry, instead of ending the run on an error the
+                    // model never gets to see.
+                    Err(_) => {
+                        let raw: String = trimmed.chars().take(2000).collect();
+                        out.push(Ok(ChatEvent::ToolCallEnd {
+                            id: call.id,
+                            args: serde_json::Value::String(raw),
+                        }));
+                    }
                 }
             }
         }
@@ -893,16 +966,21 @@ pub mod openai_compatible {
                 }
                 if let Some(list) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                     for call in list {
-                        let idx = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+                        let idx = self.key_for(call);
                         let entry = self.calls.entry(idx).or_insert_with(|| CallAcc {
                             id: format!("call_{idx}"),
                             name: String::new(),
                             args: String::new(),
+                            announced: false,
                         });
+                        // The id is frozen once it is announced: the start and
+                        // the end event must carry the same id, or the consumer
+                        // cannot pair the arguments with the call.
                         if let Some(id) = call
                             .get("id")
                             .and_then(|i| i.as_str())
                             .filter(|i| !i.is_empty())
+                            && !entry.announced
                         {
                             entry.id = id.to_string();
                         }
@@ -914,6 +992,7 @@ pub mod openai_compatible {
                                 .filter(|n| !n.is_empty())
                         {
                             entry.name = name.to_string();
+                            entry.announced = true;
                             out.push(Ok(ChatEvent::ToolCallStart {
                                 id: entry.id.clone(),
                                 name: name.to_string(),
@@ -1100,6 +1179,9 @@ pub mod anthropic {
         cache_read: u64,
         cache_write: u64,
         saw_usage: bool,
+        /// The output count came from a final usage report, not from the
+        /// placeholder in `message_start`.
+        output_exact: bool,
         usage_emitted: bool,
         output_bytes: u64,
         finished: bool,
@@ -1116,7 +1198,7 @@ pub mod anthropic {
                     self.output,
                     self.cache_read,
                     self.cache_write,
-                    false,
+                    !self.output_exact,
                 )
             } else {
                 (self.estimated_input, self.output_bytes / 4, 0, 0, true)
@@ -1169,10 +1251,13 @@ pub mod anthropic {
                     let usage = &v["message"]["usage"];
                     if usage.is_object() {
                         self.input = usage["input_tokens"].as_u64().unwrap_or(0);
-                        self.output = usage["output_tokens"].as_u64().unwrap_or(0);
                         self.cache_read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
                         self.cache_write =
                             usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                        // `message_start` carries a placeholder output count
+                        // (always 1); the real one arrives in `message_delta`.
+                        // Taking it as final would book one token for a
+                        // generation that produced hundreds.
                         self.saw_usage = true;
                     }
                 }
@@ -1285,6 +1370,7 @@ pub mod anthropic {
                         && let Some(output) = usage.get("output_tokens").and_then(|o| o.as_u64())
                     {
                         self.output = output;
+                        self.output_exact = true;
                         self.saw_usage = true;
                     }
                     let reason = v["delta"]["stop_reason"].as_str().unwrap_or("stop");
@@ -1455,6 +1541,7 @@ pub mod anthropic {
                 body.insert("temperature".into(), serde_json::json!(temperature));
             }
             let handler = AnthropicHandler {
+                output_exact: false,
                 model: request.model.clone(),
                 estimated_input: estimate_input_tokens(&request),
                 blocks: BTreeMap::new(),
@@ -1584,10 +1671,18 @@ pub mod gemini {
                     .get("promptTokenCount")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(self.input);
+                // Thinking tokens are billed as output, so they belong in the
+                // output count: leaving them out under-bills every thinking
+                // model.
+                let thoughts = usage
+                    .get("thoughtsTokenCount")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
                 self.output = usage
                     .get("candidatesTokenCount")
                     .and_then(|x| x.as_u64())
-                    .unwrap_or(self.output);
+                    .unwrap_or(self.output)
+                    + thoughts;
                 self.cache_read = usage
                     .get("cachedContentTokenCount")
                     .and_then(|x| x.as_u64())
@@ -1836,6 +1931,168 @@ mod tests {
         ResponseTemplate::new(200)
             .set_body_string(body)
             .insert_header("content-type", "text/event-stream")
+    }
+
+    #[test]
+    fn a_provider_error_body_does_not_echo_the_key() {
+        let body =
+            r#"{"error":{"message":"Incorrect API key provided: sk-proj-abcd1234efgh5678"}}"#;
+        let out = truncate_body(body);
+        assert!(!out.contains("sk-proj-abcd1234efgh5678"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+    }
+
+    #[test]
+    fn a_provider_error_body_is_capped() {
+        let body = "x".repeat(MAX_ERROR_BODY * 2);
+        let out = truncate_body(&body);
+        assert!(out.len() < MAX_ERROR_BODY + 64, "{}", out.len());
+    }
+
+    #[tokio::test]
+    async fn openai_keeps_two_tool_calls_apart_without_an_index() {
+        let server = MockServer::start().await;
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"b\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(body))
+            .mount(&server)
+            .await;
+        let provider =
+            openai_compatible::OpenAiCompatible::new(&format!("{}/v1", server.uri()), None);
+        let mut stream = provider
+            .stream(request("openai", "gpt-4o-mini"), CancellationToken::new())
+            .await
+            .unwrap();
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        while let Some(ev) = stream.next().await {
+            match ev.unwrap() {
+                ChatEvent::ToolCallStart { id, name } => starts.push((id, name)),
+                ChatEvent::ToolCallEnd { id, args } => ends.push((id, args)),
+                _ => {}
+            }
+        }
+        assert_eq!(starts.len(), 2, "starts: {starts:?}");
+        assert_eq!(ends.len(), 2, "ends: {ends:?}");
+        assert_eq!(starts[0].1, "read");
+        assert_eq!(starts[1].1, "write");
+        assert_eq!(ends[0].0, starts[0].0, "the id must match the start");
+        assert_eq!(ends[1].0, starts[1].0, "the id must match the start");
+        assert_eq!(ends[0].1["path"], "a");
+        assert_eq!(ends[1].1["path"], "b");
+    }
+
+    #[tokio::test]
+    async fn openai_tool_call_id_is_stable_between_start_and_end() {
+        let server = MockServer::start().await;
+        // The name arrives before the id: the announced id must not change.
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_real\",\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(body))
+            .mount(&server)
+            .await;
+        let provider =
+            openai_compatible::OpenAiCompatible::new(&format!("{}/v1", server.uri()), None);
+        let mut stream = provider
+            .stream(request("openai", "gpt-4o-mini"), CancellationToken::new())
+            .await
+            .unwrap();
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        while let Some(ev) = stream.next().await {
+            match ev.unwrap() {
+                ChatEvent::ToolCallStart { id, .. } => starts.push(id),
+                ChatEvent::ToolCallEnd { id, args } => ends.push((id, args)),
+                _ => {}
+            }
+        }
+        assert_eq!(starts.len(), 1);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(
+            starts[0], ends[0].0,
+            "the id must not change after the start"
+        );
+        assert_eq!(ends[0].1["path"], "a");
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_arguments_reach_the_model_instead_of_ending_the_run() {
+        let server = MockServer::start().await;
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\": \\\"a\\\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(body))
+            .mount(&server)
+            .await;
+        let provider =
+            openai_compatible::OpenAiCompatible::new(&format!("{}/v1", server.uri()), None);
+        let mut stream = provider
+            .stream(request("openai", "gpt-4o-mini"), CancellationToken::new())
+            .await
+            .unwrap();
+        let mut ended = None;
+        let mut errors = 0;
+        while let Some(ev) = stream.next().await {
+            match ev.unwrap() {
+                ChatEvent::ToolCallEnd { args, .. } => ended = Some(args),
+                ChatEvent::Error(_) => errors += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(errors, 0, "the invalid arguments ended the run");
+        let args = ended.expect("the call must end");
+        assert!(
+            args.is_string(),
+            "the raw arguments must reach the model: {args:?}"
+        );
+        assert!(args.as_str().unwrap().contains("\"path\""));
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_does_not_finish_the_turn() {
+        // A server that answers with headers and then drops the connection.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+                .await;
+            // Drop the connection mid-stream.
+        });
+        let provider = openai_compatible::OpenAiCompatible::new(&format!("http://{addr}/v1"), None);
+        let mut stream = provider
+            .stream(request("openai", "gpt-4o-mini"), CancellationToken::new())
+            .await
+            .unwrap();
+        let mut finished = false;
+        let mut failed = false;
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(ChatEvent::Finish { .. }) => finished = true,
+                Ok(ChatEvent::Error(_)) | Err(_) => failed = true,
+                _ => {}
+            }
+        }
+        assert!(failed, "the broken stream must be reported");
+        assert!(!finished, "a broken stream must not finish the turn");
     }
 
     #[tokio::test]
@@ -2133,6 +2390,41 @@ mod tests {
         let error = error.expect("stream error event");
         assert_eq!(error.kind, "overloaded_error");
         assert!(error.retryable);
+    }
+
+    #[tokio::test]
+    async fn gemini_counts_thinking_tokens_as_output() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1beta/models/gemini-2.0-flash:streamGenerateContent",
+            ))
+            .respond_with(sse(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"thoughtsTokenCount\":200}}\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let provider = gemini::Gemini {
+            base_url: format!("{}/v1beta", server.uri()),
+            api_key: Some("secret-key".into()),
+            client: http_client(),
+        };
+        let mut stream = provider
+            .stream(
+                request("google", "gemini-2.0-flash"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut usage = None;
+        while let Some(ev) = stream.next().await {
+            if let ChatEvent::Usage { input, output, .. } = ev.unwrap() {
+                usage = Some((input, output));
+            }
+        }
+        // Thinking tokens are billed as output; leaving them out under-bills
+        // every thinking model.
+        assert_eq!(usage, Some((3, 202)));
     }
 
     #[tokio::test]
