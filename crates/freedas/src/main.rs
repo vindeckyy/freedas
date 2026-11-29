@@ -1,16 +1,29 @@
 mod cmd;
 mod codex_cmds;
+mod completion;
+
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
+
+const ROOT_AFTER_HELP: &str = "\
+Examples:
+  freedas                          Start the interactive terminal UI
+  freedas \"fix the failing test\"   Start the UI with an initial prompt
+  freedas run \"summarize git log\"  Run a single task headlessly
+  freedas exec --json - < task     Stream JSONL events from stdin
+  freedas resume --last            Resume the most recent session
+  freedas login                    Configure provider credentials";
 
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "freedas",
     version,
-    about = "Freedas - open-source coding agent"
+    about = "Freedas - open-source coding agent",
+    after_help = ROOT_AFTER_HELP
 )]
 pub(crate) struct Cli {
-    /// Project directory (starts in directory)
+    /// Project directory, initial prompt, or `-` to read prompt from stdin
     pub project: Option<String>,
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -23,13 +36,13 @@ pub(crate) struct Cli {
     /// Inline config override as `key=value` (repeatable, dot-separated paths)
     #[arg(
         long = "config",
-        alias = "set",
+        visible_alias = "set",
         global = true,
         value_name = "KEY=VALUE"
     )]
     pub config_overrides: Vec<String>,
     /// Sandbox filesystem posture: read-only, workspace-write, or full-access
-    #[arg(long, global = true, value_name = "POLICY")]
+    #[arg(long, short = 's', global = true, value_name = "POLICY")]
     pub sandbox: Option<String>,
     /// Extra writable directory for the sandbox (repeatable)
     #[arg(long = "add-dir", global = true, value_name = "DIR")]
@@ -37,115 +50,319 @@ pub(crate) struct Cli {
     /// Convenience alias for `--auto --sandbox workspace-write`
     #[arg(long = "full-auto", global = true)]
     pub full_auto: bool,
+    /// Disable alternate screen buffer in the TUI (inline viewport)
+    #[arg(long = "no-alt-screen", global = true)]
+    pub no_alt_screen: bool,
+    /// Use a local open-weight model server (Ollama or LM Studio)
+    #[arg(long = "oss", global = true)]
+    pub oss: bool,
+    /// Select local open-weight provider (`ollama` or `lmstudio`)
+    #[arg(
+        long = "local-provider",
+        global = true,
+        value_name = "PROVIDER",
+        value_parser = ["ollama", "lmstudio", "lm-studio"]
+    )]
+    pub local_provider: Option<String>,
+    /// Fail when config files or overrides contain unknown keys
+    #[arg(long = "strict-config", global = true)]
+    pub strict_config: bool,
+    /// Continue the most recent session in this project
     #[arg(long, short = 'c')]
     pub continue_: bool,
-    #[arg(long, short = 's')]
+    /// Resume a specific session ID
+    #[arg(long, short = 'S', value_name = "ID")]
+    pub session: Option<String>,
+    /// Fork the target session before launching the TUI
+    #[arg(long)]
+    pub fork: bool,
+    /// Run inside a git worktree
+    #[arg(long)]
+    pub worktree: Option<Option<String>>,
+    /// Primary agent for the session
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// Pin the model as `provider/model`
+    #[arg(long, short = 'm')]
+    pub model: Option<String>,
+    /// Reasoning variant for the model
+    #[arg(long)]
+    pub variant: Option<String>,
+    /// Image(s) to attach to the initial prompt (png, jpeg, webp, gif)
+    #[arg(
+        long = "image",
+        short = 'i',
+        value_delimiter = ',',
+        value_name = "FILE"
+    )]
+    pub image: Vec<String>,
+    /// Approve permission asks automatically (excludes explicit deny rules)
+    #[arg(
+        long,
+        visible_alias = "yolo",
+        alias = "dangerously-bypass-approvals-and-sandbox",
+        conflicts_with = "manual"
+    )]
+    pub auto: bool,
+    /// Prompt before every permissioned action
+    #[arg(long, conflicts_with = "auto")]
+    pub manual: bool,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct ResumeForkArgs {
+    /// Session ID to open (omit to select interactively or use --last)
+    #[arg(value_name = "SESSION_ID")]
+    pub session_id: Option<String>,
+    /// Select the most recent session without opening the picker
+    #[arg(long)]
+    pub last: bool,
+    /// Include sessions across all projects
+    #[arg(long)]
+    pub all: bool,
+    /// Include non-interactive and subagent sessions
+    #[arg(long = "include-non-interactive")]
+    pub include_non_interactive: bool,
+    /// Pin the model as `provider/model`
+    #[arg(long, short = 'm')]
+    pub model: Option<String>,
+    /// Reasoning variant for the model
+    #[arg(long)]
+    pub variant: Option<String>,
+    /// Approve permission asks automatically
+    #[arg(
+        long,
+        visible_alias = "yolo",
+        alias = "dangerously-bypass-approvals-and-sandbox",
+        conflicts_with = "manual"
+    )]
+    pub auto: bool,
+    /// Prompt before every permissioned action
+    #[arg(long, conflicts_with = "auto")]
+    pub manual: bool,
+    /// Optional prompt to send after opening (reads stdin when `-`)
+    #[arg(value_name = "PROMPT")]
+    pub prompt: Option<String>,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct ReviewTargetArgs {
+    /// Review staged, unstaged, and untracked changes
+    #[arg(long, conflicts_with_all = ["base", "commit"])]
+    pub uncommitted: bool,
+    /// Review changes against the given base branch
+    #[arg(long, value_name = "BRANCH", conflicts_with_all = ["uncommitted", "commit"])]
+    pub base: Option<String>,
+    /// Review the changes introduced by a commit SHA
+    #[arg(long, value_name = "SHA", conflicts_with_all = ["uncommitted", "base"])]
+    pub commit: Option<String>,
+    /// Optional commit title for context
+    #[arg(long, value_name = "TITLE", requires = "commit")]
+    pub title: Option<String>,
+    /// Optional custom review focus instructions (reads stdin when `-`)
+    #[arg(value_name = "PROMPT")]
+    pub prompt: Option<String>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum ExecCommands {
+    /// Resume a previous session headlessly with a prompt
+    Resume {
+        /// Session ID to resume (omit when using --last)
+        #[arg(value_name = "SESSION_ID")]
+        session_id: Option<String>,
+        /// Resume the most recent session
+        #[arg(long)]
+        last: bool,
+        /// Search across all projects when selecting --last
+        #[arg(long)]
+        all: bool,
+        /// Include non-interactive and subagent sessions
+        #[arg(long = "include-non-interactive")]
+        include_non_interactive: bool,
+        /// Prompt to send (reads stdin when `-` or piped)
+        #[arg(value_name = "PROMPT")]
+        prompt: Option<String>,
+    },
+    /// Fork a previous session and send a prompt headlessly
+    Fork {
+        /// Session ID to fork (omit when using --last)
+        #[arg(value_name = "SESSION_ID")]
+        session_id: Option<String>,
+        /// Fork the most recent session
+        #[arg(long)]
+        last: bool,
+        /// Search across all projects when selecting --last
+        #[arg(long)]
+        all: bool,
+        /// Include non-interactive and subagent sessions
+        #[arg(long = "include-non-interactive")]
+        include_non_interactive: bool,
+        /// Prompt to send (reads stdin when `-` or piped)
+        #[arg(value_name = "PROMPT")]
+        prompt: Option<String>,
+    },
+    /// Run a non-interactive code review
+    Review(ReviewTargetArgs),
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct RunArgs {
+    #[command(subcommand)]
+    pub command: Option<ExecCommands>,
+    /// Task prompt (reads stdin when omitted or `-`)
+    pub task: Option<String>,
+    #[arg(long, global = true, default_value = "text", value_parser = ["json", "text"])]
+    pub format: String,
+    /// Emit JSON Lines events to stdout (shorthand for `--format json`)
+    #[arg(long = "json", alias = "experimental-json", global = true)]
+    pub json: bool,
+    /// Colorize terminal output (`auto`, `always`, `never`)
+    #[arg(long = "color", global = true, default_value = "auto", value_parser = ["auto", "always", "never"])]
+    pub color: String,
+    #[arg(long, short = 'f')]
+    pub file: Vec<String>,
+    /// Image(s) to attach to the prompt (png, jpeg, webp, gif)
+    #[arg(long = "image", short = 'i', global = true, value_delimiter = ',')]
+    pub image: Vec<String>,
+    /// Path to a JSON Schema file enforcing the final response shape
+    #[arg(long = "output-schema", global = true, value_name = "FILE")]
+    pub output_schema: Option<String>,
+    /// Write the final assistant message to a file
+    #[arg(
+        long = "output-last-message",
+        short = 'o',
+        global = true,
+        value_name = "FILE"
+    )]
+    pub output_last_message: Option<String>,
+    /// Run in memory without persisting session files to SQLite
+    #[arg(long, global = true)]
+    pub ephemeral: bool,
+    /// Allow running outside a git repository or trusted directory
+    #[arg(long = "skip-git-repo-check", global = true)]
+    pub skip_git_repo_check: bool,
+    /// Ignore user global config files (auth and DB remain available)
+    #[arg(long = "ignore-user-config", global = true)]
+    pub ignore_user_config: bool,
+    /// Ignore user execpolicy `.rules` files
+    #[arg(long = "ignore-rules", global = true)]
+    pub ignore_rules: bool,
+    #[arg(long)]
+    pub attach: Option<String>,
+    #[arg(long, global = true)]
+    pub title: Option<String>,
+    #[arg(long, global = true)]
+    pub worktree: Option<Option<String>>,
+    #[arg(long, short = 'c')]
+    pub continue_: bool,
+    #[arg(long, short = 'S', value_name = "ID")]
     pub session: Option<String>,
     #[arg(long)]
     pub fork: bool,
-    #[arg(long)]
-    pub worktree: Option<Option<String>>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub agent: Option<String>,
-    #[arg(long, short = 'm')]
+    #[arg(long, short = 'm', global = true)]
     pub model: Option<String>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub variant: Option<String>,
-    #[arg(long, conflicts_with = "manual")]
+    #[arg(
+        long,
+        global = true,
+        visible_alias = "yolo",
+        alias = "dangerously-bypass-approvals-and-sandbox",
+        conflicts_with = "manual"
+    )]
     pub auto: bool,
-    #[arg(long, conflicts_with = "auto")]
+    #[arg(long, global = true, conflicts_with = "auto")]
     pub manual: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum Commands {
     /// Run one task headlessly
-    #[command(visible_alias = "exec")]
-    Run {
-        /// Task prompt (reads stdin when omitted or `-`)
-        task: Option<String>,
+    #[command(visible_aliases = ["exec", "e"])]
+    Run(Box<RunArgs>),
+    /// Run a non-interactive code review against uncommitted changes, a branch, or a commit
+    Review {
+        #[command(flatten)]
+        target: ReviewTargetArgs,
         #[arg(long, default_value = "text", value_parser = ["json", "text"])]
         format: String,
-        #[arg(long, short = 'f')]
-        file: Vec<String>,
-        /// Image(s) to attach to the prompt (png, jpeg, webp, gif)
-        #[arg(long = "image", short = 'i', value_delimiter = ',')]
-        image: Vec<String>,
-        /// Path to a JSON Schema file enforcing the final response shape
-        #[arg(long = "output-schema", value_name = "FILE")]
-        output_schema: Option<String>,
-        /// Write the final assistant message to a file
+        /// Emit JSON Lines events to stdout (shorthand for `--format json`)
+        #[arg(long = "json", alias = "experimental-json")]
+        json: bool,
+        /// Colorize terminal output (`auto`, `always`, `never`)
+        #[arg(long = "color", default_value = "auto", value_parser = ["auto", "always", "never"])]
+        color: String,
         #[arg(long = "output-last-message", short = 'o', value_name = "FILE")]
         output_last_message: Option<String>,
         /// Run in memory without persisting session files to SQLite
         #[arg(long)]
         ephemeral: bool,
-        #[arg(long)]
-        attach: Option<String>,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        worktree: Option<Option<String>>,
-        #[arg(long, short = 'c')]
-        continue_: bool,
-        #[arg(long, short = 's')]
-        session: Option<String>,
-        #[arg(long)]
-        fork: bool,
-        #[arg(long)]
-        agent: Option<String>,
         #[arg(long, short = 'm')]
         model: Option<String>,
         #[arg(long)]
         variant: Option<String>,
-        #[arg(long, conflicts_with = "manual")]
+        #[arg(
+            long,
+            visible_alias = "yolo",
+            alias = "dangerously-bypass-approvals-and-sandbox",
+            conflicts_with = "manual"
+        )]
         auto: bool,
         #[arg(long, conflicts_with = "auto")]
         manual: bool,
     },
-    /// Run a non-interactive code review against uncommitted changes, a branch, or a commit
-    Review {
-        /// Review staged, unstaged, and untracked changes
-        #[arg(long, conflicts_with_all = ["base", "commit"])]
-        uncommitted: bool,
-        /// Review changes against the given base branch
-        #[arg(long, value_name = "BRANCH", conflicts_with_all = ["uncommitted", "commit"])]
-        base: Option<String>,
-        /// Review the changes introduced by a commit SHA
-        #[arg(long, value_name = "SHA", conflicts_with_all = ["uncommitted", "base"])]
-        commit: Option<String>,
-        /// Optional commit title for context
-        #[arg(long, value_name = "TITLE", requires = "commit")]
-        title: Option<String>,
-        #[arg(long, default_value = "text", value_parser = ["json", "text"])]
-        format: String,
-        #[arg(long = "output-last-message", short = 'o', value_name = "FILE")]
-        output_last_message: Option<String>,
-        #[arg(long, short = 'm')]
-        model: Option<String>,
-        #[arg(long)]
-        variant: Option<String>,
-        #[arg(long)]
-        auto: bool,
-        /// Optional custom review focus instructions
-        prompt: Option<String>,
-    },
     /// Resume a previous interactive session
-    Resume {
-        session_id: Option<String>,
-        /// Resume the most recent session in this project
-        #[arg(long)]
-        last: bool,
-        /// List sessions across all projects
-        #[arg(long)]
-        all: bool,
-    },
+    Resume(ResumeForkArgs),
     /// Fork a previous session and open it interactively
-    Fork {
+    Fork(ResumeForkArgs),
+    /// Apply the latest diff from a session to the working tree
+    #[command(visible_alias = "a")]
+    Apply {
+        /// Session ID (defaults to the most recent session with changes)
         session_id: Option<String>,
-        /// Fork the most recent session in this project
+        /// Check whether the diff applies cleanly without modifying files
         #[arg(long)]
-        last: bool,
+        check: bool,
+        /// Allow 3-way merge when applying conflicting hunks
+        #[arg(long = "3way")]
+        three_way: bool,
+    },
+    /// Authenticate with a provider or check login status
+    Login {
+        /// Provider ID (e.g. openai, anthropic, google, openai-codex, freedas)
+        provider: Option<String>,
+        /// Read API key from stdin when piped, or prompt masked on a TTY
+        #[arg(long = "with-api-key")]
+        with_api_key: bool,
+        /// Use OAuth device-code authorization flow when supported
+        #[arg(long = "device-auth")]
+        device_auth: bool,
+        #[command(subcommand)]
+        action: Option<LoginCommands>,
+    },
+    /// Remove stored provider credentials
+    Logout {
+        /// Provider ID to log out of (omit to clear all stored provider credentials)
+        provider: Option<String>,
+    },
+    /// Inspect or toggle configuration feature flags
+    Features {
+        #[command(subcommand)]
+        command: FeaturesCommands,
+    },
+    /// Archive a saved session by ID
+    Archive { id: String },
+    /// Unarchive a saved session by ID
+    Unarchive { id: String },
+    /// Delete a saved session by ID
+    Delete {
+        id: String,
+        /// Skip interactive confirmation
+        #[arg(long, short = 'y', alias = "force")]
+        yes: bool,
     },
     /// Diagnose local installation, config, credentials, sandbox, and storage health
     Doctor {
@@ -169,7 +386,7 @@ pub(crate) enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Generate shell completion scripts (bash, zsh, fish, powershell)
+    /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     Completion {
         #[arg(default_value = "bash")]
         shell: String,
@@ -306,7 +523,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: MemoryCommands,
     },
-    /// Print the another-harness rule set
+    /// Print instructions for external coding agents invoking freedas
     Rules,
     /// Benchmark harness
     Bench {
@@ -331,6 +548,35 @@ pub(crate) enum Commands {
         /// Delete without the interactive confirmation.
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum LoginCommands {
+    /// Show current authentication status
+    Status,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum FeaturesCommands {
+    /// List known feature toggles and their effective state
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a feature toggle in config
+    Enable {
+        feature: String,
+        /// Update project config instead of global user config
+        #[arg(long)]
+        project: bool,
+    },
+    /// Disable a feature toggle in config
+    Disable {
+        feature: String,
+        /// Update project config instead of global user config
+        #[arg(long)]
+        project: bool,
     },
 }
 
@@ -432,31 +678,81 @@ pub(crate) enum PluginCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum McpCommands {
-    List,
+    /// List configured MCP servers
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show details for one configured MCP server
+    Get {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add an MCP server entry to config
     Add {
         name: String,
         #[arg(long)]
         url: Option<String>,
+        /// Environment variables for stdio servers (`KEY=VAL`, repeatable)
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        env: Vec<String>,
+        /// Env var holding a bearer token for HTTP servers
+        #[arg(long = "bearer-token-env-var", value_name = "ENV_VAR")]
+        bearer_token_env_var: Option<String>,
+        /// Write to user global config instead of project config
+        #[arg(long)]
+        global: bool,
         /// Local server command: everything after `--`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Remove an MCP server entry from config
+    Remove {
+        name: String,
+        /// Remove from user global config instead of project config
+        #[arg(long)]
+        global: bool,
+    },
+    /// Authenticate with an MCP server
+    #[command(visible_alias = "login")]
     Auth {
         name: String,
+        #[arg(long = "oauth-client-id", value_name = "CLIENT_ID")]
+        oauth_client_id: Option<String>,
+        #[arg(long = "oauth-client-secret", value_name = "CLIENT_SECRET")]
+        oauth_client_secret: Option<String>,
+        #[arg(long = "scopes", value_delimiter = ',', value_name = "SCOPE,SCOPE")]
+        scopes: Vec<String>,
+        #[arg(long = "no-browser")]
+        no_browser: bool,
+        #[arg(long = "device-auth")]
+        device_auth: bool,
     },
-    Logout {
-        name: String,
-    },
-    Debug {
-        name: String,
-    },
+    /// Remove stored credentials for an MCP server
+    Logout { name: String },
+    /// Connect to an MCP server and list its tools and prompts
+    Debug { name: String },
 }
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum ProvidersCommands {
-    Login { provider: Option<String> },
-    List,
-    Logout { provider: Option<String> },
+    Login {
+        provider: Option<String>,
+        /// Read API key from stdin when piped, or prompt masked on a TTY
+        #[arg(long = "with-api-key")]
+        with_api_key: bool,
+        /// Use OAuth device-code authorization flow when supported
+        #[arg(long = "device-auth")]
+        device_auth: bool,
+    },
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Logout {
+        provider: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -526,6 +822,53 @@ pub(crate) enum BenchCommands {
     },
 }
 
+/// Resolve the project directory and optional TUI initial prompt argument
+/// without passing non-directory prompt text to `find_project_root` or SQLite.
+pub(crate) fn resolve_project_and_prompt(
+    cli: &Cli,
+) -> Result<(PathBuf, Option<String>), (i32, String)> {
+    if let Some(cd_dir) = &cli.cd {
+        if !Path::new(cd_dir).is_dir() {
+            return Err((
+                2,
+                format!("--cd path is not an existing directory: {cd_dir}"),
+            ));
+        }
+        let project_root = freedas_core::paths::find_project_root(Path::new(cd_dir));
+        let prompt = if cli.command.is_none() {
+            cli.project.clone().filter(|p| !p.trim().is_empty())
+        } else {
+            None
+        };
+        return Ok((project_root, prompt));
+    }
+
+    if let Some(arg) = &cli.project {
+        if cli.command.is_none() {
+            if arg != "-" && Path::new(arg).is_dir() {
+                let project_root = freedas_core::paths::find_project_root(Path::new(arg));
+                return Ok((project_root, None));
+            }
+            let project_root = freedas_core::paths::find_project_root(Path::new("."));
+            let prompt = if arg.trim().is_empty() {
+                None
+            } else {
+                Some(arg.clone())
+            };
+            return Ok((project_root, prompt));
+        }
+        if !Path::new(arg).is_dir() {
+            return Err((
+                2,
+                format!("project path is not an existing directory: {arg}"),
+            ));
+        }
+        return Ok((freedas_core::paths::find_project_root(Path::new(arg)), None));
+    }
+
+    Ok((freedas_core::paths::find_project_root(Path::new(".")), None))
+}
+
 fn main() {
     // Unix pipes should terminate output-producing commands quietly when the
     // consumer closes them, not turn `println!` into a panic. Rust ignores
@@ -536,7 +879,7 @@ fn main() {
     }
 
     // Parse CLI before starting Tokio or initializing tracing so `--version`,
-    // `--help`, and pure-sync commands exit in ~2ms with minimal RSS.
+    // `--help`, and pure-sync commands exit in ~3ms with minimal RSS.
     let cli = Cli::parse();
 
     if let Some(Commands::Completion { ref shell }) = cli.command {
@@ -551,15 +894,15 @@ fn main() {
     }
 
     tracing_subscriber::fmt::try_init().ok();
-    let project = cli
-        .cd
-        .clone()
-        .or_else(|| cli.project.clone())
-        .unwrap_or_else(|| ".".into());
-    let project_root = std::path::PathBuf::from(project);
-    let project_root = freedas_core::paths::find_project_root(&project_root);
+    let (project_root, root_prompt) = match resolve_project_and_prompt(&cli) {
+        Ok(pair) => pair,
+        Err((code, msg)) => {
+            eprintln!("freedas: {msg}");
+            std::process::exit(code);
+        }
+    };
 
-    if let Some(res) = cmd::try_run_tui_sync(&cli, project_root.clone()) {
+    if let Some(res) = cmd::try_run_tui_sync(&cli, project_root.clone(), root_prompt.clone()) {
         match res {
             Ok(0) => return,
             Ok(code) => std::process::exit(code),
@@ -581,9 +924,9 @@ fn main() {
         }
     };
 
-    match rt.block_on(cmd::run(cli, project_root)) {
+    match rt.block_on(cmd::run(cli, project_root, root_prompt)) {
         Ok(0) => {}
-        // Distinct exit codes: 3 permission-blocked, 4 budget, 5 sandbox.
+        // Distinct exit codes: 2 usage, 3 permission-blocked, 4 budget, 5 sandbox.
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("freedas: {e:#}");

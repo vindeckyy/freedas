@@ -1,10 +1,14 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::{Cli, Commands};
-use freedas_core::config::{self, PermissionMode};
+use crate::codex_cmds::{
+    self, StdinPromptMode, cap_prompt_source, combine_prompt_with_stdin, is_inside_git_repo,
+    read_stdin_prompt, should_color,
+};
+use crate::{Cli, Commands, ExecCommands, ResumeForkArgs, ReviewTargetArgs};
+use freedas_core::config::{self, CustomProviderConfig, PermissionMode};
 use freedas_core::paths::Paths;
-use freedas_db::Db;
+use freedas_db::{Db, SessionListFilter, SessionScope, SessionSummary};
 
 fn paths(project_root: PathBuf) -> Result<Paths, Box<dyn std::error::Error>> {
     let p = Paths::resolve(project_root);
@@ -88,25 +92,64 @@ fn control_url(p: &Paths) -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
-/// Build the runner from the config the command already loaded. Loading it
-/// again here ignored `FREEDAS_DISABLE_PROJECT_CONFIG`, so the documented
-/// kill switch did nothing on the run path.
+/// Bridge options prepared by CLI for `freedas_tui::run_with_ready_extra`.
+/// Kept separate from `TuiOptions` so workspace compilation stays compatible
+/// with the 9-field `TuiOptions` struct until the coordinator hooks up
+/// `TuiExtraOptions`.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub(crate) struct TuiLaunchExtra {
+    pub initial_prompt: Option<String>,
+    pub open_resume_picker: bool,
+    pub fork_on_pick: bool,
+    pub resume_all_scopes: bool,
+    pub resume_include_archived: bool,
+    pub no_alt_screen: bool,
+    pub image_paths: Vec<PathBuf>,
+}
+
+fn launch_tui(
+    d: Arc<Db>,
+    p: Paths,
+    cfg: config::Config,
+    layers: Vec<config::ConfigLayerInfo>,
+    pid: String,
+    opts: freedas_tui::TuiOptions,
+    _extra: TuiLaunchExtra,
+) -> Result<(), Box<dyn std::error::Error>> {
+    freedas_tui::run_with_ready(d, p, cfg, layers, pid, opts)?;
+    Ok(())
+}
+
+/// Build the runner from the config the command already loaded, borrowing the
+/// built-in catalog unless local OSS/custom provider discovery is needed.
 fn runner(
     p: &Paths,
     d: Arc<Db>,
     cfg: config::Config,
+    use_configured_catalog: bool,
 ) -> Result<freedas_session::Runner, Box<dyn std::error::Error>> {
-    Ok(freedas_session::Runner::new(
-        d,
-        p.clone(),
-        cfg,
-        freedas_catalog::builtin_catalog(),
-    ))
+    if use_configured_catalog {
+        Ok(freedas_session::Runner::with_configured_catalog(
+            d,
+            p.clone(),
+            cfg,
+        ))
+    } else {
+        Ok(freedas_session::Runner::with_builtin_catalog(
+            d,
+            p.clone(),
+            cfg,
+        ))
+    }
 }
 
-/// Collect CLI overrides including `--sandbox`, `--full-auto`, and `--add-dir`.
-fn build_overrides(cli: &Cli) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut effective_overrides = cli.config_overrides.clone();
+/// Collect CLI overrides excluding `--add-dir` (which appends onto loaded roots).
+fn build_base_overrides(cli: &Cli) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut effective_overrides = Vec::new();
+    if cli.no_alt_screen {
+        effective_overrides.push("tui.no_alt_screen=true".into());
+    }
     if let Some(sbx) = &cli.sandbox {
         let normalized = config::normalize_sandbox_policy(sbx)?;
         effective_overrides.push(format!("sandbox.policy={normalized}"));
@@ -119,49 +162,225 @@ fn build_overrides(cli: &Cli) -> Result<Vec<String>, Box<dyn std::error::Error>>
         effective_overrides.push("sandbox.policy=workspace-write".into());
         effective_overrides.push("sandbox.mode=on".into());
     }
-    if !cli.add_dir.is_empty() {
-        let json_dirs = serde_json::to_string(&cli.add_dir)?;
-        effective_overrides.push(format!("sandbox.writable_roots={json_dirs}"));
-    }
+    effective_overrides.extend(cli.config_overrides.iter().cloned());
     Ok(effective_overrides)
 }
 
+/// Load configuration with optional strict validation, user-config bypass, and
+/// `--add-dir` append-merge onto `sandbox.writable_roots`.
+type LoadedConfigTriple = (config::Config, Vec<config::ConfigLayerInfo>, Vec<String>);
+
+fn load_effective_config(
+    cli: &Cli,
+    p: &Paths,
+    strict: bool,
+    ignore_user_config: bool,
+) -> Result<LoadedConfigTriple, Box<dyn std::error::Error>> {
+    let disable_project = std::env::var("FREEDAS_DISABLE_PROJECT_CONFIG")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let mut effective_overrides = build_base_overrides(cli)?;
+    let cfg_paths = if ignore_user_config {
+        let mut isolated = p.clone();
+        isolated.config_dir = p
+            .cache_dir
+            .join(format!(".freedas-no-user-cfg-{}", std::process::id()));
+        isolated
+    } else {
+        p.clone()
+    };
+    let load_opts = config::LoadOptions {
+        disable_project,
+        profile: cli.profile.clone(),
+        overrides: effective_overrides.clone(),
+    };
+    let (mut cfg, layers) = config::load_detailed_with_strict(&cfg_paths, &load_opts, strict)
+        .map_err(|e| format!("config: {}", scrub_home(&e.to_string())))?;
+    if !cli.add_dir.is_empty() {
+        for dir in &cli.add_dir {
+            if !cfg.sandbox.writable_roots.contains(dir) {
+                cfg.sandbox.writable_roots.push(dir.clone());
+            }
+        }
+        let json_dirs = serde_json::to_string(&cfg.sandbox.writable_roots)?;
+        effective_overrides.push(format!("sandbox.writable_roots={json_dirs}"));
+    }
+    Ok((cfg, layers, effective_overrides))
+}
+
+fn local_provider_url(provider: &str) -> String {
+    let raw = match provider {
+        "ollama" => std::env::var("OLLAMA_HOST")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:11434".to_string()),
+        "lmstudio" => std::env::var("LMSTUDIO_BASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:1234".to_string()),
+        _ => "http://127.0.0.1:11434".to_string(),
+    };
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+/// Configure `--oss` / `--local-provider` on `cfg` and resolve the model ID.
+async fn apply_oss_provider(
+    cli: &Cli,
+    p: &Paths,
+    cfg: &mut config::Config,
+    explicit_model: Option<String>,
+) -> Result<(Option<String>, bool), Box<dyn std::error::Error>> {
+    if !cli.oss && cli.local_provider.is_none() {
+        return Ok((explicit_model, false));
+    }
+    let provider = if let Some(lp) = &cli.local_provider {
+        freedas_provider::normalize_provider_id(lp).to_string()
+    } else if let Some((prov, _)) = explicit_model.as_deref().and_then(|m| m.split_once('/'))
+        && matches!(
+            freedas_provider::normalize_provider_id(prov),
+            "ollama" | "lmstudio"
+        )
+    {
+        freedas_provider::normalize_provider_id(prov).to_string()
+    } else if std::env::var("LMSTUDIO_BASE_URL").is_ok() && std::env::var("OLLAMA_HOST").is_err() {
+        "lmstudio".to_string()
+    } else {
+        "ollama".to_string()
+    };
+
+    let base_url = cfg
+        .providers
+        .get(&provider)
+        .map(|c| c.base_url.clone())
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| local_provider_url(&provider));
+    cfg.providers
+        .entry(provider.clone())
+        .or_insert_with(|| CustomProviderConfig {
+            base_url: base_url.clone(),
+            wire_api: "chat".into(),
+            env_key: None,
+            headers: Default::default(),
+        });
+
+    let resolved = if let Some(m) = explicit_model {
+        if m.contains('/') {
+            Some(m)
+        } else {
+            Some(format!("{provider}/{m}"))
+        }
+    } else {
+        let fake = std::env::var("FREEDAS_TEST_PROVIDER").as_deref() == Ok("fake");
+        let discovered = if fake {
+            Vec::new()
+        } else {
+            freedas_provider::discover_local_models(
+                &provider,
+                Some(&base_url),
+                std::time::Duration::from_millis(400),
+            )
+            .await
+            .unwrap_or_default()
+        };
+        if let Some(first) = discovered.first() {
+            Some(first.full_id())
+        } else if provider == "ollama" {
+            let local = freedas_catalog::installed_ollama_models_in(&p.home);
+            local.first().map(|m| m.full_id()).or_else(|| {
+                freedas_catalog::local_provider_defaults("ollama")
+                    .first()
+                    .map(|m| m.full_id())
+            })
+        } else {
+            freedas_catalog::local_provider_defaults(&provider)
+                .first()
+                .map(|m| m.full_id())
+        }
+    };
+    Ok((resolved, true))
+}
+
+fn has_controlling_tty() -> bool {
+    #[cfg(unix)]
+    {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .open("/dev/tty")
+            .is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn resolve_tui_initial_prompt(
+    raw: Option<String>,
+) -> Result<(Option<String>, bool), (i32, String)> {
+    match raw.as_deref() {
+        Some("-") => {
+            let text = read_stdin_prompt(StdinPromptMode::Required)?;
+            Ok((text.map(|t| cap_prompt_source(t.trim())), true))
+        }
+        Some(text) => {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            Ok((Some(normalized), false))
+        }
+        None => Ok((None, false)),
+    }
+}
+
+fn tui_tty_available(used_stdin_dash: bool) -> bool {
+    let stdin_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    if stdin_tty {
+        return true;
+    }
+    used_stdin_dash && std::io::IsTerminal::is_terminal(&std::io::stdout()) && has_controlling_tty()
+}
+
 /// Fast synchronous TUI entry for the common `freedas` launch (no subcommand
-/// or worktree/session flags): skips initializing a Tokio runtime and opens
+/// or worktree/session/OSS flags): skips initializing a Tokio runtime and opens
 /// SQLite and config exactly once.
 pub fn try_run_tui_sync(
     cli: &Cli,
     project_root: PathBuf,
+    root_prompt: Option<String>,
 ) -> Option<Result<i32, Box<dyn std::error::Error>>> {
     if cli.command.is_some()
         || cli.worktree.is_some()
         || cli.continue_
         || cli.session.is_some()
         || cli.fork
+        || cli.oss
+        || cli.local_provider.is_some()
     {
         return None;
     }
     Some((|| -> Result<i32, Box<dyn std::error::Error>> {
-        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let (initial_prompt, used_dash) = match resolve_tui_initial_prompt(root_prompt) {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                eprintln!("freedas: {msg}");
+                return Ok(code);
+            }
+        };
+        if !tui_tty_available(used_dash) {
             eprintln!("{}", freedas_tui::not_interactive_message());
             return Ok(2);
         }
-        let disable_project = std::env::var("FREEDAS_DISABLE_PROJECT_CONFIG")
-            .map(|v| v == "1")
-            .unwrap_or(false);
         let p = paths(project_root.clone())?;
-        let effective_overrides = build_overrides(cli)?;
-        let load_opts = config::LoadOptions {
-            disable_project,
-            profile: cli.profile.clone(),
-            overrides: effective_overrides.clone(),
-        };
-        let (cfg, layers) = config::load_detailed(&p, &load_opts)
-            .map_err(|e| format!("config: {}", scrub_home(&e.to_string())))?;
+        let (cfg, layers, effective_overrides) =
+            load_effective_config(cli, &p, cli.strict_config, false)?;
         let d = Arc::new(db(&p)?);
         let pid = d.ensure_project(&project_root)?;
         let (auto, manual) =
             permission_flags(cli.auto || cli.full_auto, cli.manual, cfg.permission_mode);
+        let no_alt = cli.no_alt_screen || cfg.tui.no_alt_screen;
         let opts = freedas_tui::TuiOptions {
             project_root,
             agent: cli
@@ -176,56 +395,67 @@ pub fn try_run_tui_sync(
             profile: cli.profile.clone(),
             config_overrides: effective_overrides,
         };
-        freedas_tui::run_with_ready(d, p, cfg, layers, pid, opts)?;
+        let extra = TuiLaunchExtra {
+            initial_prompt,
+            no_alt_screen: no_alt,
+            image_paths: cli.image.iter().map(PathBuf::from).collect(),
+            ..Default::default()
+        };
+        launch_tui(d, p, cfg, layers, pid, opts, extra)?;
         Ok(0)
     })())
 }
 
+fn command_config_flags(cli: &Cli) -> (bool, bool) {
+    let strict = cli.strict_config;
+    let mut ignore_user = false;
+    if let Some(Commands::Run(run_args)) = &cli.command {
+        ignore_user = run_args.ignore_user_config;
+    }
+    (strict, ignore_user)
+}
+
 /// Dispatch the parsed CLI. Exit codes: 0 ok, 1 error, 2 usage, 3
 /// permission-blocked, 4 budget, 5 sandbox-unavailable.
-pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
-    let disable_project = std::env::var("FREEDAS_DISABLE_PROJECT_CONFIG")
-        .map(|v| v == "1")
-        .unwrap_or(false);
+pub async fn run(
+    cli: Cli,
+    project_root: PathBuf,
+    root_prompt: Option<String>,
+) -> Result<i32, Box<dyn std::error::Error>> {
     let p = paths(project_root.clone())?;
-
-    let effective_overrides = build_overrides(&cli)?;
-    let load_opts = config::LoadOptions {
-        disable_project,
-        profile: cli.profile.clone(),
-        overrides: effective_overrides.clone(),
-    };
+    let (strict_cfg, ignore_user_cfg) = command_config_flags(&cli);
 
     let mut config_err_msg: Option<String> = None;
-    let (cfg, layers) = match config::load_detailed(&p, &load_opts) {
-        Ok(pair) => pair,
-        Err(e) => {
-            let msg = scrub_home(&e.to_string());
-            // Broken configuration must fail closed for every executing or
-            // network-facing command. Only read-only diagnostics and commands
-            // that do not consume policy configuration may continue with
-            // defaults so the operator can repair the file.
-            let diagnostic = matches!(
-                &cli.command,
-                Some(Commands::Doctor { .. })
-                    | Some(Commands::Completion { .. })
-                    | Some(Commands::Debug { .. })
-                    | Some(Commands::Rules)
-                    | Some(Commands::Upgrade { .. })
-                    | Some(Commands::Uninstall { .. })
-            );
-            if !diagnostic {
-                return Err(format!("config: {msg}").into());
+    let (mut cfg, layers, effective_overrides) =
+        match load_effective_config(&cli, &p, strict_cfg, ignore_user_cfg) {
+            Ok(triple) => triple,
+            Err(e) => {
+                let msg = scrub_home(&e.to_string());
+                // Broken configuration must fail closed for every executing or
+                // network-facing command. Only read-only diagnostics and commands
+                // that do not consume policy configuration may continue with
+                // defaults so the operator can repair the file.
+                let diagnostic = matches!(
+                    &cli.command,
+                    Some(Commands::Doctor { .. })
+                        | Some(Commands::Completion { .. })
+                        | Some(Commands::Debug { .. })
+                        | Some(Commands::Rules)
+                        | Some(Commands::Upgrade { .. })
+                        | Some(Commands::Uninstall { .. })
+                );
+                if !diagnostic {
+                    return Err(msg.into());
+                }
+                config_err_msg = Some(msg);
+                (Default::default(), Vec::new(), Vec::new())
             }
-            config_err_msg = Some(msg);
-            (Default::default(), Vec::new())
-        }
-    };
+        };
 
     // Fast path for commands that do not need the persistent SQLite database.
     match &cli.command {
         Some(Commands::Doctor { json, summary }) => {
-            return crate::codex_cmds::run_doctor(
+            return codex_cmds::run_doctor(
                 &p,
                 &cfg,
                 &layers,
@@ -241,7 +471,7 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
             command,
         }) => {
             let extra_dirs: Vec<PathBuf> = cli.add_dir.iter().map(PathBuf::from).collect();
-            return crate::codex_cmds::run_sandbox(
+            return codex_cmds::run_sandbox(
                 &project_root,
                 &cfg,
                 mode.as_deref().or(cli.sandbox.as_deref()),
@@ -252,7 +482,7 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
             );
         }
         Some(Commands::Completion { shell }) => {
-            return crate::codex_cmds::run_completion(shell);
+            return codex_cmds::run_completion(shell);
         }
         Some(Commands::Execpolicy { command }) => match command {
             crate::ExecpolicyCommands::Check {
@@ -260,7 +490,7 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                 json,
                 command,
             } => {
-                return crate::codex_cmds::run_execpolicy_check(
+                return codex_cmds::run_execpolicy_check(
                     &p,
                     cfg.trust_project_code,
                     rules,
@@ -275,7 +505,7 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
             target,
             json,
         }) => {
-            return crate::codex_cmds::run_hooks_cmd(
+            return codex_cmds::run_hooks_cmd(
                 &p,
                 &cfg,
                 action,
@@ -285,16 +515,76 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
             )
             .await;
         }
+        Some(Commands::Rules) => {
+            print!("{RULES}");
+            return Ok(0);
+        }
+        Some(Commands::Models { json }) => {
+            return handle_models(&p, &cfg, *json);
+        }
+        Some(Commands::Features { command }) => {
+            let act = match command {
+                crate::FeaturesCommands::List { json } => {
+                    codex_cmds::FeaturesAction::List { json: *json }
+                }
+                crate::FeaturesCommands::Enable { feature, project } => {
+                    codex_cmds::FeaturesAction::Set {
+                        feature,
+                        enable: true,
+                        project: *project,
+                    }
+                }
+                crate::FeaturesCommands::Disable { feature, project } => {
+                    codex_cmds::FeaturesAction::Set {
+                        feature,
+                        enable: false,
+                        project: *project,
+                    }
+                }
+            };
+            return codex_cmds::run_features(&p, &cfg, act);
+        }
+        Some(Commands::Login {
+            provider,
+            with_api_key,
+            device_auth,
+            action,
+        }) => match action {
+            Some(crate::LoginCommands::Status) => return handle_login_status(&p, &cfg),
+            None => {
+                return handle_login(&p, &cfg, provider.clone(), *with_api_key, *device_auth).await;
+            }
+        },
+        Some(Commands::Logout { provider }) => {
+            return handle_logout(&p, provider.clone());
+        }
+        Some(Commands::Providers { command }) => match command {
+            crate::ProvidersCommands::Login {
+                provider,
+                with_api_key,
+                device_auth,
+            } => {
+                return handle_login(&p, &cfg, provider.clone(), *with_api_key, *device_auth).await;
+            }
+            crate::ProvidersCommands::List { json } => {
+                return handle_providers_list(&p, &cfg, *json);
+            }
+            crate::ProvidersCommands::Logout { provider } => {
+                return handle_logout(&p, provider.clone());
+            }
+        },
         _ => {}
     }
 
-    let ephemeral_run = matches!(
-        &cli.command,
-        Some(Commands::Run {
-            ephemeral: true,
-            ..
-        })
-    );
+    let ephemeral_run = match &cli.command {
+        Some(Commands::Run(run_args)) => {
+            run_args.ephemeral && matches!(run_args.command, None | Some(ExecCommands::Review(_)))
+        }
+        Some(Commands::Review {
+            ephemeral: true, ..
+        }) => true,
+        _ => false,
+    };
     let d = Arc::new(if ephemeral_run {
         Db::memory()?
     } else {
@@ -303,14 +593,23 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
     let cli_worktree = cli.worktree.clone();
     let cli_auto = cli.auto || cli.full_auto;
 
-    match cli.command {
+    match cli.command.clone() {
         None => {
-            // Interactive TUI.
+            // Interactive TUI (with --worktree, -c, -S, --fork, or --oss).
             if cli.fork && cli.session.is_none() && !cli.continue_ {
                 eprintln!("freedas: --fork requires --continue or --session");
                 return Ok(2);
             }
-            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            let (initial_prompt, used_dash) = match resolve_tui_initial_prompt(root_prompt) {
+                Ok(v) => v,
+                Err((code, msg)) => {
+                    eprintln!("freedas: {msg}");
+                    return Ok(code);
+                }
+            };
+            if tui_tty_available(used_dash) {
+                let (oss_model, _is_oss) =
+                    apply_oss_provider(&cli, &p, &mut cfg, cli.model.clone()).await?;
                 let project_root = match &cli_worktree {
                     Some(name) => {
                         let pid = d.ensure_project(&project_root)?;
@@ -340,13 +639,14 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                     session_id = Some(d.fork_session(&pid, sid, None)?);
                 }
                 let (auto, manual) = permission_flags(cli_auto, cli.manual, cfg.permission_mode);
+                let no_alt = cli.no_alt_screen || cfg.tui.no_alt_screen;
                 let opts = freedas_tui::TuiOptions {
                     project_root,
                     agent: cli
                         .agent
                         .clone()
                         .unwrap_or_else(|| cfg.default_agent.clone()),
-                    model: cli.model.clone(),
+                    model: oss_model,
                     variant: cli.variant.clone(),
                     auto,
                     manual,
@@ -359,679 +659,277 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                 } else {
                     p
                 };
+                let extra = TuiLaunchExtra {
+                    initial_prompt,
+                    no_alt_screen: no_alt,
+                    image_paths: cli.image.iter().map(PathBuf::from).collect(),
+                    ..Default::default()
+                };
                 // The TUI owns a blocking loop; reuse the open DB and config
                 // so launch does not open SQLite or parse config twice.
-                freedas_tui::run_with_ready(d, tui_paths, cfg, layers, pid, opts)?;
+                launch_tui(d, tui_paths, cfg, layers, pid, opts, extra)?;
             } else {
                 eprintln!("{}", freedas_tui::not_interactive_message());
                 return Ok(2);
             }
             Ok(0)
         }
-        Some(Commands::Resume {
+        Some(Commands::Resume(args)) => {
+            handle_resume_or_fork(
+                &cli,
+                &p,
+                &d,
+                &mut cfg,
+                layers,
+                &project_root,
+                effective_overrides,
+                args,
+                false,
+            )
+            .await
+        }
+        Some(Commands::Fork(args)) => {
+            handle_resume_or_fork(
+                &cli,
+                &p,
+                &d,
+                &mut cfg,
+                layers,
+                &project_root,
+                effective_overrides,
+                args,
+                true,
+            )
+            .await
+        }
+        Some(Commands::Apply {
             session_id,
-            last,
-            all,
-        }) => {
-            let pid = d.ensure_project(&project_root)?;
-            if all && (session_id.is_some() || last) {
-                eprintln!("freedas resume: --all only lists sessions; omit it to resume one");
-                return Ok(2);
-            }
-            if all && session_id.is_none() && !last {
-                for (s, root) in d.list_all_sessions(50, false)? {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}",
-                        s.id,
-                        s.agent,
-                        s.status,
-                        flat(&s.title),
-                        scrub_home(&root)
-                    );
-                }
-                return Ok(0);
-            }
-            let target = if let Some(sid) = session_id {
-                if let Some(msg) = check_session(&d, &sid, Some(pid.as_str()))? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                Some(sid)
-            } else if last {
-                d.latest_root_session(&pid)?.map(|s| s.id)
-            } else {
-                d.latest_root_session(&pid)?.map(|s| s.id)
-            };
-            let Some(sid) = target else {
-                eprintln!("freedas resume: no saved sessions for this project");
-                return Ok(1);
-            };
-            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                let (auto, manual) = permission_flags(cli_auto, cli.manual, cfg.permission_mode);
-                freedas_tui::run_with_ready(
-                    d,
-                    p,
-                    cfg.clone(),
-                    layers,
-                    pid,
-                    freedas_tui::TuiOptions {
-                        project_root,
-                        agent: cli
-                            .agent
-                            .clone()
-                            .unwrap_or_else(|| cfg.default_agent.clone()),
-                        model: cli.model.clone(),
-                        variant: cli.variant.clone(),
-                        auto,
-                        manual,
-                        session_id: Some(sid),
-                        profile: cli.profile.clone(),
-                        config_overrides: effective_overrides,
-                    },
-                )?;
-                Ok(0)
-            } else {
-                println!("{sid}");
-                Ok(0)
-            }
-        }
-        Some(Commands::Fork { session_id, last }) => {
-            let pid = d.ensure_project(&project_root)?;
-            let source = if let Some(sid) = session_id {
-                if let Some(msg) = check_session(&d, &sid, None)? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                sid
-            } else {
-                let _ = last;
-                match d.latest_root_session(&pid)? {
-                    Some(s) => s.id,
-                    None => {
-                        eprintln!("freedas fork: no saved sessions for this project");
-                        return Ok(1);
-                    }
-                }
-            };
-            let forked = d.fork_session(&pid, &source, None)?;
-            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                let (auto, manual) = permission_flags(cli_auto, cli.manual, cfg.permission_mode);
-                freedas_tui::run_with_ready(
-                    d,
-                    p,
-                    cfg.clone(),
-                    layers,
-                    pid,
-                    freedas_tui::TuiOptions {
-                        project_root,
-                        agent: cli
-                            .agent
-                            .clone()
-                            .unwrap_or_else(|| cfg.default_agent.clone()),
-                        model: cli.model.clone(),
-                        variant: cli.variant.clone(),
-                        auto,
-                        manual,
-                        session_id: Some(forked),
-                        profile: cli.profile.clone(),
-                        config_overrides: effective_overrides,
-                    },
-                )?;
-            } else {
-                println!("{forked}");
-            }
-            Ok(0)
-        }
+            check,
+            three_way,
+        }) => codex_cmds::run_apply(
+            &p,
+            &d,
+            &project_root,
+            session_id.as_deref(),
+            check,
+            three_way,
+        ),
+        Some(Commands::Archive { id }) => archive_session_cmd(&d, &id, true),
+        Some(Commands::Unarchive { id }) => archive_session_cmd(&d, &id, false),
+        Some(Commands::Delete { id, yes: _ }) => delete_session_cmd(&p, &d, &id),
         Some(Commands::Review {
-            uncommitted,
-            base,
-            commit,
-            title,
+            target,
             format,
+            json,
+            color,
             output_last_message,
+            ephemeral,
             model,
             variant,
             auto,
-            prompt: custom_prompt,
+            manual,
         }) => {
-            let review_prompt = crate::codex_cmds::build_review_prompt(
-                &project_root,
-                uncommitted,
-                base.as_deref(),
-                commit.as_deref(),
-                title.as_deref(),
-                custom_prompt.as_deref(),
-            )?;
-            let model_opt = model
-                .or(cli.model.clone())
-                .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap");
-            let variant = variant
-                .or(cli.variant.clone())
-                .or_else(|| cfg.variant.clone());
-            let runner_inst = runner(&p, d.clone(), cfg.clone())?;
-            let r = runner_inst
-                .run_task_opts(
-                    freedas_session::RunOpts {
-                        project_root: project_root.clone(),
-                        agent: "explore".into(),
-                        model: model_opt,
-                        prompt: review_prompt,
-                        auto: auto || cli_auto,
-                        manual: cli.manual,
-                        workspace: cfg.workspace.clone(),
-                        title: Some("review".into()),
-                        variant,
-                        review_mode: true,
-                        headless: true,
-                        ..Default::default()
-                    },
-                    tokio_util::sync::CancellationToken::new(),
-                )
-                .await?;
-            if let Some(out_path) = &output_last_message {
-                std::fs::write(out_path, &r.text)?;
-            }
-            if format == "json" {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "type": "review.completed",
-                        "sessionID": r.session_id,
-                        "text": r.text,
-                        "completed": r.completed,
-                    })
-                );
+            let effective_format = if json || format == "json" {
+                "json"
             } else {
-                println!("{}", r.text);
-            }
-            Ok(0)
+                format.as_str()
+            };
+            execute_review(
+                &cli,
+                &p,
+                &d,
+                &mut cfg,
+                &project_root,
+                target,
+                effective_format,
+                &color,
+                output_last_message,
+                ephemeral,
+                model,
+                variant,
+                auto,
+                manual,
+            )
+            .await
         }
         Some(
             Commands::Doctor { .. }
             | Commands::Sandbox { .. }
             | Commands::Completion { .. }
             | Commands::Execpolicy { .. }
-            | Commands::Hooks { .. },
+            | Commands::Hooks { .. }
+            | Commands::Rules
+            | Commands::Models { .. }
+            | Commands::Features { .. }
+            | Commands::Login { .. }
+            | Commands::Logout { .. }
+            | Commands::Providers { .. },
         ) => {
             unreachable!("handled before db open")
         }
-        Some(Commands::Run {
-            task,
-            format,
-            file,
-            image,
-            output_schema,
-            output_last_message,
-            ephemeral: _,
-            attach,
-            title,
-            worktree: run_worktree,
-            continue_,
-            session,
-            fork,
-            agent,
-            model,
-            variant,
-            auto,
-            manual,
-        }) => {
-            // The nested flags win over the global pair when either is set;
-            // otherwise the global --auto/--manual applies (same precedence
-            // as --worktree below).
-            let (auto, manual) = if auto || manual {
-                (auto, manual)
+        Some(Commands::Run(run_args)) => {
+            let crate::RunArgs {
+                command,
+                task,
+                format,
+                json,
+                color,
+                file,
+                image,
+                output_schema,
+                output_last_message,
+                ephemeral,
+                skip_git_repo_check,
+                ignore_user_config: _,
+                ignore_rules,
+                attach,
+                title,
+                worktree: run_worktree,
+                continue_,
+                session,
+                fork,
+                agent,
+                model,
+                variant,
+                auto,
+                manual,
+            } = *run_args;
+            let effective_format = if json || format == "json" {
+                "json"
             } else {
-                (cli_auto, cli.manual)
+                format.as_str()
             };
-            let (auto, manual) = permission_flags(auto, manual, cfg.permission_mode);
-            if format != "json" && format != "text" {
+            if effective_format != "json" && effective_format != "text" {
                 eprintln!("freedas: --format must be json or text");
                 return Ok(2);
             }
-            let variant = variant
-                .or(cli.variant.clone())
-                .or_else(|| cfg.variant.clone());
-            // Load any `--image` attachments before starting the run.
-            let mut attached_images = Vec::new();
-            let mut image_total = 0usize;
-            for img_path in &image {
-                let loaded = freedas_provider::load_image_file(std::path::Path::new(img_path))
-                    .map_err(|e| format!("--image {}: {e}", scrub_home(img_path)))?;
-                if attached_images.len() >= freedas_provider::MAX_IMAGE_COUNT {
-                    return Err(format!(
-                        "too many --image attachments (maximum {})",
-                        freedas_provider::MAX_IMAGE_COUNT
-                    )
-                    .into());
-                }
-                image_total += freedas_provider::image_decoded_size_estimate(&loaded);
-                if image_total > freedas_provider::MAX_TOTAL_IMAGE_BYTES {
-                    return Err(format!(
-                        "--image attachments exceed the combined {} MiB limit",
-                        freedas_provider::MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
-                    )
-                    .into());
-                }
-                attached_images.push(loaded);
-            }
-            // Load optional `--output-schema` JSON Schema file.
-            let parsed_schema: Option<serde_json::Value> = match &output_schema {
-                Some(path) => {
-                    let raw = std::fs::read_to_string(path)
-                        .map_err(|e| format!("--output-schema {}: {e}", scrub_home(path)))?;
-                    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-                        format!("--output-schema {}: invalid JSON: {e}", scrub_home(path))
-                    })?;
-                    if !val.is_object() {
-                        return Err("--output-schema must contain a JSON object".into());
-                    }
-                    Some(val)
-                }
-                None => None,
-            };
-            // Attach files and piped stdin to the message. Each source is
-            // capped — a multi-MB log piped in should not go verbatim into the
-            // prompt (and the provider bill).
-            const PROMPT_SOURCE_CAP: usize = 200_000;
-            let cap_source = |text: &str| -> String {
-                if text.len() <= PROMPT_SOURCE_CAP {
-                    return text.to_string();
-                }
-                let mut end = PROMPT_SOURCE_CAP;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}\n[truncated {} bytes]", &text[..end], text.len() - end)
-            };
-            let mut prompt = match task.as_deref() {
-                Some("-") | None => String::new(),
-                Some(t) => t.to_string(),
-            };
-            const PROMPT_SOURCE_READ_CAP: u64 = 1024 * 1024;
-            for f in &file {
-                let mut c = String::new();
-                let read = std::fs::File::open(f).and_then(|file| {
-                    use std::io::Read;
-                    std::io::Read::take(file, PROMPT_SOURCE_READ_CAP).read_to_string(&mut c)
-                });
-                match read {
-                    Ok(_) => prompt.push_str(&format!("\n\n--- {f} ---\n{}", cap_source(&c))),
-                    Err(e) => {
-                        return Err(format!("cannot read {}: {e}", scrub_home(f)).into());
-                    }
-                }
-            }
-            if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                use std::io::Read;
-                let mut buf = String::new();
-                if std::io::stdin()
-                    .take(PROMPT_SOURCE_READ_CAP)
-                    .read_to_string(&mut buf)
-                    .is_ok()
-                    && !buf.trim().is_empty()
-                {
-                    if prompt.is_empty() {
-                        prompt = cap_source(buf.trim());
-                    } else {
-                        prompt.push_str(&format!("\n\n--- stdin ---\n{}", cap_source(&buf)));
-                    }
-                }
-            }
-            if prompt.trim().is_empty() && attached_images.is_empty() {
-                eprintln!("freedas run: provide a task prompt or pipe input on stdin");
-                return Ok(2);
-            }
-
-            // Attach mode: run against a remote server, streaming its events.
-            if let Some(url) = attach {
-                if !attached_images.is_empty() || parsed_schema.is_some() {
-                    eprintln!(
-                        "freedas: --image and --output-schema are not supported with --attach"
-                    );
-                    return Ok(2);
-                }
-                if fork && session.is_none() && !continue_ {
-                    eprintln!("freedas: --fork requires --continue or --session");
-                    return Ok(2);
-                }
-                // A worktree is a local checkout; the server owns its own cwd.
-                if run_worktree.is_some() || cli_worktree.is_some() {
-                    eprintln!("freedas: --worktree cannot be used with --attach");
-                    return Ok(2);
-                }
-                let code = attach_run(AttachRun {
-                    base: url,
-                    task: prompt,
-                    session,
-                    resume_latest: continue_,
-                    fork,
-                    auto,
-                    manual,
-                    format,
-                    title,
-                    agent,
-                    model: model
-                        .clone()
-                        .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap"),
-                    variant,
-                    output_last_message: output_last_message.clone(),
-                })
-                .await?;
-                return Ok(code);
-            }
-            // The nested flag wins over the global one, including bare `--worktree`.
-            let worktree = run_worktree.or(cli_worktree);
-            let project_root = if let Some(name) = worktree {
-                let pid = d.ensure_project(&project_root)?;
-                let name = name.unwrap_or_else(default_worktree_name);
-                freedas_git::create_worktree(&p.data_dir, &pid, &name, &project_root)
-                    .await
-                    .map_err(|e| format!("worktree: {}", scrub_home(&e.to_string())))?
-            } else {
-                project_root
-            };
-
-            // Continue/fork: resolve the session to reuse.
-            if fork && session.is_none() && !continue_ {
-                eprintln!("freedas: --fork requires --continue or --session");
-                return Ok(2);
-            }
-            let pid = d.ensure_project(&project_root)?;
-            let mut session_id: Option<String> = None;
-            if continue_ {
-                session_id = d.latest_root_session(&pid)?.map(|s| s.id);
-            }
-            if let Some(sid) = session {
-                // Sessions are project-scoped: an id from another project would
-                // resume with this project's root and corrupt both histories.
-                if let Some(msg) = check_session(&d, &sid, Some(&pid))? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                session_id = Some(sid);
-            }
-            if fork && let Some(sid) = &session_id {
-                session_id = Some(d.fork_session(&pid, sid, None)?);
-            }
-            let fresh_session = session_id.is_none();
-            let want_title = title.is_none();
-
-            // A typo'd agent must fail loudly: the fallback is the
-            // unrestricted build agent, which silently widens permissions.
-            if let Some(name) = &agent {
-                let agents = freedas_agent::merged_agents(&project_root, cfg.trust_project_code);
-                if freedas_agent::find(&agents, name).is_none() {
-                    eprintln!("freedas: unknown agent: {name}");
-                    return Ok(2);
-                }
-            }
-            let agent_name = agent.unwrap_or(cfg.default_agent.clone());
-            let model_opt = model
-                .clone()
-                .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap");
-            if cfg.sandbox.mode == "on" && !freedas_sandbox::available() {
-                eprintln!("sandbox required but unavailable");
-                return Ok(5);
-            }
-            // JSON mode emits one event per line; create the session first so
-            // `session.started` carries its id. Resumed runs emit it too —
-            // consumers need the id before any other event arrives.
-            if format == "json" {
-                if session_id.is_none() {
-                    let fallback = prompt.chars().take(80).collect::<String>();
-                    let created = d.create_session(
-                        &pid,
-                        &agent_name,
-                        title.as_deref().unwrap_or(&fallback),
-                        cfg.workspace.as_deref(),
-                    )?;
-                    session_id = Some(created);
-                }
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "type": "session.started",
-                        "sessionID": session_id.as_deref().unwrap_or_default(),
-                        "timestamp": freedas_core::paths::now_ms(),
-                    })
-                );
-            }
-            let project_display = project_root.display().to_string();
-            let prompt_excerpt: String = prompt.chars().take(200).collect();
-            let started_at = freedas_core::paths::now_ms();
-            let runner_inst = runner(&p, d.clone(), cfg.clone())?;
-            let run = runner_inst
-                .run_task_opts(
-                    freedas_session::RunOpts {
-                        project_root,
-                        agent: agent_name,
-                        model: model_opt.clone(),
-                        prompt,
+            match command {
+                Some(ExecCommands::Review(target)) => {
+                    execute_review(
+                        &cli,
+                        &p,
+                        &d,
+                        &mut cfg,
+                        &project_root,
+                        target,
+                        effective_format,
+                        &color,
+                        output_last_message,
+                        ephemeral,
+                        model,
+                        variant,
                         auto,
                         manual,
-                        workspace: cfg.workspace.clone(),
-                        session_id: session_id.clone(),
+                    )
+                    .await
+                }
+                Some(ExecCommands::Resume {
+                    session_id,
+                    last,
+                    all,
+                    include_non_interactive,
+                    prompt,
+                }) => {
+                    execute_exec_session(ExecSessionParams {
+                        cli: &cli,
+                        p: &p,
+                        d: &d,
+                        cfg: &mut cfg,
+                        project_root: &project_root,
+                        session_id,
+                        last,
+                        all,
+                        include_non_interactive,
+                        prompt,
+                        fork_mode: false,
+                        ephemeral,
+                        format: effective_format.to_string(),
+                        color,
+                        image,
+                        output_schema,
+                        output_last_message,
+                        skip_git_repo_check,
+                        ignore_rules,
                         title,
+                        worktree: run_worktree,
+                        agent,
+                        model,
                         variant,
-                        depth: 0,
-                        parent_id: None,
-                        review_mode: false,
-                        progress: if format == "json" {
-                            let sid = session_id.clone().unwrap_or_default();
-                            Some(std::sync::Arc::new(move |msg: String| {
-                                // \u{1} markers name the running tool or gate;
-                                // \u{2} payloads are tool results. Forward both
-                                // so headless consumers see activity and
-                                // failures as they happen, not only the summary.
-                                if let Some(marker) = msg.strip_prefix('\u{1}') {
-                                    println!(
-                                        "{}",
-                                        serde_json::json!({
-                                            "type": "session.marker",
-                                            "sessionID": sid,
-                                            "marker": marker,
-                                        })
-                                    );
-                                } else if let Some(json) = msg.strip_prefix('\u{2}') {
-                                    if let Ok(mut v) =
-                                        serde_json::from_str::<serde_json::Value>(json)
-                                    {
-                                        v["type"] = "tool.result".into();
-                                        v["sessionID"] = sid.clone().into();
-                                        println!("{v}");
-                                    }
-                                } else if let Some(t) = msg.strip_prefix('\u{3}') {
-                                    println!(
-                                        "{}",
-                                        serde_json::json!({
-                                            "type": "message.part.delta",
-                                            "sessionID": sid,
-                                            "part": {"type": "reasoning", "text": t},
-                                        })
-                                    );
-                                } else {
-                                    println!(
-                                        "{}",
-                                        serde_json::json!({
-                                            "type": "message.part.delta",
-                                            "sessionID": sid,
-                                            "text": msg,
-                                        })
-                                    );
-                                }
-                            })
-                                as freedas_session::ProgressSink)
-                        } else {
-                            // Text mode: surface tool names as they run and
-                            // failures on stderr; the final text still goes to
-                            // stdout alone for clean piping.
-                            Some(std::sync::Arc::new(|msg: String| {
-                                if let Some(marker) = msg.strip_prefix('\u{1}') {
-                                    eprintln!("{marker}");
-                                } else if let Some(json) = msg.strip_prefix('\u{2}')
-                                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(json)
-                                    && v["ok"].as_bool() == Some(false)
-                                {
-                                    eprintln!(
-                                        "{} failed: {}",
-                                        v["tool"].as_str().unwrap_or("tool"),
-                                        v["output"].as_str().unwrap_or("")
-                                    );
-                                }
-                            })
-                                as freedas_session::ProgressSink)
-                        },
-                        headless: true,
-                        mcp_disabled: Vec::new(),
-                        approver: if auto || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                            // Piped stdin is prompt input, not an answer
-                            // channel; asks become blocked.
-                            None
-                        } else {
-                            Some(std::sync::Arc::new(StdinApprover {
-                                json_events: (format == "json")
-                                    .then(|| session_id.clone().unwrap_or_default()),
-                            })
-                                as std::sync::Arc<dyn freedas_tools::PermissionApprover>)
-                        },
-                        session_rules: Default::default(),
-                        images: attached_images,
-                        output_schema: parsed_schema,
-                        ..Default::default()
-                    },
-                    {
-                        // First Ctrl-C cancels the run gracefully (partial text
-                        // is persisted, in-flight tools abort); a second hits
-                        // the default disposition once this task exits.
-                        let cancel = tokio_util::sync::CancellationToken::new();
-                        let c2 = cancel.clone();
-                        tokio::spawn(async move {
-                            let _ = tokio::signal::ctrl_c().await;
-                            c2.cancel();
-                        });
-                        cancel
-                    },
-                )
-                .await;
-            let r = match run {
-                Ok(r) => r,
-                // Every error exit ends the JSONL stream with session.error so
-                // consumers can tell a terminal failure from a truncated pipe.
-                Err(e) => {
-                    if format == "json" {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "type": "session.error",
-                                "sessionID": session_id.as_deref().unwrap_or_default(),
-                                "error": e.to_string(),
-                            })
-                        );
-                    }
-                    match e {
-                        freedas_core::FreedasError::BudgetExceeded => return Ok(4),
-                        freedas_core::FreedasError::SandboxUnavailable(m) => {
-                            eprintln!("sandbox unavailable: {m}");
-                            return Ok(5);
-                        }
-                        _ => return Err(e.into()),
-                    }
-                }
-            };
-            // Name a fresh session from its first exchange.
-            if fresh_session && want_title {
-                let _ = runner_inst.generate_title(&r.session_id).await;
-            }
-            if let Some(out_path) = &output_last_message {
-                std::fs::write(out_path, &r.text)?;
-            }
-            if format == "json" {
-                let ts = freedas_core::paths::now_ms();
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "type": "message.part.updated",
-                        "sessionID": r.session_id,
-                        "messageID": r.message_id,
-                        "part": {"type": "text", "text": r.text},
+                        auto,
+                        manual,
                     })
-                );
-                let (provider, model) = last_assistant_model(&d, &r.session_id);
-                if let Ok((input, output, cost)) = d.session_usage(&r.session_id) {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "type": "usage",
-                            "sessionID": r.session_id,
-                            "provider": provider,
-                            "model": model,
-                            "inputTokens": input,
-                            "outputTokens": output,
-                            "costUsd": cost,
-                        })
-                    );
+                    .await
                 }
-                // Headless runs auto-reject blocked permissions; replay the
-                // ask/reply pair so JSON consumers see why.
-                for (i, b) in r.blocked.iter().enumerate() {
-                    let (action, resource) = b
-                        .split_once(": ")
-                        .map(|(a, r)| (a.to_string(), r.to_string()))
-                        .unwrap_or_else(|| ("permission".into(), b.clone()));
-                    let permission_id = format!("perm_{i}");
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "type": "permission.asked",
-                            "sessionID": r.session_id,
-                            "permissionID": permission_id,
-                            "action": action,
-                            "resource": resource,
-                        })
-                    );
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "type": "permission.replied",
-                            "sessionID": r.session_id,
-                            "permissionID": permission_id,
-                            "response": "reject",
-                        })
-                    );
-                }
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "type": "session.completed",
-                        "sessionID": r.session_id,
-                        "completed": r.completed,
-                        "timestamp": ts,
+                Some(ExecCommands::Fork {
+                    session_id,
+                    last,
+                    all,
+                    include_non_interactive,
+                    prompt,
+                }) => {
+                    execute_exec_session(ExecSessionParams {
+                        cli: &cli,
+                        p: &p,
+                        d: &d,
+                        cfg: &mut cfg,
+                        project_root: &project_root,
+                        session_id,
+                        last,
+                        all,
+                        include_non_interactive,
+                        prompt,
+                        fork_mode: true,
+                        ephemeral,
+                        format: effective_format.to_string(),
+                        color,
+                        image,
+                        output_schema,
+                        output_last_message,
+                        skip_git_repo_check,
+                        ignore_rules,
+                        title,
+                        worktree: run_worktree,
+                        agent,
+                        model,
+                        variant,
+                        auto,
+                        manual,
                     })
-                );
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "type": "result", "sessionID": r.session_id, "text": r.text,
-                        "completed": r.completed, "blocked": r.blocked
+                    .await
+                }
+                None => {
+                    execute_headless_run(HeadlessRunParams {
+                        cli: &cli,
+                        p: &p,
+                        d: &d,
+                        cfg: &mut cfg,
+                        project_root,
+                        task,
+                        file,
+                        image,
+                        output_schema,
+                        output_last_message,
+                        skip_git_repo_check,
+                        ignore_rules,
+                        attach,
+                        title,
+                        run_worktree,
+                        continue_,
+                        session,
+                        fork,
+                        explicit_session_id: None,
+                        fresh_override: None,
+                        agent,
+                        model,
+                        variant,
+                        auto,
+                        manual,
+                        format: effective_format.to_string(),
+                        color,
                     })
-                );
-            } else {
-                if r.text.is_empty() {
-                    println!("(done)");
-                } else {
-                    println!("{}", r.text);
-                }
-                eprintln!("session {}", r.session_id);
-            }
-            if !r.blocked.is_empty() {
-                for b in &r.blocked {
-                    eprintln!("auto-rejecting {b}");
+                    .await
                 }
             }
-            report_session_metadata(&p, &d, &r, &project_display, &prompt_excerpt, started_at)
-                .await;
-            // Exit 3 whenever a blocked action was auto-rejected.
-            Ok(blocked_exit_code(&r.blocked))
         }
         Some(Commands::Session { command }) => match command {
             crate::SessionCommands::List { all, archived } => {
@@ -1045,43 +943,9 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                 }
                 Ok(0)
             }
-            crate::SessionCommands::Archive { id } => {
-                safe_id(&id)?;
-                let pid = d.ensure_project(&project_root)?;
-                if let Some(msg) = check_session(&d, &id, Some(&pid))? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                println!("archived={}", d.set_session_archived(&id, true)?);
-                Ok(0)
-            }
-            crate::SessionCommands::Unarchive { id } => {
-                safe_id(&id)?;
-                let pid = d.ensure_project(&project_root)?;
-                if let Some(msg) = check_session(&d, &id, Some(&pid))? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                println!("unarchived={}", d.set_session_archived(&id, false)?);
-                Ok(0)
-            }
-            crate::SessionCommands::Delete { id } => {
-                safe_id(&id)?;
-                let pid = d.ensure_project(&project_root)?;
-                if let Some(msg) = check_session(&d, &id, Some(&pid))? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                println!("deleted={}", d.delete_session(&id)?);
-                // Snapshot trees live under the project id; older layouts also
-                // kept a per-session directory.
-                for dir in [p.snapshot_dir(&pid).join(&id), p.snapshot_dir(&id)] {
-                    if dir.exists() {
-                        let _ = std::fs::remove_dir_all(&dir);
-                    }
-                }
-                Ok(0)
-            }
+            crate::SessionCommands::Archive { id } => archive_session_cmd(&d, &id, true),
+            crate::SessionCommands::Unarchive { id } => archive_session_cmd(&d, &id, false),
+            crate::SessionCommands::Delete { id } => delete_session_cmd(&p, &d, &id),
             crate::SessionCommands::Fork { id, at } => {
                 let pid = d.ensure_project(&project_root)?;
                 // Cross-project fork is allowed: it copies the source into the
@@ -1492,133 +1356,7 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                 Ok(0)
             }
         },
-        Some(Commands::Mcp { command }) => {
-            match command {
-                crate::McpCommands::List => {
-                    for s in freedas_mcp::status_from_config(&cfg) {
-                        println!(
-                            "{}\t{}\ttools={} prompts={}",
-                            flat(&s.name),
-                            s.state,
-                            s.tools_label(),
-                            s.prompts_label()
-                        );
-                    }
-                }
-                crate::McpCommands::Add { name, url, command } => {
-                    let entry = if let Some(url) = url {
-                        serde_json::json!({"type": "remote", "url": url})
-                    } else if !command.is_empty() {
-                        serde_json::json!({"type": "local", "command": command})
-                    } else {
-                        eprintln!("freedas: mcp add needs --url <url> or a command after --");
-                        return Ok(2);
-                    };
-                    write_config_entry(&project_root, "mcp", &name, entry)?;
-                    println!("added mcp {name}");
-                }
-                crate::McpCommands::Auth { name } => {
-                    // Remote servers use OAuth when the server advertises it.
-                    if let Some(sc) = cfg.mcp.get(&name)
-                        && let Some(url) = &sc.url
-                    {
-                        println!("starting OAuth for {name}…");
-                        match freedas_mcp::oauth::authorize(url).await {
-                            Ok(tokens) => {
-                                freedas_provider::credentials::store(
-                                    &p.data_dir,
-                                    &format!("mcp-{name}"),
-                                    &tokens.access_token,
-                                )?;
-                                if let Some(refresh) = tokens.refresh_token {
-                                    freedas_provider::credentials::store(
-                                        &p.data_dir,
-                                        &format!("mcp-{name}-refresh"),
-                                        &refresh,
-                                    )?;
-                                }
-                                if let Some(url) = tokens.token_endpoint {
-                                    freedas_provider::credentials::store(
-                                        &p.data_dir,
-                                        &format!("mcp-{name}-token-url"),
-                                        &url,
-                                    )?;
-                                }
-                                println!("stored credential for mcp {name}");
-                                return Ok(0);
-                            }
-                            Err(e) => eprintln!("oauth: {e}; falling back to a token"),
-                        }
-                    }
-                    let env_key = format!("MCP_{}_TOKEN", name.to_uppercase());
-                    let mut token = std::env::var(&env_key).unwrap_or_default();
-                    if token.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                        token = rpassword::prompt_password(format!("OAuth token for {name}: "))
-                            .unwrap_or_default()
-                            .trim()
-                            .to_string();
-                    }
-                    if token.is_empty() {
-                        println!("no token provided; set {env_key} or enter one interactively");
-                    } else {
-                        freedas_provider::credentials::store(
-                            &p.data_dir,
-                            &format!("mcp-{name}"),
-                            &token,
-                        )?;
-                        println!("stored credential for mcp {name}");
-                    }
-                }
-                crate::McpCommands::Logout { name } => {
-                    freedas_provider::credentials::remove(&p.data_dir, &format!("mcp-{name}"))?;
-                    freedas_provider::credentials::remove(
-                        &p.data_dir,
-                        &format!("mcp-{name}-refresh"),
-                    )?;
-                    freedas_provider::credentials::remove(
-                        &p.data_dir,
-                        &format!("mcp-{name}-token-url"),
-                    )?;
-                    println!("removed credential for mcp {name}");
-                }
-                crate::McpCommands::Debug { name } => {
-                    let Some(sc) = cfg.mcp.get(&name) else {
-                        return Err(format!("mcp server {name} is not configured").into());
-                    };
-                    let auth = freedas_provider::credentials::api_key_for(
-                        &p.data_dir,
-                        &format!("mcp-{name}"),
-                    );
-                    // Route through the same per-hash trust gate session
-                    // connects use; debugging an unapproved project server
-                    // must not silently become code execution.
-                    let server = freedas_mcp::connect_configured_with_approval(
-                        &name,
-                        sc,
-                        auth.as_deref(),
-                        cfg.trust_project_code,
-                    )
-                    .await;
-                    match server {
-                        Ok(s) => {
-                            println!("connected to {name}");
-                            if let Ok(tools) = freedas_mcp::list_tools(&s).await {
-                                for t in tools.tools {
-                                    println!("tool\t{}", flat(&t.name));
-                                }
-                            }
-                            if let Ok(prompts) = freedas_mcp::list_prompts(&s).await {
-                                for pr in prompts {
-                                    println!("prompt\t{}", flat(&pr));
-                                }
-                            }
-                        }
-                        Err(e) => eprintln!("connect failed: {e}"),
-                    }
-                }
-            }
-            Ok(0)
-        }
+        Some(Commands::Mcp { command }) => handle_mcp(&p, &cfg, &project_root, command).await,
         Some(Commands::Plugin {
             module,
             global,
@@ -1734,291 +1472,6 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
             }
             Ok(0)
         }
-        Some(Commands::Models { json }) => {
-            // Only show models you can actually call: enabled provider plus a
-            // stored credential (or its env key).
-            let cat: Vec<_> = freedas_catalog::builtin_catalog()
-                .into_iter()
-                .filter(|m| cfg.provider_enabled(&m.provider))
-                .filter(|m| {
-                    freedas_provider::credentials::api_key_for(&p.data_dir, &m.provider)
-                        .is_some_and(|k| !k.trim().is_empty())
-                })
-                .collect();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&cat)?);
-            } else {
-                for m in cat {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}",
-                        m.tier,
-                        m.full_id(),
-                        m.context,
-                        m.max_output,
-                        m.quality
-                    );
-                }
-            }
-            Ok(0)
-        }
-        Some(Commands::Providers { command }) => {
-            match command {
-                crate::ProvidersCommands::Login { provider } => {
-                    let provider = match provider {
-                        Some(provider) => provider,
-                        None if std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
-                            match choose_provider() {
-                                Some(provider) => provider,
-                                None => {
-                                    eprintln!("invalid provider selection");
-                                    return Ok(2);
-                                }
-                            }
-                        }
-                        None => "freedas".to_string(),
-                    };
-                    // The `freedas` gateway uses the control plane's device flow.
-                    // Every other table provider runs through the shared OAuth /
-                    // device-code / API-key engine.
-                    if provider != "freedas"
-                        && let Some(definition) = freedas_provider::oauth::providers()
-                            .iter()
-                            .find(|candidate| candidate.id == provider)
-                    {
-                        // API-key providers can be configured non-interactively
-                        // from the provider's documented environment variable.
-                        if matches!(
-                            definition.login,
-                            freedas_provider::oauth::LoginKind::ApiKey(_)
-                        ) {
-                            for env in definition.env {
-                                if let Ok(key) = std::env::var(env)
-                                    && !key.trim().is_empty()
-                                {
-                                    let stored =
-                                        freedas_provider::oauth::credential_provider(&provider);
-                                    freedas_provider::credentials::store(
-                                        &p.data_dir,
-                                        stored,
-                                        key.trim(),
-                                    )?;
-                                    println!("stored credential for {provider}");
-                                    return Ok(0);
-                                }
-                            }
-                        }
-                        let mut auth_cb =
-                            |url: &str, launch: Option<&str>, instructions: Option<&str>| {
-                                if let Some(instructions) = instructions {
-                                    eprintln!("{instructions}");
-                                }
-                                eprintln!("Open: {url}");
-                                if let Some(launch) = launch {
-                                    eprintln!("If the browser does not open, visit: {launch}");
-                                }
-                            };
-                        let mut progress_cb = |message: &str| eprintln!("{message}");
-                        let mut prompt_cb = |prompt: &freedas_provider::oauth::OAuthPrompt| {
-                            use std::io::{BufRead, Write};
-                            eprint!("{}", prompt.message);
-                            if let Some(placeholder) = &prompt.placeholder {
-                                eprint!(" [{placeholder}]");
-                            }
-                            eprint!(" ");
-                            let _ = std::io::stderr().flush();
-                            let mut line = String::new();
-                            let _ = std::io::stdin().lock().read_line(&mut line);
-                            let answer = line.trim().to_string();
-                            if answer.is_empty() && !prompt.allow_empty {
-                                return Err("login cancelled".into());
-                            }
-                            Ok(answer)
-                        };
-                        let mut manual_cb = || {
-                            use std::io::{BufRead, Write};
-                            eprint!("Paste the redirect URL or authorization code: ");
-                            let _ = std::io::stderr().flush();
-                            let mut line = String::new();
-                            let _ = std::io::stdin().lock().read_line(&mut line);
-                            let answer = line.trim().to_string();
-                            if answer.is_empty() {
-                                Err("login cancelled".into())
-                            } else {
-                                Ok(answer)
-                            }
-                        };
-                        let mut host = freedas_provider::oauth::LoginHost {
-                            on_auth: Some(&mut auth_cb),
-                            on_progress: Some(&mut progress_cb),
-                            on_prompt: Some(&mut prompt_cb),
-                            on_manual_code: Some(&mut manual_cb),
-                            open_browser: std::io::IsTerminal::is_terminal(&std::io::stdin()),
-                            data_dir: &p.data_dir,
-                        };
-                        match freedas_provider::oauth::run_login(&provider, &mut host).await {
-                            Ok(freedas_provider::oauth::LoginResult::ApiKey(key)) => {
-                                let stored =
-                                    freedas_provider::oauth::credential_provider(&provider);
-                                freedas_provider::credentials::store(&p.data_dir, stored, &key)?;
-                                println!("stored credential for {provider}");
-                                return Ok(0);
-                            }
-                            Ok(freedas_provider::oauth::LoginResult::OAuth(credentials)) => {
-                                let stored =
-                                    freedas_provider::oauth::credential_provider(&provider);
-                                freedas_provider::oauth::store_oauth(
-                                    &p.data_dir,
-                                    stored,
-                                    &credentials,
-                                )?;
-                                println!("stored credential for {provider}");
-                                return Ok(0);
-                            }
-                            Err(error) => {
-                                eprintln!("login failed: {error}");
-                                return Ok(1);
-                            }
-                        }
-                    }
-                    // Interactive API-key prompt; falls back to env var. OpenCode
-                    // Go and Zen share one key.
-                    let env_key = format!("{}_API_KEY", provider.to_uppercase().replace('-', "_"));
-                    let shared_opencode = std::env::var("OPENCODE_API_KEY").ok();
-                    let mut key = std::env::var(&env_key)
-                        .ok()
-                        .or_else(|| {
-                            provider
-                                .starts_with("opencode")
-                                .then(|| shared_opencode.clone())
-                                .flatten()
-                        })
-                        .unwrap_or_default();
-                    if key.is_empty()
-                        && provider == "freedas"
-                        && let Some(url) = control_url(&p)
-                    {
-                        match freedas_provider::credentials::device_login(&url, &p.data_dir).await {
-                            Ok(login) => {
-                                let workspace = login
-                                    .workspace_slug
-                                    .or(login.workspace_id)
-                                    .unwrap_or_else(|| "personal".into());
-                                println!("signed in to {workspace}");
-                                return Ok(0);
-                            }
-                            Err(e) => eprintln!("device login failed: {e}"),
-                        }
-                    }
-                    if key.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                        eprint!("API key for {provider}: ");
-                        use std::io::{BufRead, Write};
-                        std::io::stderr().flush().ok();
-                        let mut line = String::new();
-                        std::io::stdin().lock().read_line(&mut line).ok();
-                        key = line.trim().to_string();
-                    }
-                    if key.is_empty() {
-                        eprintln!("no key provided; set {env_key} or provide one interactively");
-                        return Ok(1);
-                    } else {
-                        freedas_provider::credentials::store(&p.data_dir, &provider, &key)?;
-                        println!("stored credential for {provider}");
-                    }
-                }
-                crate::ProvidersCommands::List => {
-                    let mut names = std::collections::BTreeSet::new();
-                    for name in freedas_provider::credentials::load(&p.data_dir)
-                        .unwrap_or_default()
-                        .keys()
-                    {
-                        if name != CONTROL_URL_KEY {
-                            names.insert(name.clone());
-                        }
-                    }
-                    for name in freedas_provider::oauth::load_oauth(&p.data_dir)
-                        .unwrap_or_default()
-                        .keys()
-                    {
-                        names.insert(name.clone());
-                    }
-                    if names.is_empty() && cfg.providers.is_empty() {
-                        println!("(no providers authenticated)");
-                    }
-                    for name in names {
-                        println!("{name}\tstored");
-                    }
-                    for (id, custom) in &cfg.providers {
-                        println!("{id}\tcustom ({}, {})", custom.wire_api, custom.base_url);
-                    }
-                    if std::env::var("OLLAMA_HOST").is_ok() {
-                        println!("ollama\tlocal (OLLAMA_HOST)");
-                    }
-                    if std::env::var("LMSTUDIO_BASE_URL").is_ok() {
-                        println!("lmstudio\tlocal (LMSTUDIO_BASE_URL)");
-                    }
-                }
-                crate::ProvidersCommands::Logout { provider } => {
-                    let name = provider.unwrap_or_default();
-                    let remove_stored =
-                        |data_dir: &std::path::Path,
-                         name: &str|
-                         -> Result<bool, Box<dyn std::error::Error>> {
-                            let mut removed = false;
-                            let alias = freedas_provider::oauth::credential_provider(name);
-                            for key in [name, alias] {
-                                let stored = freedas_provider::credentials::load(data_dir)
-                                    .unwrap_or_default()
-                                    .contains_key(key);
-                                let oauth = freedas_provider::oauth::load_oauth(data_dir)?
-                                    .contains_key(key);
-                                if stored {
-                                    freedas_provider::credentials::remove(data_dir, key)?;
-                                    removed = true;
-                                }
-                                if oauth {
-                                    freedas_provider::oauth::remove_oauth(data_dir, key)?;
-                                    removed = true;
-                                }
-                            }
-                            Ok(removed)
-                        };
-                    if name.is_empty() {
-                        // Docs: `providers logout [name]` — no name logs out of
-                        // every provider that has a stored credential. MCP,
-                        // relay, and control-plane entries are not providers.
-                        let mut candidates = std::collections::BTreeSet::new();
-                        for candidate in known_providers() {
-                            candidates.insert(candidate);
-                        }
-                        for candidate in freedas_provider::credentials::load(&p.data_dir)
-                            .unwrap_or_default()
-                            .keys()
-                        {
-                            if candidate != CONTROL_URL_KEY {
-                                candidates.insert(candidate.clone());
-                            }
-                        }
-                        for candidate in freedas_provider::oauth::load_oauth(&p.data_dir)?.keys() {
-                            candidates.insert(candidate.clone());
-                        }
-                        let mut removed_any = false;
-                        for candidate in candidates {
-                            if remove_stored(&p.data_dir, &candidate)? {
-                                println!("removed credential for {candidate}");
-                                removed_any = true;
-                            }
-                        }
-                        if !removed_any {
-                            println!("no stored provider credentials");
-                        }
-                    } else {
-                        remove_stored(&p.data_dir, &name)?;
-                        println!("removed credential for {name}");
-                    }
-                }
-            }
-            Ok(0)
-        }
         Some(Commands::Workspace { command }) => {
             match command {
                 crate::WorkspaceCommands::List => match control_get(&p, "/workspaces").await {
@@ -2106,7 +1559,7 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                         }
                     }
                     "permission.asked" => println!(
-                        "[permission] {} {} — parked; answer via the web UI or POST /session/{{id}}/permission",
+                        "[permission] {} {} - parked; answer via the web UI or POST /session/{{id}}/permission",
                         flat(event.get("action").and_then(|v| v.as_str()).unwrap_or("")),
                         flat(event.get("resource").and_then(|v| v.as_str()).unwrap_or(""))
                     ),
@@ -2413,11 +1866,6 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                 }
             }
         }
-        Some(Commands::Rules) => {
-            // Print exactly the documented block; it already ends in a newline.
-            print!("{RULES}");
-            Ok(0)
-        }
         Some(Commands::Bench { command }) => match command {
             crate::BenchCommands::Run {
                 suite,
@@ -2500,11 +1948,10 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                             dest
                         };
                         // Run the agent on the task.
-                        let bench_runner = freedas_session::Runner::new(
+                        let bench_runner = freedas_session::Runner::with_builtin_catalog(
                             d.clone(),
                             p.clone(),
                             bench_cfg.clone(),
-                            freedas_catalog::builtin_catalog(),
                         );
                         let agent_run = bench_runner
                             .run_task(
@@ -2616,7 +2063,7 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                 return Ok(0);
             }
             if what == "prompt" {
-                let runner_inst = runner(&p, d.clone(), cfg.clone())?;
+                let runner_inst = runner(&p, d.clone(), cfg.clone(), false)?;
                 let preview = runner_inst.preview_prompt(
                     &project_root,
                     cli.agent.as_deref().unwrap_or(&cfg.default_agent),
@@ -2808,6 +2255,1923 @@ pub async fn run(cli: Cli, project_root: PathBuf) -> Result<i32, Box<dyn std::er
                     .map(|e| e.display().to_string())
                     .unwrap_or_else(|_| "the binary".into())
             );
+            Ok(0)
+        }
+    }
+}
+
+fn disambiguate_resume_fork(
+    args: ResumeForkArgs,
+) -> (Option<String>, Option<String>, ResumeForkArgs) {
+    let (session_id, prompt) = if args.last && args.prompt.is_none() {
+        (None, args.session_id.clone())
+    } else {
+        (args.session_id.clone(), args.prompt.clone())
+    };
+    (session_id, prompt, args)
+}
+
+fn resolve_session_workspace(summary: &SessionSummary, fallback: &Path) -> PathBuf {
+    for candidate in [&summary.cwd, &summary.project_root] {
+        if !candidate.is_empty() {
+            let path = PathBuf::from(candidate);
+            if path.is_dir() {
+                return path;
+            }
+        }
+    }
+    fallback.to_path_buf()
+}
+
+fn pick_session_tty(sessions: &[SessionSummary], verb: &str, all: bool) -> Option<SessionSummary> {
+    use std::io::{BufRead, Write};
+    eprintln!("Recent sessions:");
+    for (idx, s) in sessions.iter().enumerate() {
+        let title = flat(&s.title);
+        let title = if title.is_empty() {
+            "(untitled)".to_string()
+        } else {
+            title
+        };
+        let scope_col = if all {
+            format!("\t{}", scrub_home(&s.cwd))
+        } else {
+            String::new()
+        };
+        let preview = s
+            .preview
+            .as_deref()
+            .map(flat)
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let short: String = p.chars().take(48).collect();
+                format!(" | {short}")
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "  {}. {}  [{}]  {}{}{}",
+            idx + 1,
+            s.id,
+            s.agent,
+            title,
+            preview,
+            scope_col
+        );
+    }
+    eprint!(
+        "Select session to {verb} [1-{}] (Enter=1, q=cancel): ",
+        sessions.len()
+    );
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    let trimmed = line.trim();
+    if trimmed.eq_ignore_ascii_case("q") || trimmed.eq_ignore_ascii_case("quit") {
+        return None;
+    }
+    if trimmed.is_empty() {
+        return sessions.first().cloned();
+    }
+    if let Ok(num) = trimmed.parse::<usize>()
+        && num >= 1
+        && num <= sessions.len()
+    {
+        return sessions.get(num - 1).cloned();
+    }
+    sessions
+        .iter()
+        .find(|s| s.id == trimmed || s.id.starts_with(trimmed))
+        .cloned()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_resume_or_fork(
+    cli: &Cli,
+    p: &Paths,
+    d: &Arc<Db>,
+    cfg: &mut config::Config,
+    layers: Vec<config::ConfigLayerInfo>,
+    project_root: &Path,
+    effective_overrides: Vec<String>,
+    raw_args: ResumeForkArgs,
+    fork_mode: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let verb = if fork_mode { "fork" } else { "resume" };
+    let (session_id, raw_prompt, args) = disambiguate_resume_fork(raw_args);
+    let initial_prompt = match raw_prompt.as_deref() {
+        Some("-") => match read_stdin_prompt(StdinPromptMode::Required) {
+            Ok(t) => t.map(|s| cap_prompt_source(s.trim())),
+            Err((code, msg)) => {
+                eprintln!("freedas {verb}: {msg}");
+                return Ok(code);
+            }
+        },
+        Some(text) => Some(text.replace("\r\n", "\n").replace('\r', "\n")),
+        None => None,
+    };
+
+    let pid = d.ensure_project(project_root)?;
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+
+    let summary = if let Some(sid) = session_id {
+        match d.get_session_any_project(&sid)? {
+            Some(s) => s,
+            None => {
+                eprintln!("freedas: session {sid} not found");
+                return Ok(2);
+            }
+        }
+    } else if args.last {
+        let found = d.query_sessions(&SessionListFilter {
+            scope: if args.all {
+                SessionScope::All
+            } else {
+                SessionScope::Project(pid.clone())
+            },
+            include_archived: false,
+            only_archived: false,
+            include_non_interactive: args.include_non_interactive,
+            search: None,
+            limit: 1,
+            offset: 0,
+        })?;
+        match found.into_iter().next() {
+            Some(s) => s,
+            None => {
+                eprintln!(
+                    "freedas {verb}: no saved sessions{}",
+                    if args.all { "" } else { " for this project" }
+                );
+                return Ok(1);
+            }
+        }
+    } else if !tty {
+        eprintln!(
+            "freedas {verb}: non-interactive stdin cannot open session picker; pass <SESSION_ID> or --last"
+        );
+        return Ok(2);
+    } else {
+        let sessions = d.query_sessions(&SessionListFilter {
+            scope: if args.all {
+                SessionScope::All
+            } else {
+                SessionScope::Project(pid.clone())
+            },
+            include_archived: false,
+            only_archived: false,
+            include_non_interactive: args.include_non_interactive,
+            search: None,
+            limit: 25,
+            offset: 0,
+        })?;
+        if sessions.is_empty() {
+            eprintln!(
+                "freedas {verb}: no saved sessions{}",
+                if args.all {
+                    ""
+                } else {
+                    " for this project (pass --all to search all projects)"
+                }
+            );
+            return Ok(1);
+        }
+        let Some(picked) = pick_session_tty(&sessions, verb, args.all) else {
+            return Ok(0);
+        };
+        picked
+    };
+
+    let target_root = resolve_session_workspace(&summary, project_root);
+    let target_pid = summary.project_id.clone();
+    let target_sid = if fork_mode {
+        d.fork_session(&target_pid, &summary.id, None)?
+    } else {
+        summary.id
+    };
+
+    if tty {
+        let cli_auto = cli.auto || cli.full_auto;
+        let (auto_in, manual_in) = if args.auto || args.manual {
+            (args.auto, args.manual)
+        } else {
+            (cli_auto, cli.manual)
+        };
+        let (auto, manual) = permission_flags(auto_in, manual_in, cfg.permission_mode);
+        let req_model = args.model.or_else(|| cli.model.clone());
+        let (oss_model, _is_oss) = apply_oss_provider(cli, p, cfg, req_model).await?;
+        let variant = args.variant.or_else(|| cli.variant.clone());
+        let no_alt = cli.no_alt_screen || cfg.tui.no_alt_screen;
+        let tui_paths = if target_root != project_root {
+            Paths::resolve(target_root.clone())
+        } else {
+            p.clone()
+        };
+        let opts = freedas_tui::TuiOptions {
+            project_root: target_root,
+            agent: cli
+                .agent
+                .clone()
+                .unwrap_or_else(|| cfg.default_agent.clone()),
+            model: oss_model,
+            variant,
+            auto,
+            manual,
+            session_id: Some(target_sid),
+            profile: cli.profile.clone(),
+            config_overrides: effective_overrides,
+        };
+        let extra = TuiLaunchExtra {
+            initial_prompt,
+            open_resume_picker: false,
+            fork_on_pick: fork_mode,
+            resume_all_scopes: args.all,
+            resume_include_archived: false,
+            no_alt_screen: no_alt,
+            image_paths: cli.image.iter().map(PathBuf::from).collect(),
+        };
+        launch_tui(
+            d.clone(),
+            tui_paths,
+            cfg.clone(),
+            layers,
+            target_pid,
+            opts,
+            extra,
+        )?;
+    } else {
+        println!("{target_sid}");
+    }
+    Ok(0)
+}
+
+fn archive_session_cmd(d: &Db, id: &str, archive: bool) -> Result<i32, Box<dyn std::error::Error>> {
+    safe_id(id)?;
+    let Some(_) = d.get_session_any_project(id)? else {
+        eprintln!("freedas: session {id} not found");
+        return Ok(2);
+    };
+    let ok = if archive {
+        d.archive_session(id)?
+    } else {
+        d.unarchive_session(id)?
+    };
+    if archive {
+        println!("archived={ok}");
+    } else {
+        println!("unarchived={ok}");
+    }
+    Ok(0)
+}
+
+fn delete_session_cmd(p: &Paths, d: &Db, id: &str) -> Result<i32, Box<dyn std::error::Error>> {
+    safe_id(id)?;
+    let Some(summary) = d.get_session_any_project(id)? else {
+        eprintln!("freedas: session {id} not found");
+        return Ok(2);
+    };
+    println!("deleted={}", d.delete_session(id)?);
+    for dir in [
+        p.snapshot_dir(&summary.project_id).join(id),
+        p.snapshot_dir(id),
+    ] {
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    Ok(0)
+}
+
+fn make_progress_sink(
+    json_mode: bool,
+    sid: String,
+    use_color: bool,
+) -> freedas_session::ProgressSink {
+    if json_mode {
+        Arc::new(move |msg: String| {
+            if let Some(marker) = msg.strip_prefix('\u{1}') {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "session.marker",
+                        "sessionID": sid,
+                        "marker": marker,
+                    })
+                );
+            } else if let Some(json) = msg.strip_prefix('\u{2}') {
+                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(json) {
+                    v["type"] = "tool.result".into();
+                    v["sessionID"] = sid.clone().into();
+                    println!("{v}");
+                }
+            } else if let Some(t) = msg.strip_prefix('\u{3}') {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "message.part.delta",
+                        "sessionID": sid,
+                        "part": {"type": "reasoning", "text": t},
+                    })
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "message.part.delta",
+                        "sessionID": sid,
+                        "text": msg,
+                    })
+                );
+            }
+        })
+    } else {
+        Arc::new(move |msg: String| {
+            if let Some(marker) = msg.strip_prefix('\u{1}') {
+                if use_color {
+                    eprintln!("\x1b[2m{marker}\x1b[0m");
+                } else {
+                    eprintln!("{marker}");
+                }
+            } else if let Some(json) = msg.strip_prefix('\u{2}')
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(json)
+                && v["ok"].as_bool() == Some(false)
+            {
+                let tool = v["tool"].as_str().unwrap_or("tool");
+                let out = v["output"].as_str().unwrap_or("");
+                if use_color {
+                    eprintln!("\x1b[31m{tool} failed:\x1b[0m {out}");
+                } else {
+                    eprintln!("{tool} failed: {out}");
+                }
+            }
+        })
+    }
+}
+
+struct ConfigDirEnvGuard {
+    dir: PathBuf,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl ConfigDirEnvGuard {
+    fn isolate() -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("freedas-norules-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir)?;
+        let prev = std::env::var_os("FREEDAS_CONFIG_DIR");
+        // Single-threaded tokio current_thread runtime in CLI run before worker spawn.
+        unsafe {
+            std::env::set_var("FREEDAS_CONFIG_DIR", &dir);
+        }
+        Ok(Self { dir, prev })
+    }
+}
+
+impl Drop for ConfigDirEnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var("FREEDAS_CONFIG_DIR", v),
+                None => std::env::remove_var("FREEDAS_CONFIG_DIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct ExecSessionParams<'a> {
+    cli: &'a Cli,
+    p: &'a Paths,
+    d: &'a Arc<Db>,
+    cfg: &'a mut config::Config,
+    project_root: &'a Path,
+    session_id: Option<String>,
+    last: bool,
+    all: bool,
+    include_non_interactive: bool,
+    prompt: Option<String>,
+    fork_mode: bool,
+    ephemeral: bool,
+    format: String,
+    color: String,
+    image: Vec<String>,
+    output_schema: Option<String>,
+    output_last_message: Option<String>,
+    skip_git_repo_check: bool,
+    ignore_rules: bool,
+    title: Option<String>,
+    worktree: Option<Option<String>>,
+    agent: Option<String>,
+    model: Option<String>,
+    variant: Option<String>,
+    auto: bool,
+    manual: bool,
+}
+
+async fn execute_exec_session(
+    params: ExecSessionParams<'_>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let verb = if params.fork_mode { "fork" } else { "resume" };
+    if params.ephemeral {
+        eprintln!("freedas exec {verb}: --ephemeral cannot be used with an existing session");
+        return Ok(2);
+    }
+    let (session_id, prompt) = if params.last && params.prompt.is_none() {
+        (None, params.session_id)
+    } else {
+        (params.session_id, params.prompt)
+    };
+    let pid = params.d.ensure_project(params.project_root)?;
+    let summary = if let Some(sid) = session_id {
+        match params.d.get_session_any_project(&sid)? {
+            Some(s) => s,
+            None => {
+                eprintln!("freedas: session {sid} not found");
+                return Ok(2);
+            }
+        }
+    } else if params.last {
+        let found = params.d.query_sessions(&SessionListFilter {
+            scope: if params.all {
+                SessionScope::All
+            } else {
+                SessionScope::Project(pid)
+            },
+            include_archived: false,
+            only_archived: false,
+            include_non_interactive: params.include_non_interactive,
+            search: None,
+            limit: 1,
+            offset: 0,
+        })?;
+        match found.into_iter().next() {
+            Some(s) => s,
+            None => {
+                eprintln!(
+                    "freedas exec {verb}: no saved sessions{}",
+                    if params.all { "" } else { " for this project" }
+                );
+                return Ok(1);
+            }
+        }
+    } else {
+        eprintln!("freedas exec {verb}: pass <SESSION_ID> or --last");
+        return Ok(2);
+    };
+
+    let target_root = resolve_session_workspace(&summary, params.project_root);
+    let target_sid = if params.fork_mode {
+        params
+            .d
+            .fork_session(&summary.project_id, &summary.id, None)?
+    } else {
+        summary.id
+    };
+
+    execute_headless_run(HeadlessRunParams {
+        cli: params.cli,
+        p: params.p,
+        d: params.d,
+        cfg: params.cfg,
+        project_root: target_root,
+        task: prompt,
+        file: Vec::new(),
+        image: params.image,
+        output_schema: params.output_schema,
+        output_last_message: params.output_last_message,
+        skip_git_repo_check: params.skip_git_repo_check,
+        ignore_rules: params.ignore_rules,
+        attach: None,
+        title: params.title,
+        run_worktree: params.worktree,
+        continue_: false,
+        session: None,
+        fork: false,
+        explicit_session_id: Some(target_sid),
+        fresh_override: Some(params.fork_mode),
+        agent: params.agent,
+        model: params.model,
+        variant: params.variant,
+        auto: params.auto,
+        manual: params.manual,
+        format: params.format,
+        color: params.color,
+    })
+    .await
+}
+
+struct HeadlessRunParams<'a> {
+    cli: &'a Cli,
+    p: &'a Paths,
+    d: &'a Arc<Db>,
+    cfg: &'a mut config::Config,
+    project_root: PathBuf,
+    task: Option<String>,
+    file: Vec<String>,
+    image: Vec<String>,
+    output_schema: Option<String>,
+    output_last_message: Option<String>,
+    skip_git_repo_check: bool,
+    ignore_rules: bool,
+    attach: Option<String>,
+    title: Option<String>,
+    run_worktree: Option<Option<String>>,
+    continue_: bool,
+    session: Option<String>,
+    fork: bool,
+    explicit_session_id: Option<String>,
+    fresh_override: Option<bool>,
+    agent: Option<String>,
+    model: Option<String>,
+    variant: Option<String>,
+    auto: bool,
+    manual: bool,
+    format: String,
+    color: String,
+}
+
+async fn execute_headless_run(
+    params: HeadlessRunParams<'_>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let HeadlessRunParams {
+        cli,
+        p,
+        d,
+        cfg,
+        project_root,
+        task,
+        file,
+        image,
+        output_schema,
+        output_last_message,
+        skip_git_repo_check,
+        ignore_rules,
+        attach,
+        title,
+        run_worktree,
+        continue_,
+        session,
+        fork,
+        explicit_session_id,
+        fresh_override,
+        agent,
+        model,
+        variant,
+        auto,
+        manual,
+        format,
+        color,
+    } = params;
+
+    let cli_auto = cli.auto || cli.full_auto;
+    let (auto, manual) = if auto || manual {
+        (auto, manual)
+    } else {
+        (cli_auto, cli.manual)
+    };
+    let (auto, manual) = permission_flags(auto, manual, cfg.permission_mode);
+    let variant = variant
+        .or_else(|| cli.variant.clone())
+        .or_else(|| cfg.variant.clone());
+
+    let parsed_schema: Option<serde_json::Value> = match &output_schema {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("--output-schema {}: {e}", scrub_home(path)))?;
+            let val: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("--output-schema {}: invalid JSON: {e}", scrub_home(path)))?;
+            if !val.is_object() {
+                return Err("--output-schema must contain a JSON object".into());
+            }
+            Some(val)
+        }
+        None => None,
+    };
+
+    let image_paths: Vec<PathBuf> = image.into_iter().map(PathBuf::from).collect();
+
+    let mut prompt_base = match task.as_deref() {
+        Some("-") | None => None,
+        Some(t) => Some(t.to_string()),
+    };
+    for f in &file {
+        let mut c = String::new();
+        let read = std::fs::File::open(f).and_then(|fh| {
+            use std::io::Read;
+            std::io::Read::take(fh, codex_cmds::PROMPT_SOURCE_READ_CAP).read_to_string(&mut c)
+        });
+        match read {
+            Ok(_) => {
+                let entry = format!("\n\n--- {f} ---\n{}", cap_prompt_source(&c));
+                prompt_base.get_or_insert_with(String::new).push_str(&entry);
+            }
+            Err(e) => {
+                return Err(format!("cannot read {}: {e}", scrub_home(f)).into());
+            }
+        }
+    }
+
+    let stdin_mode = if task.as_deref() == Some("-") {
+        StdinPromptMode::Required
+    } else {
+        StdinPromptMode::OptionalAppend
+    };
+    let stdin_text = match read_stdin_prompt(stdin_mode) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            eprintln!("freedas run: {msg}");
+            return Ok(code);
+        }
+    };
+    let prompt = combine_prompt_with_stdin(prompt_base.as_deref(), stdin_text.as_deref());
+    if prompt.trim().is_empty() && image_paths.is_empty() {
+        eprintln!("freedas run: provide a task prompt or pipe input on stdin");
+        return Ok(2);
+    }
+
+    if let Some(url) = attach {
+        if !image_paths.is_empty() || parsed_schema.is_some() {
+            eprintln!("freedas: --image and --output-schema are not supported with --attach");
+            return Ok(2);
+        }
+        if fork && session.is_none() && !continue_ {
+            eprintln!("freedas: --fork requires --continue or --session");
+            return Ok(2);
+        }
+        if run_worktree.is_some() || cli.worktree.is_some() {
+            eprintln!("freedas: --worktree cannot be used with --attach");
+            return Ok(2);
+        }
+        let code = attach_run(AttachRun {
+            base: url,
+            task: prompt,
+            session,
+            resume_latest: continue_,
+            fork,
+            auto,
+            manual,
+            format,
+            title,
+            agent,
+            model: model
+                .clone()
+                .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap"),
+            variant,
+            output_last_message: output_last_message.clone(),
+        })
+        .await?;
+        return Ok(code);
+    }
+
+    if !skip_git_repo_check
+        && !auto
+        && !is_inside_git_repo(&project_root)
+        && !config::is_project_trusted(p, &project_root)
+    {
+        let msg = "not inside a trusted directory or git repository and --skip-git-repo-check was not specified";
+        if format == "json" {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "type": "session.error",
+                    "sessionID": explicit_session_id.as_deref().unwrap_or_default(),
+                    "error": msg,
+                })
+            );
+        }
+        eprintln!("freedas: {msg}");
+        return Ok(1);
+    }
+
+    let worktree = run_worktree.or_else(|| cli.worktree.clone());
+    let project_root = if let Some(name) = worktree {
+        let pid = d.ensure_project(&project_root)?;
+        let name = name.unwrap_or_else(default_worktree_name);
+        freedas_git::create_worktree(&p.data_dir, &pid, &name, &project_root)
+            .await
+            .map_err(|e| format!("worktree: {}", scrub_home(&e.to_string())))?
+    } else {
+        project_root
+    };
+
+    if fork && session.is_none() && !continue_ {
+        eprintln!("freedas: --fork requires --continue or --session");
+        return Ok(2);
+    }
+    let pid = d.ensure_project(&project_root)?;
+    let mut session_id: Option<String> = explicit_session_id;
+    if session_id.is_none() && continue_ {
+        session_id = d.latest_root_session(&pid)?.map(|s| s.id);
+    }
+    if let Some(sid) = session {
+        // Sessions are project-scoped: an id from another project would
+        // resume with this project's root and corrupt both histories.
+        if let Some(msg) = check_session(d, &sid, Some(&pid))? {
+            eprintln!("{msg}");
+            return Ok(2);
+        }
+        session_id = Some(sid);
+    }
+    if fork && let Some(sid) = &session_id {
+        session_id = Some(d.fork_session(&pid, sid, None)?);
+    }
+    let fresh_session = fresh_override.unwrap_or(session_id.is_none());
+    let want_title = title.is_none();
+
+    if let Some(name) = &agent {
+        let agents = freedas_agent::merged_agents(&project_root, cfg.trust_project_code);
+        if freedas_agent::find(&agents, name).is_none() {
+            eprintln!("freedas: unknown agent: {name}");
+            return Ok(2);
+        }
+    }
+    let agent_name = agent.unwrap_or_else(|| cfg.default_agent.clone());
+    let req_model = model.or_else(|| cli.model.clone());
+    let (oss_model, use_configured_catalog) = apply_oss_provider(cli, p, cfg, req_model).await?;
+    let model_opt = oss_model.filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap");
+    if cfg.sandbox.mode == "on" && !freedas_sandbox::available() {
+        eprintln!("sandbox required but unavailable");
+        return Ok(5);
+    }
+
+    if format == "json" {
+        if session_id.is_none() {
+            let fallback = prompt.chars().take(80).collect::<String>();
+            let created = d.create_session(
+                &pid,
+                &agent_name,
+                title.as_deref().unwrap_or(&fallback),
+                cfg.workspace.as_deref(),
+            )?;
+            session_id = Some(created);
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "session.started",
+                "sessionID": session_id.as_deref().unwrap_or_default(),
+                "timestamp": freedas_core::paths::now_ms(),
+            })
+        );
+    }
+
+    let project_display = project_root.display().to_string();
+    let prompt_excerpt: String = prompt.chars().take(200).collect();
+    let started_at = freedas_core::paths::now_ms();
+    let use_color = should_color(&color, std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    let _rules_guard = if ignore_rules {
+        Some(ConfigDirEnvGuard::isolate()?)
+    } else {
+        None
+    };
+
+    let runner_inst = runner(p, d.clone(), cfg.clone(), use_configured_catalog)?;
+    let run = runner_inst
+        .run_task_opts(
+            freedas_session::RunOpts {
+                project_root,
+                agent: agent_name,
+                model: model_opt,
+                prompt,
+                auto,
+                manual,
+                workspace: cfg.workspace.clone(),
+                session_id: session_id.clone(),
+                title,
+                variant,
+                depth: 0,
+                parent_id: None,
+                review_mode: false,
+                progress: Some(make_progress_sink(
+                    format == "json",
+                    session_id.clone().unwrap_or_default(),
+                    use_color,
+                )),
+                headless: true,
+                mcp_disabled: Vec::new(),
+                approver: if auto || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    None
+                } else {
+                    Some(Arc::new(StdinApprover {
+                        json_events: (format == "json")
+                            .then(|| session_id.clone().unwrap_or_default()),
+                    })
+                        as Arc<dyn freedas_tools::PermissionApprover>)
+                },
+                session_rules: Default::default(),
+                image_paths,
+                output_schema: parsed_schema,
+                ..Default::default()
+            },
+            {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let c2 = cancel.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    c2.cancel();
+                });
+                cancel
+            },
+        )
+        .await;
+    drop(_rules_guard);
+
+    let r = match run {
+        Ok(r) => r,
+        Err(e) => {
+            if format == "json" {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "session.error",
+                        "sessionID": session_id.as_deref().unwrap_or_default(),
+                        "error": e.to_string(),
+                    })
+                );
+            }
+            match e {
+                freedas_core::FreedasError::BudgetExceeded => return Ok(4),
+                freedas_core::FreedasError::SandboxUnavailable(m) => {
+                    eprintln!("sandbox unavailable: {m}");
+                    return Ok(5);
+                }
+                _ => return Err(e.into()),
+            }
+        }
+    };
+
+    if fresh_session && want_title {
+        let _ = runner_inst.generate_title(&r.session_id).await;
+    }
+    if let Some(out_path) = &output_last_message {
+        std::fs::write(out_path, &r.text)?;
+    }
+    if format == "json" {
+        emit_json_run_completion(d, &r);
+    } else {
+        if r.text.is_empty() {
+            println!("(done)");
+        } else {
+            println!("{}", r.text);
+        }
+        eprintln!("session {}", r.session_id);
+    }
+    if !r.blocked.is_empty() {
+        for b in &r.blocked {
+            eprintln!("auto-rejecting {b}");
+        }
+    }
+    report_session_metadata(p, d, &r, &project_display, &prompt_excerpt, started_at).await;
+    Ok(blocked_exit_code(&r.blocked))
+}
+
+fn emit_json_run_completion(d: &Db, r: &freedas_session::RunResult) {
+    let ts = freedas_core::paths::now_ms();
+    println!(
+        "{}",
+        serde_json::json!({
+            "type": "message.part.updated",
+            "sessionID": r.session_id,
+            "messageID": r.message_id,
+            "part": {"type": "text", "text": r.text},
+        })
+    );
+    let (provider, model) = last_assistant_model(d, &r.session_id);
+    if let Ok((input, output, cost)) = d.session_usage(&r.session_id) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "usage",
+                "sessionID": r.session_id,
+                "provider": provider,
+                "model": model,
+                "inputTokens": input,
+                "outputTokens": output,
+                "costUsd": cost,
+            })
+        );
+    }
+    for (i, b) in r.blocked.iter().enumerate() {
+        let (action, resource) = b
+            .split_once(": ")
+            .map(|(a, r)| (a.to_string(), r.to_string()))
+            .unwrap_or_else(|| ("permission".into(), b.clone()));
+        let permission_id = format!("perm_{i}");
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "permission.asked",
+                "sessionID": r.session_id,
+                "permissionID": permission_id,
+                "action": action,
+                "resource": resource,
+            })
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "permission.replied",
+                "sessionID": r.session_id,
+                "permissionID": permission_id,
+                "response": "reject",
+            })
+        );
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "type": "session.completed",
+            "sessionID": r.session_id,
+            "completed": r.completed,
+            "timestamp": ts,
+        })
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "type": "result",
+            "sessionID": r.session_id,
+            "text": r.text,
+            "completed": r.completed,
+            "blocked": r.blocked,
+        })
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_review(
+    cli: &Cli,
+    p: &Paths,
+    d: &Arc<Db>,
+    cfg: &mut config::Config,
+    project_root: &Path,
+    target: ReviewTargetArgs,
+    format: &str,
+    color: &str,
+    output_last_message: Option<String>,
+    _ephemeral: bool,
+    model: Option<String>,
+    variant: Option<String>,
+    auto: bool,
+    manual: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let custom_prompt = match target.prompt.as_deref() {
+        Some("-") => match read_stdin_prompt(StdinPromptMode::Required) {
+            Ok(t) => t.map(|s| cap_prompt_source(s.trim())),
+            Err((code, msg)) => {
+                eprintln!("freedas review: {msg}");
+                return Ok(code);
+            }
+        },
+        Some(text) => {
+            let stdin_extra = match read_stdin_prompt(StdinPromptMode::OptionalAppend) {
+                Ok(v) => v,
+                Err((code, msg)) => {
+                    eprintln!("freedas review: {msg}");
+                    return Ok(code);
+                }
+            };
+            Some(combine_prompt_with_stdin(
+                Some(text),
+                stdin_extra.as_deref(),
+            ))
+        }
+        None => match read_stdin_prompt(StdinPromptMode::OptionalAppend) {
+            Ok(v) => v.map(|s| cap_prompt_source(s.trim())),
+            Err((code, msg)) => {
+                eprintln!("freedas review: {msg}");
+                return Ok(code);
+            }
+        },
+    };
+
+    let review_prompt = codex_cmds::build_review_prompt(
+        project_root,
+        target.uncommitted,
+        target.base.as_deref(),
+        target.commit.as_deref(),
+        target.title.as_deref(),
+        custom_prompt.as_deref(),
+    )?;
+
+    let cli_auto = cli.auto || cli.full_auto;
+    let (auto, manual) = if auto || manual {
+        (auto, manual)
+    } else {
+        (cli_auto, cli.manual)
+    };
+    let (auto, manual) = permission_flags(auto, manual, cfg.permission_mode);
+    let req_model = model.or_else(|| cli.model.clone());
+    let (oss_model, use_configured_catalog) = apply_oss_provider(cli, p, cfg, req_model).await?;
+    let model_opt = oss_model.filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap");
+    let variant = variant
+        .or_else(|| cli.variant.clone())
+        .or_else(|| cfg.variant.clone());
+
+    let mut session_id = None;
+    if format == "json" {
+        let pid = d.ensure_project(project_root)?;
+        let created = d.create_session(&pid, "explore", "review", cfg.workspace.as_deref())?;
+        session_id = Some(created.clone());
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "session.started",
+                "sessionID": created,
+                "timestamp": freedas_core::paths::now_ms(),
+            })
+        );
+    }
+
+    let use_color = should_color(color, std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    let runner_inst = runner(p, d.clone(), cfg.clone(), use_configured_catalog)?;
+    let res = runner_inst
+        .run_task_opts(
+            freedas_session::RunOpts {
+                project_root: project_root.to_path_buf(),
+                agent: "explore".into(),
+                model: model_opt,
+                prompt: review_prompt,
+                auto,
+                manual,
+                workspace: cfg.workspace.clone(),
+                session_id: session_id.clone(),
+                title: Some("review".into()),
+                variant,
+                review_mode: true,
+                progress: Some(make_progress_sink(
+                    format == "json",
+                    session_id.clone().unwrap_or_default(),
+                    use_color,
+                )),
+                headless: true,
+                ..Default::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+
+    let r = match res {
+        Ok(r) => r,
+        Err(e) => {
+            if format == "json" {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "session.error",
+                        "sessionID": session_id.as_deref().unwrap_or_default(),
+                        "error": e.to_string(),
+                    })
+                );
+            }
+            return Err(e.into());
+        }
+    };
+
+    if let Some(out_path) = &output_last_message {
+        std::fs::write(out_path, &r.text)?;
+    }
+    if format == "json" {
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "message.part.updated",
+                "sessionID": r.session_id,
+                "messageID": r.message_id,
+                "part": {"type": "text", "text": r.text},
+            })
+        );
+        let (provider, model) = last_assistant_model(d, &r.session_id);
+        if let Ok((input, output, cost)) = d.session_usage(&r.session_id) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "type": "usage",
+                    "sessionID": r.session_id,
+                    "provider": provider,
+                    "model": model,
+                    "inputTokens": input,
+                    "outputTokens": output,
+                    "costUsd": cost,
+                })
+            );
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "review.completed",
+                "sessionID": r.session_id,
+                "text": r.text,
+                "completed": r.completed,
+            })
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "session.completed",
+                "sessionID": r.session_id,
+                "completed": r.completed,
+                "timestamp": freedas_core::paths::now_ms(),
+            })
+        );
+    } else {
+        println!("{}", r.text);
+    }
+    Ok(blocked_exit_code(&r.blocked))
+}
+
+fn handle_models(
+    p: &Paths,
+    cfg: &config::Config,
+    json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let mut cat =
+        freedas_provider::configured_catalog_with_home(&p.data_dir, Some(&p.home), Some(cfg));
+    // Include explicit custom-provider pinned model if not covered by built-in catalog.
+    if let Some(pinned) = cfg.model.as_deref()
+        && let Some((prov, model_id)) = pinned.split_once('/')
+        && cfg.providers.contains_key(prov)
+        && cfg.provider_enabled(prov)
+        && !cat.iter().any(|m| m.provider == prov && m.id == model_id)
+    {
+        cat.push(freedas_catalog::model_info_for_discovered(prov, model_id));
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&cat)?);
+    } else {
+        for m in cat {
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                m.tier,
+                m.full_id(),
+                m.context,
+                m.max_output,
+                m.quality
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn infer_api_key_provider(raw: &str) -> Option<&'static str> {
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 7
+        && trimmed[..6].eq_ignore_ascii_case("bearer")
+        && trimmed.as_bytes()[6].is_ascii_whitespace()
+    {
+        trimmed = trimmed[7..].trim();
+    }
+    if trimmed.starts_with("sk-ant-") {
+        Some("anthropic")
+    } else if trimmed.starts_with("sk-or-") {
+        Some("openrouter")
+    } else if trimmed.starts_with("AIza") {
+        Some("google")
+    } else if trimmed.starts_with("sk-") {
+        Some("openai")
+    } else {
+        None
+    }
+}
+
+fn read_bounded_secret_stdin() -> Result<String, String> {
+    use std::io::Read;
+    const MAX_KEY_BYTES: u64 = 16 * 1024;
+    let mut buf = String::new();
+    std::io::stdin()
+        .take(MAX_KEY_BYTES + 1)
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("failed to read API key from stdin: {e}"))?;
+    if buf.len() as u64 > MAX_KEY_BYTES {
+        return Err("API key input exceeds 16 KiB limit".into());
+    }
+    Ok(buf)
+}
+
+async fn handle_login(
+    p: &Paths,
+    _cfg: &config::Config,
+    provider: Option<String>,
+    with_api_key: bool,
+    device_auth: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let stdin_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+
+    if with_api_key {
+        if !stdin_tty {
+            let raw = read_bounded_secret_stdin().map_err(|e| e.to_string())?;
+            let target = match provider {
+                Some(prov) => prov,
+                None => match infer_api_key_provider(&raw) {
+                    Some(inferred) => inferred.to_string(),
+                    None => {
+                        eprintln!(
+                            "freedas login: specify a provider with --with-api-key (e.g. `freedas login openai --with-api-key`)"
+                        );
+                        return Ok(2);
+                    }
+                },
+            };
+            let outcome = freedas_provider::save_api_key(&p.data_dir, &target, &raw)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "stored credential for {} ({})",
+                outcome.provider, outcome.masked_preview
+            );
+            return Ok(0);
+        }
+        let target = match provider {
+            Some(prov) => prov,
+            None => match choose_provider() {
+                Some(prov) => prov,
+                None => {
+                    eprintln!("invalid provider selection");
+                    return Ok(2);
+                }
+            },
+        };
+        let raw = rpassword::prompt_password(format!("API key for {target}: "))?;
+        let outcome = freedas_provider::save_api_key(&p.data_dir, &target, &raw)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "stored credential for {} ({})",
+            outcome.provider, outcome.masked_preview
+        );
+        return Ok(0);
+    }
+
+    let provider = match provider {
+        Some(prov) => {
+            if device_auth && matches!(prov.as_str(), "openai" | "openai-codex") {
+                "openai-codex-device".to_string()
+            } else {
+                prov
+            }
+        }
+        None if device_auth => {
+            if control_url(p).is_some() {
+                "freedas".to_string()
+            } else {
+                "openai-codex-device".to_string()
+            }
+        }
+        None if stdin_tty => match choose_provider() {
+            Some(prov) => prov,
+            None => {
+                eprintln!("invalid provider selection");
+                return Ok(2);
+            }
+        },
+        None => {
+            eprintln!(
+                "freedas login: specify a provider ID in non-interactive mode (or use `--with-api-key` with piped stdin)"
+            );
+            return Ok(2);
+        }
+    };
+
+    if provider != "freedas"
+        && let Some(definition) = freedas_provider::oauth::find_provider(&provider)
+    {
+        if matches!(
+            definition.login,
+            freedas_provider::oauth::LoginKind::ApiKey(_)
+        ) {
+            if let Some((_, key)) = freedas_provider::credentials::env_api_key_for(definition.id) {
+                let stored = freedas_provider::oauth::credential_provider(definition.id);
+                let outcome = freedas_provider::save_api_key(&p.data_dir, stored, &key)
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "stored credential for {} ({})",
+                    outcome.provider, outcome.masked_preview
+                );
+                return Ok(0);
+            }
+            if !stdin_tty {
+                let stored = freedas_provider::oauth::credential_provider(definition.id);
+                let mut stdin_lock = std::io::stdin().lock();
+                let outcome = freedas_provider::save_api_key_from_reader(
+                    &p.data_dir,
+                    stored,
+                    &mut stdin_lock,
+                )
+                .map_err(|e| e.to_string())?;
+                println!(
+                    "stored credential for {} ({})",
+                    outcome.provider, outcome.masked_preview
+                );
+                return Ok(0);
+            }
+        }
+
+        let mut auth_cb = |url: &str, launch: Option<&str>, instructions: Option<&str>| {
+            if let Some(instructions) = instructions {
+                eprintln!("{instructions}");
+            }
+            eprintln!("Open: {url}");
+            if let Some(launch) = launch {
+                eprintln!("If the browser does not open, visit: {launch}");
+            }
+        };
+        let mut progress_cb = |message: &str| eprintln!("{message}");
+        let mut prompt_cb = |prompt: &freedas_provider::oauth::OAuthPrompt| {
+            let answer = if prompt.secret && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                let label = match &prompt.placeholder {
+                    Some(ph) => format!("{} [{ph}]: ", prompt.message),
+                    None => format!("{}: ", prompt.message),
+                };
+                rpassword::prompt_password(label)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            } else {
+                use std::io::{BufRead, Write};
+                eprint!("{}", prompt.message);
+                if let Some(placeholder) = &prompt.placeholder {
+                    eprint!(" [{placeholder}]");
+                }
+                eprint!(" ");
+                let _ = std::io::stderr().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().lock().read_line(&mut line);
+                line.trim().to_string()
+            };
+            if answer.is_empty() && !prompt.allow_empty {
+                return Err("login cancelled".into());
+            }
+            Ok(answer)
+        };
+        let mut manual_cb = || {
+            use std::io::{BufRead, Write};
+            eprint!("Paste the redirect URL or authorization code: ");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            let answer = line.trim().to_string();
+            if answer.is_empty() {
+                Err("login cancelled".into())
+            } else {
+                Ok(answer)
+            }
+        };
+        let mut host = freedas_provider::oauth::LoginHost {
+            on_auth: Some(&mut auth_cb),
+            on_progress: Some(&mut progress_cb),
+            on_prompt: Some(&mut prompt_cb),
+            on_manual_code: Some(&mut manual_cb),
+            open_browser: stdin_tty,
+            data_dir: &p.data_dir,
+        };
+        match freedas_provider::oauth::run_login(definition.id, &mut host).await {
+            Ok(freedas_provider::oauth::LoginResult::ApiKey(key)) => {
+                let stored = freedas_provider::oauth::credential_provider(definition.id);
+                let outcome = freedas_provider::save_api_key(&p.data_dir, stored, &key)
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "stored credential for {} ({})",
+                    outcome.provider, outcome.masked_preview
+                );
+                return Ok(0);
+            }
+            Ok(freedas_provider::oauth::LoginResult::OAuth(credentials)) => {
+                let stored = freedas_provider::oauth::credential_provider(definition.id);
+                freedas_provider::oauth::store_oauth(&p.data_dir, stored, &credentials)?;
+                println!("stored credential for {stored}");
+                return Ok(0);
+            }
+            Err(error) => {
+                eprintln!("login failed: {error}");
+                return Ok(1);
+            }
+        }
+    }
+
+    // Fallback for `freedas` control plane and custom/OpenAI-compatible providers.
+    if provider == "freedas"
+        && let Some(url) = control_url(p)
+    {
+        match freedas_provider::credentials::device_login(&url, &p.data_dir).await {
+            Ok(login) => {
+                let workspace = login
+                    .workspace_slug
+                    .or(login.workspace_id)
+                    .unwrap_or_else(|| "personal".into());
+                println!("signed in to {workspace}");
+                return Ok(0);
+            }
+            Err(e) => eprintln!("device login failed: {e}"),
+        }
+    }
+
+    if let Some((_, env_val)) = freedas_provider::credentials::env_api_key_for(&provider) {
+        let outcome = freedas_provider::save_api_key(&p.data_dir, &provider, &env_val)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "stored credential for {} ({})",
+            outcome.provider, outcome.masked_preview
+        );
+        return Ok(0);
+    }
+
+    if !stdin_tty {
+        let mut stdin_lock = std::io::stdin().lock();
+        match freedas_provider::save_api_key_from_reader(&p.data_dir, &provider, &mut stdin_lock) {
+            Ok(outcome) => {
+                println!(
+                    "stored credential for {} ({})",
+                    outcome.provider, outcome.masked_preview
+                );
+                return Ok(0);
+            }
+            Err(e) => {
+                eprintln!("freedas login: {e}");
+                return Ok(1);
+            }
+        }
+    }
+
+    let raw = rpassword::prompt_password(format!("API key for {provider}: "))?;
+    match freedas_provider::save_api_key(&p.data_dir, &provider, &raw) {
+        Ok(outcome) => {
+            println!(
+                "stored credential for {} ({})",
+                outcome.provider, outcome.masked_preview
+            );
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("freedas login: {e}");
+            Ok(1)
+        }
+    }
+}
+
+fn handle_login_status(p: &Paths, cfg: &config::Config) -> Result<i32, Box<dyn std::error::Error>> {
+    let status = freedas_provider::active_auth_status(&p.data_dir, Some(cfg));
+    for prov in &status.providers {
+        if !prov.enabled {
+            continue;
+        }
+        let preview = prov
+            .masked_preview
+            .as_deref()
+            .map(|m| format!("\t{m}"))
+            .unwrap_or_default();
+        println!("{}\t{}{}", prov.provider, prov.detail, preview);
+    }
+    if !status.signed_in {
+        println!("Not logged in (run `freedas login` or set an env key such as OPENAI_API_KEY)");
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+fn handle_providers_list(
+    p: &Paths,
+    cfg: &config::Config,
+    json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let status = freedas_provider::active_auth_status(&p.data_dir, Some(cfg));
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(0);
+    }
+    if status.providers.is_empty() {
+        println!("(no providers authenticated)");
+        return Ok(0);
+    }
+    for prov in &status.providers {
+        let state = if !prov.enabled {
+            "disabled"
+        } else if prov.expired {
+            "expired"
+        } else {
+            "ready"
+        };
+        let preview = prov
+            .masked_preview
+            .as_deref()
+            .map(|m| format!("\t{m}"))
+            .unwrap_or_default();
+        println!("{}\t{}\t{}{}", prov.provider, state, prov.detail, preview);
+    }
+    Ok(0)
+}
+
+fn handle_logout(p: &Paths, provider: Option<String>) -> Result<i32, Box<dyn std::error::Error>> {
+    let name = provider.unwrap_or_default();
+    let remove_stored = |data_dir: &Path, name: &str| -> Result<bool, Box<dyn std::error::Error>> {
+        let mut removed = false;
+        let canonical = freedas_provider::normalize_provider_id(name);
+        let alias = freedas_provider::oauth::credential_provider(name);
+        for key in [name, canonical, alias] {
+            let stored = freedas_provider::credentials::load(data_dir)
+                .unwrap_or_default()
+                .contains_key(key);
+            let oauth = freedas_provider::oauth::load_oauth(data_dir)?.contains_key(key);
+            if stored {
+                freedas_provider::credentials::remove(data_dir, key)?;
+                removed = true;
+            }
+            if oauth {
+                freedas_provider::oauth::remove_oauth(data_dir, key)?;
+                removed = true;
+            }
+        }
+        Ok(removed)
+    };
+    if name.is_empty() {
+        let mut candidates = std::collections::BTreeSet::new();
+        for id in freedas_provider::known_provider_ids() {
+            candidates.insert(id.to_string());
+        }
+        for candidate in freedas_provider::credentials::load(&p.data_dir)
+            .unwrap_or_default()
+            .keys()
+        {
+            if !matches!(
+                candidate.as_str(),
+                "control_url" | "control" | "github" | "relay"
+            ) && !candidate.starts_with("mcp-")
+            {
+                candidates.insert(candidate.clone());
+            }
+        }
+        for candidate in freedas_provider::oauth::load_oauth(&p.data_dir)?.keys() {
+            candidates.insert(candidate.clone());
+        }
+        let mut removed_any = false;
+        for candidate in candidates {
+            if remove_stored(&p.data_dir, &candidate)? {
+                println!("removed credential for {candidate}");
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            println!("no stored provider credentials");
+        }
+    } else {
+        remove_stored(&p.data_dir, &name)?;
+        println!("removed credential for {name}");
+    }
+    Ok(0)
+}
+
+fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(format!("invalid --env `{raw}`: expected KEY=VAL"));
+    };
+    let k = k.trim();
+    if k.is_empty() || k.contains(char::is_whitespace) {
+        return Err(format!("invalid --env key in `{raw}`"));
+    }
+    Ok((k.to_string(), v.to_string()))
+}
+
+fn project_mcp_config_path(project_root: &Path) -> PathBuf {
+    let jsonc = project_root.join(".freedas").join("freedas.jsonc");
+    if jsonc.exists() {
+        jsonc
+    } else {
+        project_root.join(".freedas").join("freedas.json")
+    }
+}
+
+fn redact_mcp_headers(headers: &std::collections::BTreeMap<String, String>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (k, v) in headers {
+        let redacted = if k.eq_ignore_ascii_case("authorization")
+            || k.to_ascii_lowercase().contains("token")
+            || k.to_ascii_lowercase().contains("secret")
+        {
+            if v.contains("{env:") {
+                v.clone()
+            } else {
+                freedas_provider::masked_key_preview(v)
+            }
+        } else {
+            v.clone()
+        };
+        map.insert(k.clone(), serde_json::Value::String(redacted));
+    }
+    serde_json::Value::Object(map)
+}
+
+async fn handle_mcp(
+    p: &Paths,
+    cfg: &config::Config,
+    project_root: &Path,
+    command: crate::McpCommands,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    match command {
+        crate::McpCommands::List { json } => {
+            let statuses = freedas_mcp::status_from_config_with_paths(p, cfg);
+            if json {
+                let rows: Vec<_> = statuses
+                    .into_iter()
+                    .map(|s| {
+                        let sc = cfg.mcp.get(&s.name);
+                        let has_cred = freedas_mcp::credential_for(p, &s.name).is_some();
+                        serde_json::json!({
+                            "name": s.name,
+                            "state": s.state,
+                            "type": sc.and_then(|c| c.server_type.as_deref()).unwrap_or(if sc.is_some_and(|c| c.url.is_some()) { "remote" } else { "local" }),
+                            "url": sc.and_then(|c| c.url.as_deref()),
+                            "command": sc.and_then(|c| c.command.as_ref()),
+                            "oauth": sc.is_some_and(|c| c.oauth),
+                            "disabled": sc.is_some_and(|c| c.disabled),
+                            "hasCredential": has_cred,
+                            "tools": s.tools,
+                            "prompts": s.prompts,
+                            "error": s.error,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for s in statuses {
+                    println!(
+                        "{}\t{}\ttools={} prompts={}",
+                        flat(&s.name),
+                        s.state,
+                        s.tools_label(),
+                        s.prompts_label()
+                    );
+                }
+            }
+            Ok(0)
+        }
+        crate::McpCommands::Get { name, json } => {
+            let Some(sc) = cfg.mcp.get(&name) else {
+                eprintln!("freedas mcp: server `{name}` not found");
+                return Ok(1);
+            };
+            let has_cred = freedas_mcp::credential_for(p, &name).is_some();
+            let transport = sc
+                .server_type
+                .clone()
+                .unwrap_or_else(|| if sc.url.is_some() { "remote" } else { "local" }.into());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "name": name,
+                        "type": transport,
+                        "url": sc.url,
+                        "command": sc.command,
+                        "cwd": sc.cwd,
+                        "environment": sc.environment.keys().collect::<Vec<_>>(),
+                        "headers": redact_mcp_headers(&sc.headers),
+                        "oauth": sc.oauth,
+                        "disabled": sc.disabled,
+                        "timeout_ms": sc.timeout_ms,
+                        "hasCredential": has_cred,
+                    }))?
+                );
+            } else {
+                println!("name: {name}");
+                println!("type: {transport}");
+                if let Some(url) = &sc.url {
+                    println!("url: {url}");
+                }
+                if let Some(cmd) = &sc.command {
+                    println!("command: {}", cmd.join(" "));
+                }
+                if let Some(cwd) = &sc.cwd {
+                    println!("cwd: {cwd}");
+                }
+                if !sc.environment.is_empty() {
+                    let keys: Vec<_> = sc.environment.keys().cloned().collect();
+                    println!("env: {}", keys.join(", "));
+                }
+                println!("oauth: {}", sc.oauth);
+                println!("disabled: {}", sc.disabled);
+                println!("credential: {}", if has_cred { "stored" } else { "none" });
+            }
+            Ok(0)
+        }
+        crate::McpCommands::Add {
+            name,
+            url,
+            env,
+            bearer_token_env_var,
+            global,
+            command,
+        } => {
+            safe_id(&name)?;
+            if name.contains('.') {
+                eprintln!("freedas mcp add: server name `{name}` cannot contain `.`");
+                return Ok(2);
+            }
+            let mut env_map = serde_json::Map::new();
+            for item in &env {
+                let (k, v) =
+                    parse_env_pair(item).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                env_map.insert(k, serde_json::Value::String(v));
+            }
+            if let Some(var) = &bearer_token_env_var {
+                if var.trim().is_empty() || var.contains(['=', '{', '}', ' ']) {
+                    eprintln!("freedas mcp add: invalid --bearer-token-env-var `{var}`");
+                    return Ok(2);
+                }
+                if url.is_none() {
+                    eprintln!("freedas mcp add: --bearer-token-env-var requires --url");
+                    return Ok(2);
+                }
+            }
+            let mut entry = if let Some(ref url_str) = url {
+                if !env_map.is_empty() {
+                    eprintln!("freedas mcp add: --env is only supported for stdio commands");
+                    return Ok(2);
+                }
+                let mut obj = serde_json::json!({"type": "remote", "url": url_str});
+                if let Some(var) = &bearer_token_env_var {
+                    obj["headers"] = serde_json::json!({
+                        "Authorization": format!("Bearer {{env:{}}}", var.trim())
+                    });
+                } else if url_str.starts_with("https://") {
+                    // Best-effort automatic OAuth discovery check with short timeout.
+                    if let Ok(Ok(disc)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        freedas_mcp::oauth::discover_full(url_str),
+                    )
+                    .await
+                    {
+                        obj["oauth"] = serde_json::json!(true);
+                        let scopes_note = if disc.scopes_supported.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (scopes: {})", disc.scopes_supported.join(", "))
+                        };
+                        eprintln!(
+                            "discovered OAuth server for {name}{scopes_note}; run `freedas mcp login {name}` to sign in"
+                        );
+                    }
+                }
+                obj
+            } else if !command.is_empty() {
+                let mut obj = serde_json::json!({"type": "local", "command": command});
+                if !env_map.is_empty() {
+                    obj["environment"] = serde_json::Value::Object(env_map);
+                }
+                obj
+            } else {
+                eprintln!("freedas: mcp add needs --url <url> or a command after --");
+                return Ok(2);
+            };
+            let _ = &mut entry;
+            let key = format!("mcp.{name}");
+            if global {
+                config::save_config_key(p, &key, &entry)?;
+            } else {
+                let target = project_mcp_config_path(project_root);
+                config::save_config_key_to_file(&target, &key, &entry)?;
+            }
+            println!("added mcp {name}");
+            Ok(0)
+        }
+        crate::McpCommands::Remove { name, global } => {
+            safe_id(&name)?;
+            let target = if global {
+                let jsonc = p.config_dir.join("freedas.jsonc");
+                if jsonc.exists() {
+                    jsonc
+                } else {
+                    p.global_config()
+                }
+            } else {
+                project_mcp_config_path(project_root)
+            };
+            let mut removed = false;
+            if target.exists() {
+                let mut root = read_config(&target)?;
+                if let Some(mcp_obj) = root.get_mut("mcp").and_then(|v| v.as_object_mut())
+                    && mcp_obj.remove(&name).is_some()
+                {
+                    removed = true;
+                    std::fs::write(&target, serde_json::to_string_pretty(&root)?)?;
+                }
+            }
+            for suffix in ["", "-refresh", "-token-url"] {
+                let _ = freedas_provider::credentials::remove(
+                    &p.data_dir,
+                    &format!("mcp-{name}{suffix}"),
+                );
+            }
+            if removed {
+                println!("removed mcp {name}");
+                Ok(0)
+            } else {
+                eprintln!(
+                    "freedas mcp remove: `{name}` not found in {}{}",
+                    target.display(),
+                    if !global {
+                        " (pass --global to check user config)"
+                    } else {
+                        ""
+                    }
+                );
+                Ok(1)
+            }
+        }
+        crate::McpCommands::Auth {
+            name,
+            oauth_client_id,
+            oauth_client_secret,
+            scopes,
+            no_browser,
+            device_auth,
+        } => {
+            if let Some(sc) = cfg.mcp.get(&name)
+                && let Some(url) = &sc.url
+            {
+                println!("starting OAuth for {name}...");
+                let opts = freedas_mcp::oauth::OAuthOptions {
+                    client_id: oauth_client_id,
+                    client_secret: oauth_client_secret,
+                    scopes,
+                    no_browser,
+                    device_flow: device_auth,
+                    ..Default::default()
+                };
+                match freedas_mcp::oauth::authorize_with_options(url, &opts).await {
+                    Ok(tokens) => {
+                        freedas_provider::credentials::store(
+                            &p.data_dir,
+                            &format!("mcp-{name}"),
+                            &tokens.access_token,
+                        )?;
+                        if let Some(refresh) = tokens.refresh_token {
+                            freedas_provider::credentials::store(
+                                &p.data_dir,
+                                &format!("mcp-{name}-refresh"),
+                                &refresh,
+                            )?;
+                        }
+                        if let Some(token_url) = tokens.token_endpoint {
+                            freedas_provider::credentials::store(
+                                &p.data_dir,
+                                &format!("mcp-{name}-token-url"),
+                                &token_url,
+                            )?;
+                        }
+                        println!("stored credential for mcp {name}");
+                        return Ok(0);
+                    }
+                    Err(e) => eprintln!("oauth: {e}; falling back to a token"),
+                }
+            }
+            let env_key = format!("MCP_{}_TOKEN", name.to_uppercase().replace('-', "_"));
+            let mut token = std::env::var(&env_key).unwrap_or_default();
+            if token.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                token = rpassword::prompt_password(format!("OAuth token for {name}: "))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+            }
+            if token.is_empty() {
+                println!("no token provided; set {env_key} or enter one interactively");
+            } else {
+                freedas_provider::credentials::store(&p.data_dir, &format!("mcp-{name}"), &token)?;
+                println!("stored credential for mcp {name}");
+            }
+            Ok(0)
+        }
+        crate::McpCommands::Logout { name } => {
+            freedas_provider::credentials::remove(&p.data_dir, &format!("mcp-{name}"))?;
+            freedas_provider::credentials::remove(&p.data_dir, &format!("mcp-{name}-refresh"))?;
+            freedas_provider::credentials::remove(&p.data_dir, &format!("mcp-{name}-token-url"))?;
+            println!("removed credential for mcp {name}");
+            Ok(0)
+        }
+        crate::McpCommands::Debug { name } => {
+            let Some(sc) = cfg.mcp.get(&name) else {
+                return Err(format!("mcp server {name} is not configured").into());
+            };
+            let auth =
+                freedas_provider::credentials::api_key_for(&p.data_dir, &format!("mcp-{name}"));
+            let server = freedas_mcp::connect_configured_with_paths(
+                p,
+                &name,
+                sc,
+                auth.as_deref(),
+                cfg.trust_project_code,
+            )
+            .await;
+            match server {
+                Ok(s) => {
+                    println!("connected to {name}");
+                    if let Ok(tools) = freedas_mcp::list_tools(&s).await {
+                        for t in tools.tools {
+                            println!("tool\t{}", flat(&t.name));
+                        }
+                    }
+                    if let Ok(prompts) = freedas_mcp::list_prompts(&s).await {
+                        for pr in prompts {
+                            println!("prompt\t{}", flat(&pr));
+                        }
+                    }
+                }
+                Err(e) => eprintln!("connect failed: {e}"),
+            }
             Ok(0)
         }
     }
@@ -3519,18 +4883,6 @@ fn default_worktree_name() -> String {
     format!("s{}", ulid::Ulid::new())
 }
 
-/// Provider IDs `providers logout` may delete (never mcp/relay/control keys).
-fn known_providers() -> Vec<String> {
-    let mut ids: Vec<String> = freedas_catalog::builtin_catalog()
-        .into_iter()
-        .map(|m| m.provider)
-        .collect();
-    ids.push("freedas".to_string());
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
 /// Numbered provider picker for `providers login`. The gateway is selection
 /// 1; every table provider follows in roster order.
 fn choose_provider() -> Option<String> {
@@ -3585,24 +4937,6 @@ fn confirm(question: &str) -> bool {
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-}
-
-/// Write `{"<section>": {"<key>": value}}` into the project config
-/// (`.freedas/freedas.json`), creating it when absent.
-fn write_config_entry(
-    project_root: &std::path::Path,
-    section: &str,
-    key: &str,
-    value: serde_json::Value,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = project_root.join(".freedas").join("freedas.json");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut root = read_config(&path)?;
-    root[section][key] = value;
-    std::fs::write(&path, serde_json::to_string_pretty(&root)?)?;
-    Ok(())
 }
 
 /// Append a value to an array section of a config file.
@@ -3792,5 +5126,277 @@ mod tests {
             serde_json::json!({})
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn test_paths(base: &Path, project_root: &Path) -> Paths {
+        Paths {
+            home: base.join("home"),
+            config_dir: base.join("config"),
+            data_dir: base.join("data"),
+            state_dir: base.join("state"),
+            cache_dir: base.join("cache"),
+            bin_dir: base.join("bin"),
+            project_root: project_root.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn clap_command_tree_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn positional_prompt_is_not_treated_as_directory() {
+        let dir = temp_dir("pos-prompt");
+        let existing = dir.join("repo");
+        std::fs::create_dir_all(&existing).unwrap();
+
+        let cli_prompt = Cli::parse_from(["freedas", "fix the failing test"]);
+        let (root, prompt) = crate::resolve_project_and_prompt(&cli_prompt).unwrap();
+        assert_ne!(
+            root.file_name().and_then(|s| s.to_str()),
+            Some("fix the failing test")
+        );
+        assert_eq!(prompt.as_deref(), Some("fix the failing test"));
+
+        let cli_dash = Cli::parse_from(["freedas", "-"]);
+        let (root_dash, prompt_dash) = crate::resolve_project_and_prompt(&cli_dash).unwrap();
+        assert!(root_dash.is_dir());
+        assert_eq!(prompt_dash.as_deref(), Some("-"));
+
+        let cli_dir = Cli::parse_from(["freedas", existing.to_str().unwrap()]);
+        let (root_dir, prompt_dir) = crate::resolve_project_and_prompt(&cli_dir).unwrap();
+        assert_eq!(root_dir, existing.canonicalize().unwrap());
+        assert_eq!(prompt_dir, None);
+
+        let cli_cd_prompt =
+            Cli::parse_from(["freedas", "-C", existing.to_str().unwrap(), "fix bug"]);
+        let (root_cd, prompt_cd) = crate::resolve_project_and_prompt(&cli_cd_prompt).unwrap();
+        assert_eq!(root_cd, existing.canonicalize().unwrap());
+        assert_eq!(prompt_cd.as_deref(), Some("fix bug"));
+
+        let bad_cd = Cli::parse_from(["freedas", "-C", dir.join("missing").to_str().unwrap()]);
+        assert_eq!(crate::resolve_project_and_prompt(&bad_cd).unwrap_err().0, 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn codex_parity_flags_and_subcommands_parse() {
+        let cli = Cli::parse_from([
+            "freedas",
+            "--no-alt-screen",
+            "-s",
+            "read-only",
+            "e",
+            "--yolo",
+            "--json",
+            "--skip-git-repo-check",
+            "--strict-config",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--oss",
+            "--local-provider",
+            "lmstudio",
+            "--color",
+            "never",
+            "-i",
+            "a.png,b.png",
+            "fix tests",
+        ]);
+        assert!(cli.no_alt_screen);
+        assert_eq!(cli.sandbox.as_deref(), Some("read-only"));
+        assert!(cli.oss);
+        assert_eq!(cli.local_provider.as_deref(), Some("lmstudio"));
+        assert!(cli.strict_config);
+        match cli.command {
+            Some(Commands::Run(run_args)) => {
+                assert!(run_args.command.is_none());
+                assert_eq!(run_args.task.as_deref(), Some("fix tests"));
+                assert!(run_args.json);
+                assert_eq!(run_args.color, "never");
+                assert_eq!(run_args.image, vec!["a.png", "b.png"]);
+                assert!(run_args.skip_git_repo_check);
+                assert!(run_args.ignore_user_config);
+                assert!(run_args.ignore_rules);
+                assert!(run_args.auto);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let exec_res = Cli::parse_from([
+            "freedas",
+            "exec",
+            "--json",
+            "resume",
+            "--last",
+            "--all",
+            "--include-non-interactive",
+            "continue work",
+        ]);
+        let Some(Commands::Run(exec_args)) = exec_res.command else {
+            panic!("expected Commands::Run");
+        };
+        assert!(exec_args.json);
+        assert!(matches!(
+            exec_args.command,
+            Some(ExecCommands::Resume {
+                last: true,
+                all: true,
+                include_non_interactive: true,
+                ..
+            })
+        ));
+
+        let _ = Cli::parse_from(["freedas", "exec", "fork", "ses_1", "branch"]);
+        let _ = Cli::parse_from(["freedas", "exec", "review", "--uncommitted", "--json"]);
+        let _ = Cli::parse_from(["freedas", "login", "--with-api-key", "openai"]);
+        let _ = Cli::parse_from(["freedas", "login", "--device-auth"]);
+        let _ = Cli::parse_from(["freedas", "login", "status"]);
+        let _ = Cli::parse_from(["freedas", "logout"]);
+        let _ = Cli::parse_from(["freedas", "a", "--check"]);
+        let _ = Cli::parse_from(["freedas", "features", "list"]);
+        let _ = Cli::parse_from(["freedas", "features", "enable", "vim_mode"]);
+        let _ = Cli::parse_from(["freedas", "features", "disable", "hooks"]);
+        let _ = Cli::parse_from(["freedas", "archive", "ses_1"]);
+        let _ = Cli::parse_from(["freedas", "unarchive", "ses_1"]);
+        let _ = Cli::parse_from(["freedas", "delete", "ses_1", "--yes"]);
+        let _ = Cli::parse_from(["freedas", "mcp", "list", "--json"]);
+        let _ = Cli::parse_from(["freedas", "mcp", "get", "srv", "--json"]);
+        let _ = Cli::parse_from(["freedas", "mcp", "remove", "srv", "--global"]);
+        let _ = Cli::parse_from([
+            "freedas",
+            "mcp",
+            "add",
+            "srv",
+            "--url",
+            "https://example.com/mcp",
+            "--bearer-token-env-var",
+            "MCP_TOK",
+            "--global",
+        ]);
+        let _ = Cli::parse_from([
+            "freedas",
+            "mcp",
+            "login",
+            "srv",
+            "--oauth-client-id",
+            "cid",
+            "--oauth-client-secret",
+            "csec",
+            "--scopes",
+            "read,write",
+            "--no-browser",
+        ]);
+    }
+
+    #[test]
+    fn add_dir_appends_and_preserves_config_override_order() {
+        let dir = temp_dir("add-dir");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(root.join(".freedas")).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        std::fs::write(
+            p.global_config(),
+            r#"{"sandbox": {"writable_roots": ["/configured/one"]}}"#,
+        )
+        .unwrap();
+
+        let cli = Cli::parse_from([
+            "freedas",
+            "--no-alt-screen",
+            "--add-dir",
+            "/extra/two",
+            "--config",
+            "theme=dark",
+            "run",
+            "--set",
+            "theme=light",
+            "hi",
+        ]);
+        let (cfg, _layers, overrides) = load_effective_config(&cli, &p, false, false).unwrap();
+        assert!(cfg.tui.no_alt_screen);
+        assert_eq!(cfg.theme.as_deref(), Some("light"));
+        assert_eq!(
+            cfg.sandbox.writable_roots,
+            vec!["/configured/one", "/extra/two"]
+        );
+        assert!(overrides.iter().any(|o| o.contains("writable_roots")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn strict_config_and_ignore_user_config_behave_cleanly() {
+        let dir = temp_dir("strict-ignore");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(root.join(".freedas")).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        std::fs::write(
+            p.global_config(),
+            r#"{"theme": "light", "unknown_field": true}"#,
+        )
+        .unwrap();
+        std::fs::write(p.project_config(), r#"{"variant": "high"}"#).unwrap();
+
+        let cli = Cli::parse_from(["freedas", "run", "--strict-config", "hi"]);
+        assert!(load_effective_config(&cli, &p, true, false).is_err());
+
+        let (cfg, _layers, _ovr) = load_effective_config(&cli, &p, true, true).unwrap();
+        assert_eq!(cfg.theme, None);
+        assert_eq!(cfg.variant.as_deref(), Some("high"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resume_disambiguates_last_prompt_and_archives_cross_project() {
+        let args = ResumeForkArgs {
+            session_id: Some("follow up prompt".into()),
+            last: true,
+            all: false,
+            include_non_interactive: false,
+            model: None,
+            variant: None,
+            auto: false,
+            manual: false,
+            prompt: None,
+        };
+        let (sid, prompt, _) = disambiguate_resume_fork(args);
+        assert_eq!(sid, None);
+        assert_eq!(prompt.as_deref(), Some("follow up prompt"));
+
+        let dir = temp_dir("cross-archive");
+        let p1 = dir.join("proj1");
+        let p2 = dir.join("proj2");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        let paths_obj = test_paths(&dir, &p2);
+        paths_obj.ensure_dirs().unwrap();
+        let d = Db::open(&paths_obj.db_path()).unwrap();
+        let pid1 = d.ensure_project(&p1).unwrap();
+        let s1 = d.create_session(&pid1, "build", "work", None).unwrap();
+
+        assert_eq!(archive_session_cmd(&d, &s1, true).unwrap(), 0);
+        assert!(d.get_session_any_project(&s1).unwrap().unwrap().archived);
+        assert_eq!(archive_session_cmd(&d, &s1, false).unwrap(), 0);
+        assert!(!d.get_session_any_project(&s1).unwrap().unwrap().archived);
+        assert_eq!(delete_session_cmd(&paths_obj, &d, &s1).unwrap(), 0);
+        assert!(d.get_session_any_project(&s1).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn api_key_prefix_and_env_pair_helpers_work() {
+        assert_eq!(infer_api_key_provider("sk-ant-abc"), Some("anthropic"));
+        assert_eq!(infer_api_key_provider("Bearer sk-xyz"), Some("openai"));
+        assert_eq!(infer_api_key_provider("AIza123"), Some("google"));
+        assert_eq!(infer_api_key_provider("opaque"), None);
+        assert_eq!(
+            parse_env_pair("TOKEN=a=b").unwrap(),
+            ("TOKEN".to_string(), "a=b".to_string())
+        );
+        assert!(parse_env_pair("NO_EQUALS").is_err());
     }
 }

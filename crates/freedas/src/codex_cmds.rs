@@ -1,12 +1,14 @@
 //! Codex-parity CLI commands: `doctor`, `sandbox`, `completion`, `execpolicy`,
-//! `hooks`, and non-interactive `review` diff assembly.
+//! `hooks`, `apply`, `features`, stdin/color helpers, and `review` diff assembly.
 
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use clap::CommandFactory;
 use freedas_core::config::{Config, ConfigLayerInfo};
 use freedas_core::paths::Paths;
+use freedas_db::{Db, SessionListFilter, SessionScope, SessionSummary};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DoctorCheck {
@@ -96,33 +98,27 @@ pub fn run_doctor(
             ));
         }
     }
-    let known_providers = [
-        "openai",
-        "anthropic",
-        "google",
-        "openrouter",
-        "opencode-zen",
-        "opencode-go",
-        "freedas",
-    ];
-    let configured_providers: Vec<&str> = known_providers
+    let auth_status = freedas_provider::active_auth_status(&paths.data_dir, Some(cfg));
+    let ready: Vec<String> = auth_status
+        .providers
         .iter()
-        .copied()
-        .filter(|p| {
-            freedas_provider::oauth::credential_key_for(&paths.data_dir, p)
-                .is_some_and(|k| !k.trim().is_empty())
+        .filter(|p| p.enabled && !p.expired)
+        .map(|p| {
+            if let Some(preview) = &p.masked_preview {
+                format!("{} ({preview})", p.provider)
+            } else {
+                p.provider.clone()
+            }
         })
         .collect();
-    if configured_providers.is_empty() && cfg.providers.is_empty() {
+    if ready.is_empty() {
         cred_status = "warn";
-        cred_notes
-            .push("no provider credentials configured (run `freedas providers login`)".into());
+        cred_notes.push(
+            "no provider credentials configured (run `freedas login` or set an env var such as OPENAI_API_KEY)"
+                .into(),
+        );
     } else {
-        let mut names: Vec<String> = configured_providers.iter().map(|s| (*s).into()).collect();
-        for custom in cfg.providers.keys() {
-            names.push(format!("{custom} (custom)"));
-        }
-        cred_notes.push(format!("providers ready: {}", names.join(", ")));
+        cred_notes.push(format!("providers ready: {}", ready.join(", ")));
     }
     checks.push(DoctorCheck {
         category: "auth".into(),
@@ -280,7 +276,11 @@ pub fn run_sandbox(
         .iter()
         .map(PathBuf::from)
         .collect();
-    writable.extend(extra_dirs.iter().cloned());
+    for dir in extra_dirs {
+        if !writable.contains(dir) {
+            writable.push(dir.clone());
+        }
+    }
 
     let Some(policy) = freedas_sandbox::SandboxPolicy::for_mode(
         &normalized_mode,
@@ -457,86 +457,778 @@ pub async fn run_hooks_cmd(
 /// Generate shell completion scripts dynamically from Clap's command tree.
 pub fn run_completion(shell: &str) -> Result<i32, Box<dyn std::error::Error>> {
     let cmd = crate::Cli::command();
-    let subs: Vec<(String, String)> = cmd
-        .get_subcommands()
-        .filter(|s| !s.is_hide_set())
-        .map(|s| {
-            let about = s
-                .get_about()
-                .map(|a| a.to_string().replace(['\'', '"', '\n'], " "))
-                .unwrap_or_default();
-            (s.get_name().to_string(), about)
+    match crate::completion::generate(&cmd, shell, &["freedas", "fd"]) {
+        Ok(script) => {
+            print!("{script}");
+            Ok(0)
+        }
+        Err(msg) => {
+            eprintln!("freedas completion: {msg}");
+            Ok(2)
+        }
+    }
+}
+
+/// Maximum bytes stored from a single stdin/file prompt source before truncation.
+pub const PROMPT_SOURCE_CAP: usize = 200_000;
+/// Maximum raw bytes read from stdin or a `-f/--file` input.
+pub const PROMPT_SOURCE_READ_CAP: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdinPromptMode {
+    /// Fail with exit 2 if stdin is a TTY or empty (`-` explicit stdin).
+    Required,
+    /// Return `Ok(None)` when stdin is a TTY or empty.
+    OptionalAppend,
+}
+
+/// Cap a prompt source at `PROMPT_SOURCE_CAP` on a UTF-8 boundary with a clear notice.
+pub fn cap_prompt_source(text: &str) -> String {
+    if text.len() <= PROMPT_SOURCE_CAP {
+        return text.to_string();
+    }
+    let mut end = PROMPT_SOURCE_CAP;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[truncated {} bytes]", &text[..end], text.len() - end)
+}
+
+/// Decode UTF-8 (with optional BOM) or UTF-16 LE/BE (with BOM) prompt bytes
+/// and normalize CRLF/CR line endings to LF.
+pub fn decode_prompt_bytes(bytes: &[u8]) -> Result<String, String> {
+    let decoded = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        std::str::from_utf8(rest)
+            .map(str::to_string)
+            .map_err(|e| format!("stdin is not valid UTF-8: {e}"))?
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        decode_utf16_bytes(rest, false, "UTF-16LE")?
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        decode_utf16_bytes(rest, true, "UTF-16BE")?
+    } else {
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|e| format!("stdin is not valid UTF-8: {e}"))?
+    };
+    Ok(decoded.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+fn decode_utf16_bytes(bytes: &[u8], big_endian: bool, label: &str) -> Result<String, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(format!("stdin contains truncated {label} data"));
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| {
+            if big_endian {
+                u16::from_be_bytes(pair)
+            } else {
+                u16::from_le_bytes(pair)
+            }
         })
         .collect();
-    let flags: Vec<String> = cmd
-        .get_arguments()
-        .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
-        .collect();
+    String::from_utf16(&units).map_err(|_| format!("stdin contains invalid {label} sequence"))
+}
 
-    match shell.trim().to_ascii_lowercase().as_str() {
-        "bash" => {
-            let sub_names: Vec<&str> = subs.iter().map(|(n, _)| n.as_str()).collect();
-            println!(
-                "# bash completion for freedas\n\
-_freedas_completions() {{\n\
-    local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
-    local subs=\"{}\"\n\
-    local flags=\"{}\"\n\
-    if [[ ${{COMP_CWORD}} -eq 1 ]]; then\n\
-        COMPREPLY=( $(compgen -W \"$subs $flags\" -- \"$cur\") )\n\
-    else\n\
-        COMPREPLY=( $(compgen -W \"$flags\" -- \"$cur\") )\n\
-    fi\n\
-}}\n\
-complete -F _freedas_completions freedas fd",
-                sub_names.join(" "),
-                flags.join(" ")
-            );
-            Ok(0)
-        }
-        "zsh" => {
-            println!("#compdef freedas fd\n_freedas() {{\n  local -a commands\n  commands=(");
-            for (name, about) in &subs {
-                println!("    '{name}:{about}'");
+/// Read and decode prompt input from a byte reader with bounded memory and truncation notice.
+pub fn read_prompt_from_reader(
+    reader: &mut impl Read,
+    is_tty: bool,
+    mode: StdinPromptMode,
+) -> Result<Option<String>, (i32, String)> {
+    if is_tty {
+        return match mode {
+            StdinPromptMode::Required => Err((
+                2,
+                "'-' requires prompt text piped via stdin (stdin is a terminal)".to_string(),
+            )),
+            StdinPromptMode::OptionalAppend => Ok(None),
+        };
+    }
+    let mut bytes = Vec::new();
+    reader
+        .take(PROMPT_SOURCE_READ_CAP + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| (1, format!("failed to read stdin: {e}")))?;
+    let read_truncated = bytes.len() as u64 > PROMPT_SOURCE_READ_CAP;
+    if read_truncated {
+        bytes.truncate(PROMPT_SOURCE_READ_CAP as usize);
+        if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+            if !(bytes.len() - 2).is_multiple_of(2) {
+                bytes.pop();
             }
-            println!("  )\n  _describe 'command' commands\n}}\ncompdef _freedas freedas fd");
-            Ok(0)
-        }
-        "fish" => {
-            println!("# fish completion for freedas");
-            for (name, about) in &subs {
-                println!("complete -c freedas -n '__fish_use_subcommand' -a '{name}' -d '{about}'");
-                println!("complete -c fd -n '__fish_use_subcommand' -a '{name}' -d '{about}'");
+        } else {
+            // Avoid splitting a trailing multi-byte UTF-8 sequence when truncating at 1 MiB.
+            let mut trim = 0usize;
+            while trim < 3 && bytes.len() > trim && (bytes[bytes.len() - 1 - trim] & 0xC0) == 0x80 {
+                trim += 1;
             }
-            for flag in &flags {
-                let bare = flag.trim_start_matches("--");
-                println!("complete -c freedas -l '{bare}'");
-                println!("complete -c fd -l '{bare}'");
+            if trim > 0 && bytes.len() > trim {
+                let lead = bytes[bytes.len() - 1 - trim];
+                let expected = if lead & 0xE0 == 0xC0 {
+                    2
+                } else if lead & 0xF0 == 0xE0 {
+                    3
+                } else if lead & 0xF8 == 0xF0 {
+                    4
+                } else {
+                    1
+                };
+                if trim + 1 < expected {
+                    bytes.truncate(bytes.len() - 1 - trim);
+                }
             }
-            Ok(0)
         }
-        "powershell" | "pwsh" => {
-            let quoted: Vec<String> = subs
+    }
+    let mut text = decode_prompt_bytes(&bytes).map_err(|e| (2, e))?;
+    if read_truncated {
+        text.push_str(&format!(
+            "\n[stdin truncated at {PROMPT_SOURCE_READ_CAP} bytes]"
+        ));
+    }
+    if text.trim().is_empty() {
+        return match mode {
+            StdinPromptMode::Required => Err((2, "no prompt provided via stdin".to_string())),
+            StdinPromptMode::OptionalAppend => Ok(None),
+        };
+    }
+    Ok(Some(text))
+}
+
+/// Read prompt input from process stdin.
+pub fn read_stdin_prompt(mode: StdinPromptMode) -> Result<Option<String>, (i32, String)> {
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut lock = stdin.lock();
+    read_prompt_from_reader(&mut lock, is_tty, mode)
+}
+
+/// Format positional prompt + optional piped stdin as `<stdin>...</stdin>`.
+pub fn combine_prompt_with_stdin(positional: Option<&str>, stdin_text: Option<&str>) -> String {
+    match (positional, stdin_text) {
+        (Some(pos), Some(extra)) if !pos.trim().is_empty() => {
+            let capped = cap_prompt_source(extra);
+            let sep = if capped.ends_with('\n') { "" } else { "\n" };
+            format!("{pos}\n\n<stdin>\n{capped}{sep}</stdin>")
+        }
+        (Some(pos), _) => pos.to_string(),
+        (None, Some(extra)) => cap_prompt_source(extra.trim()),
+        (None, None) => String::new(),
+    }
+}
+
+/// Fast check for whether `dir` is inside a git repository (including unborn HEAD repos).
+pub fn is_inside_git_repo(dir: &Path) -> bool {
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if canonical.ancestors().any(|a| a.join(".git").exists()) {
+        return true;
+    }
+    if std::env::var_os("GIT_DIR").is_some() {
+        return Command::new("git")
+            .args(["rev-parse", "--git-dir"])
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    }
+    false
+}
+
+/// Resolve whether ANSI color escapes should be used for `--color <auto|always|never>`.
+pub fn should_color(mode: &str, stream_is_tty: bool) -> bool {
+    match mode {
+        "always" => true,
+        "never" => false,
+        _ => stream_is_tty && std::env::var_os("NO_COLOR").is_none(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FeatureDef {
+    name: &'static str,
+    path: &'static str,
+    stage: &'static str,
+    description: &'static str,
+    enabled_val: fn() -> serde_json::Value,
+    disabled_val: fn() -> serde_json::Value,
+    is_enabled: fn(&Config) -> bool,
+}
+
+fn json_true() -> serde_json::Value {
+    serde_json::Value::Bool(true)
+}
+
+fn json_false() -> serde_json::Value {
+    serde_json::Value::Bool(false)
+}
+
+fn json_sandbox_auto() -> serde_json::Value {
+    serde_json::Value::String("auto".into())
+}
+
+fn json_sandbox_off() -> serde_json::Value {
+    serde_json::Value::String("off".into())
+}
+
+const FEATURES: &[FeatureDef] = &[
+    FeatureDef {
+        name: "hooks",
+        path: "hooks_enabled",
+        stage: "stable",
+        description: "Run lifecycle hooks from hooks.json",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.hooks_enabled,
+    },
+    FeatureDef {
+        name: "snapshots",
+        path: "snapshots",
+        stage: "stable",
+        description: "Capture shadow-git snapshots before file mutations",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.snapshots,
+    },
+    FeatureDef {
+        name: "sandbox",
+        path: "sandbox.mode",
+        stage: "stable",
+        description: "Isolate shell execution inside OS sandbox",
+        enabled_val: json_sandbox_auto,
+        disabled_val: json_sandbox_off,
+        is_enabled: |c| !matches!(c.sandbox.mode.as_str(), "off" | "false" | "disabled"),
+    },
+    FeatureDef {
+        name: "memory",
+        path: "memory.enabled",
+        stage: "stable",
+        description: "Enable persistent project and global memory",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.memory.enabled,
+    },
+    FeatureDef {
+        name: "memory_profile",
+        path: "memory.profile",
+        stage: "stable",
+        description: "Include user profile facts in memory recall",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.memory.profile,
+    },
+    FeatureDef {
+        name: "memory_distill",
+        path: "memory.distill.enabled",
+        stage: "stable",
+        description: "Distill session learnings into memory at turn end",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.memory.distill.enabled,
+    },
+    FeatureDef {
+        name: "router_learn",
+        path: "router.learn",
+        stage: "stable",
+        description: "Record outcome statistics for learned routing",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.router.learn,
+    },
+    FeatureDef {
+        name: "standards",
+        path: "standards.enabled",
+        stage: "stable",
+        description: "Run configured standards gate commands",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.standards.enabled,
+    },
+    FeatureDef {
+        name: "standards_block",
+        path: "standards.block_on_failure",
+        stage: "stable",
+        description: "Require standards gate success before finishing",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.standards.block_on_failure,
+    },
+    FeatureDef {
+        name: "standards_review",
+        path: "standards.review",
+        stage: "experimental",
+        description: "Run automated review check in standards gate",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.standards.review,
+    },
+    FeatureDef {
+        name: "vim_mode",
+        path: "vim_mode",
+        stage: "experimental",
+        description: "Enable modal vim keybindings in the TUI composer",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.vim_mode,
+    },
+    FeatureDef {
+        name: "no_alt_screen",
+        path: "tui.no_alt_screen",
+        stage: "experimental",
+        description: "Render TUI inline without entering alternate screen",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.tui.no_alt_screen,
+    },
+    FeatureDef {
+        name: "telemetry",
+        path: "telemetry",
+        stage: "stable",
+        description: "Emit anonymous usage telemetry",
+        enabled_val: json_true,
+        disabled_val: json_false,
+        is_enabled: |c| c.telemetry,
+    },
+];
+
+fn lookup_feature(key: &str) -> Option<&'static FeatureDef> {
+    let norm = key.trim().to_ascii_lowercase();
+    FEATURES
+        .iter()
+        .find(|f| f.name == norm || f.path == norm || f.name.replace('_', "-") == norm)
+}
+
+pub enum FeaturesAction<'a> {
+    List {
+        json: bool,
+    },
+    Set {
+        feature: &'a str,
+        enable: bool,
+        project: bool,
+    },
+}
+
+/// Inspect or toggle known configuration feature flags (`freedas features`).
+pub fn run_features(
+    paths: &Paths,
+    cfg: &Config,
+    action: FeaturesAction<'_>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    match action {
+        FeaturesAction::List { json } => {
+            let mut rows: Vec<_> = FEATURES
                 .iter()
-                .map(|(n, _)| format!("'{n}'"))
-                .chain(flags.iter().map(|f| format!("'{f}'")))
+                .map(|f| (f.name, f.path, f.stage, (f.is_enabled)(cfg), f.description))
                 .collect();
+            rows.sort_unstable_by_key(|r| r.0);
+            if json {
+                let items: Vec<_> = rows
+                    .iter()
+                    .map(|(name, key, stage, enabled, desc)| {
+                        serde_json::json!({
+                            "name": name,
+                            "configKey": key,
+                            "stage": stage,
+                            "enabled": enabled,
+                            "description": desc,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                let name_w = rows.iter().map(|r| r.0.len()).max().unwrap_or(8);
+                let stage_w = rows.iter().map(|r| r.2.len()).max().unwrap_or(6);
+                for (name, _key, stage, enabled, _desc) in rows {
+                    println!("{name:<name_w$}  {stage:<stage_w$}  {enabled}");
+                }
+            }
+            Ok(0)
+        }
+        FeaturesAction::Set {
+            feature,
+            enable,
+            project,
+        } => {
+            let Some(def) = lookup_feature(feature) else {
+                let valid: Vec<_> = FEATURES.iter().map(|f| f.name).collect();
+                eprintln!(
+                    "freedas features: unknown feature `{feature}` (valid: {})",
+                    valid.join(", ")
+                );
+                return Ok(2);
+            };
+            let value = if enable {
+                (def.enabled_val)()
+            } else {
+                (def.disabled_val)()
+            };
+            let target = if project {
+                let jsonc = paths.project_root.join(".freedas").join("freedas.jsonc");
+                let json = paths.project_config();
+                let file = if jsonc.exists() { jsonc } else { json };
+                freedas_core::config::save_config_key_to_file(&file, def.path, &value)?;
+                file
+            } else {
+                let (file, _) = freedas_core::config::save_config_key(paths, def.path, &value)?;
+                file
+            };
             println!(
-                "Register-ArgumentCompleter -Native -CommandName freedas,fd -ScriptBlock {{\n\
-    param($wordToComplete, $commandAst, $cursorPosition)\n\
-    @({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{\n\
-        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n\
-    }}\n\
-}}",
-                quoted.join(", ")
+                "{} {} ({}={}) in {}",
+                if enable { "enabled" } else { "disabled" },
+                def.name,
+                def.path,
+                value,
+                target.display()
             );
             Ok(0)
         }
-        other => {
-            eprintln!(
-                "freedas completion: unsupported shell `{other}` (use bash, zsh, fish, or powershell)"
+    }
+}
+
+/// Summarize unified diff file additions and deletions.
+pub fn summarize_diff(diff: &str) -> Vec<(String, u32, u32)> {
+    let mut files = Vec::new();
+    let mut current: Option<(String, u32, u32)> = None;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(done) = current.take() {
+                files.push(done);
+            }
+            let path = rest.strip_prefix("b/").unwrap_or(rest).trim().to_string();
+            if path != "/dev/null" {
+                current = Some((path, 0, 0));
+            }
+        } else if let Some(rest) = line.strip_prefix("diff --git ")
+            && current.is_none()
+            && let Some((_, b)) = rest.split_once(" b/")
+        {
+            current = Some((b.to_string(), 0, 0));
+        } else if let Some(file) = current.as_mut() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                file.1 += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                file.2 += 1;
+            }
+        }
+    }
+    if let Some(done) = current {
+        files.push(done);
+    }
+    files
+}
+
+fn collect_diff_from_session(
+    paths: &Paths,
+    db: &Db,
+    target_root: &Path,
+    summary: &SessionSummary,
+) -> Result<String, Box<dyn std::error::Error>> {
+    // 1. If the session ran in a separate directory (e.g. a git worktree), inspect its git diff.
+    let session_dir = PathBuf::from(if summary.cwd.is_empty() {
+        &summary.project_root
+    } else {
+        &summary.cwd
+    });
+    let target_canon = target_root
+        .canonicalize()
+        .unwrap_or_else(|_| target_root.to_path_buf());
+    let session_canon = session_dir
+        .canonicalize()
+        .unwrap_or_else(|_| session_dir.clone());
+    if session_canon != target_canon && session_dir.is_dir() && is_inside_git_repo(&session_dir) {
+        let out = Command::new("git")
+            .args(["diff", "--no-color", "--no-ext-diff", "HEAD", "--"])
+            .current_dir(&session_dir)
+            .output()?;
+        let mut combined = if out.status.success() {
+            String::from_utf8_lossy(&out.stdout).to_string()
+        } else {
+            let fallback = Command::new("git")
+                .args(["diff", "--no-color", "--no-ext-diff", "--"])
+                .current_dir(&session_dir)
+                .output()?;
+            String::from_utf8_lossy(&fallback.stdout).to_string()
+        };
+        collect_untracked_diffs(&session_dir, &mut combined);
+        if !combined.trim().is_empty() {
+            return Ok(combined);
+        }
+    }
+
+    // 2. Shadow-git snapshot diff (first -> last snapshot for the session).
+    let snapshots = db.list_snapshot_rows(&summary.id)?;
+    let repo_git = paths.snapshot_dir(&summary.project_id).join("repo.git");
+    if snapshots.len() >= 2 && repo_git.exists() {
+        let first = &snapshots[0].commit_sha;
+        let last = &snapshots[snapshots.len() - 1].commit_sha;
+        let out = Command::new("git")
+            .args([
+                "--git-dir",
+                repo_git.to_string_lossy().as_ref(),
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                first,
+                last,
+            ])
+            .current_dir(target_root)
+            .output()?;
+        if out.status.success() {
+            let diff = String::from_utf8_lossy(&out.stdout).to_string();
+            if !diff.trim().is_empty() {
+                return Ok(diff);
+            }
+        }
+    }
+
+    // 3. Fallback: aggregate tool diff metadata recorded on this session's turns.
+    let mut tool_diffs = String::new();
+    for msg in db.list_messages(&summary.id)? {
+        for part in db.list_parts(&summary.id, &msg.id)? {
+            if part.kind != "tool" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&part.data)
+                && let Some(d) = v["metadata"]["diff"].as_str()
+                && !d.trim().is_empty()
+            {
+                if !tool_diffs.is_empty() && !tool_diffs.ends_with('\n') {
+                    tool_diffs.push('\n');
+                }
+                tool_diffs.push_str(d);
+            }
+        }
+    }
+    Ok(tool_diffs)
+}
+
+fn run_git_apply(
+    root: &Path,
+    diff: &str,
+    extra_args: &[&str],
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .arg("apply")
+        .args(extra_args)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(diff.as_bytes())?;
+    }
+    Ok(child.wait_with_output()?)
+}
+
+/// Apply the latest session or worktree diff to `project_root` (`freedas apply`).
+pub fn run_apply(
+    paths: &Paths,
+    db: &Db,
+    project_root: &Path,
+    session_id: Option<&str>,
+    check_only: bool,
+    three_way: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if !is_inside_git_repo(project_root) {
+        eprintln!(
+            "freedas apply: {} is not inside a git repository",
+            project_root.display()
+        );
+        return Ok(1);
+    }
+
+    let summary = if let Some(sid) = session_id {
+        match db.get_session_any_project(sid)? {
+            Some(s) => s,
+            None => {
+                eprintln!("freedas: session {sid} not found");
+                return Ok(2);
+            }
+        }
+    } else {
+        let pid = db.ensure_project(project_root)?;
+        let wt_prefix = paths.worktree_dir(&pid).to_string_lossy().to_string();
+        let mut candidates = db.query_sessions(&SessionListFilter {
+            scope: SessionScope::Project(pid.clone()),
+            include_archived: false,
+            only_archived: false,
+            include_non_interactive: true,
+            search: None,
+            limit: 15,
+            offset: 0,
+        })?;
+        for (row, root) in db.list_all_sessions(30, false)? {
+            if root.starts_with(&wt_prefix)
+                && !candidates.iter().any(|c| c.id == row.id)
+                && let Some(full) = db.get_session_any_project(&row.id)?
+            {
+                candidates.push(full);
+            }
+        }
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        let mut chosen = None;
+        for cand in &candidates {
+            if let Ok(d) = collect_diff_from_session(paths, db, project_root, cand)
+                && !d.trim().is_empty()
+            {
+                chosen = Some((cand.clone(), d));
+                break;
+            }
+        }
+        match chosen {
+            Some((s, diff)) => {
+                return apply_resolved_diff(project_root, &s.id, &diff, check_only, three_way);
+            }
+            None => {
+                eprintln!("freedas apply: no session diff found for this project");
+                return Ok(1);
+            }
+        }
+    };
+
+    let diff = collect_diff_from_session(paths, db, project_root, &summary)?;
+    if diff.trim().is_empty() {
+        eprintln!("freedas apply: no diff found for session {}", summary.id);
+        return Ok(1);
+    }
+    apply_resolved_diff(project_root, &summary.id, &diff, check_only, three_way)
+}
+
+fn apply_resolved_diff(
+    project_root: &Path,
+    session_id: &str,
+    diff: &str,
+    check_only: bool,
+    three_way: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let files = summarize_diff(diff);
+    for (path, added, removed) in &files {
+        println!("  {path} (+{added}, -{removed})");
+    }
+
+    let check = run_git_apply(project_root, diff, &["--check"])?;
+    if check.status.success() {
+        if check_only {
+            println!(
+                "session {session_id}: diff applies cleanly ({} file(s))",
+                files.len()
             );
-            Ok(2)
+            return Ok(0);
+        }
+        let applied = run_git_apply(project_root, diff, &[])?;
+        if !applied.status.success() {
+            let err = String::from_utf8_lossy(&applied.stderr);
+            eprintln!("freedas apply: git apply failed:\n{}", err.trim());
+            return Ok(1);
+        }
+        println!(
+            "applied diff from session {session_id} ({} file(s))",
+            files.len()
+        );
+        return Ok(0);
+    }
+
+    let rev = run_git_apply(project_root, diff, &["--reverse", "--check"])?;
+    if rev.status.success() {
+        println!("session {session_id}: changes are already applied in the working tree");
+        return Ok(0);
+    }
+
+    if three_way && !check_only {
+        let merged = run_git_apply(project_root, diff, &["--3way"])?;
+        let stderr = String::from_utf8_lossy(&merged.stderr);
+        if merged.status.success() {
+            println!(
+                "applied diff from session {session_id} with 3-way merge ({} file(s))",
+                files.len()
+            );
+            return Ok(0);
+        }
+        eprintln!(
+            "freedas apply: 3-way merge hit conflicts:\n{}",
+            stderr.trim()
+        );
+        return Ok(1);
+    }
+
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    eprintln!(
+        "freedas apply: patch does not apply cleanly (pass --3way to attempt merge):\n{}",
+        stderr.trim()
+    );
+    Ok(1)
+}
+
+fn collect_untracked_diffs(project_root: &Path, combined: &mut String) {
+    const MAX_UNTRACKED_BYTES: u64 = 64 * 1024;
+    let untracked = Command::new("git")
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
+        .current_dir(project_root)
+        .output();
+    if let Ok(out) = untracked
+        && out.status.success()
+    {
+        for raw in out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .take(200)
+        {
+            let file = String::from_utf8_lossy(raw).to_string();
+            let rel = Path::new(&file);
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                continue;
+            }
+            let path = project_root.join(rel);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            let Ok(file_handle) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if std::io::Read::take(file_handle, MAX_UNTRACKED_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                continue;
+            }
+            if bytes.iter().take(8192).any(|b| *b == 0) {
+                continue;
+            }
+            let truncated = bytes.len() as u64 > MAX_UNTRACKED_BYTES;
+            bytes.truncate(MAX_UNTRACKED_BYTES as usize);
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            combined.push_str(&format!(
+                "diff --git a/{file} b/{file}
+new file mode 100644
+--- /dev/null
++++ b/{file}
+@@ -0,0 +1,{} @@
+",
+                lines.len()
+            ));
+            for line in lines {
+                combined.push('+');
+                combined.push_str(line);
+                combined.push('\n');
+            }
+            if truncated {
+                combined.push_str("# [untracked file truncated]\n");
+            }
         }
     }
 }
@@ -551,7 +1243,6 @@ pub fn build_review_prompt(
     custom_prompt: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     const MAX_DIFF_BYTES: usize = 180_000;
-    const MAX_UNTRACKED_BYTES: u64 = 64 * 1024;
     let git_out = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
         let out = Command::new("git")
             .args(args)
@@ -596,72 +1287,7 @@ pub fn build_review_prompt(
         let _ = uncommitted;
         let mut combined = git_out(&["diff", "--no-color", "HEAD", "--"])
             .unwrap_or_else(|_| git_out(&["diff", "--no-color", "--"]).unwrap_or_default());
-        let untracked = Command::new("git")
-            .args(["ls-files", "-z", "--others", "--exclude-standard"])
-            .current_dir(project_root)
-            .output();
-        if let Ok(out) = untracked
-            && out.status.success()
-        {
-            for raw in out
-                .stdout
-                .split(|b| *b == 0)
-                .filter(|p| !p.is_empty())
-                .take(200)
-            {
-                let file = String::from_utf8_lossy(raw).to_string();
-                let rel = Path::new(&file);
-                if rel.is_absolute()
-                    || rel
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    continue;
-                }
-                let path = project_root.join(rel);
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                let mut bytes = Vec::new();
-                let Ok(file_handle) = std::fs::File::open(&path) else {
-                    continue;
-                };
-                use std::io::Read as _;
-                if std::io::Read::take(file_handle, MAX_UNTRACKED_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .is_err()
-                {
-                    continue;
-                }
-                if bytes.iter().take(8192).any(|b| *b == 0) {
-                    continue;
-                }
-                let truncated = bytes.len() as u64 > MAX_UNTRACKED_BYTES;
-                bytes.truncate(MAX_UNTRACKED_BYTES as usize);
-                let text = String::from_utf8_lossy(&bytes);
-                let lines: Vec<&str> = text.lines().collect();
-                combined.push_str(&format!(
-                    "diff --git a/{file} b/{file}
-new file mode 100644
---- /dev/null
-+++ b/{file}
-@@ -0,0 +1,{} @@
-",
-                    lines.len()
-                ));
-                for line in lines {
-                    combined.push('+');
-                    combined.push_str(line);
-                    combined.push('\n');
-                }
-                if truncated {
-                    combined.push_str("# [untracked file truncated]\n");
-                }
-            }
-        }
+        collect_untracked_diffs(project_root, &mut combined);
         ("uncommitted working tree changes".into(), combined)
     };
 
@@ -721,5 +1347,246 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("invalid base revision"), "{err}");
+    }
+
+    #[test]
+    fn decode_prompt_bytes_handles_utf8_and_utf16_boms() {
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(b"hello\r\nworld");
+        assert_eq!(decode_prompt_bytes(&utf8_bom).unwrap(), "hello\nworld");
+
+        let mut utf16le = vec![0xFF, 0xFE];
+        for u in "hi\r\n".encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_prompt_bytes(&utf16le).unwrap(), "hi\n");
+
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in "ok".encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_prompt_bytes(&utf16be).unwrap(), "ok");
+
+        assert!(decode_prompt_bytes(&[0xFF, 0xFE, 0x61]).is_err());
+    }
+
+    #[test]
+    fn read_prompt_from_reader_caps_and_combines_stdin() {
+        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(
+            read_prompt_from_reader(&mut empty, false, StdinPromptMode::OptionalAppend).unwrap(),
+            None
+        );
+        let mut empty_req = std::io::Cursor::new(b"   \n".as_slice());
+        assert_eq!(
+            read_prompt_from_reader(&mut empty_req, false, StdinPromptMode::Required)
+                .unwrap_err()
+                .0,
+            2
+        );
+        let mut tty_req = std::io::Cursor::new(b"x".as_slice());
+        assert_eq!(
+            read_prompt_from_reader(&mut tty_req, true, StdinPromptMode::Required)
+                .unwrap_err()
+                .0,
+            2
+        );
+
+        let huge = vec![b'a'; (PROMPT_SOURCE_READ_CAP as usize) + 64];
+        let mut huge_reader = std::io::Cursor::new(huge);
+        let read = read_prompt_from_reader(&mut huge_reader, false, StdinPromptMode::Required)
+            .unwrap()
+            .unwrap();
+        assert!(read.contains("stdin truncated"), "{read}");
+
+        let combined = combine_prompt_with_stdin(Some("review"), Some("diff text"));
+        assert_eq!(combined, "review\n\n<stdin>\ndiff text\n</stdin>");
+    }
+
+    #[test]
+    fn features_toggle_preserves_jsonc_and_passes_strict_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = Paths {
+            home: dir.path().join("home"),
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            bin_dir: dir.path().join("bin"),
+            project_root: root.clone(),
+        };
+        p.ensure_dirs().unwrap();
+        let jsonc = p.config_dir.join("freedas.jsonc");
+        std::fs::write(
+            &jsonc,
+            "{\n  // keep comment\n  \"hooks_enabled\": true\n}\n",
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        assert_eq!(
+            run_features(
+                &p,
+                &cfg,
+                FeaturesAction::Set {
+                    feature: "vim_mode",
+                    enable: true,
+                    project: false
+                }
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_features(
+                &p,
+                &cfg,
+                FeaturesAction::Set {
+                    feature: "hooks",
+                    enable: false,
+                    project: false
+                }
+            )
+            .unwrap(),
+            0
+        );
+        let saved = std::fs::read_to_string(&jsonc).unwrap();
+        assert!(saved.contains("// keep comment"), "{saved}");
+        let (reloaded, _) = freedas_core::config::load_detailed_strict(
+            &p,
+            &freedas_core::config::LoadOptions::default(),
+        )
+        .unwrap();
+        assert!(reloaded.vim_mode);
+        assert!(!reloaded.hooks_enabled);
+    }
+
+    #[test]
+    fn apply_applies_worktree_diff_and_reports_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init"]);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        git(
+            &repo,
+            &["worktree", "add", "-b", "wt1", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("a.txt"), "one\nchanged\n").unwrap();
+        std::fs::write(wt.join("b.txt"), "brand new\n").unwrap();
+
+        let p = Paths {
+            home: dir.path().join("home"),
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            bin_dir: dir.path().join("bin"),
+            project_root: repo.clone(),
+        };
+        p.ensure_dirs().unwrap();
+        let db = Db::open(&p.db_path()).unwrap();
+        let pid_wt = db.ensure_project(&wt).unwrap();
+        let sid = db
+            .create_session_with(
+                &pid_wt,
+                "build",
+                "wt work",
+                None,
+                Some(wt.to_str().unwrap()),
+                true,
+            )
+            .unwrap();
+
+        // Check-only leaves tree untouched.
+        assert_eq!(
+            run_apply(&p, &db, &repo, Some(&sid), true, false).unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert!(!repo.join("b.txt").exists());
+
+        // Real apply writes both changes.
+        assert_eq!(
+            run_apply(&p, &db, &repo, Some(&sid), false, false).unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "one\nchanged\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("b.txt")).unwrap(),
+            "brand new\n"
+        );
+
+        // Re-running detects already-applied changes cleanly.
+        assert_eq!(
+            run_apply(&p, &db, &repo, Some(&sid), false, false).unwrap(),
+            0
+        );
+
+        // Conflicting working tree returns exit 1 cleanly.
+        std::fs::write(repo.join("a.txt"), "one\nconflict\n").unwrap();
+        assert_eq!(
+            run_apply(&p, &db, &repo, Some(&sid), false, false).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn git_repo_detection_and_color_mode_work() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_inside_git_repo(dir.path()));
+        git(dir.path(), &["init"]);
+        assert!(is_inside_git_repo(dir.path()));
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(is_inside_git_repo(&sub));
+
+        assert!(should_color("always", false));
+        assert!(!should_color("never", true));
+        assert!(!should_color("auto", false));
+    }
+
+    #[test]
+    fn real_cli_completion_covers_nested_commands_and_enums() {
+        let cmd = crate::Cli::command();
+        for sh in ["bash", "zsh", "fish", "powershell", "elvish"] {
+            let script = crate::completion::generate(&cmd, sh, &["freedas", "fd"]).unwrap();
+            for expected in [
+                "exec",
+                "resume",
+                "login",
+                "features",
+                "apply",
+                "mcp",
+                "no-alt-screen",
+                "yolo",
+                "lmstudio",
+                "json",
+            ] {
+                assert!(script.contains(expected), "{sh} missing {expected}");
+            }
+        }
     }
 }
