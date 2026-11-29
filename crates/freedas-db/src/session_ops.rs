@@ -1,7 +1,162 @@
-use crate::Db;
+use crate::{Db, PromptHistoryRow, SessionListFilter, SessionScope, SessionSummary};
 use freedas_core::Result;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use std::collections::HashMap;
+use std::path::Path;
+
+fn canonical_str(path: &str) -> Option<String> {
+    Path::new(path)
+        .canonicalize()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+fn snippet_from_text(text: &str) -> Option<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 160;
+    if flat.chars().count() <= MAX_CHARS {
+        Some(flat)
+    } else {
+        let mut out: String = flat.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
+fn format_model_label(provider: Option<&str>, model_id: Option<&str>) -> Option<String> {
+    let id = model_id.map(str::trim).filter(|s| !s.is_empty())?;
+    match provider.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) if !id.starts_with(&format!("{p}/")) => Some(format!("{p}/{id}")),
+        _ => Some(id.to_string()),
+    }
+}
+
+fn latest_role_preview(
+    conn: &Connection,
+    session_id: &str,
+    role: &str,
+) -> Result<Option<(i64, i64, String)>> {
+    let row: Option<(i64, i64, String)> = conn
+        .query_row(
+            "SELECT m.created_at, m.rowid, p.data \
+             FROM messages m \
+             JOIN parts p ON p.message_id = m.id \
+             WHERE m.session_id = ?1 AND m.role = ?2 AND p.kind = 'text' \
+               AND json_valid(p.data) \
+               AND TRIM(COALESCE(json_extract(p.data, '$.text'), '')) != '' \
+             ORDER BY m.created_at DESC, m.rowid DESC, p.idx DESC \
+             LIMIT 1",
+            params![session_id, role],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((created_at, rowid, data)) = row else {
+        return Ok(None);
+    };
+    let text = serde_json::from_str::<serde_json::Value>(&data)
+        .ok()
+        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+        .and_then(|t| snippet_from_text(&t));
+    Ok(text.map(|snippet| (created_at, rowid, snippet)))
+}
+
+fn fallback_message_model(conn: &Connection, session_id: &str) -> Result<Option<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT model FROM messages \
+             WHERE session_id = ?1 AND role = 'assistant' AND model IS NOT NULL AND TRIM(model) != '' \
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(s) = v.as_str() {
+            return Ok((!s.trim().is_empty()).then(|| s.trim().to_string()));
+        }
+        let prov = v
+            .get("providerID")
+            .or_else(|| v.get("provider"))
+            .and_then(|x| x.as_str());
+        let id = v
+            .get("modelID")
+            .or_else(|| v.get("id"))
+            .or_else(|| v.get("model"))
+            .and_then(|x| x.as_str());
+        return Ok(format_model_label(prov, id));
+    }
+    Ok(Some(raw))
+}
+
+struct RawSessionMeta {
+    id: String,
+    project_id: String,
+    parent_id: Option<String>,
+    title: String,
+    agent: String,
+    status: String,
+    cwd: String,
+    project_root: String,
+    model_provider: Option<String>,
+    model_id: Option<String>,
+    model_variant: Option<String>,
+    archived: bool,
+    interactive: bool,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn enrich_session_summary(conn: &Connection, raw: RawSessionMeta) -> Result<SessionSummary> {
+    let message_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+        params![raw.id],
+        |r| r.get(0),
+    )?;
+    let user_msg = latest_role_preview(conn, &raw.id, "user")?;
+    let assistant_msg = latest_role_preview(conn, &raw.id, "assistant")?;
+    let preview = match (&user_msg, &assistant_msg) {
+        (Some(u), Some(a)) => {
+            if (a.0, a.1) >= (u.0, u.1) {
+                Some(a.2.clone())
+            } else {
+                Some(u.2.clone())
+            }
+        }
+        (None, Some(a)) => Some(a.2.clone()),
+        (Some(u), None) => Some(u.2.clone()),
+        (None, None) => None,
+    };
+    let model = format_model_label(raw.model_provider.as_deref(), raw.model_id.as_deref())
+        .or(fallback_message_model(conn, &raw.id)?);
+    Ok(SessionSummary {
+        id: raw.id,
+        project_id: raw.project_id,
+        parent_id: raw.parent_id,
+        title: raw.title,
+        agent: raw.agent,
+        status: raw.status,
+        cwd: raw.cwd,
+        project_root: raw.project_root,
+        model,
+        model_provider: raw.model_provider,
+        model_id: raw.model_id,
+        model_variant: raw.model_variant,
+        archived: raw.archived,
+        interactive: raw.interactive,
+        message_count: usize::try_from(message_count).unwrap_or(0),
+        last_user_preview: user_msg.map(|u| u.2),
+        last_assistant_preview: assistant_msg.map(|a| a.2),
+        preview,
+        created_at: raw.created_at,
+        updated_at: raw.updated_at,
+    })
+}
 
 impl Db {
     pub fn record_snapshot(
@@ -263,5 +418,372 @@ impl Db {
         }
         tx.commit()?;
         Ok(new_id)
+    }
+
+    /// Create a session with optional working directory and interactive flag.
+    pub fn create_session_with(
+        &self,
+        project_id: &str,
+        agent: &str,
+        title: &str,
+        workspace: Option<&str>,
+        cwd: Option<&str>,
+        interactive: bool,
+    ) -> Result<String> {
+        let id = format!("ses_{}", ulid::Ulid::new());
+        let now = freedas_core::paths::now_ms();
+        let cwd_clean = cwd.map(str::trim).filter(|s| !s.is_empty());
+        self.lock().execute(
+            "INSERT INTO sessions (id, project_id, title, agent, workspace_id, status, cwd, interactive, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'idle', ?6, ?7, ?8, ?8)",
+            params![
+                id,
+                project_id,
+                title,
+                agent,
+                workspace,
+                cwd_clean,
+                i64::from(interactive),
+                now
+            ],
+        )?;
+        Ok(id)
+    }
+
+    /// Update a session's recorded working directory.
+    pub fn set_session_cwd(&self, session_id: &str, cwd: &str) -> Result<bool> {
+        let updated = self.lock().execute(
+            "UPDATE sessions SET cwd = ?1, updated_at = ?2 WHERE id = ?3",
+            params![cwd, freedas_core::paths::now_ms(), session_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Mark whether a session is interactive (`true`) or headless/non-interactive (`false`).
+    pub fn set_session_interactive(&self, session_id: &str, interactive: bool) -> Result<bool> {
+        let updated = self.lock().execute(
+            "UPDATE sessions SET interactive = ?1, updated_at = ?2 WHERE id = ?3",
+            params![
+                i64::from(interactive),
+                freedas_core::paths::now_ms(),
+                session_id
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Rename a session and report whether a row matched `session_id`.
+    pub fn try_rename_session(&self, session_id: &str, title: &str) -> Result<bool> {
+        let updated = self.lock().execute(
+            "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![title, freedas_core::paths::now_ms(), session_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Record a submitted prompt for cross-session history recall (`Up` / `Ctrl+R` / `Ctrl+S`).
+    /// Blank prompts are ignored (`Ok(0)`). Consecutive identical prompts in the same `cwd`
+    /// bump the existing entry's timestamp rather than inserting duplicates.
+    pub fn record_prompt_history(
+        &self,
+        project_id: Option<&str>,
+        cwd: &str,
+        prompt_text: &str,
+    ) -> Result<i64> {
+        if prompt_text.trim().is_empty() {
+            return Ok(0);
+        }
+        let pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+        let now = freedas_core::paths::now_ms();
+        let conn = self.lock();
+        let latest: Option<(i64, String, String)> = conn
+            .query_row(
+                "SELECT id, cwd, prompt_text FROM prompt_history ORDER BY created_at DESC, id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((prev_id, prev_cwd, prev_text)) = latest
+            && prev_text == prompt_text
+            && prev_cwd == cwd
+        {
+            conn.execute(
+                "UPDATE prompt_history SET created_at = ?1, project_id = COALESCE(?2, project_id) WHERE id = ?3",
+                params![now, pid, prev_id],
+            )?;
+            return Ok(prev_id);
+        }
+        conn.execute(
+            "INSERT INTO prompt_history (project_id, cwd, prompt_text, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![pid, cwd, prompt_text, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// List recent prompt history newest-first, optionally scoped to a `project_id` or `cwd`.
+    pub fn list_prompt_history(
+        &self,
+        limit: usize,
+        project_filter: Option<&str>,
+    ) -> Result<Vec<PromptHistoryRow>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lim = super::limit_i64(limit);
+        let filter = project_filter.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.lock();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PromptHistoryRow> {
+            Ok(PromptHistoryRow {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                cwd: r.get(2)?,
+                prompt_text: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        };
+        let rows = match filter {
+            Some(f) => {
+                let canon = canonical_str(f);
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, cwd, prompt_text, created_at \
+                     FROM prompt_history \
+                     WHERE project_id = ?1 OR cwd = ?1 OR (?2 IS NOT NULL AND cwd = ?2) \
+                     ORDER BY created_at DESC, id DESC LIMIT ?3",
+                )?;
+                stmt.query_map(params![f, canon, lim], map_row)?
+                    .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, cwd, prompt_text, created_at \
+                     FROM prompt_history \
+                     ORDER BY created_at DESC, id DESC LIMIT ?1",
+                )?;
+                stmt.query_map(params![lim], map_row)?
+                    .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+            }
+        };
+        Ok(rows)
+    }
+
+    /// Case-insensitive substring search across cross-session prompt history, newest-first.
+    pub fn search_prompt_history(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<PromptHistoryRow>> {
+        self.search_prompt_history_in(query, limit, None)
+    }
+
+    /// Case-insensitive substring search in prompt history, optionally scoped to a `project_id` or `cwd`.
+    pub fn search_prompt_history_in(
+        &self,
+        query: &str,
+        limit: usize,
+        project_filter: Option<&str>,
+    ) -> Result<Vec<PromptHistoryRow>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.list_prompt_history(limit, project_filter);
+        }
+        let lim = super::limit_i64(limit);
+        let filter = project_filter.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.lock();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PromptHistoryRow> {
+            Ok(PromptHistoryRow {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                cwd: r.get(2)?,
+                prompt_text: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        };
+        let rows = match filter {
+            Some(f) => {
+                let canon = canonical_str(f);
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, cwd, prompt_text, created_at \
+                     FROM prompt_history \
+                     WHERE INSTR(LOWER(prompt_text), ?1) > 0 \
+                       AND (project_id = ?2 OR cwd = ?2 OR (?3 IS NOT NULL AND cwd = ?3)) \
+                     ORDER BY created_at DESC, id DESC LIMIT ?4",
+                )?;
+                stmt.query_map(params![q, f, canon, lim], map_row)?
+                    .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, cwd, prompt_text, created_at \
+                     FROM prompt_history \
+                     WHERE INSTR(LOWER(prompt_text), ?1) > 0 \
+                     ORDER BY created_at DESC, id DESC LIMIT ?2",
+                )?;
+                stmt.query_map(params![q, lim], map_row)?
+                    .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+            }
+        };
+        Ok(rows)
+    }
+
+    /// Rich paginated session listing for `resume_picker` and CLI filtering.
+    pub fn query_sessions(&self, filter: &SessionListFilter) -> Result<Vec<SessionSummary>> {
+        if filter.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut conditions: Vec<String> = Vec::new();
+        let mut bind: Vec<SqlValue> = Vec::new();
+        let mut push_param = |v: SqlValue| -> usize {
+            bind.push(v);
+            bind.len()
+        };
+
+        match &filter.scope {
+            SessionScope::All => {}
+            SessionScope::Project(pid) => {
+                let p1 = push_param(SqlValue::Text(pid.clone()));
+                conditions.push(format!("s.project_id = ?{p1}"));
+            }
+            SessionScope::Cwd(cwd) => {
+                let p1 = push_param(SqlValue::Text(cwd.clone()));
+                if let Some(canon) = canonical_str(cwd).filter(|c| c != cwd) {
+                    let p2 = push_param(SqlValue::Text(canon));
+                    conditions.push(format!(
+                        "(COALESCE(NULLIF(s.cwd, ''), p.root) IN (?{p1}, ?{p2}) \
+                         OR COALESCE(NULLIF(s.cwd, ''), p.canonical) IN (?{p1}, ?{p2}))"
+                    ));
+                } else {
+                    conditions.push(format!(
+                        "(COALESCE(NULLIF(s.cwd, ''), p.root) = ?{p1} \
+                         OR COALESCE(NULLIF(s.cwd, ''), p.canonical) = ?{p1})"
+                    ));
+                }
+            }
+        }
+
+        if filter.only_archived {
+            conditions.push("s.archived = 1".to_string());
+        } else if !filter.include_archived {
+            conditions.push("s.archived = 0".to_string());
+        }
+
+        if !filter.include_non_interactive {
+            conditions.push(
+                "s.interactive != 0 AND s.parent_id IS NULL \
+                 AND COALESCE(json_extract(s.metadata, '$.non_interactive'), 0) = 0"
+                    .to_string(),
+            );
+        }
+
+        if let Some(q) = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pq = push_param(SqlValue::Text(q.to_lowercase()));
+            conditions.push(format!(
+                "(INSTR(LOWER(s.title), ?{pq}) > 0 \
+                 OR INSTR(LOWER(s.id), ?{pq}) > 0 \
+                 OR INSTR(LOWER(COALESCE(NULLIF(s.cwd, ''), p.root)), ?{pq}) > 0 \
+                 OR INSTR(LOWER(COALESCE(s.model_id, '')), ?{pq}) > 0 \
+                 OR INSTR(LOWER(s.agent), ?{pq}) > 0 \
+                 OR EXISTS (SELECT 1 FROM parts pt WHERE pt.session_id = s.id AND pt.kind = 'text' \
+                    AND json_valid(pt.data) AND INSTR(LOWER(COALESCE(json_extract(pt.data, '$.text'), '')), ?{pq}) > 0))"
+            ));
+        }
+
+        let where_sql = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+        let p_limit = push_param(SqlValue::Integer(super::limit_i64(filter.limit)));
+        let p_offset = push_param(SqlValue::Integer(super::limit_i64(filter.offset)));
+        let sql = format!(
+            "SELECT s.id, s.project_id, s.parent_id, s.title, s.agent, s.status, \
+                    COALESCE(NULLIF(s.cwd, ''), p.root), p.root, \
+                    s.model_provider, s.model_id, s.model_variant, s.archived, s.interactive, \
+                    s.created_at, s.updated_at \
+             FROM sessions s \
+             JOIN projects p ON p.id = s.project_id \
+             {where_sql} \
+             ORDER BY s.updated_at DESC, s.rowid DESC \
+             LIMIT ?{p_limit} OFFSET ?{p_offset}"
+        );
+
+        let conn = self.lock();
+        let raw_rows: Vec<RawSessionMeta> = {
+            let mut stmt = conn.prepare(&sql)?;
+            stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
+                Ok(RawSessionMeta {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    parent_id: r.get(2)?,
+                    title: r.get(3)?,
+                    agent: r.get(4)?,
+                    status: r.get(5)?,
+                    cwd: r.get(6)?,
+                    project_root: r.get(7)?,
+                    model_provider: r.get(8)?,
+                    model_id: r.get(9)?,
+                    model_variant: r.get(10)?,
+                    archived: r.get::<_, i64>(11)? != 0,
+                    interactive: r.get::<_, i64>(12)? != 0,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+        };
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            out.push(enrich_session_summary(&conn, raw)?);
+        }
+        Ok(out)
+    }
+
+    /// Look up any session by ID across all projects (regardless of archived/interactive status),
+    /// returning its full summary including `cwd` and `project_root` so callers can handle CWD mismatches.
+    pub fn get_session_any_project(&self, id: &str) -> Result<Option<SessionSummary>> {
+        if id.trim().is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock();
+        let raw: Option<RawSessionMeta> = conn
+            .query_row(
+                "SELECT s.id, s.project_id, s.parent_id, s.title, s.agent, s.status, \
+                        COALESCE(NULLIF(s.cwd, ''), p.root), p.root, \
+                        s.model_provider, s.model_id, s.model_variant, s.archived, s.interactive, \
+                        s.created_at, s.updated_at \
+                 FROM sessions s \
+                 JOIN projects p ON p.id = s.project_id \
+                 WHERE s.id = ?1",
+                params![id],
+                |r| {
+                    Ok(RawSessionMeta {
+                        id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        parent_id: r.get(2)?,
+                        title: r.get(3)?,
+                        agent: r.get(4)?,
+                        status: r.get(5)?,
+                        cwd: r.get(6)?,
+                        project_root: r.get(7)?,
+                        model_provider: r.get(8)?,
+                        model_id: r.get(9)?,
+                        model_variant: r.get(10)?,
+                        archived: r.get::<_, i64>(11)? != 0,
+                        interactive: r.get::<_, i64>(12)? != 0,
+                        created_at: r.get(13)?,
+                        updated_at: r.get(14)?,
+                    })
+                },
+            )
+            .optional()?;
+        raw.map(|r| enrich_session_summary(&conn, r)).transpose()
     }
 }

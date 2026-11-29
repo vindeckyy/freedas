@@ -292,5 +292,6 @@ pub async fn pull_skill(
         }
         entry.unpack_in(dest).map_err(|e| e.to_string())?;
     }
+    crate::invalidate_discovery_cache();
     Ok(format!("pulled skill {name}"))
 }

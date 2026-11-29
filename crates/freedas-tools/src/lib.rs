@@ -8,7 +8,7 @@ use freedas_core::config::Config;
 use freedas_core::{FreedasError, Result};
 pub use freedas_permission::execpolicy;
 use freedas_permission::{Effect, combine, scan_shell};
-pub use patch::{ApplyPatchTool, PatchTool};
+pub use patch::{ApplyPatchTool, PatchParseError, PatchTool};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -27,6 +27,229 @@ pub enum PermissionReply {
     Reject,
 }
 
+fn default_allow_freeform() -> bool {
+    true
+}
+
+/// Selectable option for [`QuestionPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// Structured interactive question payload sent to [`PermissionApprover`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuestionPrompt {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOption>,
+    #[serde(default = "default_allow_freeform")]
+    pub allow_freeform: bool,
+}
+
+impl QuestionPrompt {
+    /// Parse a [`QuestionPrompt`] from `question` tool JSON arguments, accepting
+    /// both `{label, description}` objects and plain string options.
+    pub fn from_input(input: &Value) -> Result<Self> {
+        let question = input["question"]
+            .as_str()
+            .ok_or_else(|| FreedasError::Tool("question required".into()))?
+            .to_string();
+        let mut options = Vec::new();
+        if let Some(arr) = input.get("options").and_then(|v| v.as_array()) {
+            for item in arr {
+                match item {
+                    Value::String(label) => {
+                        if !label.trim().is_empty() {
+                            options.push(QuestionOption {
+                                label: label.clone(),
+                                description: String::new(),
+                            });
+                        }
+                    }
+                    Value::Object(map) => {
+                        let label = map
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                FreedasError::Tool(
+                                    "question option requires a non-empty `label`".into(),
+                                )
+                            })?;
+                        let description = map
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        options.push(QuestionOption {
+                            label: label.to_string(),
+                            description,
+                        });
+                    }
+                    _ => {
+                        return Err(FreedasError::Tool(
+                            "question option must be an object `{label, description}` or string"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let allow_freeform = input
+            .get("allow_freeform")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        Ok(Self {
+            question,
+            options,
+            allow_freeform,
+        })
+    }
+
+    /// Serialize this question prompt cleanly as JSON for permission/question payloads.
+    pub fn to_payload(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| self.question.clone())
+    }
+
+    /// Parse a serialized [`QuestionPrompt`] from a permission/question preview payload.
+    pub fn parse_payload(payload: &str) -> Option<Self> {
+        serde_json::from_str::<Self>(payload.trim()).ok()
+    }
+
+    /// Human-readable representation for plain text or fallback UIs.
+    pub fn display_text(&self) -> String {
+        let mut out = self.question.clone();
+        for opt in &self.options {
+            out.push_str("\n- ");
+            out.push_str(&opt.label);
+            if !opt.description.is_empty() {
+                out.push_str(": ");
+                out.push_str(&opt.description);
+            }
+        }
+        if !self.allow_freeform && !self.options.is_empty() {
+            out.push_str("\n(choose one of the listed options)");
+        }
+        out
+    }
+}
+
+/// Structured user response for [`QuestionTool`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct QuestionResponse {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub declined: bool,
+}
+
+/// Reply returned by [`PermissionApprover::ask_question`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionReply {
+    Answered(QuestionResponse),
+    Approved,
+    Declined,
+}
+
+impl QuestionReply {
+    /// Parse a structured JSON response, option choice, plain Approve/Deny reply,
+    /// or freeform text answer into a [`QuestionReply`].
+    pub fn parse(raw: &str, prompt: Option<&QuestionPrompt>) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{')
+            && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        {
+            if v.get("declined").and_then(|x| x.as_bool()) == Some(true) {
+                return Self::Declined;
+            }
+            let mut selected = Vec::new();
+            if let Some(arr) = v
+                .get("selected")
+                .or_else(|| v.get("options"))
+                .and_then(|x| x.as_array())
+            {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        selected.push(s.to_string());
+                    }
+                }
+            } else if let Some(s) = v
+                .get("selected")
+                .or_else(|| v.get("choice"))
+                .or_else(|| v.get("option"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                selected.push(s.to_string());
+            }
+            let text = v
+                .get("text")
+                .or_else(|| v.get("answer"))
+                .or_else(|| v.get("freeform"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if !selected.is_empty() || text.is_some() {
+                return Self::Answered(QuestionResponse {
+                    selected,
+                    text,
+                    declined: false,
+                });
+            }
+            if v.get("approved").and_then(|x| x.as_bool()) == Some(true)
+                || v.get("declined").and_then(|x| x.as_bool()) == Some(false)
+            {
+                return Self::Approved;
+            }
+        }
+        if trimmed.is_empty() {
+            return Self::Declined;
+        }
+        if let Some(p) = prompt {
+            if let Some(opt) = p
+                .options
+                .iter()
+                .find(|o| o.label.eq_ignore_ascii_case(trimmed))
+            {
+                return Self::Answered(QuestionResponse {
+                    selected: vec![opt.label.clone()],
+                    text: None,
+                    declined: false,
+                });
+            }
+            if let Ok(idx) = trimmed.parse::<usize>()
+                && idx >= 1
+                && let Some(opt) = p.options.get(idx - 1)
+            {
+                return Self::Answered(QuestionResponse {
+                    selected: vec![opt.label.clone()],
+                    text: None,
+                    declined: false,
+                });
+            }
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "once" | "always" | "approve" | "approved" | "y" | "yes" => Self::Approved,
+            "reject" | "rejected" | "deny" | "denied" | "decline" | "declined" | "cancel" | "n"
+            | "no" => Self::Declined,
+            _ if prompt.is_none_or(|p| p.allow_freeform) => Self::Answered(QuestionResponse {
+                selected: Vec::new(),
+                text: Some(trimmed.to_string()),
+                declined: false,
+            }),
+            _ => Self::Declined,
+        }
+    }
+}
+
 /// Interactive approver: the UI layer supplies one; headless runs leave it
 /// `None` and `ask` resolves to a blocked/rejected path instead of a prompt.
 /// `remember` persists an "always" answer (global config, session rules).
@@ -36,6 +259,15 @@ pub trait PermissionApprover: Send + Sync + std::fmt::Debug {
     /// the UI can show it before the answer. Defaults to ignoring the preview.
     fn ask_preview(&self, action: &str, resource: &str, _preview: Option<&str>) -> PermissionReply {
         self.ask(action, resource)
+    }
+    /// Ask a structured question; defaults to passing serialized JSON payload via
+    /// `ask_preview` so plain Approve/Deny approvers remain compatible.
+    fn ask_question(&self, prompt: &QuestionPrompt) -> QuestionReply {
+        let payload = prompt.to_payload();
+        match self.ask_preview("question", &prompt.question, Some(&payload)) {
+            PermissionReply::Once | PermissionReply::Always => QuestionReply::Approved,
+            PermissionReply::Reject => QuestionReply::Declined,
+        }
     }
     fn remember(&self, _action: &str, _resource: &str) {}
 }
@@ -1550,6 +1782,7 @@ impl Tool for Bash {
                 command.to_string(),
             ]
         };
+        let mut sandboxed = false;
         let wrapped = if sandbox_off {
             // `!ctx.sandbox` while sandboxing was configured (not mode="off",
             // not the env opt-out) means no working backend. With nobody to
@@ -1568,7 +1801,10 @@ impl Tool for Bash {
             // runs, so a backend that vanishes between the permission check
             // and spawn fails closed instead of silently running unsandboxed.
             match freedas_sandbox::wrap_command(&policy, "/bin/bash", &["-lc", command]) {
-                Some(wrapped) => wrapped,
+                Some(wrapped) => {
+                    sandboxed = true;
+                    wrapped
+                }
                 None if ctx.config.sandbox.mode == "on" || ctx.approver.is_none() => {
                     return Err(no_backend_err(ctx));
                 }
@@ -1616,11 +1852,23 @@ impl Tool for Bash {
                     poll.exit_code.unwrap_or(-1)
                 )
             };
-            let content = if poll.output.is_empty() {
+            let mut content = if poll.output.is_empty() {
                 format!("(no output yet)\n{status_line}")
             } else {
                 format!("{}\n{status_line}", poll.output)
             };
+            if !poll.running
+                && let Some(hint) = sandbox_failure_hint(
+                    sandboxed,
+                    &ctx.config.sandbox.policy,
+                    poll.exit_code,
+                    &poll.output,
+                    "",
+                )
+            {
+                content.push('\n');
+                content.push_str(&hint);
+            }
             return Ok(ToolOutput {
                 content,
                 metadata: json!({
@@ -1685,11 +1933,54 @@ impl Tool for Bash {
             content.push_str("(no output)");
         }
         content.push_str(&format!("\nexit={}", status.code().unwrap_or(-1)));
+        if let Some(hint) = sandbox_failure_hint(
+            sandboxed,
+            &ctx.config.sandbox.policy,
+            status.code(),
+            &stdout,
+            &stderr,
+        ) {
+            content.push('\n');
+            content.push_str(&hint);
+        }
         Ok(ToolOutput {
             content,
             metadata: json!({"command": command, "exit": status.code(), "success": status.success()}),
             truncated: t1 || t2,
         })
+    }
+}
+
+fn is_sandbox_permission_error(stdout: &str, stderr: &str) -> bool {
+    let matches_marker = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("operation not permitted")
+            || lower.contains("permission denied")
+            || lower.contains("eperm")
+    };
+    matches_marker(stderr) || matches_marker(stdout)
+}
+
+fn sandbox_failure_hint(
+    sandboxed: bool,
+    policy: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    if !sandboxed || exit_code == Some(0) || !is_sandbox_permission_error(stdout, stderr) {
+        return None;
+    }
+    if policy == "read-only" {
+        Some(
+            "hint: sandbox blocked this operation (read-only policy); retry with `--sandbox workspace-write`, `--add-dir <path>`, or `--sandbox off`"
+                .to_string(),
+        )
+    } else {
+        Some(
+            "hint: OS sandbox blocked this operation; grant extra write access with `--add-dir <path>` or bypass with `--sandbox off`"
+                .to_string(),
+        )
     }
 }
 
@@ -2175,45 +2466,107 @@ impl Tool for QuestionTool {
         "Ask the user a structured question"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false})
+        json!({
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "Question to ask the user"
+                },
+                "options": {
+                    "type": "array",
+                    "description": "Optional selectable choices for the user",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": { "type": "string" },
+                            "description": { "type": "string" }
+                        },
+                        "required": ["label"],
+                        "additionalProperties": false
+                    }
+                },
+                "allow_freeform": {
+                    "type": "boolean",
+                    "description": "Whether the user can supply a custom text answer (default: true)"
+                }
+            },
+            "required": ["question"],
+            "additionalProperties": false
+        })
     }
     fn permission_action(&self) -> &str {
         "question"
     }
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let q = input["question"]
-            .as_str()
-            .ok_or_else(|| FreedasError::Tool("question required".into()))?;
-        check_perm(ctx, "question", Some(q))?;
-        // The question reaches the user through the approval channel. A run
+        let prompt = QuestionPrompt::from_input(input)?;
+        let q = prompt.question.clone();
+        check_perm(ctx, "question", Some(&q))?;
+        // The question reaches the user through the approval/question channel. A run
         // without an interactive user gets an honest answer instead of a
         // question that was never asked.
-        let body = match input.get("options").and_then(|v| v.as_array()) {
-            Some(options) if !options.is_empty() => {
-                let mut body = q.to_string();
-                for option in options.iter().filter_map(|v| v.as_str()) {
-                    body.push_str("\n- ");
-                    body.push_str(option);
+        let (content, metadata) = match &ctx.approver {
+            Some(approver) => match approver.ask_question(&prompt) {
+                QuestionReply::Answered(resp) if resp.declined => (
+                    format!("the user declined to answer: {q}"),
+                    json!({
+                        "prompt": prompt,
+                        "response": resp,
+                        "declined": true,
+                    }),
+                ),
+                QuestionReply::Answered(resp) => {
+                    let mut parts = Vec::new();
+                    if !resp.selected.is_empty() {
+                        parts.push(format!("selected={}", resp.selected.join(", ")));
+                    }
+                    if let Some(text) = &resp.text
+                        && !text.is_empty()
+                    {
+                        parts.push(format!("text={text}"));
+                    }
+                    let summary = if parts.is_empty() {
+                        format!("the user was asked: {q}")
+                    } else {
+                        format!("user answered ({q}): {}", parts.join("; "))
+                    };
+                    (
+                        summary,
+                        json!({
+                            "prompt": prompt,
+                            "response": resp,
+                        }),
+                    )
                 }
-                body
-            }
-            _ => q.to_string(),
-        };
-        let content = match &ctx.approver {
-            Some(approver) => match approver.ask_preview("question", q, Some(&body)) {
-                PermissionReply::Once | PermissionReply::Always => {
-                    format!("the user was asked: {q}")
-                }
-                PermissionReply::Reject => format!("the user declined to answer: {q}"),
+                QuestionReply::Approved => (
+                    format!("the user was asked: {q}"),
+                    json!({
+                        "prompt": prompt,
+                        "approved": true,
+                    }),
+                ),
+                QuestionReply::Declined => (
+                    format!("the user declined to answer: {q}"),
+                    json!({
+                        "prompt": prompt,
+                        "declined": true,
+                    }),
+                ),
             },
-            None => format!(
-                "no interactive user is available, so the question was not answered: {q}. \
-                 Continue with the best assumption and say what you assumed."
+            None => (
+                format!(
+                    "no interactive user is available, so the question was not answered: {q}. \
+                     Continue with the best assumption and say what you assumed."
+                ),
+                json!({
+                    "prompt": prompt,
+                    "interactive": false,
+                }),
             ),
         };
         Ok(ToolOutput {
             content,
-            metadata: json!({}),
+            metadata,
             truncated: false,
         })
     }
@@ -4073,5 +4426,218 @@ mod parity_tests {
                 .await,
             Err(FreedasError::PermissionDenied { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn question_tool_supports_structured_and_legacy_flows() {
+        #[derive(Debug)]
+        struct StructuredApprover(QuestionReply);
+        impl PermissionApprover for StructuredApprover {
+            fn ask(&self, _action: &str, _resource: &str) -> PermissionReply {
+                PermissionReply::Reject
+            }
+            fn ask_question(&self, prompt: &QuestionPrompt) -> QuestionReply {
+                // Verify payload round-trips cleanly.
+                let parsed = QuestionPrompt::parse_payload(&prompt.to_payload()).unwrap();
+                assert_eq!(&parsed, prompt);
+                self.0.clone()
+            }
+        }
+
+        #[derive(Debug)]
+        struct LegacyApprover(PermissionReply, std::sync::Mutex<Option<String>>);
+        impl PermissionApprover for LegacyApprover {
+            fn ask(&self, _action: &str, _resource: &str) -> PermissionReply {
+                self.0
+            }
+            fn ask_preview(
+                &self,
+                _action: &str,
+                _resource: &str,
+                preview: Option<&str>,
+            ) -> PermissionReply {
+                *self.1.lock().unwrap() = preview.map(str::to_string);
+                self.0
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        // 1. Non-TTY fallback (approver: None)
+        let mut c = ctx(&root);
+        c.auto = true;
+        let out = QuestionTool
+            .execute(
+                &json!({
+                    "question": "Pick a database",
+                    "options": [
+                        {"label": "SQLite", "description": "Embedded local DB"},
+                        {"label": "Postgres", "description": "Remote SQL server"}
+                    ],
+                    "allow_freeform": false
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.content.contains("no interactive user"),
+            "{}",
+            out.content
+        );
+        assert_eq!(out.metadata["interactive"], false);
+        assert_eq!(out.metadata["prompt"]["options"][0]["label"], "SQLite");
+        assert_eq!(out.metadata["prompt"]["allow_freeform"], false);
+
+        // 2. Structured answer round-trip
+        c.approver = Some(Arc::new(StructuredApprover(QuestionReply::Answered(
+            QuestionResponse {
+                selected: vec!["Postgres".into()],
+                text: Some("use pool".into()),
+                declined: false,
+            },
+        ))));
+        let out = QuestionTool
+            .execute(
+                &json!({
+                    "question": "Pick a database",
+                    "options": [{"label": "SQLite", "description": "local"}, "Postgres"],
+                    "allow_freeform": true
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(out.content.contains("selected=Postgres"), "{}", out.content);
+        assert!(out.content.contains("text=use pool"), "{}", out.content);
+        assert_eq!(out.metadata["response"]["selected"][0], "Postgres");
+
+        // 3. Legacy Approve/Deny fallback preserves payload in ask_preview
+        let captured = Arc::new(LegacyApprover(
+            PermissionReply::Once,
+            std::sync::Mutex::new(None),
+        ));
+        c.approver = Some(captured.clone());
+        let out = QuestionTool
+            .execute(
+                &json!({"question": "Proceed?", "options": ["Yes", "No"]}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "the user was asked: Proceed?");
+        let payload = captured.1.lock().unwrap().clone().unwrap();
+        let decoded = QuestionPrompt::parse_payload(&payload).unwrap();
+        assert_eq!(decoded.options.len(), 2);
+        assert_eq!(decoded.options[0].label, "Yes");
+
+        // 4. QuestionReply::parse handles JSON, index, label, plain approve/deny, freeform
+        assert_eq!(
+            QuestionReply::parse(r#"{"selected":["SQLite"],"text":"fast"}"#, Some(&decoded)),
+            QuestionReply::Answered(QuestionResponse {
+                selected: vec!["SQLite".into()],
+                text: Some("fast".into()),
+                declined: false,
+            })
+        );
+        assert_eq!(
+            QuestionReply::parse("1", Some(&decoded)),
+            QuestionReply::Answered(QuestionResponse {
+                selected: vec!["Yes".into()],
+                text: None,
+                declined: false,
+            })
+        );
+        assert_eq!(QuestionReply::parse("yes", None), QuestionReply::Approved);
+        assert_eq!(
+            QuestionReply::parse("deny", Some(&decoded)),
+            QuestionReply::Declined
+        );
+        assert_eq!(
+            QuestionReply::parse("custom note", Some(&decoded)),
+            QuestionReply::Answered(QuestionResponse {
+                selected: vec![],
+                text: Some("custom note".into()),
+                declined: false,
+            })
+        );
+    }
+
+    #[test]
+    fn sandbox_failure_hint_detects_eperm_and_permission_denied() {
+        assert!(
+            sandbox_failure_hint(
+                false,
+                "workspace-write",
+                Some(1),
+                "",
+                "Operation not permitted"
+            )
+            .is_none()
+        );
+        assert!(
+            sandbox_failure_hint(
+                true,
+                "workspace-write",
+                Some(0),
+                "",
+                "Operation not permitted"
+            )
+            .is_none()
+        );
+        assert!(
+            sandbox_failure_hint(true, "workspace-write", Some(1), "", "syntax error").is_none()
+        );
+
+        let ws = sandbox_failure_hint(
+            true,
+            "workspace-write",
+            Some(1),
+            "",
+            "touch: /etc/test: Operation not permitted",
+        )
+        .unwrap();
+        assert!(
+            ws.contains("--add-dir") && ws.contains("--sandbox off"),
+            "{ws}"
+        );
+
+        let ro = sandbox_failure_hint(true, "read-only", Some(1), "", "EPERM: permission denied")
+            .unwrap();
+        assert!(
+            ro.contains("read-only") && ro.contains("--add-dir") && ro.contains("--sandbox off"),
+            "{ro}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_sandboxed_eperm_attaches_hint() {
+        if !freedas_sandbox::available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut c = ctx(&root);
+        c.auto = true;
+        c.sandbox = true;
+        c.config.sandbox.mode = "on".into();
+        c.config.sandbox.policy = "workspace-write".into();
+        let out = Bash
+            .execute(
+                &json!({
+                    "command": "echo 'Operation not permitted' >&2; exit 1",
+                    "timeout_ms": 5000
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(out.content.contains("exit=1"), "{}", out.content);
+        assert!(
+            out.content.contains("--add-dir") && out.content.contains("--sandbox off"),
+            "expected sandbox hint in output: {}",
+            out.content
+        );
     }
 }

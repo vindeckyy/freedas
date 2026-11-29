@@ -64,11 +64,35 @@ const SCHEMA_V3: &str = "
 CREATE TABLE IF NOT EXISTS memory_tombstones (text_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
 ";
 
+/// Cross-session prompt history and session metadata columns (`cwd`,
+/// `interactive`) for rich `resume_picker` queries and cross-project resume.
+const SCHEMA_V4: &str = "
+CREATE TABLE IF NOT EXISTS prompt_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    cwd TEXT NOT NULL DEFAULT '',
+    prompt_text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS prompt_history_created ON prompt_history(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS prompt_history_project_created ON prompt_history(project_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS prompt_history_cwd_created ON prompt_history(cwd, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
+";
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, SqlError>>()?;
+    Ok(cols.iter().any(|c| c == column))
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > 3 {
+    if version > 4 {
         return Err(freedas_core::FreedasError::Other(format!(
-            "database schema version {version} is newer than this build (3)"
+            "database schema version {version} is newer than this build (4)"
         )));
     }
     if version < 1 {
@@ -112,6 +136,23 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if version < 3 {
         conn.execute_batch(SCHEMA_V3)?;
         conn.pragma_update(None, "user_version", 3)?;
+    }
+    if version < 4 {
+        conn.execute_batch(SCHEMA_V4)?;
+        if !table_has_column(conn, "sessions", "cwd")? {
+            conn.execute("ALTER TABLE sessions ADD COLUMN cwd TEXT", [])?;
+        }
+        if !table_has_column(conn, "sessions", "interactive")? {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN interactive INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS sessions_cwd_updated ON sessions(cwd, updated_at DESC)",
+            [],
+        )?;
+        conn.pragma_update(None, "user_version", 4)?;
     }
     Ok(())
 }
@@ -387,6 +428,16 @@ impl Db {
         Ok(updated > 0)
     }
 
+    /// Archive a session. Returns `true` when the row existed.
+    pub fn archive_session(&self, session_id: &str) -> Result<bool> {
+        self.set_session_archived(session_id, true)
+    }
+
+    /// Unarchive a session. Returns `true` when the row existed.
+    pub fn unarchive_session(&self, session_id: &str) -> Result<bool> {
+        self.set_session_archived(session_id, false)
+    }
+
     /// Database health summary for `freedas doctor`: `(integrity_ok, sessions, memories)`.
     pub fn quick_check(&self) -> Result<(bool, i64, i64)> {
         let conn = self.lock();
@@ -625,6 +676,7 @@ impl Db {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM usage WHERE session_id = ?1", params![id])?;
         tx.execute("DELETE FROM tool_usage WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM redo_stack WHERE session_id = ?1", params![id])?;
         let n = tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
         tx.commit()?;
         let deleted = n > 0;
@@ -1905,6 +1957,75 @@ pub struct SessionRow {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PromptHistoryRow {
+    pub id: i64,
+    pub project_id: Option<String>,
+    pub cwd: String,
+    pub prompt_text: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum SessionScope {
+    /// Sessions matching a working directory (`sessions.cwd`, falling back to `projects.root`).
+    Cwd(String),
+    /// Sessions belonging to a specific project/repo id.
+    Project(String),
+    /// Sessions across all projects and directories.
+    #[default]
+    All,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionListFilter {
+    pub scope: SessionScope,
+    pub include_archived: bool,
+    pub only_archived: bool,
+    pub include_non_interactive: bool,
+    pub search: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Default for SessionListFilter {
+    fn default() -> Self {
+        Self {
+            scope: SessionScope::All,
+            include_archived: false,
+            only_archived: false,
+            include_non_interactive: false,
+            search: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub project_id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub agent: String,
+    pub status: String,
+    pub cwd: String,
+    pub project_root: String,
+    pub model: Option<String>,
+    pub model_provider: Option<String>,
+    pub model_id: Option<String>,
+    pub model_variant: Option<String>,
+    pub archived: bool,
+    pub interactive: bool,
+    pub message_count: usize,
+    pub last_user_preview: Option<String>,
+    pub last_assistant_preview: Option<String>,
+    pub preview: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct MessageRow {
     pub id: String,
@@ -2614,7 +2735,7 @@ mod tests {
         let path = dir.path().join("db.sqlite");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "user_version", 4).unwrap();
+            conn.pragma_update(None, "user_version", 5).unwrap();
         }
         assert!(Db::open(&path).is_err());
     }
@@ -2682,5 +2803,264 @@ mod tests {
         assert_eq!(db.prune_snapshots(&sid, 10).unwrap(), 0);
         assert_eq!(db.prune_snapshots(&sid, 0).unwrap(), 2);
         assert!(db.list_snapshot_rows(&sid).unwrap().is_empty());
+    }
+
+    #[test]
+    fn v3_to_v4_migration_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, root, canonical, created_at) VALUES ('prj_1', '/tmp/p', '/tmp/p', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, title, agent, status, created_at, updated_at) VALUES ('ses_old', 'prj_1', 'legacy', 'build', 'idle', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let ver: i64 = db
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 4);
+        let ses = db.get_session_any_project("ses_old").unwrap().unwrap();
+        assert_eq!(ses.cwd, "/tmp/p");
+        assert!(ses.interactive);
+        drop(db);
+        // Re-opening is a no-op and preserves existing data.
+        let db2 = Db::open(&path).unwrap();
+        assert!(db2.get_session_any_project("ses_old").unwrap().is_some());
+    }
+
+    #[test]
+    fn prompt_history_record_list_and_search() {
+        let db = Db::memory().unwrap();
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let p1 = db.ensure_project(d1.path()).unwrap();
+        let p2 = db.ensure_project(d2.path()).unwrap();
+        let cwd1 = d1.path().to_string_lossy().to_string();
+        let cwd2 = d2.path().to_string_lossy().to_string();
+
+        // Blank prompts are ignored.
+        assert_eq!(
+            db.record_prompt_history(Some(&p1), &cwd1, "   \n").unwrap(),
+            0
+        );
+
+        let id1 = db
+            .record_prompt_history(Some(&p1), &cwd1, "fix parser bug")
+            .unwrap();
+        // Consecutive duplicate in same cwd bumps timestamp rather than adding a row.
+        let id1_dup = db
+            .record_prompt_history(Some(&p1), &cwd1, "fix parser bug")
+            .unwrap();
+        assert_eq!(id1, id1_dup);
+
+        let id2 = db
+            .record_prompt_history(Some(&p1), &cwd1, "add 100% test coverage")
+            .unwrap();
+        assert_ne!(id1, id2);
+        let _id3 = db
+            .record_prompt_history(Some(&p2), &cwd2, "Refactor Auth Flow")
+            .unwrap();
+
+        let all = db.list_prompt_history(10, None).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].prompt_text, "Refactor Auth Flow");
+
+        let by_pid = db.list_prompt_history(10, Some(&p1)).unwrap();
+        assert_eq!(by_pid.len(), 2);
+        let by_cwd = db.list_prompt_history(10, Some(&cwd2)).unwrap();
+        assert_eq!(by_cwd.len(), 1);
+        assert_eq!(by_cwd[0].prompt_text, "Refactor Auth Flow");
+
+        let hits = db.search_prompt_history("auth", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].prompt_text, "Refactor Auth Flow");
+        // `%` must be matched literally, not as a SQL wildcard.
+        let pct_hits = db.search_prompt_history("100%", 10).unwrap();
+        assert_eq!(pct_hits.len(), 1);
+        assert_eq!(pct_hits[0].prompt_text, "add 100% test coverage");
+    }
+
+    #[test]
+    fn session_management_query_archive_rename_delete_and_cross_project() {
+        let db = Db::memory().unwrap();
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let sub1 = d1.path().join("packages/app");
+        std::fs::create_dir_all(&sub1).unwrap();
+        let p1 = db.ensure_project(d1.path()).unwrap();
+        let p2 = db.ensure_project(d2.path()).unwrap();
+        let sub1_str = sub1.to_string_lossy().to_string();
+        let d2_str = d2.path().to_string_lossy().to_string();
+
+        let s1 = db
+            .create_session_with(&p1, "build", "Fix login", None, Some(&sub1_str), true)
+            .unwrap();
+        db.set_session_model(&s1, "openai", "gpt-5", None).unwrap();
+        let m1 = db.add_message(&s1, "user", &serde_json::json!({})).unwrap();
+        db.add_part(
+            &s1,
+            &m1,
+            0,
+            "text",
+            &serde_json::json!({"text": "Please fix OAuth callback"}),
+        )
+        .unwrap();
+        let m2 = db
+            .add_message(&s1, "assistant", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &s1,
+            &m2,
+            0,
+            "text",
+            &serde_json::json!({"text": "Updated redirect URI check"}),
+        )
+        .unwrap();
+
+        let s_headless = db
+            .create_session_with(&p1, "build", "Batch job", None, Some(&sub1_str), false)
+            .unwrap();
+        let s_sub = db.create_session(&p1, "explore", "Subagent", None).unwrap();
+        db.set_session_parent(&s_sub, &s1).unwrap();
+
+        let s2 = db
+            .create_session_with(&p2, "plan", "Other repo", None, Some(&d2_str), true)
+            .unwrap();
+
+        // Updated timestamps for deterministic ordering (s2 newest, then s1).
+        db.lock()
+            .execute(
+                "UPDATE sessions SET updated_at = 100 WHERE id = ?1",
+                params![s1],
+            )
+            .unwrap();
+        db.lock()
+            .execute(
+                "UPDATE sessions SET updated_at = 200 WHERE id = ?1",
+                params![s2],
+            )
+            .unwrap();
+
+        // Scope Cwd excludes s2, and non-interactive/subagents are excluded by default.
+        let cwd_rows = db
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::Cwd(sub1_str.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cwd_rows.len(), 1);
+        assert_eq!(cwd_rows[0].id, s1);
+        assert_eq!(cwd_rows[0].cwd, sub1_str);
+        assert_eq!(cwd_rows[0].model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(cwd_rows[0].message_count, 2);
+        assert_eq!(
+            cwd_rows[0].last_user_preview.as_deref(),
+            Some("Please fix OAuth callback")
+        );
+        assert_eq!(
+            cwd_rows[0].last_assistant_preview.as_deref(),
+            Some("Updated redirect URI check")
+        );
+
+        // include_non_interactive surfaces headless + subagent sessions.
+        let with_ni = db
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::Project(p1.clone()),
+                include_non_interactive: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(with_ni.len(), 3);
+        assert!(with_ni.iter().any(|r| r.id == s_headless && !r.interactive));
+
+        // Search matches message text as well as title.
+        let search_hits = db
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::All,
+                search: Some("OAuth callback".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search_hits.len(), 1);
+        assert_eq!(search_hits[0].id, s1);
+
+        // Pagination (limit/offset) across All scope.
+        let page1 = db
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::All,
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        let page2 = db
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::All,
+                limit: 1,
+                offset: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page1[0].id, s2);
+        assert_eq!(page2[0].id, s1);
+
+        // Archive / unarchive / rename / cross-project lookup / delete.
+        assert!(db.archive_session(&s1).unwrap());
+        let active_p1 = db
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::Project(p1.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(active_p1.is_empty());
+        let archived_p1 = db
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::Project(p1.clone()),
+                only_archived: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(archived_p1.len(), 1);
+        assert!(archived_p1[0].archived);
+
+        // Cross-project lookup works even while archived.
+        let cross = db.get_session_any_project(&s1).unwrap().unwrap();
+        assert_eq!(cross.project_id, p1);
+        assert_eq!(cross.cwd, sub1_str);
+        assert!(cross.archived);
+
+        assert!(db.unarchive_session(&s1).unwrap());
+        assert!(db.try_rename_session(&s1, "Renamed login").unwrap());
+        assert_eq!(
+            db.get_session_any_project(&s1).unwrap().unwrap().title,
+            "Renamed login"
+        );
+
+        db.push_redo(&s1, &m2, "abc123", &DeletedSet::default())
+            .unwrap();
+        assert!(db.delete_session(&s1).unwrap());
+        assert!(db.get_session_any_project(&s1).unwrap().is_none());
+        let redo_left: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM redo_stack WHERE session_id = ?1",
+                params![s1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(redo_left, 0);
     }
 }

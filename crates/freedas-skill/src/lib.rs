@@ -3,7 +3,10 @@
 pub mod registry;
 
 pub mod learner;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone)]
 pub struct Skill {
@@ -158,7 +161,7 @@ pub fn discover(project_root: &Path) -> Vec<Skill> {
     discover_with(project_root, &[], false)
 }
 
-/// Slash commands owned by the product; a skill may not take these names.
+/// Slash commands owned by the product; a skill or custom command may not take these names.
 pub const BUILTIN_COMMANDS: &[&str] = &[
     "new",
     "clear",
@@ -167,18 +170,35 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "continue",
     "rename",
     "fork",
+    "archive",
+    "unarchive",
+    "delete",
     "compact",
     "summarize",
+    "recap",
+    "btw",
+    "side",
+    "goal",
     "undo",
     "redo",
+    "diff",
+    "search",
     "editor",
     "move",
+    "cd",
+    "pwd",
+    "worktree",
     "export",
     "copy",
     "timestamps",
     "thinking",
+    "theme",
+    "vim",
+    "raw",
     "status",
+    "statusline",
     "debug",
+    "debug-config",
     "changelog",
     "help",
     "exit",
@@ -187,10 +207,21 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "init",
     "sync",
     "adopt",
+    "config",
     "agents",
+    "plan",
+    "model",
+    "models",
     "variants",
+    "permissions",
+    "sandbox",
     "mcps",
+    "hooks",
+    "ps",
+    "stop",
+    "clean",
     "login",
+    "logout",
     "credits",
     "usage",
     "workspace",
@@ -237,6 +268,118 @@ fn ancestor_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PathStamp {
+    exists: bool,
+    is_dir: bool,
+    len: u64,
+    modified_ns: u128,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_ns: u128,
+}
+
+fn stamp_for(path: &Path) -> PathStamp {
+    let Ok(md) = std::fs::metadata(path) else {
+        return PathStamp {
+            exists: false,
+            is_dir: false,
+            len: 0,
+            modified_ns: 0,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime_ns: 0,
+        };
+    };
+    let modified_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_ns = (md.ctime() as i128)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(md.ctime_nsec() as i128)
+            .max(0) as u128;
+        PathStamp {
+            exists: true,
+            is_dir: md.is_dir(),
+            len: md.len(),
+            modified_ns,
+            ino: md.ino(),
+            ctime_ns,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        PathStamp {
+            exists: true,
+            is_dir: md.is_dir(),
+            len: md.len(),
+            modified_ns,
+        }
+    }
+}
+
+fn stamps_match(watched: &[(PathBuf, PathStamp)]) -> bool {
+    watched
+        .iter()
+        .all(|(p, expected)| stamp_for(p) == *expected)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SkillCacheKey {
+    home: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    project_root: PathBuf,
+    extra: Vec<String>,
+    trust_project: bool,
+}
+
+struct SkillCacheEntry {
+    watched: Vec<(PathBuf, PathStamp)>,
+    skills: Vec<Skill>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CommandCacheKey {
+    home: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    project_root: PathBuf,
+    trust_project: bool,
+}
+
+struct CommandCacheEntry {
+    watched: Vec<(PathBuf, PathStamp)>,
+    commands: Vec<Command>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+const MAX_DISCOVERY_CACHE_ENTRIES: usize = 64;
+
+static SKILL_CACHE: LazyLock<Mutex<HashMap<SkillCacheKey, SkillCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static COMMAND_CACHE: LazyLock<Mutex<HashMap<CommandCacheKey, CommandCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Clear cached skill and command discovery entries (e.g. after installing or removing a skill).
+pub fn invalidate_discovery_cache() {
+    if let Ok(mut guard) = SKILL_CACHE.lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = COMMAND_CACHE.lock() {
+        guard.clear();
+    }
+}
+
 /// Discover skills, including extra directories named by `config.skills`.
 /// Later sources replace earlier ones with the same id, except that a
 /// project skill keeps winning over a global one with the same id.
@@ -244,8 +387,31 @@ fn ancestor_dirs(root: &Path) -> Vec<PathBuf> {
 /// `trust_project` decides whether the project-scoped roots are read at all.
 /// A checked-out repository must not be able to install skills until the
 /// operator trusts the project code.
+///
+/// Results are cached per `(home, cwd, project_root, extra, trust_project)` and
+/// validated via directory/file metadata timestamps so repeated slash commands
+/// do not re-scan or re-parse the filesystem.
 pub fn discover_with(project_root: &Path, extra: &[String], trust_project: bool) -> Vec<Skill> {
     let home = home_base();
+    let cwd = std::env::current_dir().ok();
+    let key = SkillCacheKey {
+        home: home.clone(),
+        cwd,
+        project_root: project_root.to_path_buf(),
+        extra: extra.to_vec(),
+        trust_project,
+    };
+    if let Ok(mut guard) = SKILL_CACHE.lock()
+        && let Some(entry) = guard.get_mut(&key)
+        && stamps_match(&entry.watched)
+    {
+        #[cfg(test)]
+        {
+            entry.hits += 1;
+        }
+        return entry.skills.clone();
+    }
+
     // `true` marks project-scoped roots (ancestor dirs, `extra`); `false`
     // marks global roots. A project skill keeps winning over a global skill
     // with the same id, but the winner is flagged via `Skill::shadowed`.
@@ -285,14 +451,32 @@ pub fn discover_with(project_root: &Path, extra: &[String], trust_project: bool)
         };
         roots.push((dir, false));
     }
-    discover_in_roots(roots)
+    let (skills, watched) = discover_in_roots(roots);
+    if let Ok(mut guard) = SKILL_CACHE.lock() {
+        if guard.len() >= MAX_DISCOVERY_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            SkillCacheEntry {
+                watched,
+                skills: skills.clone(),
+                #[cfg(test)]
+                hits: 0,
+            },
+        );
+    }
+    skills
 }
 
-fn discover_in_roots(roots: Vec<(PathBuf, bool)>) -> Vec<Skill> {
+fn discover_in_roots(roots: Vec<(PathBuf, bool)>) -> (Vec<Skill>, Vec<(PathBuf, PathStamp)>) {
     let mut skills: Vec<Skill> = Vec::new();
     let mut project_scoped: Vec<bool> = Vec::new();
+    let mut watched: Vec<(PathBuf, PathStamp)> = Vec::new();
     for (root, is_project) in roots {
-        if !root.exists() {
+        let root_stamp = stamp_for(&root);
+        watched.push((root.clone(), root_stamp));
+        if !root_stamp.exists {
             continue;
         }
         // Root-level `*.md` files are one-file skills named by their stem.
@@ -312,6 +496,7 @@ fn discover_in_roots(roots: Vec<(PathBuf, bool)>) -> Vec<Skill> {
                 if !is_flat_md {
                     continue;
                 }
+                watched.push((path.clone(), stamp_for(&path)));
                 let id = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
@@ -324,10 +509,12 @@ fn discover_in_roots(roots: Vec<(PathBuf, bool)>) -> Vec<Skill> {
                 }
             }
         }
-        for entry in walk(&root, 0) {
+        let mut walked_dirs = Vec::new();
+        for entry in walk_with_dirs(&root, 0, &mut walked_dirs) {
             // A skill is a folder with a SKILL.md; other .md files are its
             // reference material, not skills.
             if entry.file_name().map(|n| n == "SKILL.md").unwrap_or(false) {
+                watched.push((entry.clone(), stamp_for(&entry)));
                 let id = entry
                     .parent()
                     .and_then(|p| p.file_name())
@@ -341,8 +528,11 @@ fn discover_in_roots(roots: Vec<(PathBuf, bool)>) -> Vec<Skill> {
                 }
             }
         }
+        for d in walked_dirs {
+            watched.push((d.clone(), stamp_for(&d)));
+        }
     }
-    skills
+    (skills, watched)
 }
 
 fn upsert(skills: &mut Vec<Skill>, origins: &mut Vec<bool>, mut skill: Skill, is_project: bool) {
@@ -377,6 +567,11 @@ fn upsert(skills: &mut Vec<Skill>, origins: &mut Vec<bool>, mut skill: Skill, is
 }
 
 fn walk(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    walk_with_dirs(dir, depth, &mut dirs)
+}
+
+fn walk_with_dirs(dir: &Path, depth: usize, dirs: &mut Vec<PathBuf>) -> Vec<PathBuf> {
     if depth > 6 {
         return Vec::new();
     }
@@ -394,7 +589,8 @@ fn walk(dir: &Path, depth: usize) -> Vec<PathBuf> {
                 {
                     continue;
                 }
-                out.extend(walk(&p, depth + 1));
+                dirs.push(p.clone());
+                out.extend(walk_with_dirs(&p, depth + 1, dirs));
             } else if ft.is_file() {
                 out.push(p);
             }
@@ -481,6 +677,9 @@ pub fn forget_skill(project_root: &Path, extra: &[String], id: &str) -> Vec<Path
             }
         }
     }
+    if !removed.is_empty() {
+        invalidate_discovery_cache();
+    }
     removed
 }
 
@@ -501,13 +700,54 @@ pub struct Command {
 /// Load `.freedas/commands/*.md` and `~/.config/freedas/commands/*.md`.
 /// A later source with the same name replaces the earlier one.
 pub fn discover_commands(project_root: &Path) -> Vec<Command> {
+    discover_commands_with(project_root, None, true)
+}
+
+/// Load custom slash commands from `<config_dir>/commands/*.md` (defaulting to
+/// `~/.config/freedas/commands/*.md`) and, when `trust_project` is true,
+/// `<project_root>/.freedas/commands/*.md`. Cached per `(home, config_dir,
+/// project_root, trust_project)` and validated against directory/file mtimes.
+pub fn discover_commands_with(
+    project_root: &Path,
+    config_dir: Option<&Path>,
+    trust_project: bool,
+) -> Vec<Command> {
+    let home = home_base();
+    let key = CommandCacheKey {
+        home: home.clone(),
+        config_dir: config_dir.map(Path::to_path_buf),
+        project_root: project_root.to_path_buf(),
+        trust_project,
+    };
+    if let Ok(mut guard) = COMMAND_CACHE.lock()
+        && let Some(entry) = guard.get_mut(&key)
+        && stamps_match(&entry.watched)
+    {
+        #[cfg(test)]
+        {
+            entry.hits += 1;
+        }
+        return entry.commands.clone();
+    }
+
     let mut dirs = Vec::new();
-    if let Some(home) = home_base() {
+    if let Some(cfg) = config_dir {
+        dirs.push(cfg.join("commands"));
+    } else if let Some(home) = &home {
         dirs.push(home.join(".config").join("freedas").join("commands"));
     }
-    dirs.push(project_root.join(".freedas").join("commands"));
+    if trust_project {
+        dirs.push(project_root.join(".freedas").join("commands"));
+    }
+
     let mut commands: Vec<Command> = Vec::new();
+    let mut watched: Vec<(PathBuf, PathStamp)> = Vec::new();
     for dir in dirs {
+        let dir_stamp = stamp_for(&dir);
+        watched.push((dir.clone(), dir_stamp));
+        if !dir_stamp.exists {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -516,6 +756,7 @@ pub fn discover_commands(project_root: &Path) -> Vec<Command> {
             if p.extension().map(|x| x != "md").unwrap_or(true) {
                 continue;
             }
+            watched.push((p.clone(), stamp_for(&p)));
             let Some(name) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else {
                 continue;
             };
@@ -536,6 +777,21 @@ pub fn discover_commands(project_root: &Path) -> Vec<Command> {
             commands.retain(|c| c.name != name);
             commands.push(command);
         }
+    }
+
+    if let Ok(mut guard) = COMMAND_CACHE.lock() {
+        if guard.len() >= MAX_DISCOVERY_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            CommandCacheEntry {
+                watched,
+                commands: commands.clone(),
+                #[cfg(test)]
+                hits: 0,
+            },
+        );
     }
     commands
 }
@@ -760,5 +1016,191 @@ mod tests {
         let ship = found.iter().find(|c| c.name == "ship").unwrap();
         assert!(ship.subtask, "subtask: true must parse as bool");
         assert_eq!(ship.description, "Ship it");
+    }
+
+    #[test]
+    fn builtin_commands_cover_all_product_commands_without_duplicates() {
+        let mut seen = std::collections::HashSet::new();
+        for &cmd in BUILTIN_COMMANDS {
+            assert!(!cmd.is_empty());
+            assert_eq!(cmd, cmd.to_ascii_lowercase(), "must be lowercase: {cmd}");
+            assert!(seen.insert(cmd), "duplicate builtin command: {cmd}");
+        }
+        for required in [
+            "diff",
+            "btw",
+            "side",
+            "goal",
+            "search",
+            "config",
+            "model",
+            "models",
+            "permissions",
+            "hooks",
+            "ps",
+            "stop",
+            "clean",
+            "login",
+            "logout",
+            "raw",
+            "status",
+            "statusline",
+            "copy",
+            "resume",
+            "fork",
+            "agents",
+            "mcps",
+            "theme",
+            "vim",
+            "clear",
+            "new",
+            "undo",
+            "redo",
+            "compact",
+            "review",
+            "standards-review",
+            "ui-review",
+            "export",
+            "help",
+            "debug",
+            "debug-config",
+            "plan",
+            "sandbox",
+            "archive",
+            "unarchive",
+            "delete",
+            "recap",
+            "cd",
+            "pwd",
+            "worktree",
+        ] {
+            assert!(
+                is_reserved_name(required),
+                "missing builtin command: {required}"
+            );
+            assert!(
+                is_reserved_name(&format!("/{required}")),
+                "leading slash check failed: {required}"
+            );
+        }
+
+        // Custom skills or commands matching newly added built-ins must be ignored.
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join(".freedas").join("skills");
+        let cmds_dir = dir.path().join(".freedas").join("commands");
+        std::fs::create_dir_all(skills_dir.join("diff")).unwrap();
+        std::fs::write(
+            skills_dir.join("diff").join("SKILL.md"),
+            "---\ndescription: Shadow diff\n---\nBody",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&cmds_dir).unwrap();
+        std::fs::write(
+            cmds_dir.join("btw.md"),
+            "---\ndescription: Shadow btw\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            cmds_dir.join("model.md"),
+            "---\ndescription: Shadow model\n---\nBody",
+        )
+        .unwrap();
+
+        assert!(find(&discover_with(dir.path(), &[], true), "diff").is_none());
+        let cmds = discover_commands_with(dir.path(), None, true);
+        assert!(!cmds.iter().any(|c| c.name == "btw" || c.name == "model"));
+    }
+
+    #[test]
+    fn discovery_cache_avoids_rescanning_and_invalidates_on_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let skills_dir = root.join(".freedas").join("skills");
+        let cmds_dir = root.join(".freedas").join("commands");
+        std::fs::create_dir_all(skills_dir.join("alpha")).unwrap();
+        std::fs::write(
+            skills_dir.join("alpha").join("SKILL.md"),
+            "---\ndescription: Alpha v1\n---\nBody 1",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&cmds_dir).unwrap();
+        std::fs::write(
+            cmds_dir.join("deploy.md"),
+            "---\ndescription: Deploy v1\n---\nRun deploy",
+        )
+        .unwrap();
+
+        let cfg_dir = root.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let skill_hits = || {
+            let key = SkillCacheKey {
+                home: home_base(),
+                cwd: std::env::current_dir().ok(),
+                project_root: root.to_path_buf(),
+                extra: vec![],
+                trust_project: true,
+            };
+            SKILL_CACHE
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|e| e.hits)
+                .unwrap_or(0)
+        };
+        let cmd_hits = || {
+            let key = CommandCacheKey {
+                home: home_base(),
+                config_dir: Some(cfg_dir.clone()),
+                project_root: root.to_path_buf(),
+                trust_project: true,
+            };
+            COMMAND_CACHE
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|e| e.hits)
+                .unwrap_or(0)
+        };
+
+        let s1 = discover_with(root, &[], true);
+        assert_eq!(skill_hits(), 0);
+        assert_eq!(find(&s1, "alpha").unwrap().description, "Alpha v1");
+
+        // Repeated calls with unchanged mtimes hit cache (no extra scan).
+        for _ in 0..5 {
+            let s_cached = discover_with(root, &[], true);
+            assert_eq!(find(&s_cached, "alpha").unwrap().description, "Alpha v1");
+        }
+        assert_eq!(skill_hits(), 5);
+
+        let c1 = discover_commands_with(root, Some(&cfg_dir), true);
+        assert_eq!(cmd_hits(), 0);
+        assert_eq!(c1.len(), 1);
+        for _ in 0..5 {
+            let c_cached = discover_commands_with(root, Some(&cfg_dir), true);
+            assert_eq!(c_cached[0].description, "Deploy v1");
+        }
+        assert_eq!(cmd_hits(), 5);
+
+        // Editing the skill file in place invalidates the skill cache immediately.
+        std::fs::write(
+            skills_dir.join("alpha").join("SKILL.md"),
+            "---\ndescription: Alpha v2 longer\n---\nBody 2",
+        )
+        .unwrap();
+        let s2 = discover_with(root, &[], true);
+        assert_eq!(skill_hits(), 0);
+        assert_eq!(find(&s2, "alpha").unwrap().description, "Alpha v2 longer");
+
+        // Adding a new command file invalidates the command cache immediately.
+        std::fs::write(
+            cmds_dir.join("lint.md"),
+            "---\ndescription: Lint\n---\nRun lint",
+        )
+        .unwrap();
+        let c2 = discover_commands_with(root, Some(&cfg_dir), true);
+        assert_eq!(cmd_hits(), 0);
+        assert_eq!(c2.len(), 2);
     }
 }

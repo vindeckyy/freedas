@@ -699,54 +699,216 @@ struct CodexHunk {
     end_of_file: bool,
 }
 
-fn parse_codex_patch(text: &str) -> std::result::Result<Vec<CodexOp>, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchParseError {
+    InvalidPatchError(String),
+    InvalidHunkError { line_number: usize, message: String },
+}
+
+impl std::fmt::Display for PatchParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPatchError(msg) => write!(f, "invalid patch: {msg}"),
+            Self::InvalidHunkError {
+                line_number,
+                message,
+            } => write!(f, "invalid hunk at line {line_number}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for PatchParseError {}
+
+/// Parse a `<<'EOF'`, `<<"EOF"`, or `<<EOF` (with optional `-` and whitespace) heredoc opener,
+/// returning the unquoted delimiter name (currently `EOF`).
+fn parse_heredoc_opener(line: &str) -> Option<&'static str> {
+    let rest = line.trim().strip_prefix("<<")?;
+    let rest = rest.strip_prefix('-').unwrap_or(rest).trim();
+    match rest {
+        "EOF" | "'EOF'" | "\"EOF\"" => Some("EOF"),
+        _ => None,
+    }
+}
+
+/// Strip an optional outer shell heredoc wrapper (`<<'EOF' ... EOF`, `<<EOF ... EOF`,
+/// `<<"EOF" ... EOF`) around `*** Begin Patch` ... `*** End Patch`.
+fn strip_heredoc_wrapper(text: &str) -> std::result::Result<&str, PatchParseError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(PatchParseError::InvalidPatchError(
+            "the first line of the patch must be '*** Begin Patch'".into(),
+        ));
+    }
+    let Some((first_raw, after_first)) = trimmed.split_once('\n') else {
+        return Ok(trimmed);
+    };
+    let first = first_raw.trim_end_matches('\r').trim();
+    if first == "*** Begin Patch" {
+        return Ok(trimmed);
+    }
+    if let Some(delim) = parse_heredoc_opener(first) {
+        if let Some((middle, last_raw)) = after_first.rsplit_once('\n') {
+            if last_raw.trim_end_matches('\r').trim() == delim {
+                return Ok(middle.trim());
+            }
+        } else if after_first.trim_end_matches('\r').trim() == delim {
+            return Err(PatchParseError::InvalidPatchError(
+                "the first line of the patch must be '*** Begin Patch'".into(),
+            ));
+        }
+        return Err(PatchParseError::InvalidPatchError(format!(
+            "unclosed heredoc wrapper `{first}`: expected closing `{delim}` line"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn is_file_header(line: &str) -> bool {
+    line.starts_with("*** Update File:")
+        || line.starts_with("*** Add File:")
+        || line.starts_with("*** Delete File:")
+}
+
+fn parse_codex_patch(text: &str) -> std::result::Result<Vec<CodexOp>, PatchParseError> {
+    let inner = strip_heredoc_wrapper(text)?;
+    let lines: Vec<&str> = inner.lines().collect();
+    if lines.is_empty() {
+        return Err(PatchParseError::InvalidPatchError(
+            "the first line of the patch must be '*** Begin Patch'".into(),
+        ));
+    }
+    let first = lines[0].trim();
+    if first != "*** Begin Patch" {
+        return Err(PatchParseError::InvalidPatchError(format!(
+            "the first line of the patch must be '*** Begin Patch', found `{first}`"
+        )));
+    }
+
     let mut ops = Vec::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        let line = line.trim_end();
-        if line == "*** End Patch" {
+    let mut i = 1usize;
+    let mut ended = false;
+
+    while i < lines.len() {
+        let line_number = i + 1;
+        let line = lines[i].trim_end();
+        let trimmed = line.trim();
+        if trimmed == "*** End Patch" {
+            ended = true;
+            i += 1;
+            if i < lines.len() {
+                let trailing_line = i + 1;
+                let trailing = lines[i].trim();
+                return Err(PatchParseError::InvalidHunkError {
+                    line_number: trailing_line,
+                    message: format!("unexpected content after '*** End Patch': `{trailing}`"),
+                });
+            }
             break;
         }
-        if let Some(path) = line.strip_prefix("*** Update File:") {
-            let path = path.trim().to_string();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("*** Update File:") {
+            let header_line = line_number;
+            let path = raw_path.trim().to_string();
+            if path.is_empty() {
+                return Err(PatchParseError::InvalidHunkError {
+                    line_number,
+                    message: "update file path cannot be empty".into(),
+                });
+            }
+            i += 1;
             let mut move_to: Option<String> = None;
-            if let Some(&next) = lines.peek()
-                && let Some(dest) = next.trim_end().strip_prefix("*** Move to:")
+            if i < lines.len()
+                && let Some(dest) = lines[i].trim_end().strip_prefix("*** Move to:")
             {
-                lines.next();
-                move_to = Some(dest.trim().to_string());
+                let dest = dest.trim().to_string();
+                if dest.is_empty() {
+                    return Err(PatchParseError::InvalidHunkError {
+                        line_number: i + 1,
+                        message: format!(
+                            "update {path}: '*** Move to:' destination path cannot be empty"
+                        ),
+                    });
+                }
+                move_to = Some(dest);
+                i += 1;
             }
             let mut hunks = Vec::new();
-            let mut current: Option<CodexHunk> = None;
-            while let Some(&next) = lines.peek() {
-                let next = next.trim_end();
-                if next == "*** End of File" {
-                    lines.next();
-                    if let Some(h) = current.as_mut() {
-                        h.end_of_file = true;
-                    }
-                    continue;
-                }
-                if next.starts_with("*** ") {
+            let mut current: Option<(usize, CodexHunk)> = None;
+            while i < lines.len() {
+                let lno = i + 1;
+                let next = lines[i].trim_end();
+                let next_trimmed = next.trim();
+                if next_trimmed == "*** End Patch" || is_file_header(next_trimmed) {
                     break;
                 }
-                lines.next();
+                if next_trimmed == "*** End of File" {
+                    let Some((_, h)) = current.as_mut() else {
+                        return Err(PatchParseError::InvalidHunkError {
+                            line_number: lno,
+                            message: format!(
+                                "update {path}: '*** End of File' must follow an update hunk"
+                            ),
+                        });
+                    };
+                    h.end_of_file = true;
+                    i += 1;
+                    continue;
+                }
+                if next_trimmed.starts_with("*** ") {
+                    return Err(PatchParseError::InvalidHunkError {
+                        line_number: lno,
+                        message: format!(
+                            "update {path}: unexpected marker `{next_trimmed}` (expected '@@', '*** End of File', or next file header)"
+                        ),
+                    });
+                }
+                i += 1;
                 if let Some(rest) = next.strip_prefix("@@") {
-                    if let Some(h) = current.take() {
+                    if let Some((start_lno, h)) = current.take() {
+                        if h.lines.is_empty() {
+                            return Err(PatchParseError::InvalidHunkError {
+                                line_number: start_lno,
+                                message: format!(
+                                    "update {path}: empty hunk after '@@' (expected ' ', '-', or '+' lines)"
+                                ),
+                            });
+                        }
                         hunks.push(h);
                     }
                     let anchor = rest.trim();
-                    current = Some(CodexHunk {
-                        anchor: (!anchor.is_empty()).then(|| anchor.to_string()),
-                        lines: Vec::new(),
-                        end_of_file: false,
-                    });
+                    current = Some((
+                        lno,
+                        CodexHunk {
+                            anchor: (!anchor.is_empty()).then(|| anchor.to_string()),
+                            lines: Vec::new(),
+                            end_of_file: false,
+                        },
+                    ));
                     continue;
                 }
-                let h = current.get_or_insert_with(|| CodexHunk {
-                    anchor: None,
-                    lines: Vec::new(),
-                    end_of_file: false,
+                if current.as_ref().is_some_and(|(_, h)| h.end_of_file) {
+                    if next.is_empty() {
+                        continue;
+                    }
+                    return Err(PatchParseError::InvalidHunkError {
+                        line_number: lno,
+                        message: format!(
+                            "update {path}: unexpected line after '*** End of File': `{next}`"
+                        ),
+                    });
+                }
+                let (_, h) = current.get_or_insert_with(|| {
+                    (
+                        lno,
+                        CodexHunk {
+                            anchor: None,
+                            lines: Vec::new(),
+                            end_of_file: false,
+                        },
+                    )
                 });
                 if let Some(body) = next.strip_prefix('-') {
                     h.lines.push(('-', body.to_string()));
@@ -757,40 +919,103 @@ fn parse_codex_patch(text: &str) -> std::result::Result<Vec<CodexOp>, String> {
                 } else if next.is_empty() {
                     h.lines.push((' ', String::new()));
                 } else {
-                    return Err(format!("update {path}: bad hunk line `{next}`"));
+                    return Err(PatchParseError::InvalidHunkError {
+                        line_number: lno,
+                        message: format!(
+                            "update {path}: bad hunk line `{next}` (expected ' ', '-', '+', or '@@')"
+                        ),
+                    });
                 }
             }
-            if let Some(h) = current.take() {
+            if let Some((start_lno, h)) = current.take() {
+                if h.lines.is_empty() {
+                    return Err(PatchParseError::InvalidHunkError {
+                        line_number: start_lno,
+                        message: format!(
+                            "update {path}: empty hunk after '@@' (expected ' ', '-', or '+' lines)"
+                        ),
+                    });
+                }
                 hunks.push(h);
+            }
+            if hunks.is_empty() {
+                return Err(PatchParseError::InvalidHunkError {
+                    line_number: header_line,
+                    message: format!(
+                        "update {path}: update hunk is empty (expected '@@' and diff lines starting with ' ', '-', or '+')"
+                    ),
+                });
             }
             ops.push(CodexOp::Update {
                 path,
                 move_to,
                 hunks,
             });
-        } else if let Some(path) = line.strip_prefix("*** Add File:") {
-            let path = path.trim().to_string();
+        } else if let Some(raw_path) = line.strip_prefix("*** Add File:") {
+            let path = raw_path.trim().to_string();
+            if path.is_empty() {
+                return Err(PatchParseError::InvalidHunkError {
+                    line_number,
+                    message: "add file path cannot be empty".into(),
+                });
+            }
+            i += 1;
             let mut body = Vec::new();
-            while let Some(&next) = lines.peek() {
-                if next.trim_end().starts_with("*** ") {
+            while i < lines.len() {
+                let lno = i + 1;
+                let n = lines[i].trim_end();
+                let n_trimmed = n.trim();
+                if n_trimmed == "*** End Patch" || is_file_header(n_trimmed) {
                     break;
                 }
-                lines.next();
-                let n = next.trim_end();
+                if n_trimmed.starts_with("*** ") {
+                    return Err(PatchParseError::InvalidHunkError {
+                        line_number: lno,
+                        message: format!("add {path}: unexpected marker `{n_trimmed}`"),
+                    });
+                }
+                i += 1;
                 if let Some(l) = n.strip_prefix('+') {
                     body.push(l.to_string());
                 } else if n.is_empty() {
                     body.push(String::new());
                 } else {
-                    return Err(format!("add {path}: bad line `{n}`"));
+                    return Err(PatchParseError::InvalidHunkError {
+                        line_number: lno,
+                        message: format!("add {path}: bad line `{n}` (expected '+' prefix)"),
+                    });
                 }
             }
             ops.push(CodexOp::Add { path, lines: body });
-        } else if let Some(path) = line.strip_prefix("*** Delete File:") {
-            ops.push(CodexOp::Delete {
-                path: path.trim().to_string(),
+        } else if let Some(raw_path) = line.strip_prefix("*** Delete File:") {
+            let path = raw_path.trim().to_string();
+            if path.is_empty() {
+                return Err(PatchParseError::InvalidHunkError {
+                    line_number,
+                    message: "delete file path cannot be empty".into(),
+                });
+            }
+            i += 1;
+            ops.push(CodexOp::Delete { path });
+        } else {
+            return Err(PatchParseError::InvalidHunkError {
+                line_number,
+                message: format!(
+                    "'{trimmed}' is not a valid hunk header; expected '*** Add File: <path>', '*** Update File: <path>', '*** Delete File: <path>', or '*** End Patch'"
+                ),
             });
         }
+    }
+
+    if !ended {
+        return Err(PatchParseError::InvalidPatchError(
+            "the last line of the patch must be '*** End Patch'".into(),
+        ));
+    }
+    if ops.is_empty() {
+        return Err(PatchParseError::InvalidPatchError(
+            "patch contains no file operations".into(),
+        ));
     }
     Ok(ops)
 }
@@ -1064,7 +1289,88 @@ mod tests {
     fn codex_add_rejects_malformed_line() {
         let p = "*** Begin Patch\n*** Add File: foo.txt\n+hello\nnot-a-plus\n*** End Patch\n";
         let err = parse_codex_patch(p).unwrap_err();
-        assert!(err.contains("bad line"), "{err}");
+        assert_eq!(
+            err,
+            PatchParseError::InvalidHunkError {
+                line_number: 4,
+                message: "add foo.txt: bad line `not-a-plus` (expected '+' prefix)".into(),
+            }
+        );
+        assert!(err.to_string().contains("bad line"), "{err}");
+    }
+
+    #[test]
+    fn codex_patch_strips_heredoc_wrappers() {
+        for (open, close) in [
+            ("<<'EOF'", "EOF"),
+            ("<<EOF", "EOF"),
+            ("<<\"EOF\"", "EOF"),
+            ("<<-'EOF'", "EOF"),
+        ] {
+            let p = format!(
+                "{open}\n*** Begin Patch\n*** Add File: hello.txt\n+hi\n*** End Patch\n{close}\n"
+            );
+            let ops = parse_codex_patch(&p).unwrap();
+            assert_eq!(ops.len(), 1, "failed for {open}");
+            assert_eq!(ops[0].path(), "hello.txt");
+        }
+        // Unclosed heredoc gives a clear error.
+        let unclosed = "<<'EOF'\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\n";
+        let err = parse_codex_patch(unclosed).unwrap_err();
+        assert!(
+            matches!(err, PatchParseError::InvalidPatchError(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("unclosed heredoc"), "{err}");
+    }
+
+    #[test]
+    fn codex_patch_validates_boundaries_and_reports_line_numbers() {
+        let missing_begin = "*** Add File: a.txt\n+x\n*** End Patch\n";
+        assert!(matches!(
+            parse_codex_patch(missing_begin),
+            Err(PatchParseError::InvalidPatchError(ref m)) if m.contains("*** Begin Patch")
+        ));
+
+        let missing_end = "*** Begin Patch\n*** Add File: a.txt\n+x\n";
+        assert!(matches!(
+            parse_codex_patch(missing_end),
+            Err(PatchParseError::InvalidPatchError(ref m)) if m.contains("*** End Patch")
+        ));
+
+        let empty_patch = "*** Begin Patch\n*** End Patch\n";
+        assert!(matches!(
+            parse_codex_patch(empty_patch),
+            Err(PatchParseError::InvalidPatchError(_))
+        ));
+
+        let bad_header = "*** Begin Patch\n*** Unknown: a.txt\n*** End Patch\n";
+        assert_eq!(
+            parse_codex_patch(bad_header).unwrap_err(),
+            PatchParseError::InvalidHunkError {
+                line_number: 2,
+                message: "'*** Unknown: a.txt' is not a valid hunk header; expected '*** Add File: <path>', '*** Update File: <path>', '*** Delete File: <path>', or '*** End Patch'".into(),
+            }
+        );
+
+        let empty_update = "*** Begin Patch\n*** Update File: a.txt\n*** End Patch\n";
+        assert!(matches!(
+            parse_codex_patch(empty_update),
+            Err(PatchParseError::InvalidHunkError { line_number: 2, .. })
+        ));
+
+        let bad_hunk_line =
+            "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\nwhoami\n*** End Patch\n";
+        assert!(matches!(
+            parse_codex_patch(bad_hunk_line),
+            Err(PatchParseError::InvalidHunkError { line_number: 5, .. })
+        ));
+
+        let trailing = "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch\nextra\n";
+        assert!(matches!(
+            parse_codex_patch(trailing),
+            Err(PatchParseError::InvalidHunkError { line_number: 4, .. })
+        ));
     }
 
     fn ctx(root: &std::path::Path) -> ToolContext {
