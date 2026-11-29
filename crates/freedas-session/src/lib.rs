@@ -3405,9 +3405,10 @@ struct McpBridge {
 /// Provider-safe MCP bridge name. OpenAI-compatible and Anthropic tool names
 /// are limited to roughly `[A-Za-z0-9_-]`; a raw `<server>:<tool>` separator is
 /// rejected by strict providers. Escape every non-alphanumeric byte (including
-/// underscore) so distinct server/tool pairs cannot alias, then cap the result
-/// with a stable hash because several providers also enforce a 64-character
-/// tool-name limit.
+/// underscore) so distinct short server/tool pairs cannot alias. Overlong
+/// names use a stable hash; registration deduplicates the final identity and
+/// drops collisions fail-closed, so two active tools can never share one.
+/// Several providers also enforce a 64-character tool-name limit.
 fn bridge_name(server: &str, tool: &str) -> String {
     let raw = format!(
         "mcp_{}__{}",

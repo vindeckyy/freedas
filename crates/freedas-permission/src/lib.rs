@@ -5,9 +5,9 @@ pub mod execpolicy;
 use freedas_core::FreedasError;
 use freedas_core::config::{Config, PermissionRule};
 
-/// Whole-string glob with `*`, `?`, and `[...]` character classes. Linear
-/// two-pointer matching: a remembered command containing `*` evaluated
-/// against a long command must never blow up into exponential backtracking.
+/// Whole-string glob with `*`, `?`, and `[...]` character classes. Greedy
+/// two-pointer matching is polynomial rather than exponential: star expansion
+/// is monotone, so a remembered command cannot cause unbounded backtracking.
 pub fn glob_match(pattern: &str, value: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();

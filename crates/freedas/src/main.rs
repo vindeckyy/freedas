@@ -527,6 +527,14 @@ pub(crate) enum BenchCommands {
 }
 
 fn main() {
+    // Unix pipes should terminate output-producing commands quietly when the
+    // consumer closes them, not turn `println!` into a panic. Rust ignores
+    // SIGPIPE at startup; restoring the default is standard CLI behavior.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     // Parse CLI before starting Tokio or initializing tracing so `--version`,
     // `--help`, and pure-sync commands exit in ~2ms with minimal RSS.
     let cli = Cli::parse();
