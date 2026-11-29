@@ -223,6 +223,96 @@ pub trait Provider: Send + Sync {
     ) -> Result<BoxStream, ProviderError>;
 }
 
+/// OpenAI-compatible provider dispatch table: `(id, default_base_url, optional_base_url_env)`.
+const COMPAT_PROVIDERS: &[(&str, &str, Option<&str>)] = &[
+    ("openrouter", "https://openrouter.ai/api/v1", None),
+    ("deepseek", "https://api.deepseek.com/v1", None),
+    ("meta", "https://api.meta.ai/v1", None),
+    ("xai", "https://api.x.ai/v1", None),
+    ("xai-oauth", "https://api.x.ai/v1", None),
+    ("mistral", "https://api.mistral.ai/v1", None),
+    ("cerebras", "https://api.cerebras.ai/v1", None),
+    ("fireworks", "https://api.fireworks.ai/inference/v1", None),
+    ("firepass", "https://api.fireworks.ai/inference/v1", None),
+    ("together", "https://api.together.xyz/v1", None),
+    ("deepinfra", "https://api.deepinfra.com/v1/openai", None),
+    ("nvidia", "https://integrate.api.nvidia.com/v1", None),
+    ("sambanova", "https://api.sambanova.ai/v1", None),
+    ("siliconflow", "https://api.siliconflow.com/v1", None),
+    ("siliconflow-cn", "https://api.siliconflow.cn/v1", None),
+    (
+        "moonshot",
+        "https://api.moonshot.ai/v1",
+        Some("MOONSHOT_BASE_URL"),
+    ),
+    ("baseten", "https://inference.baseten.co/v1", None),
+    ("novita", "https://api.novita.ai/openai/v1", None),
+    ("huggingface", "https://router.huggingface.co/v1", None),
+    ("inception", "https://api.inceptionlabs.ai/v1", None),
+    ("stepfun", "https://api.stepfun.ai/v1", None),
+    ("venice", "https://api.venice.ai/api/v1", None),
+    ("zai", "https://api.z.ai/api/coding/paas/v4", None),
+    (
+        "zai-coding-plan",
+        "https://api.z.ai/api/coding/paas/v4",
+        None,
+    ),
+    (
+        "zhipu-coding-plan",
+        "https://open.bigmodel.cn/api/coding/paas/v4",
+        None,
+    ),
+    ("qwen-portal", "https://portal.qwen.ai/v1", None),
+    ("sakana", "https://api.sakana.ai/v1", None),
+    ("zenmux", "https://zenmux.ai/api/v1", None),
+    ("scaleway", "https://api.scaleway.ai/v1", None),
+    ("nanogpt", "https://nano-gpt.com/api/v1", None),
+    ("modular", "https://api.modular.com/v1", None),
+    ("gmi-cloud", "https://api.gmi-serving.com/v1", None),
+    ("helmcode", "https://api.helmcode.com/v1", None),
+    ("abliteration", "https://api.abliteration.ai/v1", None),
+    ("aiand", "https://api.aiand.com/v1", None),
+    ("coralbricks", "https://inference.coralbricks.ai/v1", None),
+    ("coreweave", "https://api.inference.wandb.ai/v1", None),
+    (
+        "otari",
+        "https://api.otari.ai/api/v1",
+        Some("OTARI_BASE_URL"),
+    ),
+    ("qianfan", "https://qianfan.baidubce.com/v2", None),
+    ("synthetic", "https://api.synthetic.new/openai/v1", None),
+    (
+        "typesafe",
+        "https://api.typesafe.ai/v1",
+        Some("TYPESAFE_BASE_URL"),
+    ),
+    ("wafer-serverless", "https://pass.wafer.ai/v1", None),
+    ("yolo-auto", "https://yolo-auto.com/v1", None),
+    (
+        "xiaomi-token-plan-ams",
+        "https://token-plan-ams.xiaomimimo.com/v1",
+        None,
+    ),
+    (
+        "xiaomi-token-plan-cn",
+        "https://token-plan-cn.xiaomimimo.com/v1",
+        None,
+    ),
+    (
+        "xiaomi-token-plan-sgp",
+        "https://token-plan-sgp.xiaomimimo.com/v1",
+        None,
+    ),
+    ("devin", "https://api.devin.ai/v1", None),
+];
+
+/// Anthropic-messages compatible providers: `(id, base_url)`.
+const ANTHROPIC_COMPAT_PROVIDERS: &[(&str, &str)] = &[
+    ("minimax-code", "https://api.minimax.io/anthropic/v1"),
+    ("minimax-code-cn", "https://api.minimaxi.com/anthropic/v1"),
+    ("umans", "https://api.code.umans.ai/v1"),
+];
+
 /// Build a provider from an already-resolved key. Extracted from session
 /// `provider_for` so callers can refresh once on auth failure and rebuild
 /// without duplicating the match: resolve with `oauth::credential_key_for`,
@@ -241,6 +331,54 @@ pub fn provider_with_key(
 pub fn provider_for_config(
     provider_id: &str,
     key: Option<String>,
+    gateway_base: &str,
+    custom: Option<&freedas_core::config::CustomProviderConfig>,
+) -> Option<std::sync::Arc<dyn Provider>> {
+    provider_for_model_config_inner(provider_id, None, key, None, gateway_base, custom)
+}
+
+/// Model-aware provider builder: routes `openai` Codex models (`*codex*`) and
+/// `openai-codex` automatically through the OpenAI Responses API while keeping
+/// full compatibility with `provider_for_config`.
+pub fn provider_for_model_config(
+    provider_id: &str,
+    model_id: &str,
+    key: Option<String>,
+    gateway_base: &str,
+    custom: Option<&freedas_core::config::CustomProviderConfig>,
+) -> Option<std::sync::Arc<dyn Provider>> {
+    provider_for_model_config_inner(provider_id, Some(model_id), key, None, gateway_base, custom)
+}
+
+/// Resolve credentials (env, `credentials.json`, `oauth.json`, and custom config)
+/// and construct a [`Provider`] in one step.
+pub fn provider_for_auth(
+    data_dir: &std::path::Path,
+    provider_id: &str,
+    model_id: Option<&str>,
+    gateway_base: &str,
+    custom: Option<&freedas_core::config::CustomProviderConfig>,
+) -> Option<std::sync::Arc<dyn Provider>> {
+    let canonical = credentials::normalize_provider_id(provider_id);
+    let mut key = oauth::credential_key_for(data_dir, provider_id);
+    if key.is_none() && canonical == "openai-codex" {
+        key = credentials::api_key_for(data_dir, "openai");
+    }
+    let account_id = if canonical == "openai-codex" {
+        oauth::load_oauth(data_dir)
+            .ok()
+            .and_then(|map| map.get("openai-codex").and_then(|c| c.account_id.clone()))
+    } else {
+        None
+    };
+    provider_for_model_config_inner(provider_id, model_id, key, account_id, gateway_base, custom)
+}
+
+fn provider_for_model_config_inner(
+    provider_id: &str,
+    model_id: Option<&str>,
+    key: Option<String>,
+    account_id: Option<String>,
     gateway_base: &str,
     custom: Option<&freedas_core::config::CustomProviderConfig>,
 ) -> Option<std::sync::Arc<dyn Provider>> {
@@ -271,75 +409,100 @@ pub fn provider_for_config(
         client.headers = extra_headers;
         return Some(std::sync::Arc::new(client));
     }
-    match provider_id {
+    let canonical = credentials::normalize_provider_id(provider_id);
+    match canonical {
         "anthropic" => Some(std::sync::Arc::new(anthropic::Anthropic::new(key))),
-        "google" | "gemini" => Some(std::sync::Arc::new(gemini::Gemini::new(key))),
+        "google" => Some(std::sync::Arc::new(gemini::Gemini::new(key))),
         #[cfg(debug_assertions)]
         "fake" => Some(std::sync::Arc::new(fake::FakeProvider)),
         "opencode-go" => Some(std::sync::Arc::new(
             openai_compatible::OpenAiCompatible::opencode(
                 "https://opencode.ai/inference/go/v1",
                 key,
-            ),
+            )
+            .with_provider_auth("opencode-go", true),
         )),
         "opencode-zen" => Some(std::sync::Arc::new(
-            openai_compatible::OpenAiCompatible::opencode("https://opencode.ai/zen/v1", key),
-        )),
-        "openrouter" => Some(std::sync::Arc::new(
-            openai_compatible::OpenAiCompatible::new("https://openrouter.ai/api/v1", key),
+            openai_compatible::OpenAiCompatible::opencode("https://opencode.ai/zen/v1", key)
+                .with_provider_auth("opencode-zen", true),
         )),
         "openai" => {
-            if std::env::var("FREEDAS_OPENAI_WIRE_API")
+            let env_responses = std::env::var("FREEDAS_OPENAI_WIRE_API")
                 .map(|v| v.eq_ignore_ascii_case("responses"))
-                .unwrap_or(false)
-            {
-                Some(std::sync::Arc::new(responses::OpenAiResponses::new(
-                    "https://api.openai.com/v1",
-                    key,
-                )))
+                .unwrap_or(false);
+            let codex_model = model_id.is_some_and(|id| id.to_ascii_lowercase().contains("codex"));
+            if env_responses || codex_model {
+                Some(std::sync::Arc::new(
+                    responses::OpenAiResponses::new("https://api.openai.com/v1", key)
+                        .with_required_auth("openai"),
+                ))
             } else {
                 Some(std::sync::Arc::new(
-                    openai_compatible::OpenAiCompatible::new("https://api.openai.com/v1", key),
+                    openai_compatible::OpenAiCompatible::new("https://api.openai.com/v1", key)
+                        .with_provider_auth("openai", true),
                 ))
             }
         }
-        "openai-responses" => Some(std::sync::Arc::new(responses::OpenAiResponses::new(
-            "https://api.openai.com/v1",
-            key,
-        ))),
-        "ollama" => {
-            let base = std::env::var("OLLAMA_HOST")
+        "openai-responses" => Some(std::sync::Arc::new(
+            responses::OpenAiResponses::new("https://api.openai.com/v1", key)
+                .with_required_auth("openai"),
+        )),
+        "openai-codex" => {
+            let env_base = std::env::var("OPENAI_CODEX_BASE_URL")
                 .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(|h| {
-                    let h = if h.contains("://") {
-                        h
-                    } else {
-                        format!("http://{h}")
-                    };
-                    normalize_v1_base(&h)
-                })
-                .filter(|u| endpoint_url_ok(u))
-                .unwrap_or_else(|| "http://127.0.0.1:11434/v1".into());
-            Some(std::sync::Arc::new(
-                openai_compatible::OpenAiCompatible::new(&base, key),
-            ))
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty() && endpoint_url_ok(s));
+            let is_api_key = key.as_deref().is_some_and(|k| k.trim().starts_with("sk-"));
+            if is_api_key {
+                let base = env_base.unwrap_or_else(|| "https://api.openai.com/v1".into());
+                Some(std::sync::Arc::new(
+                    responses::OpenAiResponses::new(&base, key).with_required_auth("openai-codex"),
+                ))
+            } else {
+                let base =
+                    env_base.unwrap_or_else(|| "https://chatgpt.com/backend-api/codex".into());
+                Some(std::sync::Arc::new(
+                    responses::OpenAiResponses::chatgpt_codex(&base, key, account_id),
+                ))
+            }
         }
-        "lmstudio" => {
-            let base = std::env::var("LMSTUDIO_BASE_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(|h| normalize_v1_base(&h))
-                .filter(|u| endpoint_url_ok(u))
-                .unwrap_or_else(|| "http://127.0.0.1:1234/v1".into());
+        "ollama" | "lmstudio" | "vllm" | "llama.cpp" | "litellm" => {
+            let base = auth_status::resolve_local_base_url(canonical)?;
             Some(std::sync::Arc::new(
-                openai_compatible::OpenAiCompatible::new(&base, key),
+                openai_compatible::OpenAiCompatible::new(&base, key)
+                    .with_provider_auth(canonical, false),
             ))
         }
         "freedas" => Some(std::sync::Arc::new(
-            openai_compatible::OpenAiCompatible::new(gateway_base, key),
+            openai_compatible::OpenAiCompatible::new(gateway_base, key)
+                .with_provider_auth("freedas", false),
         )),
-        _ => None,
+        other => {
+            if let Some(&(id, default_base, env_override)) =
+                COMPAT_PROVIDERS.iter().find(|&&(id, _, _)| id == other)
+            {
+                let base = env_override
+                    .and_then(|var| std::env::var(var).ok())
+                    .map(|v| v.trim().trim_end_matches('/').to_string())
+                    .filter(|v| !v.is_empty() && endpoint_url_ok(v))
+                    .unwrap_or_else(|| default_base.to_string());
+                return Some(std::sync::Arc::new(
+                    openai_compatible::OpenAiCompatible::new(&base, key)
+                        .with_provider_auth(id, true),
+                ));
+            }
+            if let Some(&(_id, base)) = ANTHROPIC_COMPAT_PROVIDERS
+                .iter()
+                .find(|&&(id, _)| id == other)
+            {
+                return Some(std::sync::Arc::new(anthropic::Anthropic {
+                    base_url: base.into(),
+                    api_key: key,
+                    client: http_client(),
+                }));
+            }
+            None
+        }
     }
 }
 /// Shared client: connect and idle timeouts keep a stalled provider from
@@ -377,7 +540,57 @@ pub fn retryable_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
+/// Actionable auth remediation text naming both env vars and `freedas login` commands.
+pub fn auth_remediation_hint(provider_id: &str) -> String {
+    let canonical = credentials::normalize_provider_id(provider_id);
+    if canonical == "freedas" {
+        return "Run `freedas login freedas` (or `freedas providers login freedas`) or set FREEDAS_API_KEY.".into();
+    }
+    if canonical == "openai-codex" {
+        return "Run `freedas login openai-codex` (or `freedas providers login openai-codex`), or set OPENAI_CODEX_API_KEY / OPENAI_API_KEY.".into();
+    }
+    let envs = credentials::env_var_names(canonical);
+    let env_hint = match envs.as_slice() {
+        [] => String::new(),
+        [only] => format!("Export {only} or "),
+        [first, second, ..] => format!("Export {first} (or {second}) or "),
+    };
+    format!("{env_hint}run `freedas login {canonical}` (or `freedas providers login {canonical}`).")
+}
+
+/// Concise missing-credential error naming the exact env var and login command.
+pub fn missing_auth_message(provider_id: &str) -> String {
+    let canonical = credentials::normalize_provider_id(provider_id);
+    if canonical == "openai-codex" || canonical == "freedas" {
+        return format!(
+            "{canonical} credential is not set. {}",
+            auth_remediation_hint(canonical)
+        );
+    }
+    let primary_env = credentials::env_var_names(canonical)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            format!(
+                "{}_API_KEY",
+                canonical.to_uppercase().replace(['-', '.'], "_")
+            )
+        });
+    format!(
+        "{primary_env} is not set. {}",
+        auth_remediation_hint(canonical)
+    )
+}
+
 pub fn http_error(status: u16, body: &str) -> ProviderError {
+    http_error_for_provider(None, status, body)
+}
+
+pub fn http_error_for_provider(
+    provider_id: Option<&str>,
+    status: u16,
+    body: &str,
+) -> ProviderError {
     let lower = body.to_ascii_lowercase();
     let kind = if lower.contains("context_length_exceeded")
         || lower.contains("maximum context length")
@@ -396,10 +609,24 @@ pub fn http_error(status: u16, body: &str) -> ProviderError {
     } else {
         "http"
     };
+    let sanitized = truncate_body(body);
+    let message = if kind == "auth" {
+        let hint = match provider_id {
+            Some(id) => auth_remediation_hint(id),
+            None => "Check your API key env var (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY) or run `freedas login <provider>` (or `freedas providers login`).".into(),
+        };
+        if sanitized.trim().is_empty() {
+            format!("HTTP {status} unauthorized. {hint}")
+        } else {
+            format!("{sanitized} ({hint})")
+        }
+    } else {
+        sanitized
+    };
     ProviderError {
         kind: kind.into(),
         status: Some(status),
-        message: truncate_body(body),
+        message,
         retryable: kind != "context_overflow" && kind != "auth" && retryable_status(status),
     }
 }
@@ -413,7 +640,7 @@ fn cancelled_error() -> ProviderError {
     }
 }
 
-fn network_error(e: &reqwest::Error) -> ProviderError {
+pub(crate) fn network_error(e: &reqwest::Error) -> ProviderError {
     let mut message = e.to_string();
     if let Some(url) = e.url() {
         let mut sanitized = url.clone();
@@ -529,8 +756,9 @@ fn jitter_delay(attempt: u32) -> Duration {
 /// monthly quota reset, not a rate limit) fails fast with the real error
 /// instead of sleeping through it. `ContextOverflow` and auth failures are
 /// returned at once.
-pub(crate) async fn send_with_retry(
+pub(crate) async fn send_with_retry_for(
     cancel: &tokio_util::sync::CancellationToken,
+    provider_id: Option<&str>,
     build: impl Fn() -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, ProviderError> {
     const MAX_ATTEMPTS: u32 = 5;
@@ -554,7 +782,7 @@ pub(crate) async fn send_with_retry(
                     retry_at = retry_after(&resp);
                     let status = resp.status().as_u16();
                     let body = resp.text().await.unwrap_or_default();
-                    http_error(status, &body)
+                    http_error_for_provider(provider_id, status, &body)
                 }
                 Err(e) => network_error(&e),
             },
@@ -603,13 +831,23 @@ pub(crate) fn usage_cost(
     cache_read: u64,
     cache_write: u64,
 ) -> f64 {
-    let full = format!("{}/{}", model.provider, model.id);
-    // The catalog is borrowed, not rebuilt: this runs on every provider
-    // response and rebuilding ~100 models per call is pure waste.
-    let Some(info) = freedas_catalog::get_model(freedas_catalog::builtin(), &full) else {
+    // The catalog is borrowed and matched without string allocation on every
+    // provider response.
+    let Some(info) =
+        freedas_catalog::get_model_parts(freedas_catalog::builtin(), &model.provider, &model.id)
+    else {
         return 0.0;
     };
     info.usage_cost(input, cache_read, cache_write, output)
+}
+
+pub fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some_and(|h| {
+                h == "localhost" || h.starts_with("127.") || h == "::1" || h == "[::1]"
+            })
+    })
 }
 
 /// Resolved endpoint URLs must be `https://`, except `http://` loopback for
@@ -623,12 +861,7 @@ pub fn endpoint_url_ok(url: &str) -> bool {
     if url.starts_with("https://") {
         return true;
     }
-    reqwest::Url::parse(url).ok().is_some_and(|u| {
-        u.scheme() == "http"
-            && u.host_str().is_some_and(|h| {
-                h == "localhost" || h.starts_with("127.") || h == "::1" || h == "[::1]"
-            })
-    })
+    is_loopback_url(url)
 }
 
 /// Normalize a gateway base so `FREEDAS_GATEWAY_URL=https://host` and
@@ -865,6 +1098,8 @@ pub mod openai_compatible {
         /// OpenCode encodes a thinking level after `:` in its selectors; the
         /// API model id stops at the colon.
         pub strip_variant_suffix: bool,
+        pub(crate) provider_hint: Option<String>,
+        pub(crate) require_api_key: bool,
     }
 
     impl OpenAiCompatible {
@@ -875,7 +1110,32 @@ pub mod openai_compatible {
                 client: http_client(),
                 headers: Vec::new(),
                 strip_variant_suffix: false,
+                provider_hint: None,
+                require_api_key: false,
             }
+        }
+
+        pub(crate) fn with_provider_auth(
+            mut self,
+            provider_id: &str,
+            require_api_key: bool,
+        ) -> Self {
+            self.provider_hint = Some(provider_id.to_string());
+            self.require_api_key = require_api_key && !is_loopback_url(&self.base_url);
+            self
+        }
+
+        fn ensure_auth(&self) -> Result<(), ProviderError> {
+            if self.require_api_key && self.api_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
+                let id = self.provider_hint.as_deref().unwrap_or("openai");
+                return Err(ProviderError {
+                    kind: "auth".into(),
+                    status: None,
+                    message: missing_auth_message(id),
+                    retryable: false,
+                });
+            }
+            Ok(())
         }
 
         /// OpenCode Go/Zen: separate providers, same key, extra gateway headers.
@@ -1219,10 +1479,13 @@ pub mod openai_compatible {
             "openai-compatible"
         }
         async fn models(&self) -> Result<Vec<String>, ProviderError> {
+            self.ensure_auth()?;
             let url = format!("{}/models", self.base_url);
             let cancel = CancellationToken::new();
-            let resp =
-                send_with_retry(&cancel, || self.with_headers(self.client.get(&url))).await?;
+            let resp = send_with_retry_for(&cancel, self.provider_hint.as_deref(), || {
+                self.with_headers(self.client.get(&url))
+            })
+            .await?;
             let v: serde_json::Value = resp.json().await.map_err(|e| ProviderError {
                 kind: "decode".into(),
                 status: None,
@@ -1244,6 +1507,7 @@ pub mod openai_compatible {
             request: ChatRequest,
             cancel: CancellationToken,
         ) -> Result<BoxStream, ProviderError> {
+            self.ensure_auth()?;
             let url = format!("{}/chat/completions", self.base_url);
             let mut messages = Vec::new();
             for sys in &request.system {
@@ -1351,7 +1615,7 @@ pub mod openai_compatible {
                 finished: false,
                 errored: false,
             };
-            let resp = send_with_retry(&cancel, || {
+            let resp = send_with_retry_for(&cancel, self.provider_hint.as_deref(), || {
                 self.with_headers(
                     self.client
                         .post(&url)
@@ -1696,6 +1960,15 @@ pub mod anthropic {
             request: ChatRequest,
             cancel: CancellationToken,
         ) -> Result<BoxStream, ProviderError> {
+            let provider_hint = if self.base_url.contains("minimax.io") {
+                "minimax-code"
+            } else if self.base_url.contains("minimaxi.com") {
+                "minimax-code-cn"
+            } else if self.base_url.contains("umans.ai") {
+                "umans"
+            } else {
+                "anthropic"
+            };
             let api_key = self
                 .api_key
                 .as_deref()
@@ -1704,7 +1977,7 @@ pub mod anthropic {
                 .ok_or_else(|| ProviderError {
                     kind: "auth".into(),
                     status: None,
-                    message: "ANTHROPIC_API_KEY is not set".into(),
+                    message: missing_auth_message(provider_hint),
                     retryable: false,
                 })?;
             let url = format!("{}/messages", self.base_url);
@@ -1820,13 +2093,20 @@ pub mod anthropic {
                 output_bytes: 0,
                 finished: false,
             };
-            let resp = send_with_retry(&cancel, || {
-                self.client
+            let is_oauth = api_key.starts_with("sk-ant-oat");
+            let resp = send_with_retry_for(&cancel, Some(provider_hint), || {
+                let req = self
+                    .client
                     .post(&url)
                     .header("content-type", "application/json")
-                    .header("anthropic-version", "2023-06-01")
-                    .header("x-api-key", api_key)
-                    .json(&body)
+                    .header("anthropic-version", "2023-06-01");
+                let req = if is_oauth {
+                    req.bearer_auth(api_key)
+                        .header("anthropic-beta", "oauth-2025-04-20")
+                } else {
+                    req.header("x-api-key", api_key)
+                };
+                req.json(&body)
             })
             .await?;
             Ok(sse_stream(resp, cancel, handler))
@@ -2063,7 +2343,7 @@ pub mod gemini {
                 .ok_or_else(|| ProviderError {
                     kind: "auth".into(),
                     status: None,
-                    message: "GEMINI_API_KEY is not set".into(),
+                    message: missing_auth_message("google"),
                     retryable: false,
                 })?;
             // The key travels in a header: a URL would reach error messages.
@@ -2189,7 +2469,7 @@ pub mod gemini {
                 output_bytes: 0,
                 finished: false,
             };
-            let resp = send_with_retry(&cancel, || {
+            let resp = send_with_retry_for(&cancel, Some("google"), || {
                 self.client
                     .post(&url)
                     .header("content-type", "application/json")
@@ -2202,9 +2482,58 @@ pub mod gemini {
     }
 }
 
+pub mod auth_status;
 pub mod credentials;
 pub mod oauth;
 pub mod responses;
+
+pub use auth_status::{
+    ActiveAuthStatus, AuthSource, LoginMethodInfo, LoginMethodKind, ProviderAuthStatus,
+    active_auth_status, configured_catalog, configured_catalog_with_home, configured_providers,
+    discover_local_models, is_provider_configured, known_provider_ids, provider_login_methods,
+};
+pub use credentials::{
+    SaveKeyOutcome, masked_key_preview, normalize_provider_id, save_api_key,
+    save_api_key_from_reader,
+};
+
+#[cfg(test)]
+pub(crate) mod test_env {
+    use std::sync::Mutex;
+
+    pub(crate) static LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct EnvGuard(Vec<(&'static str, Option<String>)>);
+
+    impl EnvGuard {
+        pub(crate) fn clear(vars: &[&'static str]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|&v| {
+                    let prev = std::env::var(v).ok();
+                    unsafe { std::env::remove_var(v) };
+                    (v, prev)
+                })
+                .collect();
+            Self(saved)
+        }
+
+        pub(crate) fn set(&self, var: &'static str, val: &str) {
+            unsafe { std::env::set_var(var, val) };
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (var, prev) in &self.0 {
+                match prev {
+                    Some(v) => unsafe { std::env::set_var(var, v) },
+                    None => unsafe { std::env::remove_var(var) },
+                }
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3018,5 +3347,198 @@ mod tests {
         assert!(
             provider_for_config("evil", None, "http://127.0.0.1:8081/v1", Some(&bad_cfg)).is_none()
         );
+    }
+
+    #[test]
+    fn every_builtin_catalog_and_core_provider_dispatches_without_missing_provider() {
+        let mut providers_seen = std::collections::BTreeSet::new();
+        for m in freedas_catalog::builtin() {
+            providers_seen.insert(m.provider.as_str());
+        }
+        for p in providers_seen {
+            assert!(
+                provider_for_config(p, Some("test-key".into()), "http://127.0.0.1:8081/v1", None)
+                    .is_some(),
+                "builtin catalog provider {p} returned None in provider_for_config"
+            );
+        }
+        for extra in [
+            "openai-codex",
+            "openai-codex-device",
+            "openai-responses",
+            "ollama",
+            "lmstudio",
+            "lm-studio",
+            "vllm",
+            "llama.cpp",
+            "litellm",
+            "freedas",
+            "xai",
+            "mistral",
+            "minimax-code",
+            "umans",
+        ] {
+            assert!(
+                provider_for_config(
+                    extra,
+                    Some("test-key".into()),
+                    "http://127.0.0.1:8081/v1",
+                    None
+                )
+                .is_some(),
+                "provider {extra} returned None in provider_for_config"
+            );
+        }
+
+        let codex_model = provider_for_model_config(
+            "openai",
+            "gpt-5.3-codex",
+            Some("sk-test".into()),
+            "http://127.0.0.1:8081/v1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(codex_model.id(), "openai-responses");
+
+        let chat_model = provider_for_model_config(
+            "openai",
+            "gpt-4o",
+            Some("sk-test".into()),
+            "http://127.0.0.1:8081/v1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(chat_model.id(), "openai-compatible");
+    }
+
+    #[tokio::test]
+    async fn openai_codex_oauth_routes_to_chatgpt_codex_with_account_header() {
+        use base64::Engine;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(sse(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"codex-ok\"}\n\n\
+                 data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+            ))
+            .mount(&server)
+            .await;
+
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_42"}}"#);
+        let jwt = format!("hdr.{claims}.sig");
+        let p = {
+            let _lock = crate::test_env::LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let env = crate::test_env::EnvGuard::clear(&["OPENAI_CODEX_BASE_URL"]);
+            env.set("OPENAI_CODEX_BASE_URL", &server.uri());
+            provider_for_config("openai-codex", Some(jwt), "http://127.0.0.1:8081/v1", None)
+                .unwrap()
+        };
+        assert_eq!(p.id(), "openai-responses");
+
+        let mut req = request("openai-codex", "gpt-5.3-codex");
+        req.temperature = Some(0.7);
+        req.max_tokens = Some(1024);
+        let mut stream = p.stream(req, CancellationToken::new()).await.unwrap();
+        let mut out = String::new();
+        while let Some(ev) = stream.next().await {
+            if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                out.push_str(&t);
+            }
+        }
+        assert_eq!(out, "codex-ok");
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(
+            received[0]
+                .headers
+                .get("chatgpt-account-id")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "acct_42"
+        );
+        let sent: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(sent["store"], false);
+        assert!(sent.get("instructions").is_some());
+        assert!(sent.get("temperature").is_none());
+        assert!(sent.get("max_output_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_key_and_401_errors_include_env_and_login_remediation() {
+        for (provider_id, expected_env) in [
+            ("anthropic", "ANTHROPIC_API_KEY"),
+            ("google", "GEMINI_API_KEY"),
+            ("openai", "OPENAI_API_KEY"),
+            ("openrouter", "OPENROUTER_API_KEY"),
+            ("opencode-zen", "OPENCODE_API_KEY"),
+        ] {
+            let p =
+                provider_for_config(provider_id, None, "http://127.0.0.1:8081/v1", None).unwrap();
+            let err = match p
+                .stream(request(provider_id, "m"), CancellationToken::new())
+                .await
+            {
+                Ok(_) => panic!("{provider_id} should fail without a key"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind, "auth");
+            assert!(!err.retryable);
+            assert!(
+                err.message.contains(expected_env),
+                "{}: {}",
+                provider_id,
+                err.message
+            );
+            assert!(
+                err.message
+                    .contains(&format!("freedas login {provider_id}")),
+                "{}: {}",
+                provider_id,
+                err.message
+            );
+            assert!(
+                err.message.contains("freedas providers login"),
+                "{}: {}",
+                provider_id,
+                err.message
+            );
+            assert!(!err.message.contains('—'), "em dash in {}", err.message);
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_string("Incorrect API key: sk-proj-abcd1234efgh5678ijkl"),
+            )
+            .mount(&server)
+            .await;
+        let provider = openai_compatible::OpenAiCompatible::new(
+            &format!("{}/v1", server.uri()),
+            Some("sk-bad".into()),
+        )
+        .with_provider_auth("openai", false);
+        let err = match provider
+            .stream(request("openai", "gpt-4o"), CancellationToken::new())
+            .await
+        {
+            Ok(_) => panic!("401 must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind, "auth");
+        assert_eq!(err.status, Some(401));
+        assert!(!err.retryable);
+        assert!(!err.message.contains("sk-proj-abcd1234efgh5678ijkl"));
+        assert!(err.message.contains("OPENAI_API_KEY"), "{}", err.message);
+        assert!(
+            err.message.contains("freedas login openai"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains('—'), "{}", err.message);
     }
 }

@@ -22,6 +22,21 @@ pub enum TaskClass {
 }
 
 impl TaskClass {
+    fn as_str(&self) -> &'static str {
+        match self {
+            TaskClass::Planning => "Planning",
+            TaskClass::PlanningQuick => "PlanningQuick",
+            TaskClass::Explore => "Explore",
+            TaskClass::Debug => "Debug",
+            TaskClass::Refactor => "Refactor",
+            TaskClass::TestWrite => "TestWrite",
+            TaskClass::Upgrade => "Upgrade",
+            TaskClass::Docs => "Docs",
+            TaskClass::Review => "Review",
+            TaskClass::Feature => "Feature",
+            TaskClass::Edit => "Edit",
+        }
+    }
     fn weight(&self) -> f32 {
         match self {
             TaskClass::Planning => 35.0,
@@ -106,7 +121,9 @@ pub struct Decision {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum RouterError {
-    #[error("no usable model: configure a provider credential (freedas providers login)")]
+    #[error(
+        "no usable model: set OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY, or run `freedas login <provider>` (or `freedas providers login`)"
+    )]
     EmptyCatalog,
     #[error("no model in the catalog supports tools with {needed} input tokens")]
     NoModel { needed: u64 },
@@ -299,11 +316,21 @@ fn compare_candidates(a: &Candidate<'_>, b: &Candidate<'_>) -> Ordering {
         .then_with(|| b.quality.total_cmp(&a.quality))
 }
 
-/// Learning is per (task class, model): a model that debugs well is not
-/// assumed to plan well. Keys are `format!("{class:?}/{id}")`, matching the
-/// `task_class` strings the session records.
-fn learned_key(class: TaskClass, id: &str) -> String {
-    format!("{class:?}/{id}")
+/// Allocation-free check against `format!("{class:?}/{provider}/{id}")`.
+fn learned_matches(key: &str, class: TaskClass, provider: &str, id: &str) -> bool {
+    let Some(rest) = key.strip_prefix(class.as_str()) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(provider) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('/') else {
+        return false;
+    };
+    rest == id
 }
 
 fn effective_quality(
@@ -311,16 +338,16 @@ fn effective_quality(
     learned: &[(String, f32)],
     learn: bool,
     class: TaskClass,
-    id: &str,
 ) -> f32 {
-    let quality = if learn {
-        let key = learned_key(class, id);
+    let quality = if learn && !learned.is_empty() {
         let learned_q = learned
             .iter()
-            .find(|(k, _)| *k == key)
+            .find(|(k, _)| learned_matches(k, class, &model.provider, &model.id))
             .map(|(_, q)| *q)
             .unwrap_or(0.5);
         0.7 * model.quality + 0.3 * learned_q
+    } else if learn {
+        0.7 * model.quality + 0.3 * 0.5
     } else {
         model.quality
     };
@@ -371,7 +398,7 @@ pub fn select_with(
     // (`mode: pinned-unknown`, zero cost/quality) and the provider layer
     // still fails loud on a truly unknown provider.
     if let Some(pinned) = &ctx.pinned_model {
-        let Some(m) = catalog.iter().find(|m| m.full_id() == *pinned) else {
+        let Some(m) = catalog.iter().find(|m| m.matches_full_id(pinned)) else {
             let needed = ctx
                 .estimated_input_tokens
                 .saturating_add(class.output_budget());
@@ -402,8 +429,7 @@ pub fn select_with(
             return Err(RouterError::NoModel { needed });
         }
         let tier = m.tier.clone();
-        let id = m.full_id();
-        let quality = effective_quality(m, learned, learn, class, &id);
+        let quality = effective_quality(m, learned, learn, class);
         let cost = candidate(ctx, m, quality, class).cost;
         if let Some(remaining) = ctx.workspace_remaining_usd
             && cost > remaining + 1e-9
@@ -436,7 +462,7 @@ pub fn select_with(
         // Free-tier models are pinned-only: they answer a specific client.
         .filter(|m| m.routable() && m.context >= needed)
         .map(|m| {
-            let quality = effective_quality(m, learned, learn, class, &m.full_id());
+            let quality = effective_quality(m, learned, learn, class);
             candidate(ctx, m, quality, class)
         })
         .collect();
@@ -468,18 +494,21 @@ pub fn select_with(
         .min(1.0);
 
     // Never explore or select a model the remaining balance cannot cover.
-    let affordable: Vec<Candidate<'_>> = match ctx.workspace_remaining_usd {
-        Some(remaining) => eligible
-            .iter()
-            .copied()
-            .filter(|c| c.cost <= remaining + 1e-9)
-            .collect(),
-        None => eligible.clone(),
-    };
-    let pool = if affordable.is_empty() {
-        &eligible
-    } else {
-        &affordable
+    let affordable_buf: Vec<Candidate<'_>>;
+    let pool: &[Candidate<'_>] = match ctx.workspace_remaining_usd {
+        Some(remaining) => {
+            affordable_buf = eligible
+                .iter()
+                .copied()
+                .filter(|c| c.cost <= remaining + 1e-9)
+                .collect();
+            if affordable_buf.is_empty() {
+                &eligible
+            } else {
+                &affordable_buf
+            }
+        }
+        None => &eligible,
     };
 
     // Rank the floor-filtered set so exploration below picks from the same
@@ -525,10 +554,10 @@ pub fn select_with(
     // Exploration: 10% pick the runner-up from the ranked floor-filtered set.
     if learn
         && seeded_rand(session_hint, ctx.step) < 0.10
-        && let Some(second) = ranked
-            .iter()
-            .skip(1)
-            .find(|c| c.model.full_id() != primary.model.full_id())
+        && let Some(second) = ranked.iter().skip(1).find(|c| {
+            (c.model.provider.as_str(), c.model.id.as_str())
+                != (primary.model.provider.as_str(), primary.model.id.as_str())
+        })
     {
         final_choice = *second;
     }
@@ -841,10 +870,14 @@ mod tests {
 
     #[test]
     fn learn_disabled_uses_static_priors_and_skips_exploration() {
+        fn learned_key(class: TaskClass, id: &str) -> String {
+            format!("{class:?}/{id}")
+        }
         // The base catalog keeps this test independent of provider listings.
-        let cat: Vec<_> = freedas_catalog::builtin_catalog()
-            .into_iter()
-            .filter(|m| m.provider != "opencode-go")
+        let cat: Vec<_> = freedas_catalog::builtin()
+            .iter()
+            .filter(|m| !matches!(m.provider.as_str(), "opencode-go" | "opencode-zen"))
+            .cloned()
             .collect();
         let mut c = ctx();
         c.prompt = "Fix a typo in the README".into();
@@ -883,5 +916,62 @@ mod tests {
         let with_learning = select_with(&c, &cat, &learned, "ses_1", true).unwrap();
         assert_ne!(with_learning.model, cheapest);
         assert_ne!(with_learning.tier, "cheap");
+    }
+
+    #[test]
+    fn empty_catalog_error_has_actionable_remediation_without_em_dash() {
+        let msg = RouterError::EmptyCatalog.to_string();
+        assert!(msg.contains("OPENAI_API_KEY"), "{msg}");
+        assert!(msg.contains("ANTHROPIC_API_KEY"), "{msg}");
+        assert!(msg.contains("GEMINI_API_KEY"), "{msg}");
+        assert!(msg.contains("freedas login"), "{msg}");
+        assert!(msg.contains("freedas providers login"), "{msg}");
+        assert!(!msg.contains('—'), "em dash in error: {msg}");
+    }
+
+    #[test]
+    fn task_class_as_str_matches_debug_format() {
+        let classes = [
+            TaskClass::Planning,
+            TaskClass::PlanningQuick,
+            TaskClass::Explore,
+            TaskClass::Debug,
+            TaskClass::Refactor,
+            TaskClass::TestWrite,
+            TaskClass::Upgrade,
+            TaskClass::Docs,
+            TaskClass::Review,
+            TaskClass::Feature,
+            TaskClass::Edit,
+        ];
+        for class in classes {
+            assert_eq!(class.as_str(), format!("{class:?}"));
+            assert!(learned_matches(
+                &format!("{class:?}/openai/gpt-4o"),
+                class,
+                "openai",
+                "gpt-4o"
+            ));
+            assert!(!learned_matches(
+                &format!("{class:?}/openai/gpt-4o-mini"),
+                class,
+                "openai",
+                "gpt-4o"
+            ));
+        }
+    }
+
+    #[test]
+    fn routes_borrowed_builtin_and_configured_local_catalogs() {
+        let d = select(&ctx(), freedas_catalog::builtin(), &[], "ses_1").unwrap();
+        assert!(freedas_catalog::get_model(freedas_catalog::builtin(), &d.model).is_some());
+
+        let codex_only = freedas_catalog::catalog_for_configured(&["openai-codex"], &[], &[]);
+        let d_codex = select(&ctx(), &codex_only, &[], "ses_1").unwrap();
+        assert!(d_codex.model.starts_with("openai-codex/"));
+
+        let ollama_only = freedas_catalog::catalog_for_configured(&["ollama"], &[], &[]);
+        let d_ollama = select(&ctx(), &ollama_only, &[], "ses_1").unwrap();
+        assert!(d_ollama.model.starts_with("ollama/"));
     }
 }

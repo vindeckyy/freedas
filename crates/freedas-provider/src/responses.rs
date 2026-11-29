@@ -6,7 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     BoxStream, ChatEvent, ChatRequest, ModelRef, Provider, ProviderError, SseHandler,
-    estimate_input_tokens, http_client, send_with_retry, sse_stream, truncate_body, usage_cost,
+    estimate_input_tokens, http_client, is_loopback_url, missing_auth_message, send_with_retry_for,
+    sse_stream, truncate_body, usage_cost,
 };
 
 pub struct OpenAiResponses {
@@ -14,6 +15,8 @@ pub struct OpenAiResponses {
     pub api_key: Option<String>,
     pub client: reqwest::Client,
     pub headers: Vec<(String, String)>,
+    chatgpt_codex: bool,
+    auth_provider: Option<String>,
 }
 
 impl OpenAiResponses {
@@ -23,12 +26,76 @@ impl OpenAiResponses {
             api_key,
             client: http_client(),
             headers: Vec::new(),
+            chatgpt_codex: false,
+            auth_provider: None,
         }
+    }
+
+    /// Build a Responses client targeting the ChatGPT Codex backend (`store: false`,
+    /// `originator: freedas`, and `ChatGPT-Account-ID` header extracted from either
+    /// `account_id` or the OAuth JWT payload).
+    pub fn chatgpt_codex(
+        base_url: &str,
+        api_key: Option<String>,
+        account_id: Option<String>,
+    ) -> Self {
+        let extracted_account = account_id.or_else(|| {
+            api_key.as_deref().and_then(|token| {
+                let claims = crate::oauth::decode_jwt_payload(token)?;
+                claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        });
+        let mut headers = vec![("originator".to_string(), "freedas".to_string())];
+        if let Some(acct) = extracted_account {
+            headers.push(("ChatGPT-Account-ID".to_string(), acct));
+        }
+        let auth_provider = if is_loopback_url(base_url) {
+            None
+        } else {
+            Some("openai-codex".to_string())
+        };
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            client: http_client(),
+            headers,
+            chatgpt_codex: true,
+            auth_provider,
+        }
+    }
+
+    /// Require a non-empty key/token and attach provider-specific 401 guidance.
+    pub fn with_required_auth(mut self, provider: impl Into<String>) -> Self {
+        self.auth_provider = Some(provider.into());
+        self
     }
 
     pub fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Self {
         self.headers = headers;
         self
+    }
+
+    fn require_auth(&self) -> Result<(), ProviderError> {
+        let Some(provider) = self.auth_provider.as_deref() else {
+            return Ok(());
+        };
+        let has_key = self
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        if !has_key {
+            return Err(ProviderError {
+                kind: "auth".into(),
+                status: None,
+                message: missing_auth_message(provider),
+                retryable: false,
+            });
+        }
+        Ok(())
     }
 
     fn with_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -381,9 +448,13 @@ impl Provider for OpenAiResponses {
     }
 
     async fn models(&self) -> Result<Vec<String>, ProviderError> {
+        self.require_auth()?;
         let url = format!("{}/models", self.base_url);
         let cancel = CancellationToken::new();
-        let resp = send_with_retry(&cancel, || self.with_headers(self.client.get(&url))).await?;
+        let resp = send_with_retry_for(&cancel, self.auth_provider.as_deref(), || {
+            self.with_headers(self.client.get(&url))
+        })
+        .await?;
         let v: serde_json::Value = resp.json().await.map_err(|e| ProviderError {
             kind: "decode".into(),
             status: None,
@@ -406,6 +477,7 @@ impl Provider for OpenAiResponses {
         request: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream, ProviderError> {
+        self.require_auth()?;
         let url = format!("{}/responses", self.base_url);
         let mut instructions = request.system.clone();
         let mut input_items: Vec<serde_json::Value> = Vec::new();
@@ -465,7 +537,13 @@ impl Provider for OpenAiResponses {
         }
         let mut body = serde_json::Map::new();
         body.insert("model".into(), serde_json::json!(request.model.id));
-        if !instructions.is_empty() {
+        if self.chatgpt_codex {
+            body.insert("store".into(), serde_json::json!(false));
+            body.insert(
+                "instructions".into(),
+                serde_json::json!(instructions.join("\n\n")),
+            );
+        } else if !instructions.is_empty() {
             body.insert(
                 "instructions".into(),
                 serde_json::json!(instructions.join("\n\n")),
@@ -509,11 +587,13 @@ impl Provider for OpenAiResponses {
                 }),
             );
         }
-        if let Some(temperature) = request.temperature {
-            body.insert("temperature".into(), serde_json::json!(temperature));
-        }
-        if let Some(max_tokens) = request.max_tokens {
-            body.insert("max_output_tokens".into(), serde_json::json!(max_tokens));
+        if !self.chatgpt_codex {
+            if let Some(temperature) = request.temperature {
+                body.insert("temperature".into(), serde_json::json!(temperature));
+            }
+            if let Some(max_tokens) = request.max_tokens {
+                body.insert("max_output_tokens".into(), serde_json::json!(max_tokens));
+            }
         }
 
         let handler = ResponsesHandler {
@@ -525,7 +605,7 @@ impl Provider for OpenAiResponses {
             finished: false,
             errored: false,
         };
-        let resp = send_with_retry(&cancel, || {
+        let resp = send_with_retry_for(&cancel, self.auth_provider.as_deref(), || {
             self.with_headers(
                 self.client
                     .post(&url)

@@ -129,32 +129,204 @@ fn update(
     write_all(data_dir, &all)
 }
 
-/// Environment names checked before the stored key. `google` also accepts
-/// `GEMINI_API_KEY`, which is the name Google's own tooling exports.
-fn env_names(provider: &str) -> Vec<String> {
-    let derived = format!("{}_API_KEY", provider.to_uppercase().replace('-', "_"));
+/// Normalize legacy or alternate provider IDs to their canonical ID.
+pub fn normalize_provider_id(provider: &str) -> &str {
     match provider {
-        "google" | "gemini" => vec!["GEMINI_API_KEY".to_string(), "GOOGLE_API_KEY".to_string()],
+        "lm-studio" => "lmstudio",
+        "gemini" => "google",
+        "openai-codex-device" => "openai-codex",
+        other => other,
+    }
+}
+
+fn legacy_provider_aliases(canonical: &str) -> &'static [&'static str] {
+    match canonical {
+        "lmstudio" => &["lm-studio"],
+        "google" => &["gemini"],
+        "openai-codex" => &["openai-codex-device"],
+        _ => &[],
+    }
+}
+
+/// Format a safe masked preview of an API key or token (e.g. `sk-***1234`).
+pub fn masked_key_preview(secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+    if len <= 8 {
+        return "***".to_string();
+    }
+    let suffix: String = chars[len - 4..].iter().collect();
+    if len <= 10 {
+        return format!("***{suffix}");
+    }
+    // Prefer keeping a recognizable prefix such as `sk-`, `sk-proj-`, `sk-ant-`, or `ghp_`
+    // while keeping at least 4 middle characters hidden.
+    let max_prefix = 8.min(len - 8);
+    let sep_end = chars[..max_prefix]
+        .iter()
+        .rposition(|&c| c == '-' || c == '_')
+        .map(|idx| idx + 1)
+        .filter(|&end| end >= 2);
+    let prefix_len = sep_end.unwrap_or(3);
+    let prefix: String = chars[..prefix_len].iter().collect();
+    format!("{prefix}***{suffix}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveKeyOutcome {
+    pub provider: String,
+    pub masked_preview: String,
+}
+
+/// Validate, normalize, and atomically store an API key (`0600` mode).
+/// Strips an optional leading `"Bearer "` prefix and normalizes aliases such as
+/// `lm-studio` -> `lmstudio` and `gemini` -> `google`.
+pub fn save_api_key(
+    data_dir: &Path,
+    provider: &str,
+    raw_key: &str,
+) -> Result<SaveKeyOutcome, String> {
+    let canonical = normalize_provider_id(provider.trim()).to_string();
+    if canonical.is_empty() {
+        return Err("provider name cannot be empty".into());
+    }
+    let mut trimmed = raw_key.trim();
+    if trimmed.len() >= 7
+        && trimmed[..6].eq_ignore_ascii_case("bearer")
+        && trimmed.as_bytes()[6].is_ascii_whitespace()
+    {
+        trimmed = trimmed[7..].trim();
+    }
+    if trimmed.is_empty() {
+        let envs = env_var_names(&canonical);
+        let hint = envs
+            .first()
+            .map(String::as_str)
+            .unwrap_or("the provider API key env var");
+        return Err(format!(
+            "API key for {canonical} is empty; pass a key on stdin or set {hint}"
+        ));
+    }
+    store(data_dir, &canonical, trimmed)
+        .map_err(|e| format!("failed to store credential for {canonical}: {e}"))?;
+    Ok(SaveKeyOutcome {
+        provider: canonical,
+        masked_preview: masked_key_preview(trimmed),
+    })
+}
+
+/// Read an API key from a reader (e.g. piped stdin) and persist it atomically (`0600`).
+pub fn save_api_key_from_reader(
+    data_dir: &Path,
+    provider: &str,
+    reader: &mut impl std::io::Read,
+) -> Result<SaveKeyOutcome, String> {
+    const MAX_KEY_BYTES: u64 = 16 * 1024;
+    let mut buf = String::new();
+    use std::io::Read;
+    reader
+        .take(MAX_KEY_BYTES + 1)
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("failed to read API key from input: {e}"))?;
+    if buf.len() as u64 > MAX_KEY_BYTES {
+        return Err("API key input exceeds 16 KiB limit".into());
+    }
+    save_api_key(data_dir, provider, &buf)
+}
+
+/// Environment variable names checked for `provider` (highest priority first).
+pub fn env_var_names(provider: &str) -> Vec<String> {
+    let canonical = normalize_provider_id(provider);
+    let derived = format!(
+        "{}_API_KEY",
+        canonical.to_uppercase().replace(['-', '.'], "_")
+    );
+    match canonical {
+        "google" => vec!["GEMINI_API_KEY".to_string(), "GOOGLE_API_KEY".to_string()],
         // models.dev canonical name first, freedas convention second.
         "meta" => vec!["META_MODEL_API_KEY".to_string(), "META_API_KEY".to_string()],
+        "anthropic" => vec![
+            "ANTHROPIC_API_KEY".to_string(),
+            "ANTHROPIC_OAUTH_TOKEN".to_string(),
+        ],
+        "openai" | "openai-responses" => vec!["OPENAI_API_KEY".to_string()],
+        "openai-codex" => vec!["OPENAI_CODEX_API_KEY".to_string()],
+        "opencode-go" => vec![
+            "OPENCODE_GO_API_KEY".to_string(),
+            "OPENCODE_API_KEY".to_string(),
+        ],
+        "opencode-zen" => vec![
+            "OPENCODE_ZEN_API_KEY".to_string(),
+            "OPENCODE_API_KEY".to_string(),
+        ],
+        "lmstudio" => vec![
+            "LMSTUDIO_API_KEY".to_string(),
+            "LM_STUDIO_API_KEY".to_string(),
+        ],
+        "charm-hyper" => vec![
+            "CHARM_HYPER_API_KEY".to_string(),
+            "HYPER_API_KEY".to_string(),
+        ],
+        "commandcode" => vec![
+            "COMMAND_CODE_API_KEY".to_string(),
+            "COMMANDCODE_API_KEY".to_string(),
+        ],
+        "huggingface" => vec![
+            "HUGGINGFACE_HUB_TOKEN".to_string(),
+            "HF_TOKEN".to_string(),
+            "HUGGINGFACE_API_KEY".to_string(),
+        ],
+        "cloudflare-workers-ai" => vec![
+            "CLOUDFLARE_API_TOKEN".to_string(),
+            "CLOUDFLARE_AUTH_TOKEN".to_string(),
+        ],
+        "scaleway" => vec!["SCW_SECRET_KEY".to_string(), "SCALEWAY_API_KEY".to_string()],
+        "xai-oauth" => vec!["XAI_OAUTH_TOKEN".to_string(), "XAI_API_KEY".to_string()],
+        "gitlab-duo" | "gitlab-duo-agent" => {
+            vec!["GITLAB_TOKEN".to_string(), "GITLAB_OAUTH_TOKEN".to_string()]
+        }
         _ => vec![derived],
     }
 }
 
-pub fn api_key_for(data_dir: &Path, provider: &str) -> Option<String> {
-    for name in env_names(provider) {
+/// First non-empty environment API key for `provider`, returning `(var_name, value)`.
+pub fn env_api_key_for(provider: &str) -> Option<(String, String)> {
+    for name in env_var_names(provider) {
         if let Ok(value) = std::env::var(&name) {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some((name, trimmed.to_string()));
             }
         }
     }
+    None
+}
+
+pub fn api_key_for(data_dir: &Path, provider: &str) -> Option<String> {
+    if let Some((_, value)) = env_api_key_for(provider) {
+        return Some(value);
+    }
     match load(data_dir) {
-        Ok(all) => all
-            .get(provider)
-            .map(|key| key.trim().to_string())
-            .filter(|key| !key.is_empty()),
+        Ok(all) => {
+            let canonical = normalize_provider_id(provider);
+            for key_name in std::iter::once(provider)
+                .chain(std::iter::once(canonical))
+                .chain(legacy_provider_aliases(canonical).iter().copied())
+            {
+                if let Some(val) = all
+                    .get(key_name)
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty())
+                {
+                    return Some(val);
+                }
+            }
+            None
+        }
         Err(e) => {
             eprintln!(
                 "warning: corrupt credentials file {}: {e}",
@@ -534,7 +706,7 @@ pub async fn control_get(
             Some(refreshed) => resp = control_request(&client, &url, &refreshed).await?,
             None => {
                 return Err(
-                    "control-plane token rejected: run `freedas providers login` again".into(),
+                    "control-plane token rejected: run `freedas login freedas` (or `freedas providers login`) again".into(),
                 );
             }
         }
@@ -687,6 +859,47 @@ mod tests {
         let loaded = load(&dir).unwrap();
         assert!(!loaded.contains_key("anthropic"));
         assert_eq!(loaded.get("openai").unwrap(), "sk-openai");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn masks_secret_keys_safely() {
+        assert_eq!(masked_key_preview(""), "");
+        assert_eq!(masked_key_preview("   "), "");
+        assert_eq!(masked_key_preview("short"), "***");
+        assert_eq!(masked_key_preview("12345678"), "***");
+        assert_eq!(masked_key_preview("sk-123456"), "***3456");
+        assert_eq!(masked_key_preview("sk-abcdefgh1234"), "sk-***1234");
+        assert_eq!(
+            masked_key_preview("sk-proj-abcdefgh1234"),
+            "sk-proj-***1234"
+        );
+        assert_eq!(masked_key_preview("AIzaSyB12345678901234"), "AIz***1234");
+        assert_eq!(masked_key_preview("ghp_1234567890abcdef"), "ghp_***cdef");
+    }
+
+    #[test]
+    fn saves_piped_api_key_with_alias_normalization_and_bearer_strip() {
+        let dir = temp_dir();
+        let mut cursor = std::io::Cursor::new(b"  Bearer sk-piped-value-9876\n".as_slice());
+        let saved = save_api_key_from_reader(&dir, "lm-studio", &mut cursor).unwrap();
+        assert_eq!(saved.provider, "lmstudio");
+        assert_eq!(saved.masked_preview, "sk-***9876");
+        assert_eq!(
+            api_key_for(&dir, "lmstudio").as_deref(),
+            Some("sk-piped-value-9876")
+        );
+        assert_eq!(
+            api_key_for(&dir, "lm-studio").as_deref(),
+            Some("sk-piped-value-9876")
+        );
+
+        let mut empty = std::io::Cursor::new(b"   \n".as_slice());
+        assert!(save_api_key_from_reader(&dir, "openai", &mut empty).is_err());
+
+        let too_big = vec![b'a'; 17 * 1024];
+        let mut big_cursor = std::io::Cursor::new(too_big.as_slice());
+        assert!(save_api_key_from_reader(&dir, "openai", &mut big_cursor).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

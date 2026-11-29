@@ -29,6 +29,14 @@ impl ModelInfo {
         format!("{}/{}", self.provider, self.id)
     }
 
+    /// Allocation-free check against a `"provider/id"` string.
+    pub fn matches_full_id(&self, full_id: &str) -> bool {
+        let Some((p, id)) = full_id.split_once('/') else {
+            return false;
+        };
+        self.provider == p && self.id == id
+    }
+
     /// Eligible for automatic routing: tool-capable and not a client-locked
     /// free tier. Pins may still name a non-routable model explicitly.
     pub fn routable(&self) -> bool {
@@ -100,7 +108,36 @@ pub fn builtin() -> &'static [ModelInfo] {
 }
 
 pub fn builtin_catalog() -> Vec<ModelInfo> {
-    build_builtin()
+    BUILTIN.to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mk_cached(
+    provider: &str,
+    id: &str,
+    name: &str,
+    context: u64,
+    max_output: u64,
+    cost_input: f64,
+    cost_output: f64,
+    cost_cache_read: f64,
+    quality: f32,
+) -> ModelInfo {
+    let mut m = mk(
+        provider,
+        id,
+        name,
+        context,
+        max_output,
+        cost_input,
+        cost_output,
+        quality,
+    );
+    m.cost_cache_read = cost_cache_read;
+    m.cost_cache_write = 0.0;
+    m.reasoning = true;
+    m.variants = vec!["low".into(), "medium".into(), "high".into(), "max".into()];
+    m
 }
 
 fn build_builtin() -> Vec<ModelInfo> {
@@ -162,6 +199,98 @@ fn build_builtin() -> Vec<ModelInfo> {
         mk(
             "openai", "gpt-4o", "GPT-4o", 128_000, 16_000, 2.5, 10.0, 0.88,
         ),
+        mk_cached(
+            "openai",
+            "gpt-5.4-mini",
+            "GPT 5.4 Mini",
+            272_000,
+            64_000,
+            0.75,
+            4.5,
+            0.075,
+            0.86,
+        ),
+        mk_cached(
+            "openai",
+            "gpt-5.3-codex",
+            "GPT 5.3 Codex",
+            272_000,
+            64_000,
+            1.75,
+            14.0,
+            0.175,
+            0.92,
+        ),
+        mk_cached(
+            "openai", "gpt-5.4", "GPT 5.4", 272_000, 64_000, 2.5, 15.0, 0.25, 0.93,
+        ),
+        // ChatGPT Plus/Pro (Codex subscription) models
+        mk_cached(
+            "openai-codex",
+            "gpt-5.1-codex-mini",
+            "GPT 5.1 Codex Mini (Codex)",
+            272_000,
+            64_000,
+            0.25,
+            2.0,
+            0.025,
+            0.80,
+        ),
+        mk_cached(
+            "openai-codex",
+            "gpt-5.1-codex-max",
+            "GPT 5.1 Codex Max (Codex)",
+            272_000,
+            64_000,
+            1.25,
+            10.0,
+            0.125,
+            0.91,
+        ),
+        mk_cached(
+            "openai-codex",
+            "gpt-5.2-codex",
+            "GPT 5.2 Codex (Codex)",
+            272_000,
+            64_000,
+            1.75,
+            14.0,
+            0.175,
+            0.90,
+        ),
+        mk_cached(
+            "openai-codex",
+            "gpt-5.3-codex",
+            "GPT 5.3 Codex (Codex)",
+            272_000,
+            64_000,
+            1.75,
+            14.0,
+            0.175,
+            0.92,
+        ),
+        mk_cached(
+            "openai-codex",
+            "gpt-5.4-mini",
+            "GPT 5.4 Mini (Codex)",
+            272_000,
+            64_000,
+            0.75,
+            4.5,
+            0.075,
+            0.86,
+        ),
+        mk_cached(
+            "openai-codex",
+            "gpt-5.4",
+            "GPT 5.4 (Codex)",
+            272_000,
+            64_000,
+            2.5,
+            15.0,
+            0.25,
+            0.93,
+        ),
         mk(
             "google",
             "gemini-2.0-pro",
@@ -214,7 +343,8 @@ fn build_builtin() -> Vec<ModelInfo> {
         },
     ]
     .into_iter()
-    .chain(opencode_catalog())
+    .chain(opencode_catalog_for("opencode-go"))
+    .chain(opencode_catalog_for("opencode-zen"))
     .inspect(|m| debug_assert!(m.validate().is_ok(), "{}", m.full_id()))
     .collect()
 }
@@ -514,60 +644,219 @@ fn opencode_meta(id: &str) -> (u64, u64, bool, bool) {
     }
 }
 
-fn opencode_catalog() -> Vec<ModelInfo> {
-    OPENCODE_MODELS
-        .iter()
-        .map(
-            |(id, name, cost_input, cost_output, cost_cache_read, cost_cache_write)| {
-                let (context, max_output, vision, reasoning) = opencode_meta(id);
-                let quality = if *cost_output <= 1.0 {
-                    0.55
-                } else if *cost_output <= 5.0 {
-                    0.70
-                } else if *cost_output <= 15.0 {
-                    0.80
+fn opencode_catalog_for(provider: &'static str) -> impl Iterator<Item = ModelInfo> {
+    OPENCODE_MODELS.iter().map(
+        move |(id, name, cost_input, cost_output, cost_cache_read, cost_cache_write)| {
+            let (context, max_output, vision, reasoning) = opencode_meta(id);
+            let quality = if *cost_output <= 1.0 {
+                0.55
+            } else if *cost_output <= 5.0 {
+                0.70
+            } else if *cost_output <= 15.0 {
+                0.80
+            } else {
+                0.90
+            };
+            // Free-tier models only answer the OpenCode client, so the router
+            // must not pick them for a third-party client; pinning still works.
+            let tier = if *cost_input == 0.0 && *cost_output == 0.0 {
+                "free"
+            } else if *cost_output <= 1.0 {
+                "cheap"
+            } else if *cost_output <= 20.0 {
+                "mid"
+            } else {
+                "frontier"
+            };
+            ModelInfo {
+                provider: provider.into(),
+                id: (*id).into(),
+                name: (*name).into(),
+                context,
+                max_output,
+                cost_input: *cost_input,
+                cost_output: *cost_output,
+                cost_cache_read: *cost_cache_read,
+                cost_cache_write: *cost_cache_write,
+                tools: true,
+                reasoning,
+                vision,
+                quality,
+                tier: tier.into(),
+                variants: if reasoning {
+                    vec!["low".into(), "medium".into(), "high".into(), "max".into()]
                 } else {
-                    0.90
-                };
-                // Free-tier models only answer the OpenCode client, so the router
-                // must not pick them for a third-party client; pinning still works.
-                let tier = if *cost_input == 0.0 && *cost_output == 0.0 {
-                    "free"
-                } else if *cost_output <= 1.0 {
-                    "cheap"
-                } else if *cost_output <= 20.0 {
-                    "mid"
-                } else {
-                    "frontier"
-                };
-                ModelInfo {
-                    provider: "opencode-go".into(),
-                    id: (*id).into(),
-                    name: (*name).into(),
-                    context,
-                    max_output,
-                    cost_input: *cost_input,
-                    cost_output: *cost_output,
-                    cost_cache_read: *cost_cache_read,
-                    cost_cache_write: *cost_cache_write,
-                    tools: true,
-                    reasoning,
-                    vision,
-                    quality,
-                    tier: tier.into(),
-                    variants: if reasoning {
-                        vec!["low".into(), "medium".into(), "high".into(), "max".into()]
-                    } else {
-                        Vec::new()
-                    },
-                }
-            },
-        )
-        .collect()
+                    Vec::new()
+                },
+            }
+        },
+    )
 }
 
 pub fn get_model<'a>(catalog: &'a [ModelInfo], full_id: &str) -> Option<&'a ModelInfo> {
-    catalog.iter().find(|m| m.full_id() == full_id)
+    catalog.iter().find(|m| m.matches_full_id(full_id))
+}
+
+/// Allocation-free catalog lookup when `provider` and `id` are already split.
+pub fn get_model_parts<'a>(
+    catalog: &'a [ModelInfo],
+    provider: &str,
+    id: &str,
+) -> Option<&'a ModelInfo> {
+    catalog
+        .iter()
+        .find(|m| m.provider == provider && m.id == id)
+}
+
+/// Build a [`ModelInfo`] entry for a dynamically discovered local or custom model.
+pub fn model_info_for_discovered(provider: &str, id: &str) -> ModelInfo {
+    let lower = id.to_ascii_lowercase();
+    let reasoning = lower.contains("r1")
+        || lower.contains("think")
+        || lower.contains("qwq")
+        || lower.contains("qwen3")
+        || lower.contains("gpt-5")
+        || lower.contains("gpt-oss");
+    let vision = lower.contains("vl")
+        || lower.contains("vision")
+        || lower.contains("llava")
+        || lower.contains("pixtral");
+    ModelInfo {
+        provider: provider.into(),
+        id: id.into(),
+        name: id.into(),
+        context: 128_000,
+        max_output: 8_192,
+        cost_input: 0.0,
+        cost_output: 0.0,
+        cost_cache_read: 0.0,
+        cost_cache_write: 0.0,
+        tools: true,
+        reasoning,
+        vision,
+        quality: 0.72,
+        tier: "cheap".into(),
+        variants: if reasoning {
+            vec!["low".into(), "medium".into(), "high".into()]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// Representative default models for configured local OpenAI-compatible servers.
+/// Kept out of [`builtin`] so unconfigured environments fail loudly with auth
+/// remediation instead of routing to an unrunning local port.
+pub fn local_provider_defaults(provider: &str) -> Vec<ModelInfo> {
+    let canonical = match provider {
+        "lm-studio" | "lmstudio" => "lmstudio",
+        "ollama" => "ollama",
+        other => other,
+    };
+    match canonical {
+        "ollama" => vec![
+            model_info_for_discovered("ollama", "llama3.2"),
+            model_info_for_discovered("ollama", "qwen2.5-coder"),
+            model_info_for_discovered("ollama", "deepseek-r1"),
+        ],
+        "lmstudio" => vec![
+            model_info_for_discovered("lmstudio", "qwen2.5-coder"),
+            model_info_for_discovered("lmstudio", "llama-3.2"),
+            model_info_for_discovered("lmstudio", "deepseek-r1"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Discover locally pulled Ollama models from `<home>/.ollama/models/manifests`
+/// using only local filesystem reads (zero network calls).
+pub fn installed_ollama_models_in(home: &std::path::Path) -> Vec<ModelInfo> {
+    let manifests = home.join(".ollama").join("models").join("manifests");
+    if !manifests.is_dir() {
+        return Vec::new();
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    // Standard layout: manifests/<registry>/<namespace>/<model>/<tag>
+    let Ok(registries) = std::fs::read_dir(&manifests) else {
+        return Vec::new();
+    };
+    for reg in registries.flatten() {
+        if !reg.path().is_dir() {
+            continue;
+        }
+        let Ok(namespaces) = std::fs::read_dir(reg.path()) else {
+            continue;
+        };
+        for ns in namespaces.flatten() {
+            let ns_name = ns.file_name();
+            let ns_str = ns_name.to_string_lossy();
+            if ns_str.starts_with('.') || !ns.path().is_dir() {
+                continue;
+            }
+            let Ok(models) = std::fs::read_dir(ns.path()) else {
+                continue;
+            };
+            for model in models.flatten() {
+                let model_name = model.file_name();
+                let model_str = model_name.to_string_lossy();
+                if model_str.starts_with('.') || !model.path().is_dir() {
+                    continue;
+                }
+                let Ok(tags) = std::fs::read_dir(model.path()) else {
+                    continue;
+                };
+                for tag in tags.flatten() {
+                    let tag_name = tag.file_name();
+                    let tag_str = tag_name.to_string_lossy();
+                    if tag_str.starts_with('.') || !tag.path().is_file() {
+                        continue;
+                    }
+                    let id = if tag_str == "latest" {
+                        model_str.to_string()
+                    } else {
+                        format!("{model_str}:{tag_str}")
+                    };
+                    if !id.contains('/') && !id.is_empty() {
+                        ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    ids.into_iter()
+        .map(|id| model_info_for_discovered("ollama", &id))
+        .collect()
+}
+
+/// Build an effective catalog restricted to `configured_providers` (excluding
+/// `disabled_providers`), including local provider defaults for configured
+/// `ollama`/`lmstudio` when no `extra_models` were supplied for them.
+pub fn catalog_for_configured(
+    configured_providers: &[&str],
+    disabled_providers: &[String],
+    extra_models: &[ModelInfo],
+) -> Vec<ModelInfo> {
+    let is_enabled = |p: &str| !disabled_providers.iter().any(|d| d == p);
+    let is_configured = |p: &str| configured_providers.contains(&p);
+    let mut out: Vec<ModelInfo> = builtin()
+        .iter()
+        .filter(|m| is_enabled(&m.provider) && is_configured(&m.provider))
+        .cloned()
+        .collect();
+    for m in extra_models {
+        if is_enabled(&m.provider)
+            && is_configured(&m.provider)
+            && get_model_parts(&out, &m.provider, &m.id).is_none()
+        {
+            out.push(m.clone());
+        }
+    }
+    for local in ["ollama", "lmstudio"] {
+        if is_enabled(local) && is_configured(local) && !out.iter().any(|m| m.provider == local) {
+            out.extend(local_provider_defaults(local));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -642,5 +931,67 @@ mod tests {
             "the catalog must be cached, not rebuilt per call"
         );
         assert_eq!(first.len(), builtin_catalog().len());
+    }
+
+    #[test]
+    fn builtin_includes_openai_codex_and_opencode_zen() {
+        let catalog = builtin();
+        assert!(get_model(catalog, "openai-codex/gpt-5.3-codex").is_some());
+        assert!(get_model(catalog, "openai-codex/gpt-5.4").is_some());
+        assert!(get_model(catalog, "openai/gpt-5.3-codex").is_some());
+        assert!(get_model(catalog, "opencode-zen/gpt-6-astra").is_some());
+        assert!(get_model(catalog, "opencode-zen/big-pickle").is_some());
+        assert_eq!(
+            get_model_parts(catalog, "openai-codex", "gpt-5.3-codex").map(|m| m.full_id()),
+            Some("openai-codex/gpt-5.3-codex".to_string())
+        );
+    }
+
+    #[test]
+    fn local_defaults_and_ollama_disk_discovery_work_without_network() {
+        let ollama = local_provider_defaults("ollama");
+        assert!(!ollama.is_empty());
+        assert!(
+            ollama
+                .iter()
+                .all(|m| m.provider == "ollama" && m.validate().is_ok())
+        );
+
+        let lms = local_provider_defaults("lm-studio");
+        assert!(!lms.is_empty());
+        assert!(
+            lms.iter()
+                .all(|m| m.provider == "lmstudio" && m.validate().is_ok())
+        );
+
+        let tmp = std::env::temp_dir().join(format!("freedas-cat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let manifest_dir = tmp
+            .join(".ollama")
+            .join("models")
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library");
+        std::fs::create_dir_all(manifest_dir.join("llama3.2")).unwrap();
+        std::fs::write(manifest_dir.join("llama3.2").join("latest"), "{}").unwrap();
+        std::fs::create_dir_all(manifest_dir.join("qwen2.5-coder")).unwrap();
+        std::fs::write(manifest_dir.join("qwen2.5-coder").join("7b"), "{}").unwrap();
+
+        let discovered = installed_ollama_models_in(&tmp);
+        let ids: Vec<_> = discovered.iter().map(|m| m.full_id()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "ollama/llama3.2".to_string(),
+                "ollama/qwen2.5-coder:7b".to_string()
+            ]
+        );
+
+        let configured = catalog_for_configured(&["ollama", "openai-codex"], &[], &discovered);
+        assert!(get_model(&configured, "ollama/llama3.2").is_some());
+        assert!(get_model(&configured, "ollama/qwen2.5-coder:7b").is_some());
+        assert!(get_model(&configured, "openai-codex/gpt-5.3-codex").is_some());
+        assert!(get_model(&configured, "anthropic/claude-sonnet-4-5").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

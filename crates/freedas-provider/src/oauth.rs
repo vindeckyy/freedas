@@ -587,7 +587,7 @@ fn scalar_string(v: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
-fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
+pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
     use base64::Engine;
     let part = token.split('.').nth(1)?;
     for eng in [
@@ -926,10 +926,15 @@ async fn post_token_request(
         let body = serde_json::from_str::<serde_json::Value>(&text)
             .unwrap_or(serde_json::Value::String(text.clone()));
         if !(200..300).contains(&status) && error_kind != "device-auth" {
+            let detail = crate::truncate_body(&text);
+            let canonical = crate::credentials::normalize_provider_id(provider);
+            if error_kind == "token-refresh" {
+                return Err(format!(
+                    "{provider} token refresh failed ({status}): {detail}. Run `freedas login {canonical}`"
+                ));
+            }
             return Err(format!(
-                "{provider} {} failed: {status} {}",
-                error_kind,
-                &text[..text.len().min(500)]
+                "{provider} {error_kind} failed ({status}): {detail}"
             ));
         }
         Ok(TokenResponse { status, body })
@@ -4031,24 +4036,32 @@ pub async fn refresh_credential(
     credentials: &OAuthCredentials,
     data_dir: &std::path::Path,
 ) -> Result<OAuthCredentials, String> {
-    let Some(provider) = providers()
-        .iter()
-        .find(|p| p.id == provider_id || p.store_as == Some(provider_id))
+    let Some(provider) = find_provider(provider_id)
+        .or_else(|| providers().iter().find(|p| p.store_as == Some(provider_id)))
     else {
-        return Err(format!("unknown provider for refresh: {provider_id}"));
+        return Err(format!(
+            "unknown provider for refresh: {provider_id}. Run `freedas login {provider_id}`."
+        ));
     };
+    let canonical = credential_provider(provider.id);
     match &provider.refresh {
-        Refresh::None if now_ms() >= credentials.expires => {
-            Err(format!("{provider_id} credential expired; sign in again"))
-        }
+        Refresh::None if now_ms() >= credentials.expires => Err(format!(
+            "{provider_id} credential expired; run `freedas login {canonical}`"
+        )),
         Refresh::None => Ok(credentials.clone()),
         Refresh::Hook(h) => match h {
             RefreshHook::GithubCopilot => {
                 if credentials.refresh.trim().is_empty() {
-                    return Err("github-copilot credential missing; sign in again".into());
+                    return Err(
+                        "github-copilot credential missing; run `freedas login github-copilot`"
+                            .into(),
+                    );
                 }
                 if now_ms() >= credentials.expires {
-                    return Err("github-copilot credential expired; sign in again".into());
+                    return Err(
+                        "github-copilot credential expired; run `freedas login github-copilot`"
+                            .into(),
+                    );
                 }
                 Ok(OAuthCredentials {
                     access: credentials.refresh.clone(),
@@ -4089,9 +4102,12 @@ async fn cursor_refresh(credentials: &OAuthCredentials) -> Result<OAuthCredentia
         ])
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Cursor token refresh failed: {e}. Run `freedas login cursor`."))?;
     if !resp.status().is_success() {
-        return Err(format!("Cursor token refresh failed: {}", resp.status()));
+        return Err(format!(
+            "Cursor token refresh failed ({}): run `freedas login cursor`",
+            resp.status()
+        ));
     }
     let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let mut out = credentials.clone();
@@ -4105,7 +4121,9 @@ async fn cursor_refresh(credentials: &OAuthCredentials) -> Result<OAuthCredentia
         .as_f64()
         .filter(|v| v.is_finite() && *v > 0.0)
     else {
-        return Err("Cursor token refresh response missing expires_in".into());
+        return Err(
+            "Cursor token refresh response missing expires_in; run `freedas login cursor`".into(),
+        );
     };
     out.expires = now_ms().saturating_add((e * 1000.0) as i64);
     Ok(out)
@@ -4116,11 +4134,14 @@ async fn snowflake_refresh(credentials: &OAuthCredentials) -> Result<OAuthCreden
         if now_ms() < credentials.expires {
             return Ok(credentials.clone());
         }
-        return Err("Snowflake did not issue a refresh token; run /login snowflake again".into());
+        return Err(
+            "Snowflake did not issue a refresh token; run `freedas login snowflake` again".into(),
+        );
     }
-    let account_url =
-        normalize_snowflake_account(credentials.enterprise_url.as_deref().unwrap_or(""))
-            .map_err(|e| format!("invalid Snowflake account; run /login snowflake again: {e}"))?;
+    let account_url = normalize_snowflake_account(
+        credentials.enterprise_url.as_deref().unwrap_or(""),
+    )
+    .map_err(|e| format!("invalid Snowflake account; run `freedas login snowflake` again: {e}"))?;
     let mut out = snowflake_token(
         &account_url,
         &[
@@ -4146,6 +4167,7 @@ async fn refresh_request(
     credentials: &OAuthCredentials,
     data_dir: &std::path::Path,
 ) -> Result<OAuthCredentials, String> {
+    let canonical = credential_provider(provider.id);
     for field in rule.require {
         let present = match *field {
             "projectId" => credentials.project_id.is_some(),
@@ -4155,7 +4177,7 @@ async fn refresh_request(
         };
         if !present {
             return Err(format!(
-                "{} credentials are missing {field}; sign in again",
+                "{} credentials are missing {field}; run `freedas login {canonical}`",
                 provider.id
             ));
         }
@@ -4361,6 +4383,27 @@ pub fn remove_oauth(data_dir: &std::path::Path, provider: &str) -> std::io::Resu
     write_oauth(data_dir, &map)
 }
 
+fn lookup_oauth_entry<'a>(
+    map: &'a BTreeMap<String, OAuthCredentials>,
+    provider: &str,
+) -> Option<(&'a str, &'a OAuthCredentials)> {
+    let canonical = crate::credentials::normalize_provider_id(provider);
+    if let Some((k, v)) = map.get_key_value(provider) {
+        return Some((k.as_str(), v));
+    }
+    if canonical != provider
+        && let Some((k, v)) = map.get_key_value(canonical)
+    {
+        return Some((k.as_str(), v));
+    }
+    if canonical == "openai-codex"
+        && let Some((k, v)) = map.get_key_value("openai-codex-device")
+    {
+        return Some((k.as_str(), v));
+    }
+    None
+}
+
 /// Sync read of a stored credential: plain API key first, then an unexpired
 /// OAuth grant. Expired grants return `None`; use [`access_token_for`] to
 /// refresh them instead of sending a dead token.
@@ -4369,7 +4412,7 @@ pub fn credential_key_for(data_dir: &std::path::Path, provider: &str) -> Option<
         return Some(k);
     }
     let map = load_oauth(data_dir).ok()?;
-    let c = map.get(provider)?;
+    let (_, c) = lookup_oauth_entry(&map, provider)?;
     if c.access.is_empty() {
         return None;
     }
@@ -4380,33 +4423,60 @@ pub fn credential_key_for(data_dir: &std::path::Path, provider: &str) -> Option<
 }
 
 /// Access token for a provider, refreshing an OAuth grant that is within
+/// five minutes of expiry (or already expired). Returns an explicit error
+/// naming `freedas login <provider>` when a stored OAuth grant is expired or
+/// refresh fails, and `Ok(None)` when no credential is stored.
+pub async fn resolve_access_token(
+    data_dir: &std::path::Path,
+    provider: &str,
+) -> Result<Option<String>, String> {
+    if let Some(key) = crate::credentials::api_key_for(data_dir, provider) {
+        return Ok(Some(key));
+    }
+    let map = match load_oauth(data_dir) {
+        Ok(m) => m,
+        Err(e) => return Err(format!("failed to read oauth.json: {e}")),
+    };
+    let Some((stored_key, credentials)) = lookup_oauth_entry(&map, provider) else {
+        return Ok(None);
+    };
+    if credentials.access.is_empty() {
+        return Ok(None);
+    }
+    let canonical = credential_provider(stored_key);
+    let valid_for = credentials.expires.saturating_sub(now_ms());
+    if valid_for > 300_000 {
+        return Ok(Some(credentials.access.clone()));
+    }
+    if credentials.refresh.is_empty() {
+        if valid_for > 0 {
+            return Ok(Some(credentials.access.clone()));
+        }
+        return Err(format!(
+            "{canonical} OAuth token expired and has no refresh token; run `freedas login {canonical}`"
+        ));
+    }
+    match refresh_credential(stored_key, credentials, data_dir).await {
+        Ok(refreshed) if !refreshed.access.is_empty() => {
+            let _ = store_oauth(data_dir, stored_key, &refreshed);
+            Ok(Some(refreshed.access))
+        }
+        Ok(_) => Err(format!(
+            "{canonical} token refresh returned an empty access token; run `freedas login {canonical}`"
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Access token for a provider, refreshing an OAuth grant that is within
 /// five minutes of expiry (or already expired). A failed refresh yields
 /// `None` so the caller can ask for a re-login instead of sending a dead
 /// token and surfacing a 401.
 pub async fn access_token_for(data_dir: &std::path::Path, provider: &str) -> Option<String> {
-    if let Some(key) = crate::credentials::api_key_for(data_dir, provider) {
-        return Some(key);
-    }
-    let credentials = load_oauth(data_dir).ok()?.get(provider)?.clone();
-    if credentials.access.is_empty() {
-        return None;
-    }
-    let valid_for = credentials.expires.saturating_sub(now_ms());
-    if valid_for > 300_000 {
-        return Some(credentials.access.clone());
-    }
-    if credentials.refresh.is_empty() {
-        // Within the refresh skew but unrefreshable: use it while it is
-        // still valid, otherwise the caller should ask for a re-login.
-        return (valid_for > 0).then(|| credentials.access.clone());
-    }
-    match refresh_credential(provider, &credentials, data_dir).await {
-        Ok(refreshed) if !refreshed.access.is_empty() => {
-            let _ = store_oauth(data_dir, provider, &refreshed);
-            Some(refreshed.access)
-        }
-        _ => None,
-    }
+    resolve_access_token(data_dir, provider)
+        .await
+        .ok()
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -4418,13 +4488,20 @@ pub fn providers() -> &'static [LoginProvider] {
     &PROVIDERS
 }
 
-/// The provider id a login stores credentials under (`store-as` alias).
-pub fn credential_provider(login_id: &str) -> &str {
+/// Look up a login provider definition by id or legacy alias (`lm-studio` -> `lmstudio`).
+pub fn find_provider(id: &str) -> Option<&'static LoginProvider> {
+    let canonical = crate::credentials::normalize_provider_id(id);
     providers()
         .iter()
-        .find(|p| p.id == login_id)
-        .and_then(|p| p.store_as)
-        .unwrap_or(login_id)
+        .find(|p| p.id == id)
+        .or_else(|| providers().iter().find(|p| p.id == canonical))
+}
+
+/// The provider id a login stores credentials under (`store-as` alias or canonical id).
+pub fn credential_provider(login_id: &str) -> &str {
+    find_provider(login_id)
+        .map(|p| p.store_as.unwrap_or(p.id))
+        .unwrap_or_else(|| crate::credentials::normalize_provider_id(login_id))
 }
 
 /// Run the provider's login flow end to end. Storage is the caller's job.
@@ -4432,9 +4509,9 @@ pub async fn run_login<'a>(
     provider_id: &str,
     host: &'a mut LoginHost<'a>,
 ) -> Result<LoginResult, String> {
-    let Some(provider) = providers().iter().find(|p| p.id == provider_id) else {
+    let Some(provider) = find_provider(provider_id) else {
         return Err(format!(
-            "unknown provider '{provider_id}'. Run the login picker to choose one."
+            "unknown provider '{provider_id}'. Run `freedas login` to choose a provider."
         ));
     };
     match &provider.login {
@@ -4503,6 +4580,24 @@ const STD_EXPIRES: Expiry = Expiry::Seconds {
 
 static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
     vec![
+        LoginProvider {
+            id: "openai",
+            name: "OpenAI (API Key)",
+            store_as: None,
+            env: &["OPENAI_API_KEY"],
+            paste_code: false,
+            result_api_key: true,
+            login: LoginKind::ApiKey(ApiKeyRule {
+                auth_url: Some("https://platform.openai.com/api-keys"),
+                instructions: Some("Create or copy your OpenAI API key (or set OPENAI_API_KEY)."),
+                prompt: "Paste your OpenAI API key",
+                placeholder: Some("sk-..."),
+                strip_bearer: true,
+                empty_fallback: None,
+                validate: None,
+            }),
+            refresh: Refresh::None,
+        },
         LoginProvider {
             id: "openai-codex",
             name: "ChatGPT Plus/Pro (Codex Subscription)",
@@ -4670,6 +4765,24 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             }),
         },
         LoginProvider {
+            id: "google",
+            name: "Google Gemini (API Key)",
+            store_as: None,
+            env: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            paste_code: false,
+            result_api_key: true,
+            login: LoginKind::ApiKey(ApiKeyRule {
+                auth_url: Some("https://aistudio.google.com/apikey"),
+                instructions: Some("Create or copy your Gemini API key (or set GEMINI_API_KEY)."),
+                prompt: "Paste your Gemini API key",
+                placeholder: Some("AIza..."),
+                strip_bearer: false,
+                empty_fallback: None,
+                validate: None,
+            }),
+            refresh: Refresh::None,
+        },
+        LoginProvider {
             id: "zai-coding-plan",
             name: "Z.AI (GLM Coding Plan · Sign in)",
             store_as: Some("zai"),
@@ -4813,7 +4926,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "openrouter",
             name: "OpenRouter",
             store_as: None,
-            env: &[],
+            env: &["OPENROUTER_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::OAuthCode(OAuthCodeRule {
@@ -5286,80 +5399,6 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             refresh: Refresh::None,
         },
         LoginProvider {
-            id: "umans",
-            name: "Umans AI Coding Plan",
-            store_as: None,
-            env: &[],
-            paste_code: false,
-            result_api_key: true,
-            login: LoginKind::ApiKey(ApiKeyRule {
-                auth_url: Some("https://app.umans.ai/billing"),
-                instructions: Some("Create or copy your Umans API key from Dashboard → API Keys."),
-                prompt: "Paste your Umans API key",
-                placeholder: Some("sk-..."),
-                strip_bearer: false,
-                empty_fallback: None,
-                validate: Some(Validate::AnthropicMessages {
-                    label: "",
-                    base_url: "https://api.code.umans.ai",
-                    model: "umans-coder",
-                    optional: false,
-                }),
-            }),
-            refresh: Refresh::None,
-        },
-        LoginProvider {
-            id: "qwen-portal",
-            name: "Qwen Portal",
-            store_as: None,
-            env: &[],
-            paste_code: false,
-            result_api_key: true,
-            login: LoginKind::ApiKey(ApiKeyRule {
-                auth_url: Some("https://chat.qwen.ai"),
-                instructions: Some("Copy your Qwen OAuth token or API key"),
-                prompt: "Paste your Qwen OAuth token or API key",
-                placeholder: Some("sk-..."),
-                strip_bearer: false,
-                empty_fallback: None,
-                validate: Some(Validate::ChatCompletions {
-                    label: "qwen-portal",
-                    base_url: "https://portal.qwen.ai/v1",
-                    model: "coder-model",
-                    max_tokens_field: "max_tokens",
-                    optional: false,
-                    tolerate_model_denied: false,
-                }),
-            }),
-            refresh: Refresh::None,
-        },
-        LoginProvider {
-            id: "sakana",
-            name: "Sakana AI",
-            store_as: None,
-            env: &[],
-            paste_code: false,
-            result_api_key: true,
-            login: LoginKind::ApiKey(ApiKeyRule {
-                auth_url: Some("https://console.sakana.ai/api-keys"),
-                instructions: Some("Copy your API key from the Sakana AI console"),
-                prompt: "Paste your Sakana AI API key",
-                placeholder: Some("sk-..."),
-                strip_bearer: false,
-                empty_fallback: None,
-                validate: Some(Validate::ModelsEndpoint {
-                    label: "",
-                    url: "https://api.sakana.ai/v1/models",
-                    base_url_env: None,
-                    base_url_path: "/models",
-                    headers_hook: None,
-                    optional: false,
-                    trust_forbidden: false,
-                }),
-            }),
-            refresh: Refresh::None,
-        },
-        LoginProvider {
             id: "xiaomi",
             name: "Xiaomi MiMo",
             store_as: None,
@@ -5436,34 +5475,6 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             }),
         },
         LoginProvider {
-            id: "cline-pass",
-            name: "ClinePass",
-            store_as: None,
-            env: &[],
-            paste_code: false,
-            result_api_key: true,
-            login: LoginKind::ApiKey(ApiKeyRule {
-                auth_url: Some("https://app.cline.bot/dashboard/account"),
-                instructions: Some(
-                    "Create an API key in the Cline dashboard under Settings → API Keys",
-                ),
-                prompt: "Paste your Cline API key",
-                placeholder: Some("sk_..."),
-                strip_bearer: false,
-                empty_fallback: None,
-                validate: Some(Validate::ModelsEndpoint {
-                    label: "ClinePass",
-                    url: "https://api.cline.bot/api/v1/users/me",
-                    base_url_env: None,
-                    base_url_path: "/models",
-                    headers_hook: None,
-                    optional: false,
-                    trust_forbidden: false,
-                }),
-            }),
-            refresh: Refresh::None,
-        },
-        LoginProvider {
             id: "mistral",
             name: "Mistral",
             store_as: None,
@@ -5471,32 +5482,6 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             paste_code: false,
             result_api_key: true,
             login: LoginKind::Custom(Custom::MistralVibe),
-            refresh: Refresh::None,
-        },
-        LoginProvider {
-            id: "commandcode",
-            name: "Command Code",
-            store_as: None,
-            env: &["COMMAND_CODE_API_KEY", "COMMANDCODE_API_KEY"],
-            paste_code: false,
-            result_api_key: true,
-            login: LoginKind::ApiKey(ApiKeyRule {
-                auth_url: Some("https://commandcode.ai/studio"),
-                instructions: Some("Create or copy a Provider API key from Command Code Studio"),
-                prompt: "Paste your Command Code API key",
-                placeholder: Some("user_..."),
-                strip_bearer: false,
-                empty_fallback: None,
-                validate: Some(Validate::ModelsEndpoint {
-                    label: "Command Code",
-                    url: "https://api.commandcode.ai/alpha/whoami",
-                    base_url_env: None,
-                    base_url_path: "/models",
-                    headers_hook: None,
-                    optional: true,
-                    trust_forbidden: true,
-                }),
-            }),
             refresh: Refresh::None,
         },
         LoginProvider {
@@ -5554,31 +5539,6 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             paste_code: false,
             result_api_key: false,
             login: LoginKind::Custom(Custom::Perplexity),
-            refresh: Refresh::None,
-        },
-        LoginProvider {
-            id: "qianfan",
-            name: "Qianfan",
-            store_as: None,
-            env: &[],
-            paste_code: false,
-            result_api_key: true,
-            login: LoginKind::ApiKey(ApiKeyRule {
-                auth_url: Some("https://console.bce.baidu.com/qianfan/ais/console/apiKey"),
-                instructions: Some("Copy your Qianfan API key from the console"),
-                prompt: "Paste your Qianfan API key",
-                placeholder: Some("bce-v3/ALTAK-..."),
-                strip_bearer: false,
-                empty_fallback: None,
-                validate: Some(Validate::ChatCompletions {
-                    label: "qianfan",
-                    base_url: "https://qianfan.baidubce.com/v2",
-                    model: "deepseek-v3.2",
-                    max_tokens_field: "max_tokens",
-                    optional: false,
-                    tolerate_model_denied: true,
-                }),
-            }),
             refresh: Refresh::None,
         },
         LoginProvider {
@@ -5677,26 +5637,6 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             refresh: Refresh::None,
         },
         LoginProvider {
-            id: "ollama",
-            name: "Ollama (Local OpenAI-compatible)",
-            store_as: None,
-            env: &[],
-            paste_code: false,
-            result_api_key: true,
-            login: LoginKind::ApiKey(ApiKeyRule {
-                auth_url: Some("https://github.com/ollama/ollama/blob/main/docs/api.md"),
-                instructions: Some(
-                    "Optional: paste an Ollama API key/token for authenticated hosts. Leave empty for local no-auth mode.",
-                ),
-                prompt: "Paste your Ollama API key/token (optional)",
-                placeholder: Some("ollama-local"),
-                strip_bearer: false,
-                empty_fallback: Some(""),
-                validate: None,
-            }),
-            refresh: Refresh::None,
-        },
-        LoginProvider {
             id: "abliteration",
             name: "Abliteration",
             store_as: None,
@@ -5778,7 +5718,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "cerebras",
             name: "Cerebras",
             store_as: None,
-            env: &[],
+            env: &["CEREBRAS_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -5939,7 +5879,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "deepinfra",
             name: "DeepInfra",
             store_as: None,
-            env: &[],
+            env: &["DEEPINFRA_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -5964,7 +5904,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "deepseek",
             name: "DeepSeek",
             store_as: None,
-            env: &[],
+            env: &["DEEPSEEK_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6035,7 +5975,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "fireworks",
             name: "Fireworks",
             store_as: None,
-            env: &[],
+            env: &["FIREWORKS_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6113,7 +6053,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "huggingface",
             name: "Hugging Face Inference",
             store_as: None,
-            env: &[],
+            env: &["HUGGINGFACE_HUB_TOKEN", "HF_TOKEN", "HUGGINGFACE_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6224,16 +6164,16 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             refresh: Refresh::None,
         },
         LoginProvider {
-            id: "lm-studio",
+            id: "lmstudio",
             name: "LM Studio (Local OpenAI-compatible)",
             store_as: None,
-            env: &[],
+            env: &["LMSTUDIO_API_KEY", "LM_STUDIO_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
                 auth_url: None,
                 instructions: None,
-                prompt: "Optional: Paste LM Studio API key (to customize endpoint URL, set LM_STUDIO_BASE_URL env var)",
+                prompt: "Optional: Paste LM Studio API key (to customize endpoint URL, set LMSTUDIO_BASE_URL env var)",
                 placeholder: Some("lm-studio-local"),
                 strip_bearer: false,
                 empty_fallback: Some("lm-studio-local"),
@@ -6245,7 +6185,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "meta",
             name: "Meta Model API",
             store_as: None,
-            env: &[],
+            env: &["META_MODEL_API_KEY", "META_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6343,7 +6283,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "moonshot",
             name: "Moonshot (Kimi API)",
             store_as: None,
-            env: &[],
+            env: &["MOONSHOT_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6420,7 +6360,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "nvidia",
             name: "NVIDIA",
             store_as: None,
-            env: &[],
+            env: &["NVIDIA_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6445,7 +6385,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "ollama",
             name: "Ollama (Local OpenAI-compatible)",
             store_as: None,
-            env: &[],
+            env: &["OLLAMA_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6465,7 +6405,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "ollama-cloud",
             name: "Ollama Cloud",
             store_as: None,
-            env: &[],
+            env: &["OLLAMA_CLOUD_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6483,7 +6423,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "opencode-go",
             name: "OpenCode Go",
             store_as: None,
-            env: &[],
+            env: &["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6503,7 +6443,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "opencode-zen",
             name: "OpenCode Zen",
             store_as: None,
-            env: &[],
+            env: &["OPENCODE_ZEN_API_KEY", "OPENCODE_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6645,7 +6585,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "sambanova",
             name: "SambaNova",
             store_as: None,
-            env: &[],
+            env: &["SAMBANOVA_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6699,7 +6639,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "siliconflow",
             name: "SiliconFlow",
             store_as: None,
-            env: &[],
+            env: &["SILICONFLOW_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6725,7 +6665,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "siliconflow-cn",
             name: "SiliconFlow (China)",
             store_as: None,
-            env: &[],
+            env: &["SILICONFLOW_CN_API_KEY", "SILICONFLOW_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6876,7 +6816,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "together",
             name: "Together",
             store_as: None,
-            env: &[],
+            env: &["TOGETHER_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6951,7 +6891,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "venice",
             name: "Venice",
             store_as: None,
-            env: &[],
+            env: &["VENICE_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -6996,7 +6936,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "vllm",
             name: "vLLM (Local OpenAI-compatible)",
             store_as: None,
-            env: &[],
+            env: &["VLLM_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -7046,7 +6986,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "xai",
             name: "xAI API",
             store_as: None,
-            env: &[],
+            env: &["XAI_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -7173,7 +7113,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "zai",
             name: "Z.AI (GLM Coding Plan)",
             store_as: None,
-            env: &[],
+            env: &["ZAI_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -7224,7 +7164,7 @@ static PROVIDERS: LazyLock<Vec<LoginProvider>> = LazyLock::new(|| {
             id: "zhipu-coding-plan",
             name: "Zhipu Coding Plan (智谱)",
             store_as: None,
-            env: &[],
+            env: &["ZHIPU_CODING_PLAN_API_KEY", "ZHIPU_API_KEY"],
             paste_code: false,
             result_api_key: true,
             login: LoginKind::ApiKey(ApiKeyRule {
@@ -7475,6 +7415,59 @@ mod tests {
         assert_eq!(credentials.access, "access-1");
         assert_eq!(credentials.refresh, "refresh-1");
         assert!(credentials.expires > now_ms() + 3_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_table_has_no_duplicates_and_covers_core_providers() {
+        let list = providers();
+        let mut seen = std::collections::HashSet::new();
+        for p in list {
+            assert!(
+                seen.insert(p.id),
+                "duplicate provider id in oauth::PROVIDERS: {}",
+                p.id
+            );
+        }
+        for required in [
+            "openai",
+            "openai-codex",
+            "openai-codex-device",
+            "anthropic",
+            "google",
+            "openrouter",
+            "deepseek",
+            "meta",
+            "opencode-go",
+            "opencode-zen",
+            "ollama",
+            "lmstudio",
+        ] {
+            assert!(
+                find_provider(required).is_some(),
+                "missing provider {required} in oauth::PROVIDERS"
+            );
+        }
+        assert!(find_provider("lm-studio").is_some());
+        assert_eq!(credential_provider("lm-studio"), "lmstudio");
+        assert_eq!(credential_provider("openai-codex-device"), "openai-codex");
+    }
+
+    #[tokio::test]
+    async fn resolve_access_token_reports_login_remediation_when_expired() {
+        let dir = temp_data_dir("expired-token");
+        let expired = OAuthCredentials {
+            access: "expired-access".into(),
+            refresh: String::new(),
+            expires: now_ms() - 10_000,
+            ..Default::default()
+        };
+        store_oauth(&dir, "openai-codex", &expired).unwrap();
+        let err = resolve_access_token(&dir, "openai-codex")
+            .await
+            .unwrap_err();
+        assert!(err.contains("freedas login openai-codex"), "{err}");
+        assert!(!err.contains('—'), "em dash in error: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
