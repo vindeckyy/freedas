@@ -12,6 +12,20 @@ mod markdown;
 mod popup;
 mod style;
 mod view;
+#[allow(dead_code)]
+mod approval;
+#[allow(dead_code)]
+mod clipboard;
+#[allow(dead_code)]
+mod diff_render;
+#[allow(dead_code)]
+mod onboarding;
+#[allow(dead_code)]
+mod paste;
+#[allow(dead_code)]
+mod sessions_picker;
+#[allow(dead_code)]
+mod shortcuts;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
