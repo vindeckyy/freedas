@@ -7,11 +7,11 @@ Free, self-hosted coding agent in Rust. You run it on your machine, point it at 
 [![macOS and Linux](https://img.shields.io/badge/platform-macOS_Linux-lightgrey.svg)](docs/src/install.md)
 
 ```sh
-./install.sh
-fd                               # open the terminal UI (shell shortcut for freedas)
+cargo build --release -p freedas
+./target/release/freedas         # open the terminal UI
 ```
 
-No sudo. No account. The binary lands in `~/.freedas/bin`, the installer adds a `fd` shell function to your rc file, and the TUI opens in your current repo. `fd` passes every argument through, so `fd --worktree` works exactly like `freedas --worktree`.
+No sudo. No account. Until the first tagged release is published, building from source is the supported installation path. After release artifacts are published, `./install.sh` will install the same binary to `~/.freedas/bin` and add a `fd` shell shortcut.
 
 ## What this is
 
@@ -19,7 +19,7 @@ Freedas is one Rust workspace (31 crates) with one client binary plus optional s
 
 * You type in a terminal UI, run headless in CI, or drive the same session from a browser, an ACP client, or a second terminal.
 * You bring provider keys for OpenAI-compatible endpoints, Anthropic, Gemini, or OpenRouter, or you route through your own `freedas-gateway`.
-* Freedas stores sessions, todos, memory, usage, and snapshots in local SQLite with telemetry off by default.
+* Freedas stores sessions, todos, memory, usage, and snapshot metadata in local SQLite; snapshot contents live in a local shadow-git store. Telemetry is off by default.
 * The relay, review service, sandbox runner, control plane, and model gateway live in this repo as crates, so you can run them or skip them.
 
 If you know Codex, Cursor, or Devin, the shape will feel familiar. The difference is where the state lives: on your disk, in a schema you can read, behind commands you can script.
@@ -38,22 +38,17 @@ If you know Codex, Cursor, or Devin, the shape will feel familiar. The differenc
 
 External launch numbers come from [agentty.org](https://agentty.org/benchmarks/), [ovm.sh](https://ovm.sh/benchmark), [graphwiz.ai](https://graphwiz.ai/), the Forcefield launch benchmark, and the crewshal TTFT harness-overhead study. Token efficiency comes from the orbi.build comparison. We measured Freedas numbers on the release build on one machine, so read margins as directional. The chart sources live in `scripts/gen_benchmarks.py` and `docs/benchmarks-*-v7.svg`.
 
-## Install in one minute
+## Install
+
+Build from source today:
 
 ```sh
-./install.sh                     # installs to ~/.freedas/bin, adds it to PATH, adds the fd shortcut
-freedas --version                # verify the binary
-fd                              # open the terminal UI
+cargo build --release -p freedas
+./target/release/freedas --version
+./target/release/freedas              # open the terminal UI
 ```
 
-The installer picks the asset matching your OS and CPU from the cargo-dist triples in `Cargo.toml`, requires the published sha256 (and verifies a cosign signature when one ships), and defines `fd` as a shell function (fish and POSIX forms) so it still opens Freedas when fd-find owns `fd` on PATH. Reopen the terminal after install so the function loads. musl hosts (Alpine) build from source — only glibc Linux assets ship.
-
-Build from source instead:
-
-```sh
-cargo build -p freedas
-./target/debug/freedas
-```
+The release workflow already builds macOS and Linux archives for tagged versions, but no public release artifact has been published yet. Once one is available, `./install.sh` will download the matching archive, require the published SHA-256 (and verify a cosign signature when one ships), install to `~/.freedas/bin`, and define `fd` as a shell function without conflicting with fd-find. musl hosts (Alpine) will still build from source — only glibc Linux assets are planned.
 
 Native Windows is not a release target. You run the Linux artifacts inside WSL.
 
@@ -131,7 +126,7 @@ freedas mcp list                    # show configured servers
 freedas mcp auth|logout|debug       # OAuth and inspection
 ```
 
-MCP tools appear as `<server>_<tool>` in the runner. `/mcps` shows the same list inside the TUI.
+MCP tools appear in the runner with provider-safe escaped bridge names of the form `mcp_<server>__<tool>`. `/mcps` shows the same list inside the TUI.
 
 Plugins extend the host three ways, each with its own boundary:
 
@@ -219,7 +214,7 @@ Sessions, tools, permissions, router, and model calls live in `crates/freedas-se
 
 ## Security posture
 
-* No telemetry and no background upload of code. Only the model prompt for a request leaves the machine.
+* No telemetry and no background upload of code. Network traffic is limited to explicitly configured or invoked providers, MCP servers, relays, sync/registry operations, and tools.
 * Secrets stay read-asked by default (`.env`, `*.pem`, `*.key`). Credentials rest mode `0600`. `freedas export --sanitize` redacts secrets and home paths.
 * Permission rules run first and the OS sandbox runs second. `--auto` never overrides a deny.
 * Relay opens one outbound WebSocket and no inbound port. Plugins run without WASI in WASM, inside a capped QuickJS context, or behind a recorded hash for process sidecars.
@@ -235,7 +230,7 @@ Shipped means the behavior exists and has tests. See [ROADMAP.md](ROADMAP.md) fo
 * JS plugins run in QuickJS, not Node. Modules that need Node APIs or native addons do not load.
 * Memory recall has no provider embeddings yet.
 
-Next: Leptos web app, OpenAI Responses API adapter, memory embeddings, published release artifacts via cargo-dist, and Kubernetes dry-run coverage in e2e.
+Next: Leptos web app, memory embeddings, a first tagged release with published install artifacts, and Kubernetes dry-run coverage in e2e. The OpenAI Responses API adapter is already implemented.
 
 ## Documentation
 
