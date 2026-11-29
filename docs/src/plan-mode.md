@@ -10,10 +10,11 @@ Two read-only primary agents draft plans instead of making changes:
 ## Entering plan mode
 
 - `freedas --agent plan` or `freedas run --agent plan "..."` starts the `plan` agent (`tui.collaboration_mode: "plan"` in config also enables plan posture).
+- `Shift+Tab` inside the TUI toggles collaboration mode between `Default` and `Plan` without changing the active agent.
 - `/plan [task]` switches to the `plan` agent and keeps it active (sending `task` if given).
 - `/deep-plan <task>` runs `plan` for one prompt, then restores the previous agent. Alias: `/plan-deep`.
 - `/quick-plan <task>` runs `plan-quick` for one prompt, then restores the previous agent. Alias: `/plan-quick`.
-- `Tab` / `Shift+Tab` or `/agents` switches primary agents inside the TUI.
+- `Tab` (when idle) or `/agents` switches primary agents inside the TUI.
 
 With no argument, `/deep-plan` and `/quick-plan` reuse the last prompt.
 

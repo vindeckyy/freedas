@@ -36,10 +36,15 @@ Or let the CLI write the config for you:
 
 ```bash
 freedas mcp add linear --url https://mcp.linear.app/mcp
-freedas mcp add local -- npx -y @acme/mcp-server
+freedas mcp add linear --url https://mcp.linear.app/mcp --bearer-token-env-var LINEAR_TOKEN
+freedas mcp add local --env API_KEY=secret -- npx -y @acme/mcp-server
 ```
 
-Both forms write the `mcp` map into the project `.freedas/freedas.json`.
+Both forms write the `mcp` map into the project `.freedas/freedas.json` (or
+`.freedas/freedas.jsonc` when present); pass `--global` to write to the user
+global config instead. For `https://` remote URLs without
+`--bearer-token-env-var`, `mcp add` runs a short OAuth discovery check and
+records `"oauth": true` when discovery succeeds.
 MCP servers fail closed until approved by SHA-256 config hash in
 `<data>/trusted_mcp.json` (or `FREEDAS_MCP_TRUST=1`, `trust_project_code`, or
 `FREEDAS_TRUST_PROJECT_CODE=1`), and changing command, URL, or headers
@@ -50,13 +55,17 @@ loopback hosts `127.0.0.1`, `::1`, and `localhost`).
 ## Manage
 
 ```bash
-freedas mcp list            # name, state, tool/prompt counts
-freedas mcp auth <name>     # OAuth for remote, else store a token
-freedas mcp logout <name>   # remove stored credentials
-freedas mcp debug <name>    # connect, list tools and prompts, last error
+freedas mcp list [--json]     # name, state, tool/prompt counts
+freedas mcp get <name> [--json]
+freedas mcp remove <name> [--global]
+freedas mcp auth <name>       # OAuth for remote (alias: mcp login), else token
+freedas mcp logout <name>     # remove stored credentials
+freedas mcp debug <name>      # connect, list tools and prompts, last error
 ```
 
-`mcp auth` runs the OAuth flow (protected-resource and authorization-server
+`mcp auth` (and its `mcp login` alias) accepts `--oauth-client-id`,
+`--oauth-client-secret`, `--scopes`, `--no-browser`, and `--device-auth`. It
+runs the OAuth flow (protected-resource and authorization-server
 discovery, PKCE, loopback redirect, or device/manual flows when supported) and
 stores the tokens as `mcp-<name>` / `mcp-<name>-refresh` credentials. If OAuth
 is unavailable it falls back to a token prompt; `MCP_<NAME>_TOKEN` supplies one

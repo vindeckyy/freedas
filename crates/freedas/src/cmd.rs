@@ -93,19 +93,49 @@ fn control_url(p: &Paths) -> Option<String> {
 }
 
 /// Bridge options prepared by CLI for `freedas_tui::run_with_ready_extra`.
-/// Kept separate from `TuiOptions` so workspace compilation stays compatible
-/// with the 9-field `TuiOptions` struct until the coordinator hooks up
-/// `TuiExtraOptions`.
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub(crate) struct TuiLaunchExtra {
     pub initial_prompt: Option<String>,
     pub open_resume_picker: bool,
     pub fork_on_pick: bool,
     pub resume_all_scopes: bool,
     pub resume_include_archived: bool,
+    pub resume_include_non_interactive: bool,
     pub no_alt_screen: bool,
     pub image_paths: Vec<PathBuf>,
+}
+
+impl From<TuiLaunchExtra> for freedas_tui::TuiExtraOptions {
+    fn from(extra: TuiLaunchExtra) -> Self {
+        Self {
+            initial_prompt: extra.initial_prompt,
+            open_resume_picker: extra.open_resume_picker,
+            fork_on_pick: extra.fork_on_pick,
+            resume_all_scopes: extra.resume_all_scopes,
+            resume_include_archived: extra.resume_include_archived,
+            resume_include_non_interactive: extra.resume_include_non_interactive,
+            no_alt_screen: extra.no_alt_screen,
+            image_paths: extra.image_paths,
+        }
+    }
+}
+
+fn resolve_cli_image_paths(raw: &[String]) -> Vec<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    raw.iter()
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_relative()
+                && let Some(dir) = &cwd
+            {
+                let candidate = dir.join(&p);
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+            p
+        })
+        .collect()
 }
 
 fn launch_tui(
@@ -115,9 +145,9 @@ fn launch_tui(
     layers: Vec<config::ConfigLayerInfo>,
     pid: String,
     opts: freedas_tui::TuiOptions,
-    _extra: TuiLaunchExtra,
+    extra: TuiLaunchExtra,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    freedas_tui::run_with_ready(d, p, cfg, layers, pid, opts)?;
+    freedas_tui::run_with_ready_extra(d, p, cfg, layers, pid, opts, extra.into())?;
     Ok(())
 }
 
@@ -398,7 +428,7 @@ pub fn try_run_tui_sync(
         let extra = TuiLaunchExtra {
             initial_prompt,
             no_alt_screen: no_alt,
-            image_paths: cli.image.iter().map(PathBuf::from).collect(),
+            image_paths: resolve_cli_image_paths(&cli.image),
             ..Default::default()
         };
         launch_tui(d, p, cfg, layers, pid, opts, extra)?;
@@ -662,7 +692,7 @@ pub async fn run(
                 let extra = TuiLaunchExtra {
                     initial_prompt,
                     no_alt_screen: no_alt,
-                    image_paths: cli.image.iter().map(PathBuf::from).collect(),
+                    image_paths: resolve_cli_image_paths(&cli.image),
                     ..Default::default()
                 };
                 // The TUI owns a blocking loop; reuse the open DB and config
@@ -2283,67 +2313,6 @@ fn resolve_session_workspace(summary: &SessionSummary, fallback: &Path) -> PathB
     fallback.to_path_buf()
 }
 
-fn pick_session_tty(sessions: &[SessionSummary], verb: &str, all: bool) -> Option<SessionSummary> {
-    use std::io::{BufRead, Write};
-    eprintln!("Recent sessions:");
-    for (idx, s) in sessions.iter().enumerate() {
-        let title = flat(&s.title);
-        let title = if title.is_empty() {
-            "(untitled)".to_string()
-        } else {
-            title
-        };
-        let scope_col = if all {
-            format!("\t{}", scrub_home(&s.cwd))
-        } else {
-            String::new()
-        };
-        let preview = s
-            .preview
-            .as_deref()
-            .map(flat)
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let short: String = p.chars().take(48).collect();
-                format!(" | {short}")
-            })
-            .unwrap_or_default();
-        eprintln!(
-            "  {}. {}  [{}]  {}{}{}",
-            idx + 1,
-            s.id,
-            s.agent,
-            title,
-            preview,
-            scope_col
-        );
-    }
-    eprint!(
-        "Select session to {verb} [1-{}] (Enter=1, q=cancel): ",
-        sessions.len()
-    );
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut line);
-    let trimmed = line.trim();
-    if trimmed.eq_ignore_ascii_case("q") || trimmed.eq_ignore_ascii_case("quit") {
-        return None;
-    }
-    if trimmed.is_empty() {
-        return sessions.first().cloned();
-    }
-    if let Ok(num) = trimmed.parse::<usize>()
-        && num >= 1
-        && num <= sessions.len()
-    {
-        return sessions.get(num - 1).cloned();
-    }
-    sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.id.starts_with(trimmed))
-        .cloned()
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_resume_or_fork(
     cli: &Cli,
@@ -2358,29 +2327,34 @@ async fn handle_resume_or_fork(
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let verb = if fork_mode { "fork" } else { "resume" };
     let (session_id, raw_prompt, args) = disambiguate_resume_fork(raw_args);
-    let initial_prompt = match raw_prompt.as_deref() {
+    let (initial_prompt, used_dash) = match raw_prompt.as_deref() {
         Some("-") => match read_stdin_prompt(StdinPromptMode::Required) {
-            Ok(t) => t.map(|s| cap_prompt_source(s.trim())),
+            Ok(t) => (t.map(|s| cap_prompt_source(s.trim())), true),
             Err((code, msg)) => {
                 eprintln!("freedas {verb}: {msg}");
                 return Ok(code);
             }
         },
-        Some(text) => Some(text.replace("\r\n", "\n").replace('\r', "\n")),
-        None => None,
+        Some(text) => (Some(text.replace("\r\n", "\n").replace('\r', "\n")), false),
+        None => (None, false),
     };
 
     let pid = d.ensure_project(project_root)?;
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let tty = tui_tty_available(used_dash);
 
-    let summary = if let Some(sid) = session_id {
-        match d.get_session_any_project(&sid)? {
-            Some(s) => s,
-            None => {
-                eprintln!("freedas: session {sid} not found");
-                return Ok(2);
-            }
-        }
+    let (target_root, target_pid, target_sid, open_picker) = if let Some(sid) = session_id {
+        let Some(summary) = d.get_session_any_project(&sid)? else {
+            eprintln!("freedas: session {sid} not found");
+            return Ok(2);
+        };
+        let target_root = resolve_session_workspace(&summary, project_root);
+        let target_pid = summary.project_id.clone();
+        let target_sid = if fork_mode {
+            d.fork_session(&target_pid, &summary.id, None)?
+        } else {
+            summary.id
+        };
+        (target_root, target_pid, Some(target_sid), false)
     } else if args.last {
         let found = d.query_sessions(&SessionListFilter {
             scope: if args.all {
@@ -2395,58 +2369,28 @@ async fn handle_resume_or_fork(
             limit: 1,
             offset: 0,
         })?;
-        match found.into_iter().next() {
-            Some(s) => s,
-            None => {
-                eprintln!(
-                    "freedas {verb}: no saved sessions{}",
-                    if args.all { "" } else { " for this project" }
-                );
-                return Ok(1);
-            }
-        }
+        let Some(summary) = found.into_iter().next() else {
+            eprintln!(
+                "freedas {verb}: no saved sessions{}",
+                if args.all { "" } else { " for this project" }
+            );
+            return Ok(1);
+        };
+        let target_root = resolve_session_workspace(&summary, project_root);
+        let target_pid = summary.project_id.clone();
+        let target_sid = if fork_mode {
+            d.fork_session(&target_pid, &summary.id, None)?
+        } else {
+            summary.id
+        };
+        (target_root, target_pid, Some(target_sid), false)
     } else if !tty {
         eprintln!(
             "freedas {verb}: non-interactive stdin cannot open session picker; pass <SESSION_ID> or --last"
         );
         return Ok(2);
     } else {
-        let sessions = d.query_sessions(&SessionListFilter {
-            scope: if args.all {
-                SessionScope::All
-            } else {
-                SessionScope::Project(pid.clone())
-            },
-            include_archived: false,
-            only_archived: false,
-            include_non_interactive: args.include_non_interactive,
-            search: None,
-            limit: 25,
-            offset: 0,
-        })?;
-        if sessions.is_empty() {
-            eprintln!(
-                "freedas {verb}: no saved sessions{}",
-                if args.all {
-                    ""
-                } else {
-                    " for this project (pass --all to search all projects)"
-                }
-            );
-            return Ok(1);
-        }
-        let Some(picked) = pick_session_tty(&sessions, verb, args.all) else {
-            return Ok(0);
-        };
-        picked
-    };
-
-    let target_root = resolve_session_workspace(&summary, project_root);
-    let target_pid = summary.project_id.clone();
-    let target_sid = if fork_mode {
-        d.fork_session(&target_pid, &summary.id, None)?
-    } else {
-        summary.id
+        (project_root.to_path_buf(), pid, None, true)
     };
 
     if tty {
@@ -2476,18 +2420,19 @@ async fn handle_resume_or_fork(
             variant,
             auto,
             manual,
-            session_id: Some(target_sid),
+            session_id: target_sid,
             profile: cli.profile.clone(),
             config_overrides: effective_overrides,
         };
         let extra = TuiLaunchExtra {
             initial_prompt,
-            open_resume_picker: false,
+            open_resume_picker: open_picker,
             fork_on_pick: fork_mode,
             resume_all_scopes: args.all,
             resume_include_archived: false,
+            resume_include_non_interactive: args.include_non_interactive,
             no_alt_screen: no_alt,
-            image_paths: cli.image.iter().map(PathBuf::from).collect(),
+            image_paths: resolve_cli_image_paths(&cli.image),
         };
         launch_tui(
             d.clone(),
@@ -2498,7 +2443,7 @@ async fn handle_resume_or_fork(
             opts,
             extra,
         )?;
-    } else {
+    } else if let Some(target_sid) = target_sid {
         println!("{target_sid}");
     }
     Ok(0)
@@ -2846,7 +2791,7 @@ async fn execute_headless_run(
         None => None,
     };
 
-    let image_paths: Vec<PathBuf> = image.into_iter().map(PathBuf::from).collect();
+    let image_paths = resolve_cli_image_paths(&image);
 
     let mut prompt_base = match task.as_deref() {
         Some("-") | None => None,
@@ -5398,5 +5343,88 @@ mod tests {
             ("TOKEN".to_string(), "a=b".to_string())
         );
         assert!(parse_env_pair("NO_EQUALS").is_err());
+    }
+
+    #[test]
+    fn tui_launch_extra_maps_all_bridge_fields_to_tui_extra_options() {
+        let extra = TuiLaunchExtra {
+            initial_prompt: Some("fix bug".into()),
+            open_resume_picker: true,
+            fork_on_pick: true,
+            resume_all_scopes: true,
+            resume_include_archived: true,
+            resume_include_non_interactive: true,
+            no_alt_screen: true,
+            image_paths: vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.png")],
+        };
+        let mapped: freedas_tui::TuiExtraOptions = extra.into();
+        assert_eq!(mapped.initial_prompt.as_deref(), Some("fix bug"));
+        assert!(mapped.open_resume_picker);
+        assert!(mapped.fork_on_pick);
+        assert!(mapped.resume_all_scopes);
+        assert!(mapped.resume_include_archived);
+        assert!(mapped.resume_include_non_interactive);
+        assert!(mapped.no_alt_screen);
+        assert_eq!(
+            mapped.image_paths,
+            vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.png")]
+        );
+    }
+
+    #[test]
+    fn cli_tui_handoff_parses_prompt_images_no_alt_screen_and_resume_fork() {
+        let dir = temp_dir("tui-bridge");
+        let img = dir.join("shot.png");
+        std::fs::write(&img, b"png").unwrap();
+
+        let cli_prompt = Cli::parse_from([
+            "freedas",
+            "--no-alt-screen",
+            "-i",
+            img.to_str().unwrap(),
+            "fix bug",
+        ]);
+        let (_root, prompt) = crate::resolve_project_and_prompt(&cli_prompt).unwrap();
+        assert_eq!(prompt.as_deref(), Some("fix bug"));
+        assert!(cli_prompt.no_alt_screen);
+        assert_eq!(
+            resolve_cli_image_paths(&cli_prompt.image),
+            vec![img.clone()]
+        );
+
+        let cli_dash = Cli::parse_from(["freedas", "-"]);
+        let (_root_dash, dash_prompt) = crate::resolve_project_and_prompt(&cli_dash).unwrap();
+        assert_eq!(dash_prompt.as_deref(), Some("-"));
+
+        let cli_resume = Cli::parse_from(["freedas", "resume"]);
+        assert!(matches!(
+            cli_resume.command,
+            Some(Commands::Resume(ResumeForkArgs {
+                session_id: None,
+                last: false,
+                ..
+            }))
+        ));
+
+        let cli_fork = Cli::parse_from([
+            "freedas",
+            "fork",
+            "--all",
+            "--include-non-interactive",
+            "--no-alt-screen",
+        ]);
+        assert!(cli_fork.no_alt_screen);
+        assert!(matches!(
+            cli_fork.command,
+            Some(Commands::Fork(ResumeForkArgs {
+                session_id: None,
+                last: false,
+                all: true,
+                include_non_interactive: true,
+                ..
+            }))
+        ));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

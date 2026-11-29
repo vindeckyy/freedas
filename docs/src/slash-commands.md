@@ -14,6 +14,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/rename` - Rename the current session.
 - `/fork` - Fork the current session.
 - `/archive` - Archive the current session.
+- `/unarchive [id]` - Restore an archived session (defaults to the active session id).
 - `/delete [id]` - Delete the current or specified session.
 - `/compact` - Compact the conversation. Alias: `/summarize`.
 - `/recap` - Summarize the current session without mutating history.
@@ -29,11 +30,12 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/worktree [name]` - Create and switch into a new git worktree.
 - `/export [markdown|json] [--raw]` - Export the transcript to `~/.local/share/freedas/exports/` (sanitized by default; `--raw` skips redaction).
 - `/copy [all|last|code]` - Copy the full transcript, last assistant answer, or last fenced code block to the clipboard.
+- `/raw` - Toggle raw selectable view (disables mouse capture; same as `Alt+R`).
 - `/timestamps` - Toggle message timestamps.
 - `/thinking` - Collapse or expand reasoning parts.
 - `/theme [dark|light|high-contrast|mono]` - Switch the TUI color theme.
 - `/vim` - Toggle Vim modal editing in the composer.
-- `/status` - Session id, project, agent, model, token and cost totals.
+- `/status` - Session id, project, agent, mode, model, policy, usage, and auth status.
 - `/debug` - Paths, providers, MCP, and the last error.
 - `/debug-config` - Show loaded config layers, profile, overrides, sandbox, hooks, and rules.
 - `/ps` - List running background shell processes.
@@ -57,7 +59,8 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/sync` - Import instruction and skill files from other agents. Alias: `/adopt`.
 - `/agents` - Switch the active agent.
 - `/mcps` - Toggle MCP servers for this session.
-- `/login` - Sign in to a provider.
+- `/login [provider]` - Open the interactive provider/method picker (or sign in to a named provider).
+- `/logout [provider|all]` - Remove stored credentials and OAuth tokens for a provider or all providers.
 - `/credits` - Show the workspace credit balance.
 - `/usage` - Tokens and cost by model.
 - `/workspace` - Choose which workspace new requests bill. Alias: `/billing`.
@@ -85,7 +88,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/credits`, `/usage`, `/org`, `/workspace`, and `/remote` use the control plane and relay when reachable; without them they print the stored state or an error.
 - `/mcps <name>` toggles one server without editing config.
 - `/sync` lists the detected sources and applies them on Enter; the first session in a workspace offers the import once.
-- While a turn is running, `Enter` on plain text queues a steer message for the next step boundary; `/diff`, `/ps`, `/stop`, `/clean`, `/status`, `/pwd`, `/hooks`, `/debug`, `/debug-config`, `/copy`, `/theme`, `/vim`, `/goal`, `/search`, `/help`, `/timestamps`, `/thinking`, `/btw`, and `/side` still run immediately.
+- While a turn is running, `Enter` on plain text queues a steer message for the next step boundary; `/diff`, `/ps`, `/stop`, `/clean`, `/status`, `/pwd`, `/hooks`, `/debug`, `/debug-config`, `/copy`, `/raw`, `/theme`, `/vim`, `/goal`, `/search`, `/help`, `/timestamps`, `/thinking`, `/btw`, and `/side` still run immediately.
 
 Built-in commands reserve these names in `BUILTIN_COMMANDS`, so custom
 definitions or skills with the same name are ignored: `new`, `clear`,
@@ -99,6 +102,5 @@ definitions or skills with the same name are ignored: `new`, `clear`,
 `logout`, `credits`, `usage`, `workspace`, `billing`, `org`, `orgs`,
 `switch-org`, `remote`, `rc`, `update`, `code-standards`, `ui-standards`,
 `review`, `standards-review`, `standards-audit`, `ui-review`, `ui-audit`,
-`quick-plan`, `plan-quick`, `deep-plan`, `plan-deep` (`unarchive`, `raw`,
-`statusline`, `models`, and `logout` are reserved in the namespace ahead of TUI
-handlers).
+`quick-plan`, `plan-quick`, `deep-plan`, `plan-deep` (`statusline` and
+`models` are reserved in the namespace without dedicated TUI handlers).

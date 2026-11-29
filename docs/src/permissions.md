@@ -69,14 +69,19 @@ blocked.
 
 ## Approval and remembered rules
 
-In the TUI an ask opens a dialog: allow once (`a`/`1`), allow always (`A`/`2`), or
-deny (`d`/`3`/`Esc`). Allow always appends a rule to the global config
+In the TUI an ask opens a modal: allow once (`a`/`1`), allow always (`A`/`2`),
+allow a safe suggested prefix (`p`/`3`, when available and not dangerous), or
+deny (`d`/`4`/`Esc`). Allow always appends a rule to the global config
 (`~/.config/freedas/freedas.json`, or `.jsonc` if loaded) so the same action
-and resource do not ask again. The local server API (`POST /session/{id}/permissions/{perm}`)
-and web UI expose allow once, always, allow prefix (`[p]`), and reject choices
-(persisting safe prefix rules into `<config>/rules/default.rules`), while ACP
-exposes once, always, and reject (`session/request_permission`) with session-scoped
-remembered rules.
+and resource do not ask again. Allow prefix (`[p]` in both TUI and web/server,
+using `POST /session/{id}/permissions/{perm}` with `{"response":"prefix"}`)
+validates the command prefix against execpolicy and persists a prefix rule into
+`<config>/rules/default.rules`; dangerous commands show a `danger_reason`
+warning, force an ask in human-attended non-`--auto` runs, and downgrade
+persistent/prefix approvals to once. Structured `question` tool prompts also
+route through interactive TUI and web modals (`POST /session/{id}/questions/{qid}`),
+while ACP exposes once, always, and reject (`session/request_permission`) with
+session-scoped remembered rules.
 
 Command prefix rules in `<config>/rules/*.rules` and `.freedas/rules/*.rules`
 also evaluate `prefix_rule(pattern = [...], decision = "allow" | "prompt" | "forbidden")`.

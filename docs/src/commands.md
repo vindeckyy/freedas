@@ -2,7 +2,9 @@
 
 A command is one Markdown file in `.freedas/commands/` or
 `~/.config/freedas/commands/`. The file name (minus `.md`) is the slash
-command; the body is the prompt.
+command; the body is the prompt. Project commands under `.freedas/commands/`
+load only when `trust_project_code` is enabled for the repository (including via
+the TUI directory-trust prompt).
 
 ```markdown
 ---

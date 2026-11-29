@@ -608,6 +608,7 @@ pub struct TuiExtraOptions {
     pub fork_on_pick: bool,
     pub resume_all_scopes: bool,
     pub resume_include_archived: bool,
+    pub resume_include_non_interactive: bool,
     pub no_alt_screen: bool,
     pub image_paths: Vec<std::path::PathBuf>,
 }
@@ -1664,6 +1665,24 @@ fn finalize_submission(
     (cleaned, imgs)
 }
 
+/// Populate initial composer text and visible `[Image #N]` chips from CLI
+/// startup extras so CLI-attached images survive large pastes and additional
+/// pasted images during `finalize_submission`.
+fn apply_startup_extra(
+    composer: &mut Composer,
+    attached_images: &mut Vec<std::path::PathBuf>,
+    extra: &TuiExtraOptions,
+) {
+    if let Some(init) = extra.initial_prompt.as_deref()
+        && !init.is_empty()
+    {
+        composer.set(init);
+    }
+    if !extra.image_paths.is_empty() {
+        attach_images_to_composer(composer, attached_images, extra.image_paths.clone());
+    }
+}
+
 fn attach_images_to_composer(
     composer: &mut Composer,
     attached_images: &mut Vec<std::path::PathBuf>,
@@ -1847,13 +1866,9 @@ fn event_loop(
     let mut composer = Composer::default();
     let mut paste_burst = paste::PasteBurst::new();
     let mut large_pastes = paste::LargePasteStore::default();
-    let mut attached_images: Vec<std::path::PathBuf> = extra.image_paths.clone();
-    if let Some(init) = extra.initial_prompt.as_deref()
-        && !init.is_empty()
-    {
-        composer.set(init);
-    }
-    let mut shell_mode = false;
+    let mut attached_images: Vec<std::path::PathBuf> = Vec::new();
+    apply_startup_extra(&mut composer, &mut attached_images, &extra);
+    let mut shell_mode = composer.text().starts_with('!');
     let mut collab_mode = cfg
         .tui
         .collaboration_mode
@@ -1886,7 +1901,7 @@ fn event_loop(
         let scope = if extra.resume_all_scopes {
             sessions_picker::PickerScope::All
         } else {
-            sessions_picker::PickerScope::Cwd
+            sessions_picker::PickerScope::Repo
         };
         let archived = if extra.resume_include_archived {
             sessions_picker::ArchivedView::All
@@ -1900,6 +1915,7 @@ fn event_loop(
             sessions_picker::SessionsPickerOptions {
                 scope,
                 archived,
+                include_non_interactive: extra.resume_include_non_interactive,
                 fork_on_pick: extra.fork_on_pick,
                 current_session_id: current_session.clone(),
                 ..Default::default()
@@ -2625,23 +2641,23 @@ fn event_loop(
                             .min(inner.height.saturating_sub(1)),
                 ));
             }
-            if let Some(tp) = &trust_prompt {
-                tp.draw(f, area);
-            }
-            if let Some((cm, _)) = &cwd_mismatch {
-                cm.draw(f, area);
+            if let Some(sp) = &sessions_picker {
+                sp.draw(f, area);
             }
             if let Some(lp) = &login_picker {
                 lp.draw(f, area);
             }
-            if let Some(sp) = &sessions_picker {
-                sp.draw(f, area);
+            if let Some(bt) = &backtrack {
+                view::draw_backtrack(f, area, bt.can_undo, &bt.prompt, bt.selected);
+            }
+            if let Some((cm, _)) = &cwd_mismatch {
+                cm.draw(f, area);
+            }
+            if let Some(tp) = &trust_prompt {
+                tp.draw(f, area);
             }
             if approval_modal.is_open() {
                 approval_modal.draw(f, area);
-            }
-            if let Some(bt) = &backtrack {
-                view::draw_backtrack(f, area, bt.can_undo, &bt.prompt, bt.selected);
             }
             if shortcuts_open {
                 let max = shortcuts::draw_shortcuts(f, area, shortcuts_scroll, vim_mode);
@@ -7667,11 +7683,36 @@ mod keymap_tests {
     }
 
     #[test]
-    fn tui_extra_options_defaults_cleanly() {
+    fn tui_extra_options_defaults_and_startup_images_behave_cleanly() {
         let extra = TuiExtraOptions::default();
         assert!(extra.initial_prompt.is_none());
         assert!(!extra.open_resume_picker);
+        assert!(!extra.fork_on_pick);
+        assert!(!extra.resume_all_scopes);
+        assert!(!extra.resume_include_archived);
+        assert!(!extra.resume_include_non_interactive);
         assert!(!extra.no_alt_screen);
         assert!(extra.image_paths.is_empty());
+
+        let populated = TuiExtraOptions {
+            initial_prompt: Some("fix bug".into()),
+            image_paths: vec![std::path::PathBuf::from("/tmp/shot.png")],
+            ..Default::default()
+        };
+        let mut composer = Composer::default();
+        let mut attached = Vec::new();
+        apply_startup_extra(&mut composer, &mut attached, &populated);
+        assert!(composer.text().starts_with("fix bug"));
+        assert!(composer.text().contains("[Image #1]"));
+        assert_eq!(attached.len(), 1);
+
+        let mut store = paste::LargePasteStore::default();
+        let big = "x".repeat(1200);
+        let ph = store.collapse_if_large(&big, composer.text());
+        composer.insert_str(&ph);
+        let (submitted, imgs) = finalize_submission(composer.text(), &mut store, &mut attached);
+        assert!(submitted.contains("fix bug"));
+        assert!(submitted.contains(&big));
+        assert_eq!(imgs, vec![std::path::PathBuf::from("/tmp/shot.png")]);
     }
 }

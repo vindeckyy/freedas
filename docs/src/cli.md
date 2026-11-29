@@ -2,26 +2,33 @@
 
 Everything below matches `freedas --help` and each subcommand's `--help`.
 
-## `freedas [project]`
+## `freedas [project | prompt | -]`
 
-Start the terminal UI in the project (default current directory).
+Start the terminal UI in a project (default current directory). If the positional
+argument is an existing directory, it selects the project root; otherwise it
+prefills the TUI composer as an initial prompt (or reads stdin when `-`).
 
 | Flag | Behavior |
 |---|---|
 | `-C, --cd <dir>` | Start in a different working directory |
 | `-p, --profile <name>` | Apply a named config profile |
 | `--config key=value` | Inline dotted config override (repeatable; alias `--set`) |
-| `--sandbox <policy>` | `read-only`, `workspace-write`, or `full-access` |
-| `--add-dir <dir>` | Extra writable sandbox directory (repeatable) |
-| `--full-auto` | Alias for `--auto` plus workspace-write sandboxing |
+| `-s, --sandbox <policy>` | `read-only`, `workspace-write`, or `full-access` |
+| `--add-dir <dir>` | Extra writable sandbox directory (repeatable, appends to configured roots) |
+| `--full-auto` | Alias for `--auto` plus `workspace-write` sandboxing |
+| `--no-alt-screen` | Disable the alternate screen buffer (inline viewport) |
+| `--oss` | Use a local open-weight model server (Ollama or LM Studio) |
+| `--local-provider <name>` | Select `ollama` or `lmstudio` |
+| `--strict-config` | Fail when config files or overrides contain unknown keys |
 | `-c, --continue` | Resume the most recent session |
-| `-s, --session <id>` | Resume a specific session |
-| `--fork` | Fork the resumed session first (requires `-c` or `-s`) |
+| `-S, --session <id>` | Resume a specific session |
+| `--fork` | Fork the resumed session first (requires `-c` or `-S`) |
 | `--worktree [name]` | Run inside a git worktree |
 | `--agent <id>` | Primary agent |
 | `-m, --model <provider/model>` | Pin the model |
 | `--variant <name>` | Reasoning variant |
-| `--auto` | Approve asks that are not denied (conflicts with `--manual`) |
+| `-i, --image <file>` | Attach png/jpeg/webp/gif image(s) (repeatable or comma-separated) |
+| `--auto` | Approve asks that are not denied (aliases `--yolo`, `--dangerously-bypass-approvals-and-sandbox`; conflicts with `--manual`) |
 | `--manual` | Ask before every action (conflicts with `--auto`) |
 | `-V, --version` | Print version |
 
@@ -31,40 +38,82 @@ for headless runs.` to stderr and exit 2.
 
 ## `freedas run [task]`
 
-Run one task headlessly and print the result. `exec` is an alias. The task may be omitted or `-` when the prompt comes from stdin.
+Run one task headlessly and print the result. `exec` and `e` are aliases. The
+task may be omitted or `-` when the prompt comes from stdin (supports UTF-8 and
+UTF-16 BOMs; combined prompts append `<stdin>...</stdin>`).
 
 | Flag | Behavior |
 |---|---|
 | `--format text\|json` | Output format (default `text`) |
+| `--json` | Emit JSON Lines events to stdout (shorthand for `--format json`; alias `--experimental-json`) |
+| `--color auto\|always\|never` | Colorize terminal output (default `auto`) |
 | `-f, --file <path>` | Attach a file's contents (repeatable) |
 | `-i, --image <path>` | Attach a png/jpeg/webp/gif image (repeatable or comma-separated) |
 | `--output-schema <file>` | JSON Schema the final answer must satisfy |
 | `-o, --output-last-message <file>` | Write only the final assistant message to a file |
 | `--ephemeral` | Run in memory without writing the session to SQLite |
+| `--skip-git-repo-check` | Allow running outside a git repository or trusted directory |
+| `--ignore-user-config` | Ignore user global config files (auth and DB remain available) |
+| `--ignore-rules` | Ignore user execpolicy `.rules` files |
 | `--attach <url>` | Run against a remote server (`--image` and `--output-schema` are rejected here) |
 | `--title <title>` | Session title |
 | `--worktree [name]` | Create a worktree first |
-| `-c, --continue` / `-s, --session <id>` / `--fork` | Session resume/fork |
+| `-c, --continue` / `-S, --session <id>` / `--fork` | Session resume/fork |
 | `--agent <id>` / `-m, --model` / `--variant <name>` | Agent/model pin |
 | `--auto` / `--manual` | Permission mode |
+
+Nested `exec` subcommands also run headlessly:
+
+- `freedas exec resume [session_id] [prompt]` (`--last`, `--all`, `--include-non-interactive`)
+- `freedas exec fork [session_id] [prompt]` (`--last`, `--all`, `--include-non-interactive`)
+- `freedas exec review [--uncommitted | --base <branch> | --commit <sha> [--title <title>]] [prompt]`
 
 See [Headless runs](./headless.md) for the JSONL events and permission
 semantics.
 
 
-## `freedas resume [id]` and `freedas fork [id]`
+## `freedas resume [id] [prompt]` and `freedas fork [id] [prompt]`
 
 `resume` opens a saved session in the TUI (or prints its id when stdin is not
-a terminal). `--last` picks the most recent session in the current project;
-`--all` only lists sessions across projects and cannot be combined with a
-resume target. `fork` copies the selected or latest session before opening it.
+a terminal). `fork` copies the target session before opening it. Both look up
+sessions across projects, accept an optional follow-up prompt (or `-` for
+stdin), and support `--last`, `--all`, `--include-non-interactive`, `-m/--model`,
+`--variant`, `--auto`, and `--manual`. When `id` and `--last` are omitted on a
+TTY, the TUI opens directly into the interactive session picker; without a TTY,
+both exit 2.
 
 ## `freedas review`
 
 Run a non-interactive review of the working tree (default), `--base <branch>`,
-or `--commit <sha>`. `--uncommitted` explicitly selects working-tree review;
-a positional prompt adds review focus. Supports `--format text|json`, `-o`,
-`--model`, `--variant`, and `--auto`.
+or `--commit <sha>` (with optional `--title <title>`). `--uncommitted` explicitly
+selects working-tree review; a positional prompt (or `-` for stdin) adds review
+focus. Supports `--format text|json`, `--json`, `--color`, `-o`, `--ephemeral`,
+`--model`, `--variant`, and `--auto`/`--manual`.
+
+## `freedas apply [id]`
+
+Apply the latest diff from a session (or worktree) to the current git working
+tree. Alias: `a`. Without `id`, selects the most recent session in this project
+with changes. `--check` verifies whether the patch applies cleanly without
+modifying files; `--3way` enables 3-way merge on conflicts.
+
+## `freedas login [provider]` and `freedas logout [provider]`
+
+- `freedas login [provider]` - sign in via OAuth, control-plane device flow (`--device-auth`), or API key (`--with-api-key` reads piped stdin or prompts masked on a TTY).
+- `freedas login status` - print active authenticated providers and masked previews; exits 1 when signed out.
+- `freedas logout [provider]` - remove stored credentials and OAuth tokens for one provider, or all providers when omitted.
+
+## `freedas features <command>`
+
+- `list [--json]` - list configuration feature flags, stages, and effective values.
+- `enable <feature> [--project]` - enable a toggle in user config (or `.freedas/` with `--project`).
+- `disable <feature> [--project]` - disable a toggle in config.
+
+## `freedas archive|unarchive|delete <id>`
+
+Top-level shortcuts for `freedas session archive|unarchive|delete`: `archive`
+and `unarchive` toggle visibility without deleting history; `delete` removes a
+session and its snapshot trees (`-y`/`--yes`/`--force` skips confirmation).
 
 ## `freedas doctor`
 
@@ -88,7 +137,7 @@ was available.
 
 ## `freedas completion [shell]`
 
-Generate a completion script for `bash`, `zsh`, `fish`, `powershell`, or `pwsh`.
+Generate a completion script for `bash`, `zsh`, `fish`, `powershell` (or `pwsh`), or `elvish`.
 
 ## `freedas hooks [list|test]`
 
@@ -111,7 +160,7 @@ freedas execpolicy check --json -- git push --force
 ## `freedas attach <url>`
 
 Connect a live read-only transcript view to a running `freedas serve`.
-`-c`/`--session` picks the target session.
+`-c`/`-S`/`--session` picks the target session.
 
 ## `freedas pr <number>`
 
@@ -164,9 +213,11 @@ See [Import and sync](./import-sync.md).
 
 ## `freedas mcp <command>`
 
-- `list` - configured servers, state, tool/prompt counts.
-- `add <name> --url <url>` / `add <name> -- <command...>` - write the config entry.
-- `auth <name>` - OAuth or token credential.
+- `list [--json]` - configured servers, state, tool/prompt counts.
+- `get <name> [--json]` - details for one configured server (secret headers redacted).
+- `add <name> --url <url> [--bearer-token-env-var <ENV_VAR>] [--global]` / `add <name> [--env KEY=VAL] [--global] -- <command...>` - write the config entry (runs OAuth discovery on `https://` URLs without `--bearer-token-env-var`).
+- `remove <name> [--global]` - remove a server from project or global config and clear its stored credentials.
+- `auth <name>` (alias `login`) - OAuth or token credential (`--oauth-client-id`, `--oauth-client-secret`, `--scopes`, `--no-browser`, `--device-auth`).
 - `logout <name>` - remove the credential.
 - `debug <name>` - connect and list tools/prompts.
 
@@ -184,8 +235,8 @@ enabled and key present).
 
 ## `freedas providers <command>`
 
-- `login [provider]` - interactive key prompt, env fallback, or the control-plane device flow for `freedas` when `FREEDAS_CONTROL_URL` is set.
-- `list` - stored credentials.
+- `login [provider] [--with-api-key] [--device-auth]` - masked interactive key prompt, piped stdin key, env fallback, OAuth flow, or the control-plane device flow for `freedas` when `FREEDAS_CONTROL_URL` is set.
+- `list [--json]` - active provider auth status across env vars, `credentials.json`, `oauth.json`, and local endpoints (`--json` emits full status).
 - `logout [provider]` - remove one credential, or all provider credentials when no name is given (MCP/relay/control entries are kept).
 
 ## `freedas workspace <command>`
