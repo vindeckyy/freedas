@@ -1,23 +1,25 @@
 # Cloud sandboxes
 
 A cloud sandbox runs one task to completion on an ephemeral checkout:
-queued → provisioning → running → stopped | failed | cancelled. The
+queued -> provisioning -> running -> stopped | failed | cancelled. The
 sandbox-runner image does the checkout, runs `freedas run --auto --format
-json`, pushes a `freedas/sandbox-<id>` branch, and opens a draft PR. Compute
-bills per second with a 60-second minimum, separately from model usage.
+json`, pushes the sandbox branch (`freedas/<last-8-chars-of-id>` when created via
+the control plane, or `freedas/sandbox-<id>` fallback), and opens a draft PR.
+Compute bills per second with a 60-second minimum, separately from model usage.
 
 ## Control plane
 
 Sandboxes are rows in the control-plane `sandboxes` table, created from the
 dashboard (`POST /sandboxes` with `repo`, `base_branch`, `task`) when
-`sandboxes_enabled` is on for the workspace, the wallet covers the 60-second
-minimum, and no workspace budget would be exceeded by that minimum —
-exhausted budgets reject the create with `402`. Endpoints: `GET/POST /sandboxes`, `GET /sandboxes/{id}`,
+workspace setting `sandboxes.enabled` is true, the wallet covers the 60-second
+minimum at `sandboxes.computeRateUsd`, and no workspace budget would be
+exceeded by that minimum; exhausted budgets reject creation with `402`.
+Endpoints: `GET/POST /sandboxes`, `GET /sandboxes/{id}`,
 `POST /sandboxes/{id}/stop`, `POST /sandboxes/{id}/heartbeat`,
 `POST /sandboxes/{id}/token` (mints the scoped model/GitHub token the runner
-injects). A sandbox that misses heartbeats for 60 s is reaped as `failed`.
-The workspace's `sandbox_session_limit_minutes` caps a run; past that it is
-failed with `session_limit`.
+injects). A sandbox that misses heartbeats for 60 s is reaped as `failed`. The
+runner's `--session-limit-minutes` flag (default 60) caps a run; past that it
+fails with `session_limit`.
 
 ## Runner
 
@@ -47,8 +49,8 @@ paths), `--work-dir`.
 
 One container per sandbox:
 
-- runs as UID 1000 with `--cap-drop ALL`, `no-new-privileges`, read-only root filesystem, tmpfs `/tmp`;
-- bounded CPU and memory;
+- runs as UID 1000 with `--cap-drop ALL`, `no-new-privileges`, read-only root filesystem, `/tmp` tmpfs (`rw,noexec,nosuid,size=512m`);
+- bounded to 2 CPUs and 4 GiB memory;
 - bridge network (egress policy belongs to the deployment's proxy/firewall, not the container);
 - the workspace bind-mounted at `/workspace`, an optional source at `/src:ro`;
 - stays alive for `docker exec` steps; killed on timeout/cancel and removed on teardown.

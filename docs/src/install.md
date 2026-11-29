@@ -11,10 +11,10 @@ curl -fsSL https://raw.githubusercontent.com/vindeckyy/freedas/main/install.sh |
 
 The script:
 
-1. Detects your OS and architecture (`darwin`/`linux`, `arm64`/`x86_64`); anything else fails with `unsupported OS` or `unsupported architecture`. Only glibc Linux assets ship — musl hosts (Alpine) get a clear error telling you to build from source.
+1. Detects your OS and architecture (`darwin`/`linux`, `arm64`/`x86_64`); anything else fails with `unsupported OS` or `unsupported architecture`. Only glibc Linux assets ship; musl hosts fail and tell you to build from source (`cargo install --locked freedas`).
 2. Downloads `freedas-<os>-<arch>.tar.gz` from the release page at `https://github.com/vindeckyy/freedas/releases` (override with `FREEDAS_RELEASE_BASE`, which must be `https://` or `file://`; curl is pinned to those protocols and `https`-only redirects).
 3. Refuses to install without a published checksum: the asset's `.sha256` or `SHA256SUMS` must exist and match. When `cosign` is installed and the release ships a `.sig`, the signature is verified too (warns otherwise; `FREEDAS_INSTALL_SKIP_SIG=1` silences the check entirely).
-4. Extracts with `--no-absolute-filenames` and requires exactly one `freedas` binary, then installs to `~/.freedas/bin/freedas` (override with `PREFIX` as the first argument — restricted to safe path characters since it is written into your shell rc file; `FREEDAS_VERSION` picks a release tag, default `latest`).
+4. Extracts with `--no-absolute-filenames` and requires exactly one `freedas` binary, then installs to `~/.freedas/bin/freedas` (override with `PREFIX` as the first argument, restricted to safe path characters since it is written into your shell rc file; `FREEDAS_VERSION` picks a release tag, default `latest`).
 5. Adds `~/.freedas/bin` to your shell profile (`.zshrc`, `.bash_profile`, `.bashrc`, or fish `config.fish`) if it is not already there.
 6. Adds an `fd` shell function to the same profile so `fd` opens the TUI even when fd-find is on `PATH`. Use `command fd` for fd-find.
 
@@ -65,7 +65,7 @@ It lists the paths it will remove (data, state, cache, config, the installed
 binary, the PATH line in your shell profile, the relay daemon) and asks for
 confirmation. Flags:
 
-- `--keep-data` - keep the session database, credentials, snapshots, plans, and logs under `~/.local/share/freedas/` and `~/.local/state/freedas/`.
+- `--keep-data` - keep the session database, credentials, snapshots, plans, logs, and cache under `~/.local/share/freedas/`, `~/.local/state/freedas/`, and `~/.cache/freedas/`.
 - `--keep-config` - keep `~/.config/freedas/`.
 - `--yes` - skip the interactive confirmation (required without a TTY).
 

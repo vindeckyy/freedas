@@ -17,6 +17,8 @@
     --text: #e7e4dd;
     --muted: #9aa096;
     --accent: #8fbf8a;
+    --accent-text: #8fbf8a;
+    --accent-hover: #a0cca0;
     --accent-ink: #0f1110;
     --warn: #d9a441;
     --err: #e0785c;
@@ -25,18 +27,38 @@
     --radius: 6px;
   }
   @media (prefers-color-scheme: light) {
-    :root {
+    :root:not([data-theme="dark"]) {
       --ink: #f5f3ee;
       --panel: #fffefb;
       --panel-2: #efede6;
       --line: #ddd8cd;
       --text: #23241f;
-      --muted: #63665c;
+      --muted: #5a5d54;
       --accent: #3f7a44;
-      --accent-ink: #f7f7f2;
+      --accent-text: #356a39;
+      --accent-hover: #356a39;
+      --accent-ink: #fffefb;
       --warn: #8a6214;
       --err: #a53f28;
     }
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --ink: #f5f3ee;
+    --panel: #fffefb;
+    --panel-2: #efede6;
+    --line: #ddd8cd;
+    --text: #23241f;
+    --muted: #5a5d54;
+    --accent: #3f7a44;
+    --accent-text: #356a39;
+    --accent-hover: #356a39;
+    --accent-ink: #fffefb;
+    --warn: #8a6214;
+    --err: #a53f28;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -50,12 +72,13 @@
     display: flex;
     flex-direction: column;
   }
-  a { color: var(--accent); }
+  a { color: var(--accent-text); cursor: pointer; }
   :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
-  button, select, input[type="checkbox"], textarea { font: inherit; color: inherit; }
+  button, select, input, textarea { font: inherit; color: inherit; }
+  select:not(:disabled), input[type="checkbox"]:not(:disabled), label.check { cursor: pointer; }
   button {
     cursor: pointer;
     background: var(--panel-2);
@@ -65,14 +88,23 @@
     min-height: 32px;
   }
   button:hover:not(:disabled) { border-color: var(--muted); }
-  button:disabled { cursor: not-allowed; opacity: .55; }
+  button:disabled { cursor: not-allowed; opacity: .6; }
   button.primary {
     background: var(--accent);
     border-color: var(--accent);
     color: var(--accent-ink);
     font-weight: 600;
   }
-  button.primary:hover:not(:disabled) { filter: brightness(1.06); }
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+  .theme-btn {
+    min-height: 26px;
+    padding: 2px 8px;
+    font: 11px var(--mono);
+    color: var(--text);
+  }
   h1, h2 { margin: 0; font-weight: 600; }
   h1 { font: 600 15px/1 var(--mono); letter-spacing: .01em; }
   h2 { font-size: 12px; text-transform: none; color: var(--muted); font-weight: 600; }
@@ -86,7 +118,7 @@
     border-bottom: 1px solid var(--line);
     background: var(--panel);
   }
-  .top .state { display: flex; align-items: center; gap: 14px; color: var(--muted); font-size: 12px; }
+  .top .state { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; }
   .top .state strong { color: var(--text); font-weight: 500; font-family: var(--mono); }
 
   .workspace {
@@ -113,6 +145,7 @@
   }
   .rail-list { overflow-y: auto; padding: 6px; min-height: 0; }
   .rail-empty { padding: 16px 10px; color: var(--muted); font-size: 13px; }
+  .rail-empty p { margin: 0 0 10px; }
   .session-item {
     display: block;
     width: 100%;
@@ -142,12 +175,18 @@
     margin-top: 2px;
   }
 
-  .session { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .session {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+  }
   .session-head {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
-    gap: 6px 16px;
+    align-items: center;
+    gap: 6px 14px;
     padding: 12px 20px;
     border-bottom: 1px solid var(--line);
   }
@@ -158,13 +197,17 @@
     width: 7px; height: 7px; border-radius: 50%;
     background: var(--muted);
   }
-  .status[data-state="running"] { color: var(--accent); }
+  .status[data-state="running"] { color: var(--accent-text); }
   .status[data-state="running"] .dot { background: var(--accent); animation: breathe 1.6s ease-in-out infinite; }
   .status[data-state="error"] { color: var(--err); }
   .status[data-state="error"] .dot { background: var(--err); }
   @keyframes breathe { 50% { opacity: .35; } }
   @media (prefers-reduced-motion: reduce) {
-    .status .dot { animation: none !important; }
+    *, *::before, *::after {
+      animation: none !important;
+      transition: none !important;
+      scroll-behavior: auto !important;
+    }
   }
 
   .banners { padding: 0 20px; }
@@ -207,7 +250,7 @@
     color: var(--muted);
     padding-top: 1px;
   }
-  .turn[data-role="assistant"] .role { color: var(--accent); }
+  .turn[data-role="assistant"] .role { color: var(--accent-text); }
   .body { min-width: 0; }
   .body .text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .body .stamp { display: block; margin-top: 4px; color: var(--muted); font: 11px var(--mono); }
@@ -235,19 +278,21 @@
     display: grid;
     grid-template-columns: 72px minmax(0, 1fr);
     gap: 14px;
-    padding: 10px 20px 0;
+    padding: 10px 20px 8px;
+    border-top: 1px solid var(--line);
+    background: var(--panel);
     font: 13px/1.6 var(--mono);
     color: var(--muted);
   }
-  .live .role { color: var(--accent); }
-  .live .live-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .live .role { color: var(--accent-text); }
+  .live .live-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
   .relay-transcript { max-height: 360px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius); }
   .relay-transcript p { margin: 0 0 6px; font: 13px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
   .relay-transcript p:last-child { margin-bottom: 0; }
   .empty {
     padding: 28px 20px;
     color: var(--muted);
-    max-width: 46ch;
+    max-width: 52ch;
   }
   .empty p { margin: 0 0 12px; }
   .empty-main {
@@ -270,23 +315,67 @@
     padding: 1px 6px;
   }
 
-  .diff {
-    border-top: 1px solid var(--line);
+  /* Diff overlay drawer anchored inside the workspace pane */
+  .diff-drawer {
+    position: absolute;
+    inset: 49px 0 0 auto;
+    width: min(680px, 100%);
+    z-index: 20;
+    border-left: 1px solid var(--line);
     background: var(--panel);
-    max-height: 42vh;
-    overflow-y: auto;
-    padding: 10px 20px 16px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
   }
-  .diff-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+  .diff-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel-2);
+  }
   .diff-head h2 { color: var(--text); font-size: 13px; }
   .diff-head .count { font: 11px var(--mono); color: var(--muted); }
-  .diff-head .actions { margin-left: auto; display: flex; gap: 8px; }
-  .diff-file { margin-top: 10px; }
-  .diff-file > .path { font: 12px var(--mono); color: var(--text); }
-  .diff-file .stats { font: 11px var(--mono); color: var(--muted); margin-left: 8px; }
-  .diff pre {
-    margin: 4px 0 0;
-    padding: 8px 10px;
+  .diff-head .actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .diff-head select {
+    padding: 4px 8px;
+    min-height: 28px;
+    background: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    font: 12px var(--mono);
+  }
+  .diff-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 12px 16px 20px;
+  }
+  .diff-files {
+    list-style: none;
+    margin: 0 0 12px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--ink);
+  }
+  .diff-files li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--line);
+    font: 12px var(--mono);
+  }
+  .diff-files li:last-child { border-bottom: 0; }
+  .diff-files .stats { color: var(--muted); white-space: nowrap; }
+  .diff-files .add { color: var(--accent-text); }
+  .diff-files .del { color: var(--err); margin-left: 6px; }
+  .diff-drawer pre {
+    margin: 8px 0 0;
+    padding: 10px 12px;
     background: var(--ink);
     border: 1px solid var(--line);
     border-radius: var(--radius);
@@ -294,10 +383,11 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-  .diff .add { color: var(--accent); }
-  .diff .del { color: var(--err); }
-  .diff .hunk { color: var(--muted); }
-  .untracked { margin-top: 10px; font: 12px var(--mono); color: var(--muted); }
+  .diff-drawer .add { color: var(--accent-text); }
+  .diff-drawer .del { color: var(--err); }
+  .diff-drawer .hunk { color: var(--muted); }
+  .untracked { margin-top: 12px; font: 12px var(--mono); color: var(--muted); }
+  .untracked ul { margin: 6px 0 0; padding-left: 18px; color: var(--text); }
 
   dialog {
     background: var(--panel);
@@ -305,28 +395,66 @@
     border: 1px solid var(--line);
     border-radius: 8px;
     padding: 18px;
-    width: min(420px, 92vw);
+    width: min(520px, 92vw);
+    max-height: 90vh;
+    overflow-y: auto;
   }
-  dialog::backdrop { background: rgba(0, 0, 0, .55); }
+  dialog::backdrop { background: rgba(0, 0, 0, .6); }
   dialog h2 { color: var(--text); font-size: 15px; margin-bottom: 10px; }
-  dialog p { color: var(--muted); margin: 0 0 12px; font-size: 13px; }
-  dialog label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-  dialog select {
+  dialog p { color: var(--muted); margin: 0 0 12px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  dialog label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  dialog select, dialog input[type="text"], dialog textarea {
     width: 100%;
-    padding: 6px 8px;
+    padding: 7px 9px;
+    background: var(--ink);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    font: 13px/1.5 var(--mono);
+  }
+  dialog .desc { font-size: 12px; color: var(--muted); margin-top: 8px; min-height: 2em; }
+  dialog .row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .perm-preview {
+    margin: 0 0 12px;
+    padding: 8px 10px;
+    max-height: 200px;
+    overflow: auto;
     background: var(--ink);
     border: 1px solid var(--line);
     border-radius: var(--radius);
+    font: 12px/1.45 var(--mono);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
-  dialog .desc { font-size: 12px; color: var(--muted); margin-top: 8px; min-height: 2.4em; }
-  dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .q-options {
+    display: grid;
+    gap: 6px;
+    margin: 10px 0;
+  }
+  .q-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--ink);
+    cursor: pointer;
+  }
+  .q-option:hover { border-color: var(--muted); }
+  .q-option input { margin-top: 3px; accent-color: var(--accent); cursor: pointer; }
+  .q-option-title { display: block; font: 600 13px/1.4 var(--mono); color: var(--text); }
+  .q-option-desc { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
 
   .composer {
     border-top: 1px solid var(--line);
     background: var(--panel);
     padding: 12px 20px 14px;
   }
-  .composer label.field { display: block; }
+  .composer[data-mode="steer"] {
+    border-top-color: var(--accent);
+  }
+  .composer label.field { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .composer textarea {
     width: 100%;
     min-height: 68px;
@@ -339,12 +467,37 @@
     font: 13px/1.55 var(--mono);
   }
   .composer textarea:disabled { opacity: .6; cursor: not-allowed; }
+  .composer-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    margin-top: 8px;
+  }
+  .picker-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .picker-group select {
+    padding: 4px 8px;
+    min-height: 28px;
+    max-width: 240px;
+    background: var(--ink);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    font: 12px var(--mono);
+  }
+  .picker-group select:disabled { opacity: .55; cursor: not-allowed; }
   .composer-foot {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 12px;
-    margin-top: 10px;
+    margin-top: 8px;
   }
   .composer-foot .hint { color: var(--muted); font-size: 12px; }
   .composer-foot .actions { margin-left: auto; display: flex; gap: 8px; }
@@ -448,8 +601,9 @@
     .session-head, .composer { padding-left: 14px; padding-right: 14px; }
     .banners { padding: 0 14px; }
     .session-head .usage { margin-left: 0; }
-    .live { grid-template-columns: 56px minmax(0, 1fr); gap: 10px; padding: 8px 14px 0; }
+    .live { grid-template-columns: 56px minmax(0, 1fr); gap: 10px; padding: 8px 14px; }
     .head-actions { width: 100%; margin-left: 0; flex-wrap: wrap; }
+    .diff-drawer { inset: 0; width: 100%; border-left: 0; }
   }
 </style>
 </head>
@@ -476,6 +630,7 @@
   <div class="state">
     <span id="version"></span>
     <span id="conn">connecting</span>
+    <button type="button" id="theme-toggle" class="theme-btn" aria-label="Switch color theme">Theme: auto</button>
   </div>
 </header>
 
@@ -483,7 +638,7 @@
   <aside class="rail" aria-label="Sessions">
     <div class="rail-head">
       <h2 id="rail-title">Sessions</h2>
-      <button id="new-session" aria-describedby="rail-title">New session</button>
+      <button type="button" id="new-session" aria-describedby="rail-title">New session</button>
     </div>
     <nav class="rail-list" id="session-list" aria-label="Recent sessions"></nav>
   </aside>
@@ -496,7 +651,7 @@
       <span class="status" id="run-status" data-state="idle"><span class="dot" aria-hidden="true"></span><span id="run-label">idle</span></span>
       <span class="usage" id="usage"></span>
       <div class="head-actions">
-        <button type="button" id="show-diff" hidden>Review changes</button>
+        <button type="button" id="show-diff" aria-expanded="false" hidden>Diff</button>
         <button type="button" id="undo" hidden>Undo last turn</button>
         <button type="button" id="redo" hidden>Redo</button>
       </div>
@@ -515,27 +670,47 @@
     <ol class="transcript" id="transcript" hidden role="log" aria-live="polite" aria-relevant="additions"></ol>
     <div class="live" id="live" hidden><span class="role">freedas</span><span class="live-text" id="live-text"></span></div>
 
-    <section class="diff" id="diff-panel" hidden aria-labelledby="diff-title">
+    <aside class="diff-drawer" id="diff-panel" hidden role="region" aria-labelledby="diff-title">
       <div class="diff-head">
-        <h2 id="diff-title">Working tree changes</h2>
+        <h2 id="diff-title">Session diff</h2>
         <span class="count" id="diff-count"></span>
         <div class="actions">
+          <label for="diff-scope" class="muted">Scope</label>
+          <select id="diff-scope" aria-label="Diff scope">
+            <option value="auto">Auto (session + working)</option>
+            <option value="working">Working tree (git HEAD)</option>
+            <option value="snapshot">Session snapshots</option>
+          </select>
           <button type="button" id="refresh-diff">Refresh</button>
-          <button type="button" id="close-diff">Close</button>
+          <button type="button" id="close-diff" aria-label="Close diff drawer">Close</button>
         </div>
       </div>
-      <div id="diff-body"></div>
-    </section>
+      <div class="diff-body" id="diff-body"></div>
+    </aside>
 
-    <form class="composer" id="composer" hidden>
-      <label class="field" for="prompt">Message</label>
-      <textarea id="prompt" name="prompt" rows="3" placeholder="Describe the change, ask about the repo, or paste a stack trace." required></textarea>
-      <div class="composer-foot">
+    <form class="composer" id="composer" hidden data-mode="send">
+      <label class="field" id="prompt-label" for="prompt">Message</label>
+      <textarea id="prompt" name="prompt" rows="3" placeholder="Describe the change, ask about the repo, or type /diff." required></textarea>
+      <div class="composer-controls">
+        <span class="picker-group">
+          <label for="model-select">Model</label>
+          <select id="model-select" name="model">
+            <option value="">Auto (router)</option>
+          </select>
+        </span>
+        <span class="picker-group">
+          <label for="variant-select">Reasoning</label>
+          <select id="variant-select" name="variant" disabled>
+            <option value="">default</option>
+          </select>
+        </span>
         <label class="check" title="Auto-approve actions that are not explicitly denied. This removes prompts.">
           <input type="checkbox" id="auto" name="auto">
           Auto-approve actions
         </label>
-        <span class="hint">Enter sends, Shift+Enter adds a line</span>
+      </div>
+      <div class="composer-foot">
+        <span class="hint" id="composer-hint">Enter sends, Shift+Enter adds a line</span>
         <div class="actions">
           <button type="button" id="stop" disabled>Stop run</button>
           <button type="submit" class="primary" id="send">Send</button>
@@ -554,6 +729,14 @@
     <label for="agent-select">Agent</label>
     <select id="agent-select" name="agent"></select>
     <p class="desc" id="agent-desc"></p>
+    <label for="new-model-select">Model</label>
+    <select id="new-model-select" name="model">
+      <option value="">Auto (router)</option>
+    </select>
+    <label for="new-variant-select">Reasoning</label>
+    <select id="new-variant-select" name="variant" disabled>
+      <option value="">default</option>
+    </select>
     <div class="row">
       <button type="button" id="new-cancel">Cancel</button>
       <button type="submit" class="primary" id="new-create">Start</button>
@@ -564,19 +747,44 @@
 <dialog id="perm-dialog" aria-labelledby="perm-title" aria-describedby="perm-body">
   <h2 id="perm-title">Permission requested</h2>
   <p id="perm-body"></p>
+  <p id="perm-danger" class="banner error" role="alert" hidden></p>
+  <pre id="perm-preview" class="perm-preview" hidden></pre>
   <p id="perm-error" class="banner error" role="alert" hidden></p>
   <div class="row">
-    <button type="button" id="perm-deny">Deny</button>
-    <button type="button" id="perm-always">Allow always</button>
-    <button type="button" class="primary" id="perm-once">Allow once</button>
+    <button type="button" id="perm-deny">Deny [n]</button>
+    <button type="button" id="perm-prefix" hidden>Allow prefix [p]</button>
+    <button type="button" id="perm-always">Allow always [a]</button>
+    <button type="button" class="primary" id="perm-once">Allow once [y]</button>
   </div>
+</dialog>
+
+<dialog id="question-dialog" aria-labelledby="question-title" aria-describedby="question-prompt">
+  <form id="question-form">
+    <h2 id="question-title">Question from agent</h2>
+    <p id="question-prompt"></p>
+    <p id="question-meta" class="muted"></p>
+    <div id="question-options" class="q-options"></div>
+    <div id="question-text-wrap">
+      <label id="question-text-label" for="question-text">Answer</label>
+      <textarea id="question-text" rows="3" placeholder="Type your response..."></textarea>
+    </div>
+    <p id="question-error" class="banner error" role="alert" hidden></p>
+    <div class="row">
+      <button type="button" id="question-decline">Decline</button>
+      <button type="submit" class="primary" id="question-submit">Submit</button>
+    </div>
+  </form>
 </dialog>
 
 <script>
 const $ = (id) => document.getElementById(id);
 const state = {
   sessions: [],
+  sessionsError: "",
   agents: [],
+  models: [],
+  config: null,
+  sessionModels: {},
   current: null,
   running: false,
   live: "",
@@ -588,6 +796,32 @@ const state = {
   hasEvents: false,
   orgSlug: "",
 };
+
+const THEME_MODES = ["auto", "dark", "light"];
+function applyTheme(mode) {
+  const chosen = THEME_MODES.includes(mode) ? mode : "auto";
+  if (chosen === "auto") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.setAttribute("data-theme", chosen);
+  }
+  const btn = $("theme-toggle");
+  if (btn) btn.textContent = "Theme: " + chosen;
+}
+function loadThemePreference() {
+  try {
+    return localStorage.getItem("freedas.theme") || "auto";
+  } catch {
+    return "auto";
+  }
+}
+function cycleTheme() {
+  const cur = loadThemePreference();
+  const next = THEME_MODES[(THEME_MODES.indexOf(cur) + 1) % THEME_MODES.length];
+  try { localStorage.setItem("freedas.theme", next); } catch {}
+  applyTheme(next);
+}
+applyTheme(loadThemePreference());
 
 // freedas-control also serves this SPA at /me and /org/<slug>. The app routes
 // by hash, so rewrite those pathnames to the workspaces page before routing.
@@ -606,11 +840,23 @@ function setConn(text) { $("conn").textContent = text; }
 
 function setStatus(status) {
   state.sessionStatus = status;
+  const isRunning = status === "running";
   $("run-status").dataset.state = status;
   $("run-label").textContent = status;
-  $("send").disabled = status === "running";
-  $("stop").disabled = status !== "running";
-  $("prompt").disabled = status === "running";
+  $("composer").dataset.mode = isRunning ? "steer" : "send";
+  $("prompt-label").textContent = isRunning ? "Steer active run" : "Message";
+  $("prompt").disabled = false;
+  $("prompt").placeholder = isRunning
+    ? "Send steering guidance while the run is active..."
+    : "Describe the change, ask about the repo, or type /diff.";
+  $("send").disabled = false;
+  $("send").textContent = isRunning ? "Steer" : "Send";
+  $("composer-hint").textContent = isRunning
+    ? "Enter steers run after the current step, Shift+Enter adds a line"
+    : "Enter sends, Shift+Enter adds a line";
+  $("stop").disabled = !isRunning;
+  $("model-select").disabled = isRunning;
+  $("variant-select").disabled = isRunning || $("variant-select").options.length <= 1;
 }
 
 function clearBanners() { $("banners").replaceChildren(); }
@@ -749,7 +995,7 @@ function pageFailure(root, title, err, retry) {
 // On the local server the same paths answer 404, so the page says so instead
 // of pretending the service is down.
 function tokenBar(root) {
-  const input = el("input", { type: "password", id: "control-token", placeholder: controlToken() ? "Token stored — paste a new one to replace" : "Paste a freedas-control token (freedas tokens create)" });
+  const input = el("input", { type: "password", id: "control-token", placeholder: controlToken() ? "Token stored - paste a new one to replace" : "Paste a freedas-control token (freedas tokens create)" });
   const status = el("p", { class: "muted", text: controlToken() ? "Token stored in this browser." : "No token stored." });
   root.append(el("div", { class: "actions" },
     el("label", { for: "control-token", class: "muted", text: "Control token" }), input,
@@ -797,7 +1043,7 @@ function apiErrorMessage(err) {
 }
 
 function orDash(value) {
-  return value == null || value === "" ? "—" : String(value);
+  return value == null || value === "" ? "-" : String(value);
 }
 
 function notePage(root, title, lines) {
@@ -807,19 +1053,19 @@ function notePage(root, title, lines) {
 }
 
 function dateShort(ms) {
-  if (!ms) return "—";
+  if (!ms) return "-";
   const d = new Date(ms);
   return Number.isNaN(d.getTime()) ? String(ms) : d.toISOString().slice(0, 10);
 }
 
 function usd(value) {
   const n = Number(value);
-  return value == null || !Number.isFinite(n) ? "—" : "$" + n.toFixed(2);
+  return value == null || !Number.isFinite(n) ? "-" : "$" + n.toFixed(2);
 }
 
 function score(value) {
   const n = Number(value);
-  return value == null || !Number.isFinite(n) ? "—" : n.toFixed(2);
+  return value == null || !Number.isFinite(n) ? "-" : n.toFixed(2);
 }
 
 // One control-plane table per call so a failing endpoint reports itself and
@@ -857,8 +1103,8 @@ async function tokenSection(box) {
     section.append(dataTable(["ID", "Scopes", "Created", "Expires", "Revoked", "Action"],
       list.map((t) => {
         const scopes = Array.isArray(t.scopes)
-          ? t.scopes.join(", ") || "—"
-          : String(t.scopes || "").replace(/^\{|\}$/g, "") || "—";
+          ? t.scopes.join(", ") || "-"
+          : String(t.scopes || "").replace(/^\{|\}$/g, "") || "-";
         return [
           el("code", { text: t.id }),
           scopes,
@@ -896,11 +1142,26 @@ function relTime(ms) {
 function renderSessions() {
   const list = $("session-list");
   list.replaceChildren();
-  if (!state.sessions.length) {
+  if (state.sessionsError && !state.sessions.length) {
+    const box = document.createElement("div");
+    box.className = "rail-empty";
     const p = document.createElement("p");
-    p.className = "rail-empty";
+    p.textContent = "Could not load sessions: " + state.sessionsError;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", loadSessions);
+    box.append(p, retry);
+    list.append(box);
+    return;
+  }
+  if (!state.sessions.length) {
+    const box = document.createElement("div");
+    box.className = "rail-empty";
+    const p = document.createElement("p");
     p.textContent = "No sessions yet. Start one to see the transcript here.";
-    list.append(p);
+    box.append(p);
+    list.append(box);
     return;
   }
   for (const s of state.sessions) {
@@ -922,16 +1183,19 @@ function renderSessions() {
 }
 
 async function loadSessions() {
+  state.sessionsError = "";
   if (!state.sessions.length) {
     const loading = document.createElement("p");
     loading.className = "rail-empty";
-    loading.textContent = "Loading sessions…";
+    loading.textContent = "Loading sessions...";
     $("session-list").replaceChildren(loading);
   }
   try {
-    state.sessions = await api("/session?limit=40");
+    const rows = await api("/session?limit=40");
+    state.sessions = Array.isArray(rows) ? rows : [];
     renderSessions();
   } catch (err) {
+    state.sessionsError = err.message;
     renderSessions();
     banner("error", "Could not load sessions: " + err.message, "Retry", loadSessions);
   }
@@ -941,12 +1205,24 @@ async function loadMessages(id) {
   const transcript = $("transcript");
   const loading = document.createElement("li");
   loading.className = "empty";
-  loading.textContent = "Loading transcript…";
+  loading.textContent = "Loading transcript...";
   transcript.replaceChildren(loading);
   let messages;
   try {
-    messages = await api(`/session/${id}/message`);
+    const res = await api(`/session/${id}/message`);
+    messages = Array.isArray(res) ? res : [];
   } catch (err) {
+    if (state.current !== id) return;
+    const fail = document.createElement("li");
+    fail.className = "empty";
+    const p = document.createElement("p");
+    p.textContent = "Could not load this transcript: " + err.message;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => loadMessages(id));
+    fail.append(p, retry);
+    transcript.replaceChildren(fail);
     banner("error", "Could not load this transcript: " + err.message, "Retry", () => loadMessages(id));
     return;
   }
@@ -1073,10 +1349,94 @@ async function selectSession(id) {
   $("redo").hidden = false;
   $("redo").disabled = !state.canRedo;
   $("diff-panel").hidden = true;
+  $("show-diff").setAttribute("aria-expanded", "false");
+  syncComposerModelForSession(id);
   setStatus(s && s.status === "running" ? "running" : "idle");
   $("live").hidden = true;
   $("live-text").textContent = "";
   await Promise.all([loadMessages(id), loadUsage(id)]);
+}
+
+function modelVariantsFor(fullId) {
+  if (!fullId) return [];
+  const found = state.models.find((m) => m.full_id === fullId);
+  return found && Array.isArray(found.variants) ? found.variants : [];
+}
+
+function populateModelSelect(selectEl, selectedValue) {
+  if (!selectEl) return;
+  const previous = selectedValue !== undefined ? selectedValue : selectEl.value;
+  selectEl.replaceChildren();
+  const autoLabel = state.config && state.config.model
+    ? "Auto (" + state.config.model + ")"
+    : "Auto (router)";
+  selectEl.append(el("option", { value: "", text: autoLabel }));
+  const configured = state.models.filter((m) => m.configured);
+  const other = state.models.filter((m) => !m.configured);
+  if (configured.length) {
+    const group = el("optgroup", { label: "Configured" },
+      configured.map((m) => el("option", { value: m.full_id, text: m.full_id })));
+    selectEl.append(group);
+  }
+  if (other.length) {
+    const group = el("optgroup", { label: "Catalog (needs credential)" },
+      other.map((m) => el("option", { value: m.full_id, text: m.full_id })));
+    selectEl.append(group);
+  }
+  if (previous && !state.models.some((m) => m.full_id === previous)) {
+    selectEl.append(el("option", { value: previous, text: previous }));
+  }
+  selectEl.value = previous || "";
+}
+
+function updateVariantSelect(modelSelectEl, variantSelectEl, chosenVariant) {
+  if (!modelSelectEl || !variantSelectEl) return;
+  const modelId = modelSelectEl.value;
+  const variants = modelVariantsFor(modelId);
+  const target = chosenVariant !== undefined ? chosenVariant : variantSelectEl.value;
+  variantSelectEl.replaceChildren();
+  if (!modelId || !variants.length) {
+    variantSelectEl.append(el("option", { value: "", text: modelId ? "none" : "auto" }));
+    variantSelectEl.value = "";
+    variantSelectEl.disabled = true;
+    return;
+  }
+  variantSelectEl.append(el("option", { value: "", text: "default" }));
+  for (const v of variants) {
+    variantSelectEl.append(el("option", { value: v, text: v }));
+  }
+  variantSelectEl.value = variants.includes(target) ? target : "";
+  variantSelectEl.disabled = state.sessionStatus === "running" && variantSelectEl === $("variant-select");
+}
+
+function syncComposerModelForSession(id) {
+  const saved = (id && state.sessionModels[id]) || { model: "", variant: "" };
+  populateModelSelect($("model-select"), saved.model);
+  updateVariantSelect($("model-select"), $("variant-select"), saved.variant);
+}
+
+function rememberSessionModel() {
+  if (!state.current) return;
+  state.sessionModels[state.current] = {
+    model: $("model-select").value,
+    variant: $("variant-select").value,
+  };
+}
+
+async function loadModels() {
+  try {
+    const [models, cfg] = await Promise.all([
+      api("/model").catch(() => []),
+      api("/config").catch(() => null),
+    ]);
+    state.models = Array.isArray(models) ? models : [];
+    state.config = cfg && typeof cfg === "object" ? cfg : null;
+  } catch {
+    state.models = [];
+  }
+  syncComposerModelForSession(state.current);
+  populateModelSelect($("new-model-select"), "");
+  updateVariantSelect($("new-model-select"), $("new-variant-select"), "");
 }
 
 async function sendPrompt(event) {
@@ -1093,10 +1453,69 @@ async function submitPrompt(text) {
     if (!state.current) return;
   }
   clearBanners();
+  // Active runs accept mid-turn steering from the same composer.
+  if (state.sessionStatus === "running") {
+    if (text === "/stop") {
+      $("prompt").value = "";
+      await stopRun();
+      return;
+    }
+    if (text === "/diff") {
+      $("prompt").value = "";
+      await loadDiff();
+      return;
+    }
+    $("send").disabled = true;
+    try {
+      await api(`/session/${state.current}/steer`, {
+        method: "POST",
+        body: JSON.stringify({ text }),
+      });
+      $("prompt").value = "";
+      $("send").disabled = false;
+    } catch (err) {
+      $("send").disabled = false;
+      if (err.status === 409) {
+        await resyncSession();
+        banner("note", "The active run finished before steering arrived; send again to start a new turn.");
+      } else {
+        banner("error", "Steer failed: " + apiErrorMessage(err), "Retry", () => submitPrompt(text));
+      }
+    }
+    return;
+  }
+  // Handle workspace-local slash actions before hitting custom /command.
+  if (text === "/diff") {
+    $("prompt").value = "";
+    await loadDiff();
+    return;
+  }
+  if (text === "/undo") {
+    $("prompt").value = "";
+    await revertLastTurn();
+    return;
+  }
+  if (text === "/redo") {
+    $("prompt").value = "";
+    await redoLastTurn();
+    return;
+  }
+  if (text === "/new") {
+    $("prompt").value = "";
+    openNewDialog();
+    return;
+  }
+  if (text === "/models" || text === "/model") {
+    $("prompt").value = "";
+    $("model-select").focus();
+    return;
+  }
   setStatus("running");
   state.live = "";
   $("live").hidden = false;
   $("live-text").textContent = "";
+  const chosenModel = $("model-select").value || undefined;
+  const chosenVariant = $("variant-select").value || undefined;
   try {
     // Slash commands route to the command endpoint; plain text to /message.
     if (text.startsWith("/")) {
@@ -1108,7 +1527,12 @@ async function submitPrompt(text) {
     } else {
       await api(`/session/${state.current}/message`, {
         method: "POST",
-        body: JSON.stringify({ text, auto: $("auto").checked }),
+        body: JSON.stringify({
+          text,
+          auto: $("auto").checked,
+          model: chosenModel,
+          variant: chosenVariant,
+        }),
       });
     }
     $("prompt").value = "";
@@ -1132,10 +1556,12 @@ async function stopRun() {
 
 async function loadAgents() {
   try {
-    state.agents = (await api("/agent")).filter((a) => a.mode !== "subagent");
+    const raw = await api("/agent");
+    state.agents = Array.isArray(raw) ? raw.filter((a) => a.mode !== "subagent") : [{ id: "build", description: "Default coding agent" }];
   } catch {
     state.agents = [{ id: "build", description: "Default coding agent" }];
   }
+  if (!state.agents.length) state.agents = [{ id: "build", description: "Default coding agent" }];
   const select = $("agent-select");
   select.replaceChildren();
   for (const a of state.agents) {
@@ -1144,7 +1570,7 @@ async function loadAgents() {
     option.textContent = a.id;
     select.append(option);
   }
-  select.value = "build";
+  select.value = state.agents.some((a) => a.id === "build") ? "build" : state.agents[0].id;
   updateAgentDesc();
 }
 
@@ -1156,10 +1582,15 @@ function updateAgentDesc() {
 function openNewDialog() {
   clearBanners();
   if (!$("agent-select").options.length) loadAgents();
+  if (!state.models.length) loadModels();
+  else {
+    populateModelSelect($("new-model-select"), "");
+    updateVariantSelect($("new-model-select"), $("new-variant-select"), "");
+  }
   $("new-dialog").showModal();
 }
 
-async function createSession(agent) {
+async function createSession(agent, modelChoice, variantChoice) {
   $("new-dialog").close();
   clearBanners();
   try {
@@ -1167,6 +1598,12 @@ async function createSession(agent) {
       method: "POST",
       body: JSON.stringify({ title: "New session", agent }),
     });
+    if (modelChoice) {
+      state.sessionModels[created.id] = {
+        model: modelChoice,
+        variant: variantChoice || "",
+      };
+    }
     await loadSessions();
     location.hash = "#/session/" + created.id;
     await route();
@@ -1176,29 +1613,39 @@ async function createSession(agent) {
   }
 }
 
+function closeDiff() {
+  $("diff-panel").hidden = true;
+  $("show-diff").setAttribute("aria-expanded", "false");
+  if ($("show-diff") && !$("show-diff").hidden) $("show-diff").focus();
+}
+
 async function loadDiff() {
   if (!state.current) return;
+  const sessionId = state.current;
+  const scope = ($("diff-scope") && $("diff-scope").value) || "auto";
+  const body = $("diff-body");
+  $("diff-count").textContent = "loading...";
+  body.replaceChildren(el("p", { class: "muted", text: "Loading diff..." }));
+  $("diff-panel").hidden = false;
+  $("show-diff").setAttribute("aria-expanded", "true");
   try {
-    const data = await api(`/session/${state.current}/diff`);
-    const body = $("diff-body");
+    const data = await api(`/session/${sessionId}/diff?scope=${encodeURIComponent(scope)}`);
+    if (state.current !== sessionId) return;
     body.replaceChildren();
     const files = data.files || [];
     const untracked = data.untracked || [];
+    const sourceLabel = data.source === "working_tree" ? "working tree" : "snapshot";
     $("diff-count").textContent = files.length
-      ? files.length + (files.length === 1 ? " file changed" : " files changed")
-      : "no tracked changes";
-    for (const file of files) {
-      const block = document.createElement("div");
-      block.className = "diff-file";
-      const path = document.createElement("div");
-      path.className = "path";
-      path.textContent = file.path;
-      const stats = document.createElement("span");
-      stats.className = "stats";
-      stats.textContent = "+" + file.added + " -" + file.removed;
-      path.append(stats);
-      block.append(path);
-      body.append(block);
+      ? files.length + (files.length === 1 ? " file" : " files") + " (" + sourceLabel + ")"
+      : "no tracked changes (" + sourceLabel + ")";
+    if (files.length) {
+      const list = el("ul", { class: "diff-files" }, files.map((file) =>
+        el("li", {},
+          el("span", { text: file.path }),
+          el("span", { class: "stats" },
+            el("span", { class: "add", text: "+" + file.added }),
+            el("span", { class: "del", text: "-" + file.removed })))));
+      body.append(list);
     }
     if (data.diff) {
       const pre = document.createElement("pre");
@@ -1219,20 +1666,22 @@ async function loadDiff() {
       body.append(pre);
     }
     if (untracked.length) {
-      const note = document.createElement("div");
-      note.className = "untracked";
-      note.textContent = "Untracked: " + untracked.join(", ");
+      const note = el("div", { class: "untracked" },
+        el("strong", { text: "Untracked files (" + untracked.length + "):" }),
+        el("ul", {}, untracked.map((p) => el("li", {}, el("code", { text: p })))));
       body.append(note);
     }
-    if (!files.length && !untracked.length) {
-      const empty = document.createElement("p");
-      empty.className = "empty";
-      empty.textContent = "No changes in the working tree.";
-      body.append(empty);
+    if (!files.length && !untracked.length && !data.diff) {
+      body.append(el("div", { class: "empty" },
+        el("p", { text: "No changes recorded for this session or working tree." })));
     }
-    $("diff-panel").hidden = false;
   } catch (err) {
-    banner("error", "Could not read the diff: " + err.message, "Retry", loadDiff);
+    if (state.current !== sessionId) return;
+    $("diff-count").textContent = "error";
+    body.replaceChildren(
+      el("div", { class: "note-box" },
+        el("p", { text: "Could not read the diff: " + err.message }),
+        el("div", { class: "row" }, el("button", { type: "button", text: "Retry", onclick: loadDiff }))));
   }
 }
 
@@ -1317,15 +1766,23 @@ function connect() {
       await resyncSession();
       return;
     }
-    // Permission asks are session-agnostic: a parked run on a session you are
-    // not viewing still needs an answer or it stalls for the 10-minute
-    // timeout. Handle them before the sessionID filter drops them.
+    // Permission and question asks are session-agnostic: a parked run on a
+    // session you are not viewing still needs an answer or it stalls for the
+    // 10-minute timeout. Handle them before the sessionID filter drops them.
     if (event.type === "permission.asked") {
       askPermission(event);
       return;
     }
     if (event.type === "permission.replied") {
       dismissPermission(event.permissionID);
+      return;
+    }
+    if (event.type === "question.asked") {
+      askQuestion(event);
+      return;
+    }
+    if (event.type === "question.answered") {
+      dismissQuestion(event.questionID);
       return;
     }
     // Lifecycle events update the sidebar, not the open transcript - they
@@ -1360,6 +1817,17 @@ function connect() {
       $("live-text").textContent = state.live;
       const t = $("transcript");
       t.scrollTop = t.scrollHeight;
+    } else if (event.type === "session.steered") {
+      state.live += "\n[steer] " + (event.text || "") + "\n";
+      $("live").hidden = false;
+      $("live-text").textContent = state.live;
+    } else if (event.type === "permission.prefix_persisted") {
+      const words = Array.isArray(event.prefix) ? event.prefix.join(" ") : "";
+      if (words) {
+        state.live += "\n[allow prefix saved] " + words + "\n";
+        $("live").hidden = false;
+        $("live-text").textContent = state.live;
+      }
     } else if (event.type === "session.marker") {
       state.live += "\n" + (event.marker || "") + "\n";
       $("live").hidden = false;
@@ -1436,13 +1904,31 @@ $("prompt").addEventListener("keydown", (e) => {
 $("stop").addEventListener("click", stopRun);
 $("new-session").addEventListener("click", openNewDialog);
 $("new-session-main").addEventListener("click", openNewDialog);
+$("theme-toggle").addEventListener("click", cycleTheme);
+$("model-select").addEventListener("change", () => {
+  updateVariantSelect($("model-select"), $("variant-select"), "");
+  rememberSessionModel();
+});
+$("variant-select").addEventListener("change", rememberSessionModel);
+$("new-model-select").addEventListener("change", () => {
+  updateVariantSelect($("new-model-select"), $("new-variant-select"), "");
+});
+$("diff-scope").addEventListener("change", loadDiff);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("diff-panel").hidden && !$("perm-dialog").open && !$("question-dialog").open && !$("new-dialog").open) {
+    closeDiff();
+  }
+});
+
 const permQueue = [];
 let permActive = null;
 
-function replyPermission(request, response) {
+function replyPermission(request, response, prefix) {
+  const payload = { response };
+  if (Array.isArray(prefix) && prefix.length) payload.prefix = prefix;
   return api(
     "/session/" + encodeURIComponent(request.sessionID) + "/permissions/" + encodeURIComponent(request.permissionID),
-    { method: "POST", body: JSON.stringify({ response }) }
+    { method: "POST", body: JSON.stringify(payload) }
   ).then((result) => {
     // An unknown or already-answered request still answers 200.
     if (result && result.ok === false) {
@@ -1456,23 +1942,49 @@ function showNextPermission() {
   permActive = permQueue.shift();
   // Identity + scope, not just the bare rule: blind approvals are the bug.
   $("perm-body").textContent =
-    permActive.action + " — " + permActive.resource +
+    permActive.action + ": " + permActive.resource +
     "\n\nsession " + (permActive.sessionID || "?") +
     " · request " + (permActive.permissionID || "?");
+  const danger = $("perm-danger");
+  if (permActive.danger_reason) {
+    danger.textContent = "Destructive command: " + permActive.danger_reason + " (approved one call at a time).";
+    danger.hidden = false;
+  } else {
+    danger.hidden = true;
+    danger.textContent = "";
+  }
+  const preview = $("perm-preview");
+  if (permActive.preview) {
+    preview.textContent = permActive.preview;
+    preview.hidden = false;
+  } else {
+    preview.hidden = true;
+    preview.textContent = "";
+  }
+  const prefixBtn = $("perm-prefix");
+  const hasPrefix = Array.isArray(permActive.suggested_prefix) && permActive.suggested_prefix.length > 0 && !permActive.danger_reason;
+  if (hasPrefix) {
+    prefixBtn.textContent = "Allow prefix: " + permActive.suggested_prefix.join(" ") + " [p]";
+    prefixBtn.hidden = false;
+  } else {
+    prefixBtn.hidden = true;
+  }
+  $("perm-always").hidden = Boolean(permActive.danger_reason);
   $("perm-error").hidden = true;
   $("perm-dialog").showModal();
 }
 
-async function answerPermission(response) {
+async function answerPermission(response, prefix) {
   const request = permActive;
   if (!request) return;
-  const buttons = [$("perm-once"), $("perm-always"), $("perm-deny")];
+  const buttons = [$("perm-once"), $("perm-always"), $("perm-prefix"), $("perm-deny")];
   const error = $("perm-error");
   error.hidden = true;
   for (const button of buttons) button.disabled = true;
   try {
-    await replyPermission(request, response);
+    await replyPermission(request, response, prefix);
   } catch (err) {
+    for (const button of buttons) button.disabled = false;
     if (err.status === 404) {
       // The ask is gone: another client answered it, or the run ended.
       // That is a final answer, not a failure to retry, and the modal must
@@ -1485,7 +1997,6 @@ async function answerPermission(response) {
     // Keep the modal open so the answer can be retried.
     error.textContent = "Could not send the answer: " + apiErrorMessage(err);
     error.hidden = false;
-    for (const button of buttons) button.disabled = false;
     return;
   }
   for (const button of buttons) button.disabled = false;
@@ -1511,22 +2022,150 @@ function dismissPermission(permissionID) {
 
 $("perm-once").addEventListener("click", () => answerPermission("once"));
 $("perm-always").addEventListener("click", () => answerPermission("always"));
+$("perm-prefix").addEventListener("click", () => {
+  if (permActive && Array.isArray(permActive.suggested_prefix)) {
+    answerPermission("allow_prefix", permActive.suggested_prefix);
+  }
+});
 $("perm-deny").addEventListener("click", () => answerPermission("reject"));
 $("perm-dialog").addEventListener("cancel", (event) => {
   // Esc denies, matching the terminal UI's Esc = cancel.
   event.preventDefault();
   answerPermission("reject");
 });
+$("perm-dialog").addEventListener("keydown", (event) => {
+  if (!permActive || $("perm-once").disabled || event.altKey || event.ctrlKey || event.metaKey) return;
+  const k = event.key.toLowerCase();
+  if (k === "y") { event.preventDefault(); answerPermission("once"); }
+  else if (k === "a" && !$("perm-always").hidden) { event.preventDefault(); answerPermission("always"); }
+  else if (k === "p" && !$("perm-prefix").hidden && Array.isArray(permActive.suggested_prefix)) {
+    event.preventDefault();
+    answerPermission("allow_prefix", permActive.suggested_prefix);
+  } else if (k === "n") { event.preventDefault(); answerPermission("reject"); }
+});
+
+const questionQueue = [];
+let questionActive = null;
+
+function showNextQuestion() {
+  if (questionActive || questionQueue.length === 0) return;
+  questionActive = questionQueue.shift();
+  const prompt = questionActive.prompt || {};
+  $("question-prompt").textContent = prompt.question || "";
+  $("question-meta").textContent =
+    "session " + (questionActive.sessionID || "?") +
+    " · request " + (questionActive.questionID || "?");
+  const optsWrap = $("question-options");
+  optsWrap.replaceChildren();
+  const options = Array.isArray(prompt.options) ? prompt.options : [];
+  options.forEach((opt, idx) => {
+    const labelText = typeof opt === "string" ? opt : (opt.label || "");
+    const descText = typeof opt === "string" ? "" : (opt.description || "");
+    const checkbox = el("input", { type: "checkbox", name: "q-opt", value: labelText });
+    const row = el("label", { class: "q-option" },
+      checkbox,
+      el("span", {},
+        el("span", { class: "q-option-title", text: (idx + 1) + ". " + labelText }),
+        descText ? el("span", { class: "q-option-desc", text: descText }) : null));
+    optsWrap.append(row);
+  });
+  const allowFreeform = prompt.allow_freeform !== false;
+  $("question-text-wrap").hidden = !allowFreeform;
+  $("question-text-label").textContent = options.length
+    ? "Additional note or custom answer (optional)"
+    : "Your answer";
+  $("question-text").value = "";
+  $("question-error").hidden = true;
+  $("question-dialog").showModal();
+  const firstInput = optsWrap.querySelector("input") || (allowFreeform ? $("question-text") : $("question-submit"));
+  if (firstInput) firstInput.focus();
+}
+
+async function submitQuestionReply(payload) {
+  const req = questionActive;
+  if (!req) return;
+  const buttons = [$("question-submit"), $("question-decline")];
+  const error = $("question-error");
+  error.hidden = true;
+  for (const b of buttons) b.disabled = true;
+  try {
+    await api(
+      "/session/" + encodeURIComponent(req.sessionID) + "/questions/" + encodeURIComponent(req.questionID),
+      { method: "POST", body: JSON.stringify(payload) }
+    );
+  } catch (err) {
+    for (const b of buttons) b.disabled = false;
+    if (err.status === 404) {
+      questionActive = null;
+      $("question-dialog").close();
+      showNextQuestion();
+      return;
+    }
+    error.textContent = "Could not send answer: " + apiErrorMessage(err);
+    error.hidden = false;
+    return;
+  }
+  for (const b of buttons) b.disabled = false;
+  questionActive = null;
+  $("question-dialog").close();
+  showNextQuestion();
+}
+
+function askQuestion(event) {
+  questionQueue.push(event);
+  showNextQuestion();
+}
+
+function dismissQuestion(questionID) {
+  const idx = questionQueue.findIndex((item) => item.questionID === questionID);
+  if (idx >= 0) questionQueue.splice(idx, 1);
+  if (questionActive && questionActive.questionID === questionID) {
+    questionActive = null;
+    $("question-dialog").close();
+    showNextQuestion();
+  }
+}
+
+$("question-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!questionActive) return;
+  const selected = Array.from($("question-options").querySelectorAll("input:checked"))
+    .map((input) => input.value);
+  const text = $("question-text-wrap").hidden ? "" : $("question-text").value.trim();
+  if (!selected.length && !text) {
+    $("question-error").textContent = "Select an option or enter an answer, or choose Decline.";
+    $("question-error").hidden = false;
+    return;
+  }
+  submitQuestionReply({ selected, text: text || null, declined: false });
+});
+$("question-decline").addEventListener("click", () => submitQuestionReply({ declined: true }));
+$("question-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  submitQuestionReply({ declined: true });
+});
+$("question-dialog").addEventListener("keydown", (event) => {
+  if (!questionActive || event.target === $("question-text") || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.key >= "1" && event.key <= "9") {
+    const idx = Number(event.key) - 1;
+    const boxes = $("question-options").querySelectorAll("input[type=\"checkbox\"]");
+    if (boxes[idx]) {
+      event.preventDefault();
+      boxes[idx].checked = !boxes[idx].checked;
+      boxes[idx].focus();
+    }
+  }
+});
 
 $("new-cancel").addEventListener("click", () => $("new-dialog").close());
 $("agent-select").addEventListener("change", updateAgentDesc);
 $("new-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  createSession($("agent-select").value);
+  createSession($("agent-select").value, $("new-model-select").value, $("new-variant-select").value);
 });
 $("show-diff").addEventListener("click", loadDiff);
 $("refresh-diff").addEventListener("click", loadDiff);
-$("close-diff").addEventListener("click", () => { $("diff-panel").hidden = true; });
+$("close-diff").addEventListener("click", closeDiff);
 $("undo").addEventListener("click", revertLastTurn);
 $("redo").addEventListener("click", redoLastTurn);
 
@@ -1538,19 +2177,24 @@ const ROUTE_NAMES = [
 
 PAGES["/new"] = async (root) => {
   const box = page(root, "New session", "Start a session in this server's project and send the first prompt.");
-  let paths, agents, cfg, providers;
+  let paths, agents, cfg, providers, models;
   try {
-    [paths, agents, cfg, providers] = await Promise.all([
+    [paths, agents, cfg, providers, models] = await Promise.all([
       api("/path"),
       api("/agent").catch(() => []),
       api("/config").catch(() => null),
       api("/provider").catch(() => []),
+      api("/model").catch(() => []),
     ]);
   } catch (err) {
     pageFailure(root, "New session", err, () => route());
     return;
   }
-  const primary = agents.filter((a) => a.mode !== "subagent");
+  state.models = Array.isArray(models) ? models : state.models;
+  state.config = cfg && typeof cfg === "object" ? cfg : state.config;
+  const agentList = Array.isArray(agents) ? agents : [];
+  const providerList = Array.isArray(providers) ? providers : [];
+  const primary = agentList.filter((a) => a.mode !== "subagent");
   const agentSelect = el("select", { id: "new-agent" },
     primary.length
       ? primary.map((a) => el("option", { value: a.id, text: a.id }))
@@ -1559,27 +2203,40 @@ PAGES["/new"] = async (root) => {
   agentSelect.value = Array.from(agentSelect.options).some((o) => o.value === wanted)
     ? wanted
     : (agentSelect.options[0] || { value: "build" }).value;
+  const modelSelect = el("select", { id: "page-new-model" });
+  const variantSelect = el("select", { id: "page-new-variant", disabled: true });
+  populateModelSelect(modelSelect, "");
+  updateVariantSelect(modelSelect, variantSelect, "");
+  modelSelect.addEventListener("change", () => updateVariantSelect(modelSelect, variantSelect, ""));
   const prompt = el("textarea", { id: "new-prompt", rows: 4, required: true, placeholder: "Describe the change or the question for this session." });
   const status = el("p", { class: "muted", text: "" });
   const submit = el("button", { type: "submit", class: "primary", text: "Start session" });
-  const connected = providers.filter((p) => p.connected).map((p) => p.id);
+  const connected = providerList.filter((p) => p.connected).map((p) => p.id);
   const modelLine = cfg && cfg.model
-    ? "Configured model: " + cfg.model + (cfg.small_model ? " (small: " + cfg.small_model + ")" : "")
-    : "No model configured.";
+    ? "Default model: " + cfg.model + (cfg.small_model ? " (small: " + cfg.small_model + ")" : "")
+    : "No default model pinned; router picks from connected providers.";
   box.append(el("form", { class: "grid-form", onsubmit: async (event) => {
     event.preventDefault();
     const text = prompt.value.trim();
     if (!text) { prompt.focus(); return; }
     submit.disabled = true;
-    status.textContent = "Creating session…";
+    status.textContent = "Creating session...";
     try {
       const created = await api("/session", {
         method: "POST",
         body: JSON.stringify({ title: "New session", agent: agentSelect.value }),
       });
+      const chosenModel = modelSelect.value || undefined;
+      const chosenVariant = variantSelect.value || undefined;
+      if (chosenModel) {
+        state.sessionModels[created.id] = {
+          model: chosenModel,
+          variant: chosenVariant || "",
+        };
+      }
       await api(`/session/${created.id}/message`, {
         method: "POST",
-        body: JSON.stringify({ text, auto: false }),
+        body: JSON.stringify({ text, auto: false, model: chosenModel, variant: chosenVariant }),
       });
       await loadSessions();
       location.hash = "#/session/" + created.id;
@@ -1590,9 +2247,11 @@ PAGES["/new"] = async (root) => {
   } },
     el("div", {}, el("label", { for: "new-project", text: "Project" }), el("input", { id: "new-project", readonly: true, value: paths.root })),
     el("div", {}, el("label", { for: "new-agent", text: "Agent" }), agentSelect),
+    el("div", {}, el("label", { for: "page-new-model", text: "Model" }), modelSelect),
+    el("div", {}, el("label", { for: "page-new-variant", text: "Reasoning variant" }), variantSelect),
     el("div", {},
-      el("p", { class: "muted", text: modelLine + " This server selects the model per step from config; POST /session accepts only a title and an agent." }),
-      el("p", { class: "muted", text: connected.length ? "Connected providers: " + connected.join(", ") : "No provider has a stored credential." })),
+      el("p", { class: "muted", text: modelLine }),
+      el("p", { class: "muted", text: connected.length ? "Connected providers: " + connected.join(", ") : "No provider credential detected." })),
     el("div", {}, el("label", { for: "new-prompt", text: "First prompt" }), prompt),
     el("div", { class: "actions" }, submit, status)));
   prompt.focus();
@@ -1651,22 +2310,133 @@ PAGES["/settings"] = async (root) => {
 };
 
 PAGES["/models"] = async (root) => {
-  const box = page(root, "Models", "Providers known to this server and the model selection in config.");
-  let providers, cfg;
+  const box = page(root, "Models and providers", "Authentication status from GET /provider and available models with reasoning variants from GET /model.");
+  let providers, models, cfg;
   try {
-    [providers, cfg] = await Promise.all([api("/provider"), api("/config")]);
+    [providers, models, cfg] = await Promise.all([
+      api("/provider"),
+      api("/model").catch(() => []),
+      api("/config"),
+    ]);
   } catch (err) {
-    pageFailure(root, "Models", err, () => route());
+    pageFailure(root, "Models and providers", err, () => route());
     return;
   }
-  box.append(dataTable(["Provider", "Credential"],
-    providers.map((p) => [el("code", { text: p.id }), p.connected ? badge("connected") : el("span", { class: "muted", text: "no credential" })])));
+  const providerList = Array.isArray(providers) ? providers : [];
+  const modelList = Array.isArray(models) ? models : [];
+  state.models = modelList;
+  state.config = cfg;
+
   box.append(el("dl", { class: "kv" },
-    el("dt", { text: "model" }), el("dd", { text: cfg.model || "not set" }),
+    el("dt", { text: "model" }), el("dd", { text: cfg.model || "auto (router)" }),
     el("dt", { text: "small_model" }), el("dd", { text: cfg.small_model || "not set" }),
     el("dt", { text: "router.mode" }), el("dd", { text: (cfg.router && cfg.router.mode) || "not set" })));
-  box.append(el("div", { class: "note-box" },
-    el("p", { text: "This server has no model catalog endpoint. GET /provider lists provider ids and whether a credential is stored; the model list lives in the embedded catalog used by the runner, not in the API." })));
+
+  box.append(el("h3", { class: "section-title", text: "Providers" }));
+  box.append(providerList.length
+    ? dataTable(["Provider", "Status", "Detail", "Login methods"],
+        providerList.map((p) => {
+          const methods = Array.isArray(p.login_methods)
+            ? p.login_methods.map((m) => m.kind).join(", ")
+            : (Array.isArray(p.oauth) && p.oauth.length ? "api_key, oauth" : "api_key");
+          const statusBadge = p.connected
+            ? badge("connected")
+            : (p.expired ? badge("expired") : el("span", { class: "muted", text: "not configured" }));
+          return [
+            el("code", { text: p.id }),
+            statusBadge,
+            orDash(p.detail),
+            orDash(methods),
+          ];
+        }))
+    : el("p", { class: "muted", text: "No providers reported." }));
+
+  const authProvider = el("select", { id: "auth-provider" },
+    providerList.map((p) => el("option", { value: p.id, text: p.id })));
+  const authKey = el("input", { id: "auth-key", type: "password", placeholder: "sk-... (stored in 0600 credentials.json)" });
+  const authStatus = el("p", { class: "muted", text: "" });
+  box.append(el("form", { class: "grid-form", onsubmit: async (event) => {
+    event.preventDefault();
+    const id = authProvider.value;
+    const apiKey = authKey.value.trim();
+    if (!id || !apiKey) {
+      authStatus.textContent = "Choose a provider and enter an API key.";
+      return;
+    }
+    authStatus.textContent = "Saving credential...";
+    try {
+      const res = await api("/auth/" + encodeURIComponent(id), {
+        method: "PUT",
+        body: JSON.stringify({ api_key: apiKey }),
+      });
+      authKey.value = "";
+      authStatus.textContent = "Saved credential for " + res.id + (res.masked_preview ? " (" + res.masked_preview + ")" : "") + ".";
+      await loadModels();
+      await route();
+    } catch (err) {
+      authStatus.textContent = "Save failed: " + apiErrorMessage(err);
+    }
+  } },
+    el("div", {}, el("label", { for: "auth-provider", text: "Store API key for provider" }), authProvider),
+    el("div", {}, el("label", { for: "auth-key", text: "API key" }), authKey),
+    el("div", { class: "actions" }, el("button", { type: "submit", class: "primary", text: "Save API key" }), authStatus)));
+
+  box.append(el("h3", { class: "section-title", text: "Catalog models" }));
+  const filterInput = el("input", { id: "model-filter", placeholder: "Filter by provider, model id, or tier" });
+  const configuredOnly = el("input", { id: "model-configured-only", type: "checkbox" });
+  const catalogBox = el("div", {});
+  const drawCatalog = () => {
+    const q = filterInput.value.trim().toLowerCase();
+    const onlyReady = configuredOnly.checked;
+    const rows = modelList.filter((m) => {
+      if (onlyReady && !m.configured) return false;
+      if (!q) return true;
+      return String(m.full_id || "").toLowerCase().includes(q)
+        || String(m.name || "").toLowerCase().includes(q)
+        || String(m.tier || "").toLowerCase().includes(q);
+    });
+    catalogBox.replaceChildren(
+      rows.length
+        ? dataTable(["Model", "Tier", "Context", "Variants", "Status", "Action"],
+            rows.map((m) => {
+              const variants = Array.isArray(m.variants) && m.variants.length
+                ? m.variants.join(", ")
+                : "-";
+              const action = el("button", { type: "button", text: state.current ? "Use in session" : "Set default", onclick: async () => {
+                if (state.current) {
+                  state.sessionModels[state.current] = { model: m.full_id, variant: "" };
+                  location.hash = "#/session/" + state.current;
+                  return;
+                }
+                try {
+                  await api("/config", { method: "PATCH", body: JSON.stringify({ model: m.full_id }) });
+                  await loadModels();
+                  await route();
+                } catch (err) {
+                  authStatus.textContent = "Could not set default model: " + apiErrorMessage(err);
+                }
+              } });
+              return [
+                el("code", { text: m.full_id }),
+                badge(m.tier || "unknown"),
+                m.context ? Number(m.context).toLocaleString() : "-",
+                variants,
+                m.configured ? badge("ready") : el("span", { class: "muted", text: "needs credential" }),
+                action,
+              ];
+            }))
+        : el("p", { class: "muted", text: "No models match this filter." })
+    );
+  };
+  filterInput.addEventListener("input", drawCatalog);
+  configuredOnly.addEventListener("change", drawCatalog);
+  box.append(
+    el("div", { class: "actions" },
+      el("label", { for: "model-filter", class: "muted", text: "Filter" }),
+      filterInput,
+      el("label", { class: "check" }, configuredOnly, el("span", { text: "Configured only" }))),
+    catalogBox);
+  drawCatalog();
 };
 
 PAGES["/agents"] = async (root) => {
@@ -1683,7 +2453,7 @@ PAGES["/agents"] = async (root) => {
     return;
   }
   box.append(dataTable(["ID", "Mode", "Description"],
-    agents.map((a) => [el("code", { text: a.id }), badge(a.mode || "unknown"), a.description || "—"])));
+    agents.map((a) => [el("code", { text: a.id }), badge(a.mode || "unknown"), a.description || "-"])));
   box.append(el("div", { class: "note-box" },
     el("p", { text: "GET /agent returns id, mode, and description only. Model and source are not exposed by this server, so they are not shown." })));
 };
@@ -1703,7 +2473,7 @@ PAGES["/skills"] = async (root) => {
     return;
   }
   box.append(dataTable(["Name", "Description", "Kind"],
-    commands.map((c) => [el("code", { text: c.name }), c.description || "—", c.mcp ? badge("MCP prompt") : el("span", { class: "muted", text: "command or skill" })])));
+    commands.map((c) => [el("code", { text: c.name }), c.description || "-", c.mcp ? badge("MCP prompt") : el("span", { class: "muted", text: "command or skill" })])));
 };
 
 PAGES["/mcp"] = async (root) => {
@@ -1717,7 +2487,7 @@ PAGES["/mcp"] = async (root) => {
   }
   box.append(servers.length
     ? dataTable(["Name", "State", "Tools", "Prompts", "Error"],
-        servers.map((s) => [el("code", { text: s.name }), badge(s.state || "unknown"), s.tools == null ? "—" : String(s.tools), s.prompts == null ? "—" : String(s.prompts), s.error || "—"]))
+        servers.map((s) => [el("code", { text: s.name }), badge(s.state || "unknown"), s.tools == null ? "-" : String(s.tools), s.prompts == null ? "-" : String(s.prompts), s.error || "-"]))
     : el("p", { class: "muted", text: "No MCP servers configured." }));
   const name = el("input", { id: "mcp-name", required: true, placeholder: "server-name" });
   const type = el("select", { id: "mcp-type" },
@@ -1874,7 +2644,7 @@ PAGES["/history"] = async (root) => {
     return;
   }
   const iso = (ms) => {
-    if (!ms) return "—";
+    if (!ms) return "-";
     const d = new Date(ms);
     return Number.isNaN(d.getTime()) ? String(ms) : d.toISOString();
   };
@@ -1889,8 +2659,8 @@ PAGES["/history"] = async (root) => {
           el("dt", { text: "ended" }), el("dd", { text: iso(s.endedAt) }),
           el("dt", { text: "files read" }), el("dd", {}, files.length
             ? el("ul", { class: "file-list" }, files.map((f) => el("li", {}, el("code", { text: String(f) }))))
-            : "—"),
-          el("dt", { text: "prompt" }), el("dd", { text: s.promptExcerpt || "—" }))));
+            : "-"),
+          el("dt", { text: "prompt" }), el("dd", { text: s.promptExcerpt || "-" }))));
     const toggle = el("button", { type: "button", text: "Details", "aria-expanded": "false" });
     toggle.addEventListener("click", () => {
       detail.hidden = !detail.hidden;
@@ -1904,8 +2674,8 @@ PAGES["/history"] = async (root) => {
       el("td", { text: orDash(s.inputTokens) }),
       el("td", { text: orDash(s.outputTokens) }),
       el("td", { text: usd(s.costUsd) }),
-      el("td", { text: Array.isArray(s.filesRead) ? String(s.filesRead.length) : "—" }),
-      el("td", { text: s.promptExcerpt || "—" }),
+      el("td", { text: Array.isArray(s.filesRead) ? String(s.filesRead.length) : "-" }),
+      el("td", { text: s.promptExcerpt || "-" }),
       el("td", {}, toggle)),
       detail);
   }
@@ -1959,13 +2729,13 @@ PAGES["/reviews"] = async (root) => {
             reviewRows.map((r) => [
               orDash(r.repo),
               orDash(r.prNumber),
-              r.headSha ? String(r.headSha).slice(0, 7) : "—",
+              r.headSha ? String(r.headSha).slice(0, 7) : "-",
               orDash(r.status),
               score(r.confidence),
               score(r.risk),
               orDash(r.author),
               relTime(r.createdAt),
-              r.reviewUrl ? el("a", { href: r.reviewUrl, text: "Review" }) : "—",
+              r.reviewUrl ? el("a", { href: r.reviewUrl, text: "Review" }) : "-",
             ]))
         : el("p", { class: "muted", text: "No reviews recorded yet." }));
     } catch (err) {
@@ -2025,7 +2795,7 @@ PAGES["/reviews"] = async (root) => {
         el("td", { text: orDash(p.title) }),
         el("td", { text: orDash(authorName(p)) }),
         el("td", {}, badge(p.state || "unknown"), p.draft ? badge("draft") : null, isReviewed(p) ? badge("reviewed") : null),
-        el("td", {}, el("code", { text: p.headSha ? String(p.headSha).slice(0, 7) : "—" }))));
+        el("td", {}, el("code", { text: p.headSha ? String(p.headSha).slice(0, 7) : "-" }))));
     }
     results.append(el("table", { class: "data" },
       el("thead", {}, el("tr", {},
@@ -2161,18 +2931,18 @@ PAGES["/sandboxes"] = async (root) => {
       section.append(el("p", { class: "muted", text: "No sandboxes have been started." }));
       return;
     }
-    // Fields a runner has not reported yet render as "—", never as undefined.
+    // Fields a runner has not reported yet render as "-", never as undefined.
     section.append(dataTable(
       ["Repo", "Base", "Status", "Compute (s)", "Cost", "PR", ""],
       rows.map((x) => [
         orDash(x.repo),
         orDash(x.baseBranch),
         orDash(x.status),
-        x.computeSeconds == null ? "—" : String(x.computeSeconds),
+        x.computeSeconds == null ? "-" : String(x.computeSeconds),
         usd(x.costUsd),
         x.prNumber != null && x.prUrl
           ? el("a", { href: x.prUrl, text: "#" + x.prNumber })
-          : "—",
+          : "-",
         x.status === "running" || x.status === "queued" || x.status === "provisioning"
           ? el("button", { type: "button", text: "Stop", onclick: async () => {
               try {
@@ -2531,14 +3301,14 @@ PAGES["/workspaces"] = async (root) => {
       await githubSection(box);
       await membersSection(box, base);
       await orgSection(box, "Teams", base + "/teams", ["Name", "Members"],
-        (t) => [t.name, String(t.memberCount ?? "—")]);
+        (t) => [t.name, String(t.memberCount ?? "-")]);
       teamCreate(box, base);
       await orgSection(box, "Budgets", base + "/budgets", ["Scope", "Subject", "Limit", "Spent", "Remaining"],
-        (b) => [b.scope, b.subjectId || "—", usd(b.limitUsd), usd(b.spentUsd), usd(b.remainingUsd)]);
+        (b) => [b.scope, b.subjectId || "-", usd(b.limitUsd), usd(b.spentUsd), usd(b.remainingUsd)]);
       budgetCreate(box, base);
       await workspaceSettingsSection(box);
       await orgSection(box, "Invoices", base + "/invoices", ["Period", "Total"],
-        (i) => [dateShort(i.periodStart) + " – " + dateShort(i.periodEnd), usd(i.totalUsd)]);
+        (i) => [dateShort(i.periodStart) + " to " + dateShort(i.periodEnd), usd(i.totalUsd)]);
       await orgSection(box, "Usage by day", "/usage/summary", ["Day", "Model", "Tokens", "Cost"],
         (u) => [u.day, u.model, ((u.inputTokens || 0) + (u.outputTokens || 0)).toLocaleString(), usd(u.costUsd)],
         (res) => (res && res.days) || []);
@@ -2563,7 +3333,7 @@ PAGES["/relay"] = async (root) => {
   box.append(el("h3", { class: "section-title", text: "Machines" }));
   box.append(machines.length
     ? dataTable(["Machine", "Scope", "Sessions"],
-        machines.map((m) => [el("code", { text: m.machineID }), m.scope || "—", String(m.sessions ?? "—")]))
+        machines.map((m) => [el("code", { text: m.machineID }), m.scope || "-", String(m.sessions ?? "-")]))
     : el("p", { class: "muted", text: "No machines are connected. Start `freedas relay start` to expose this machine." }));
   box.append(el("h3", { class: "section-title", text: "Sessions" }));
   if (!sessions.length) {
@@ -2628,7 +3398,7 @@ function closeRelayStream() {
 PAGES["/relay-session"] = async (root, id) => {
   const box = page(root, "Relay session", "A shared session served by freedas-relay-server on this origin.");
   box.append(el("p", { class: "muted" }, el("a", { href: "#/relay", text: "Back to relay" })));
-  let machine = "—";
+  let machine = "-";
   try {
     const sessions = await api("/sessions");
     const match = (Array.isArray(sessions) ? sessions : []).find((s) => s.sessionID === id);
@@ -2784,8 +3554,7 @@ window.addEventListener("pagehide", closeRelayStream);
     const health = await api("/global/health");
     $("version").textContent = "v" + health.version;
   } catch { /* version is optional */ }
-  await loadAgents();
-  await loadSessions();
+  await Promise.all([loadAgents(), loadModels(), loadSessions()]);
   await route();
   probeEvents().then(connect);
 })();

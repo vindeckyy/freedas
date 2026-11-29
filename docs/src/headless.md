@@ -14,6 +14,10 @@ freedas run [OPTIONS] <TASK>
 |---|---|
 | `--format text\|json` | `text` (default) prints the final message; `json` prints one JSONL event per line |
 | `--file, -f <path>` | Append a file's contents to the prompt (repeatable) |
+| `--image, -i <path>` | Attach a png/jpeg/webp/gif image (repeatable or comma-separated) |
+| `--output-schema <file>` | JSON Schema file the final response must satisfy |
+| `--output-last-message, -o <file>` | Write only the final assistant message to a file |
+| `--ephemeral` | Keep the session in memory without writing to SQLite |
 | `--attach <url>` | Run against a remote `freedas serve` and stream its events |
 | `--title <title>` | Name the session |
 | `--worktree [name]` | Create a worktree first (requires a git repo) |
@@ -43,11 +47,12 @@ result's `blocked` array. `--auto` approves asks; explicit `deny` rules and
 the catastrophic deny list still block. `--manual` has no one to ask either,
 so headless it behaves like the default.
 
-The local OS sandbox is required for headless runs: `auto` mode sandboxes
-headless by default, and with no backend available a headless `bash` call
-fails instead of falling back to unsandboxed execution — there is nobody to
-approve the risk. Install `sandbox-exec`/`bwrap`, set `sandbox.mode = "off"`,
-or `FREEDAS_EXPERIMENTAL_SANDBOX=false` to run bare.
+The local OS sandbox is required for headless `bash` runs when enabled: `auto`
+mode (default) sandboxes runs when a backend is installed, and with no backend
+available a headless `bash` call fails instead of falling back to unsandboxed
+execution because nobody can approve the risk. Install `sandbox-exec`/`bwrap`,
+set `sandbox.mode = "off"`, or set `FREEDAS_EXPERIMENTAL_SANDBOX=false` to run
+bare.
 
 ## JSON events
 
@@ -60,7 +65,7 @@ or `FREEDAS_EXPERIMENTAL_SANDBOX=false` to run bare.
 {"type":"message.part.updated","sessionID":"ses_...","messageID":"msg_...","part":{"type":"text","text":"..."}}
 {"type":"usage","sessionID":"ses_...","provider":"anthropic","model":"claude-sonnet-4-5","inputTokens":123,"outputTokens":45,"costUsd":0.0012}
 {"type":"session.marker","sessionID":"ses_...","marker":"bash"}
-{"type":"tool.result","sessionID":"ses_...","tool":"bash","ok":false,"output":"no sandbox backend; refusing unsandboxed exec"}
+{"type":"tool.result","sessionID":"ses_...","tool":"bash","ok":false,"output":"permission denied: read .env"}
 {"type":"permission.asked","sessionID":"ses_...","permissionID":"perm_0","action":"read","resource":".env"}
 {"type":"permission.replied","sessionID":"ses_...","permissionID":"perm_0","response":"reject"}
 {"type":"session.error","sessionID":"ses_...","error":"cancelled"}
@@ -81,7 +86,7 @@ reports `completed: true` but exits 3 when `blocked` is non-empty.
 | 2 | Usage error (for example `--fork` without `--continue`/`--session`, or `--worktree` with `--attach`) |
 | 3 | One or more permission asks were auto-rejected |
 | 4 | Budget exceeded (`FreedasError::BudgetExceeded`) |
-| 5 | `sandbox.mode = "on"` but no sandbox backend is available |
+| 5 | `sandbox.mode = "on"` or headless `bash`/external `apply_patch` with no sandbox backend available (`FreedasError::SandboxUnavailable`) |
 
 ## `--attach`
 

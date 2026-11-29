@@ -9,12 +9,13 @@ Two read-only primary agents draft plans instead of making changes:
 
 ## Entering plan mode
 
-- `freedas --agent plan` or `freedas run --agent plan "..."` starts the plan agent.
+- `freedas --agent plan` or `freedas run --agent plan "..."` starts the `plan` agent (`tui.collaboration_mode: "plan"` in config also enables plan posture).
+- `/plan [task]` switches to the `plan` agent and keeps it active (sending `task` if given).
 - `/deep-plan <task>` runs `plan` for one prompt, then restores the previous agent. Alias: `/plan-deep`.
-- `/quick-plan <task>` runs `plan-quick` for one prompt. Alias: `/plan-quick`.
-- `Tab` or `/agents` switches agents inside the TUI.
+- `/quick-plan <task>` runs `plan-quick` for one prompt, then restores the previous agent. Alias: `/plan-quick`.
+- `Tab` / `Shift+Tab` or `/agents` switches primary agents inside the TUI.
 
-With no argument, the plan commands reuse the last prompt.
+With no argument, `/deep-plan` and `/quick-plan` reuse the last prompt.
 
 ## What plan agents can do
 
@@ -27,7 +28,8 @@ wins:
   "bash": { "rm *": "deny", "git push *": "deny", "*": "ask" },
   "read": { "*": "allow" },
   "webfetch": { "*": "allow" },
-  "websearch": { "*": "allow" }
+  "websearch": { "*": "allow" },
+  "task": { "*": "deny" }
 }
 ```
 

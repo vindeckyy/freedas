@@ -10,7 +10,7 @@ Start the terminal UI in the project (default current directory).
 |---|---|
 | `-C, --cd <dir>` | Start in a different working directory |
 | `-p, --profile <name>` | Apply a named config profile |
-| `--config key=value` | Inline dotted config override (repeatable) |
+| `--config key=value` | Inline dotted config override (repeatable; alias `--set`) |
 | `--sandbox <policy>` | `read-only`, `workspace-write`, or `full-access` |
 | `--add-dir <dir>` | Extra writable sandbox directory (repeatable) |
 | `--full-auto` | Alias for `--auto` plus workspace-write sandboxing |
@@ -26,8 +26,8 @@ Start the terminal UI in the project (default current directory).
 | `-V, --version` | Print version |
 
 `fd` is the same invocation when the installer added the shell function.
-Non-TTY invocations print `Interactive UI requires a TTY. Use freedas run
-"task" for headless runs.` and exit 0.
+Non-TTY invocations print `Interactive UI requires a TTY. Use `freedas run "task"`
+for headless runs.` to stderr and exit 2.
 
 ## `freedas run [task]`
 
@@ -88,7 +88,7 @@ was available.
 
 ## `freedas completion [shell]`
 
-Generate a completion script for `bash`, `zsh`, `fish`, or `powershell`.
+Generate a completion script for `bash`, `zsh`, `fish`, `powershell`, or `pwsh`.
 
 ## `freedas hooks [list|test]`
 
@@ -128,8 +128,9 @@ pull/<n>/head:pr-<n>`) and start the TUI in the checkout.
 
 ## `freedas export [id]`
 
-Write a session as JSON to stdout (or `--output <path>`). `--sanitize` redacts
-secrets. `freedas import <file>` imports a session JSON file, remapping
+Write a session as JSON to stdout (or `--output <path>`). Secret values and
+home paths are sanitized by default; `--unsanitized` disables redaction for
+raw backups. `freedas import <file>` imports a session JSON file, remapping
 colliding ids.
 
 ## `freedas stats`
@@ -145,6 +146,7 @@ tool calls and durations, `--models` groups by recorded model (including
 - `--json` - machine-readable plan/result.
 - `--dir <path>` - scan another root.
 - `--memory <file|->` - import memory records instead of a sync plan.
+- `--global` - store `--memory` imports in global user scope instead of the current project.
 
 See [Import and sync](./import-sync.md).
 
@@ -227,8 +229,8 @@ Agent Client Protocol server over stdio. See [ACP](./acp.md).
 
 ## `freedas memory <command>`
 
-- `list` - recall up to 50 records.
-- `show <id>` / `forget <id>` - inspect or delete a record.
+- `list [--global]` - recall up to 50 project (or global) records.
+- `show <id> [--global]` / `forget <id> [--global]` - inspect or delete a record.
 - `export` - write all records to stdout.
 
 ## `freedas rules`
@@ -248,11 +250,13 @@ summary. Task tests run under the OS sandbox; without a backend they fail
 closed unless `FREEDAS_BENCH_ALLOW_UNSANDBOXED=1`, and unverified passes do
 not count toward the summary.
 
-## `freedas debug [what]`
+## `freedas debug [what] [prompt]`
 
-Print resolved paths: config, data, state, cache, bin, project, db, logs,
-snapshots, worktrees, plans. `debug db` and `debug config` print just that
-path.
+Print resolved paths (`config`, `data`, `state`, `cache`, `bin`, `project`, `db`,
+`logs`, `snapshots`, `worktrees`, `plans`) and `sandbox` backend status.
+Sub-targets: `debug db` prints the SQLite path, `debug config` prints the global
+config path, `debug layers` prints JSON config layers and effective settings,
+and `debug prompt [prompt]` prints JSON prompt assembly preview.
 
 ## `freedas upgrade [version]`
 
@@ -270,10 +274,10 @@ Remove the binary, PATH line, and data/state/cache after confirmation.
 |---|---|
 | 0 | Success |
 | 1 | Runtime error |
-| 2 | Usage error (bad flag combination) |
+| 2 | Usage error (bad flag combination or non-TTY interactive launch) |
 | 3 | Permission blocked without an answer (`freedas run`) |
 | 4 | Budget exceeded |
-| 5 | `sandbox.mode = "on"` but no sandbox backend available |
+| 5 | `sandbox.mode = "on"`, `freedas sandbox`, or headless `bash`/external `apply_patch` with no sandbox backend available |
 
 ## Environment variables
 
@@ -286,13 +290,20 @@ Remove the binary, PATH line, and data/state/cache after confirmation.
 | `FREEDAS_STATE` | State directory (default `~/.local/state/freedas`) |
 | `FREEDAS_CACHE` | Cache directory (default `~/.cache/freedas`) |
 | `FREEDAS_DB` | Session database path |
+| `FREEDAS_PROFILE` | Named configuration profile override |
 | `FREEDAS_DISABLE_PROJECT_CONFIG=1` | Skip project-layer config |
 | `FREEDAS_MODEL` | Override `model` for one run |
 | `FREEDAS_EXPERIMENTAL_SANDBOX=false` | Opt out of the OS sandbox |
 | `FREEDAS_CONFIG_ANCESTORS=1` | Also load config from every ancestor directory |
-| `FREEDAS_TRUST_PROJECT_CODE=1` | Trust project-sourced agents, skills, commands, plugins, and MCP for this repo |
+| `FREEDAS_TRUST_PROJECT_CODE=1` | Trust project-sourced agents, skills, commands, plugins, hooks, rules, and MCP for this repo |
+| `FREEDAS_MCP_TRUST=1` | Trust configured project MCP servers |
 | `FREEDAS_BENCH_ALLOW_UNSANDBOXED=1` | Allow bench task tests to run without an OS sandbox (results are unverified) |
 | `FREEDAS_SANDBOX_ALLOW_ALL_READS=1` | macOS sandbox: allow all reads |
+| `FREEDAS_SANDBOX_ID` | Cloud sandbox identifier forwarded on provider requests |
+| `FREEDAS_OPENAI_WIRE_API` | Set `responses` to force the OpenAI Responses API on the `openai` provider |
+| `OPENAI_CODEX_BASE_URL` | Override base URL for the `openai-codex` ChatGPT backend |
+| `OLLAMA_HOST` | Local Ollama endpoint URL |
+| `LMSTUDIO_BASE_URL` | Local LM Studio endpoint URL (`LM_STUDIO_BASE_URL` alias supported) |
 | `FREEDAS_SERVER_TOKEN` / `FREEDAS_SERVER_PASSWORD` / `FREEDAS_SERVER_USERNAME` | Server auth |
 | `FREEDAS_SERVER_ALLOW_MISSING_HOST=1` | Accept loopback requests with no `Host` header |
 | `FREEDAS_CONTROL_URL` | Control-plane base URL for device login, workspaces, and the skill registry |

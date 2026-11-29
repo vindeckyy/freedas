@@ -31,7 +31,8 @@ use the self-hosted gateway instead, see [Gateway](./gateway.md) and run
 `freedas providers login freedas` with `FREEDAS_CONTROL_URL` pointing at your
 control plane.
 
-Inside a session, `/login` does the same thing.
+Inside a session, `/login <provider>` does the same thing (bare `/login` uses
+`freedas`).
 
 ## Import what you already have
 
@@ -40,7 +41,7 @@ freedas sync          # preview
 freedas sync apply    # write the import
 ```
 
-Freedas looks for CLAUDE.md, GEMINI.md, `.cursorrules`, `.cursor/rules/*.mdc`,
+Freedas looks for CLAUDE.md, GEMINI.md, `.cursorrules`, `.cursor/rules/**/*.mdc`,
 `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md`, and skill
 folders under `.claude/skills` and `.agents/skills`. Instructions merge into
 `AGENTS.md` between `freedas:sync` markers; skills copy into `.freedas/skills`.
@@ -83,8 +84,9 @@ Open a pull request against main and describe what changed.
 ```
 
 Freedas stages the change, writes the message, creates the branch, and opens
-the pull request using `gh` when it is installed. `git push` and
-`gh pr create` ask by default rules unless you have remembered an allow.
+the pull request using `gh` when it is installed. By default, `bash` commands
+are allowed unless you configure `permission.bash` rules (such as
+`"git push *": "ask"` or `"gh pr create *": "ask"`) or run with `--manual`.
 
 ## Next
 

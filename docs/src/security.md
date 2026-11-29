@@ -14,7 +14,7 @@ or to a control plane/gateway you configured.
 - Environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …) are read first; stored keys are the fallback.
 - The `bash` tool clears the environment for every command and re-adds only an allowlist; provider keys and tokens can never reach a shell the model wrote.
 - Sensitive reads (`.env`, `*.env.*`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`, `.aws/credentials`) ask by default.
-- `freedas export --sanitize` redacts secrets, home paths, and env values from a session export.
+- `freedas export` redacts secrets, home paths, and env values from a session export by default (`--unsanitized` disables redaction).
 - Logs and memory records pass through the redactor before storing.
 
 ## Path and write safety
@@ -40,7 +40,7 @@ When active, `bash` runs inside `sandbox-exec` (macOS) or `bubblewrap` (Linux): 
 ## Server and remote surfaces
 
 - `freedas serve` binds loopback; non-loopback requires `--allow-remote` plus `FREEDAS_SERVER_TOKEN` or `FREEDAS_SERVER_PASSWORD`; non-loopback `Host` headers (and missing `Host`, unless `FREEDAS_SERVER_ALLOW_MISSING_HOST=1`) are rejected on a loopback bind.
-- The default loopback server is unauthenticated by design: any local process can drive the agent. Set `FREEDAS_SERVER_TOKEN` (or `FREEDAS_SERVER_PASSWORD`) to require credentials on loopback too. Non-loopback binds are plain HTTP — terminate TLS in a proxy or use an SSH tunnel.
+- The default loopback server is unauthenticated by design: any local process can drive the agent. Set `FREEDAS_SERVER_TOKEN` (or `FREEDAS_SERVER_PASSWORD`) to require credentials on loopback too. Non-loopback binds are plain HTTP; terminate TLS in a proxy or use an SSH tunnel.
 - `freedas-relay-server` refuses a non-loopback bind without `--token`; the relay is outbound-only.
 - `freedas-control`, `freedas-gateway`, `freedas-review`, `freedas-relay-server`, and `freedas-sandbox-runner` all run on your own infrastructure; provider credentials never leave them to the CLI.
 - GitHub webhooks verify `X-Hub-Signature-256` and record delivery ids against replay.
@@ -52,7 +52,7 @@ When active, `bash` runs inside `sandbox-exec` (macOS) or `bubblewrap` (Linux): 
 - WASM plugins have no WASI or host imports.
 - JS plugins run in QuickJS under memory and time caps with only the `freedas` global.
 - Process plugins are trusted executables; they run only after `FREEDAS_PLUGIN_TRUST=1` records the file hash, and again when the hash changes. Environment is cleared except a small allowlist.
-- MCP servers get the same permission rules as built-in tools (the provider-safe `mcp_<server>__<tool>` bridge action), a 5 MiB/timeout budget, and OAuth tokens stored like provider credentials. Remote URLs are checked against loopback/private/link-local/metadata hosts, and project-layer `mcp` entries only connect in a trusted project.
+- MCP servers get the same permission rules as built-in tools (the provider-safe `mcp_<server>__<tool>` bridge action), a 5 MiB/timeout budget, and OAuth tokens stored like provider credentials. Remote HTTP URLs require HTTPS (`http://` is allowed only for loopback hosts `127.0.0.1`, `::1`, and `localhost`), and servers fail closed unless approved by config hash (`<data>/trusted_mcp.json`, `FREEDAS_MCP_TRUST=1`) or `trust_project_code`.
 - Project-supplied agents, skills, slash commands, plugins, hooks, exec rules, and config execute only when the project is trusted (`trust_project_code` or `FREEDAS_TRUST_PROJECT_CODE=1`); untrusted layers are skipped and privileged keys are stripped. Untrusted projects also cannot select a config profile or disable lifecycle hooks.
 - Permission rules from an untrusted project layer can only narrow the posture (`ask`, `deny`). A repository cannot widen it, and it cannot replace the operator's rules.
 - Untrusted content (instructions, agent files, skills, stored memories) is fenced, and the fence cannot be closed by the content itself.

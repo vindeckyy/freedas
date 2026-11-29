@@ -2,10 +2,11 @@
 
 Freedas is a Rust workspace of 31 crates. One `freedas` binary plus five
 service binaries (`freedas-control`, `freedas-gateway`, `freedas-review`,
-`freedas-sandbox-runner`, `freedas-relay-server`). The CLI and TUI are
-clients of the same in-process server: `freedas` starts the server and
-attaches the TUI, `freedas serve` runs it alone, `freedas attach` connects a
-second client, and `freedas run --attach` drives a remote server.
+`freedas-sandbox-runner`, `freedas-relay-server`). Both `freedas` (TUI) and
+`freedas run` drive `freedas-session::Runner` directly in-process over SQLite.
+`freedas serve` and `freedas web` run `freedas-server`, `freedas attach`
+connects to a running server's event stream, and `freedas run --attach` drives
+a running server over HTTP/SSE.
 
 For the crate map, data flow, module responsibilities, and the session
 runner's step loop, read [ARCHITECTURE.md](https://github.com/vindeckyy/freedas/blob/main/ARCHITECTURE.md)
@@ -19,10 +20,10 @@ summarizes.
 | `freedas` | CLI dispatch |
 | `freedas-core` | Config, paths, ids, redaction, `PermissionMode` |
 | `freedas-db` | SQLite (sessions, messages, parts, usage, memory, …) |
-| `freedas-tools` | Built-in tool registry (`read`, `write`, `edit`, `bash`, `glob`, `grep`, `skill`, `todo`, `memory`, `question`, `task`, `webfetch`, `websearch`, `lsp`, `patch`, `apply_patch`, `browser`; MCP server tools appear as `<server>_<tool>`) |
+| `freedas-tools` | Built-in tool registry (`read`, `write`, `edit`, `bash`, `glob`, `grep`, `skill`, `todo`, `memory`, `question`, `task`, `webfetch`, `websearch`, `lsp`, `patch`, `apply_patch`, `browser`; MCP server tools appear as `mcp_<server>__<tool>`) |
 | `freedas-permission` | Rule engine, shell scanner, catastrophic deny list |
 | `freedas-sandbox` | `sandbox-exec` / `bwrap` profiles |
-| `freedas-provider` | Provider adapters (openai, anthropic, google, openrouter, freedas, opencode-zen/go, ollama, groq, …) |
+| `freedas-provider` | Provider adapters (openai, anthropic, google, openrouter, freedas, opencode-zen/go, ollama, deepseek, …) |
 | `freedas-router` | Step classification, scoring, selection, escalation, learned stats |
 | `freedas-catalog` | Model catalog and variants |
 | `freedas-agent` | Built-in/custom agents, frontmatter merge |
@@ -51,6 +52,6 @@ jobs), `freedas-relay-server` (dashboard fanout).
 ## Boundaries
 
 - The runner owns sessions; the server owns transport; the TUI/web/ACP/relay are views.
-- Model calls go through `freedas-provider` directly or `freedas-gateway` when logged in to a control plane; tool subprocesses go through `freedas-sandbox`.
+- Model calls go through `freedas-provider` directly, or to `freedas-gateway` when using the `freedas` provider; tool subprocesses go through `freedas-sandbox`.
 - The shell scanner (`freedas-permission`) is the security boundary for `bash`; the sandbox profile is the second layer.
 - Control-plane state lives in Postgres; the CLI's own state lives in SQLite.

@@ -12,7 +12,7 @@ Lowest to highest:
 2. System config: `/etc/freedas/freedas.json`, then `.jsonc`.
 3. Global config: `~/.config/freedas/freedas.json`, then `.jsonc`.
 4. Cached organization settings (`<cache>/org-settings.json`, written by `freedas workspace list|use` and `/org`).
-5. Project config: `freedas.json`, then `freedas.jsonc`, then the `.freedas/` versions — in the project directory only. `FREEDAS_CONFIG_ANCESTORS=1` additionally walks every ancestor directory to `/` (farthest first, same order); it stays opt-in because a writable parent directory could otherwise plant config.
+5. Project config: `freedas.json`, then `freedas.jsonc`, then the `.freedas/` versions, in the project directory only. `FREEDAS_CONFIG_ANCESTORS=1` additionally walks every ancestor directory to `/` (farthest first, same order); it stays opt-in because a writable parent directory could otherwise plant config.
 6. Environment overrides.
 7. CLI flags.
 
@@ -70,11 +70,18 @@ Every top-level key, with its type and default:
 | `standards.max_attempts` | number | `3` | Gate retry cap |
 | `standards.block_on_failure` | bool | `true` | Feed failures back to the agent |
 | `standards.review` | bool | `false` | Reserved |
-| `sandbox.mode` | `auto\|on\|off` | `auto` | `auto` sandboxes headless runs only |
+| `sandbox.mode` | `auto\|on\|off` | `auto` | `auto` sandboxes interactive and headless runs when a backend is available |
 | `sandbox.policy` | `read-only\|workspace-write\|full-access` | `workspace-write` | Filesystem posture for tool subprocesses |
 | `sandbox.writable_roots` | array | `[]` | Extra directories treated as writable roots |
 | `sandbox.network` | `deny\|allow` | `deny` | Only exactly `allow` opens the network; anything else errors |
 | `snapshots` | bool | `true` | Shadow-git snapshots for undo/redo |
+| `trust_project_code` | bool | `false` | Trust project config, agents, skills, commands, plugins, hooks, rules, and MCP |
+| `project_doc_max_bytes` | number | `32768` | Byte cap for collected project instruction files (`0` disables) |
+| `project_doc_fallback_filenames` | array | `["CLAUDE.md", "CONTEXT.md"]` | Fallback filenames checked after `AGENTS.override.md` and `AGENTS.md` |
+| `project_root_markers` | array | `[".git"]` | Markers locating the top of the project instruction walk |
+| `tui.no_alt_screen` | bool | `false` | Disable alternate screen for inline scrollback |
+| `tui.statusline` | array | built-in defaults | Ordered statusline items (`status_line` alias; `[]` hides) |
+| `tui.collaboration_mode` | string | none | Preferred collaboration mode (`default` or `plan`) |
 | `mcp` | object | `{}` | MCP server map (see [MCP](./mcp.md)) |
 | `mcp_defer_threshold` | number | `8` | Defer MCP schemas behind `tool_search` above this count; `0` disables deferral |
 | `providers` | object | `{}` | Custom OpenAI-compatible providers: `base_url`, `wire_api` (`chat`/`responses`), optional `env_key`, `headers` |
@@ -154,14 +161,16 @@ the catalog or pinned:
 Remote plain-HTTP endpoints are rejected; HTTPS and loopback HTTP are allowed.
 The built-in `ollama` and `lmstudio` providers default to their loopback
 endpoints and honor `OLLAMA_HOST`/`LMSTUDIO_BASE_URL`. OpenAI Codex models use
-the Responses API automatically; `openai-responses` forces that wire protocol.
+the Responses API automatically; `openai-responses`, `openai-codex` (which
+honors `OPENAI_CODEX_BASE_URL`), or `FREEDAS_OPENAI_WIRE_API=responses` also use
+that wire protocol.
 
 ## Instructions
 
-Order (all concatenated with `## <source>` headers):
+Order:
 
-1. Project `AGENTS.md` (or the nearest fallback: `CLAUDE.md`, then `CONTEXT.md`).
-2. Global `~/.config/freedas/AGENTS.md` (fallback `~/.claude/CLAUDE.md`).
+1. Project instruction walk: finds the nearest ancestor of the working directory containing a marker in `project_root_markers` (default `[".git"]`, or just the working directory if none is found) and walks top-down to the working directory. In each directory it picks the first regular file matching `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`, or `project_doc_fallback_filenames` (ignoring symlinks outside the project base), capped at `project_doc_max_bytes` total (default `32768`; `0` disables). Loading follows project trust: trusted projects use a trusted fence, undecided projects load fenced as untrusted, and explicitly untrusted projects skip project instruction files.
+2. Global instructions: first existing file among `~/.config/freedas/AGENTS.override.md`, `~/.config/freedas/AGENTS.md`, and `~/.claude/CLAUDE.md`.
 3. `instructions` entries: files and globs relative to the project root, or `http(s)` URLs fetched through the `webfetch` tool's SSRF guard and size cap.
 
 Missing files are skipped silently.

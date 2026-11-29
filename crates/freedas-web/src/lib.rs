@@ -37,4 +37,37 @@ mod tests {
         assert!(ROUTES.contains(&"/usage"));
         assert!(ROUTES.contains(&"/reviews"));
     }
+
+    #[test]
+    fn spa_follows_design_and_antislop_rules() {
+        // Palette tokens (dark default + light theme)
+        for token in [
+            "#0f1110", "#e7e4dd", "#9aa096", "#2b302c", "#8fbf8a", "#f5f3ee", "#fffefb", "#23241f",
+            "#3f7a44",
+        ] {
+            assert!(INDEX_HTML.contains(token), "missing design token {token}");
+        }
+        // Accessibility & motion rules
+        assert!(INDEX_HTML.contains("prefers-reduced-motion: reduce"));
+        assert!(INDEX_HTML.contains(":focus-visible"));
+        assert!(INDEX_HTML.contains("cursor: pointer"));
+        // Parity widgets
+        for id in [
+            "diff-panel",
+            "diff-scope",
+            "model-select",
+            "variant-select",
+            "perm-prefix",
+            "question-dialog",
+            "theme-toggle",
+        ] {
+            assert!(INDEX_HTML.contains(id), "missing widget id {id}");
+        }
+        // Strict antislop check
+        assert!(!INDEX_HTML.contains('\u{2014}'), "em dash forbidden");
+        assert!(!INDEX_HTML.contains("linear-gradient"));
+        assert!(!INDEX_HTML.contains("radial-gradient"));
+        assert!(!INDEX_HTML.contains("backdrop-filter"));
+        assert!(!INDEX_HTML.contains("999px"));
+    }
 }

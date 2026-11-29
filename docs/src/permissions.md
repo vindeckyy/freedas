@@ -69,12 +69,19 @@ blocked.
 
 ## Approval and remembered rules
 
-In the TUI an ask opens a dialog: allow once, allow always, or deny
-(`a`/`A`/`d`). Allow always appends a rule to the global config
-(`~/.config/freedas/freedas.json`, or the `.jsonc` variant if that is the
-loaded file) so the same action/resource never asks again. ACP and the web UI
-surface the same three choices through `session/request_permission` and the
-permission API; remembered rules from ACP are session-scoped.
+In the TUI an ask opens a dialog: allow once (`a`/`1`), allow always (`A`/`2`), or
+deny (`d`/`3`/`Esc`). Allow always appends a rule to the global config
+(`~/.config/freedas/freedas.json`, or `.jsonc` if loaded) so the same action
+and resource do not ask again. The local server API (`POST /session/{id}/permissions/{perm}`)
+and web UI expose allow once, always, allow prefix (`[p]`), and reject choices
+(persisting safe prefix rules into `<config>/rules/default.rules`), while ACP
+exposes once, always, and reject (`session/request_permission`) with session-scoped
+remembered rules.
+
+Command prefix rules in `<config>/rules/*.rules` and `.freedas/rules/*.rules`
+also evaluate `prefix_rule(pattern = [...], decision = "allow" | "prompt" | "forbidden")`.
+Untrusted project `.rules` files may narrow decisions (`prompt` or `forbidden`)
+but never widen to `allow`. Test rules with `freedas execpolicy check -- <cmd>`.
 
 ## Shell scanner
 
@@ -105,15 +112,16 @@ overrides.
 ## OS sandbox layering
 
 The permission engine is the first gate; the OS sandbox is the second. When
-the sandbox is active (`sandbox.mode` `on`, or `auto` with headless), `bash`
-runs inside `sandbox-exec` (macOS) or `bubblewrap` (Linux) with:
+the sandbox is active (`sandbox.mode` `auto` or `on` with a backend available),
+`bash` runs inside `sandbox-exec` (macOS) or `bubblewrap` (Linux) with:
 
-- reads limited to the project, system/toolchain paths, and temp dirs;
-- writes limited to the project and temp dirs;
+- reads limited to the project, system/toolchain paths, and temp dirs (`FREEDAS_SANDBOX_ALLOW_ALL_READS=1` relaxes read filtering on macOS);
+- writes limited to the project, `sandbox.writable_roots` / `--add-dir`, and temp dirs;
 - network denied unless `sandbox.network = "allow"`;
 - a cleared environment plus an allowlist (provider keys never reach the shell).
 
 The sandbox contains the process; permission rules still decide whether it
-runs at all. If no backend is installed, `auto` mode falls back to permission
-prompts with a warning; `sandbox.mode = "on"` refuses with exit code 5.
-Windows has no sandbox backend; use WSL.
+runs at all. When no backend is installed, `auto` mode warns and runs unsandboxed
+in interactive sessions after permission checks, refuses unsandboxed `bash` in
+headless runs (`SandboxUnavailable`), and `sandbox.mode = "on"` refuses
+everywhere with exit code 5. Windows has no sandbox backend; use WSL.

@@ -52,17 +52,17 @@ Skill directories copy wholesale. When the target exists and differs, the old
 copy moves to `<target>.bak` before replacing, so local edits are never
 silently lost.
 
-`.freedas/sync.json` records `{source, target, hash, importedAt}` for each
-applied entry; a source whose hash is unchanged is skipped, so a second
-`apply` is a no-op.
+`.freedas/sync.json` stores `{"version": 1, "entries": [...]}` with
+`{source, target, hash, importedAt}` for each applied entry; a source whose
+hash is unchanged is skipped, so a second `apply` is a no-op.
 
 ## Memory import
 
-`freedas sync --memory <file|->` imports a memory export (see
-[Memory](./memory.md)).
+`freedas sync --memory <file|->` (with optional `--global`) imports a memory
+export (see [Memory](./memory.md)).
 
 ## First-run offer
 
 After the first session in a workspace that has import sources, the TUI shows
-a one-time dialog offering to import; pressing Enter applies, Esc cancels.
-`/sync` (alias `/adopt`) shows the same dialog on demand.
+a one-time prompt in the transcript offering to import; pressing Enter applies,
+Esc cancels. `/sync` (alias `/adopt`) shows the same prompt on demand.

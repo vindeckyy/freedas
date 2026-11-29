@@ -17,7 +17,7 @@ floor. Pin one with `-m provider/model`, `--variant`, or config `model`.
 
 `freedas debug paths`: config `~/.config/freedas/`, data
 `~/.local/share/freedas/` (sessions DB, credentials, snapshots, plans),
-state `~/.local/state/freedas/` (logs, relay socket), cache
+state `~/.local/state/freedas/` (logs, relay state, machine id), cache
 `~/.cache/freedas/`. `FREEDAS_HOME` and the per-dir `FREEDAS_*` variables
 relocate them.
 
@@ -29,16 +29,17 @@ default; use `--auto` to approve non-denied actions. See
 
 ## How do I stop a run?
 
-Ctrl+C once aborts the current model stream and kills the tool process
-group; a second press exits. In the web UI there is a stop button; over the
-API `POST /session/{id}/abort`; over the dashboard `POST
-/sessions/:id/abort` on the relay.
+In a running session, Ctrl+C aborts the current model stream and kills the
+tool process group; in the TUI while idle on an empty prompt, pressing Ctrl+C
+twice exits. In the web UI there is a stop button; over the API
+`POST /session/{id}/abort`; over the dashboard `POST /sessions/:id/abort` on
+the relay.
 
 ## Does it work offline?
 
-The fake provider (`FREEDAS_TEST_PROVIDER=fake`) drives the loop without
-network; real providers obviously need their API. The OS sandbox blocks tool
-network access by default regardless.
+In debug builds, the fake provider (`FREEDAS_TEST_PROVIDER=fake`) drives the
+loop without network; real providers need their API (or a local endpoint such
+as Ollama). The OS sandbox blocks tool network access by default regardless.
 
 ## What is the difference between `--auto`, `--manual`, `bypass`, `auto`, `ask`?
 
@@ -56,10 +57,10 @@ See [Agents](./agents.md), [Skills](./skills.md), [Commands](./commands.md).
 
 ## Can I import my Claude Code / Cursor setup?
 
-Yes: `freedas sync` merges `CLAUDE.md`, `.cursor/rules`, `AGENTS.md`,
-copilot/windsurf/cline instruction files into `AGENTS.md` marked sections and
-copies `.claude/skills`/`.agents/skills` into `.freedas/skills/`. See
-[Import and sync](./import-sync.md).
+Yes: `freedas sync` merges `CLAUDE.md`, `GEMINI.md`, `.cursorrules`,
+`.cursor/rules`, and copilot/windsurf/cline instruction files into `AGENTS.md`
+marked sections and copies `.claude/skills`/`.agents/skills` into
+`.freedas/skills/`. See [Import and sync](./import-sync.md).
 
 ## How do pull request reviews and sandboxes bill?
 
@@ -70,8 +71,9 @@ usage, sandboxes as compute seconds plus model usage. Details in
 ## Does Freedas train or learn?
 
 No model weights change. Two local mechanisms exist: router learning blends
-per-class success rates into model choice (`router.learn`), and the skill
-learner writes auto-generated skills from successful sessions
+per-class success rates into model choice (`router.learn`), and in interactive
+sessions the skill learner prompts for approval after completed multi-step runs
+(3 or more tool calls) to write auto-generated skills
 (`~/.config/freedas/skills/auto-*/SKILL.md`). Both are local.
 
 ## What platforms are supported?

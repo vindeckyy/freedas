@@ -37,10 +37,12 @@ the same JSON and SSE API, with the same routes and behavior.
 
 ## What a session page can do
 
-- Send prompts (with an explicit auto-approve toggle); the composer also accepts `/command` input.
+- Send prompts (with an explicit auto-approve toggle, plus interactive model and reasoning variant pickers); the composer also handles `/diff`, `/undo`, `/redo`, `/new`, `/model`, `/stop`, and custom `/command` input.
+- Steer active runs mid-turn from the same composer (`POST /session/{id}/steer`).
 - Watch the transcript stream over SSE; tool calls collapse under the "freedas" role.
-- Answer permission asks (allow once / always / deny).
-- Stop a run; view the working-tree diff including agent-created files; undo/redo the last turn.
+- Answer permission asks (allow once / always / prefix `[p]` / deny, with command/diff previews and destructive-command warnings) and structured `question` tool prompts (selectable choices and free-text replies).
+- Stop a run; open the slide-over diff drawer (`?scope=auto|working|snapshot`) with per-file stats, colored unified diff, and untracked files; undo/redo the last turn.
+- Switch color themes (`Theme: auto|dark|light`) and navigate via keyboard (`Tab`, `Enter`, `Escape`).
 - See token and cost totals.
 
 The SPA never talks to providers directly; every model call goes through the

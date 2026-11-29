@@ -20,9 +20,9 @@ when the installer added the shell function.
 | `Up` / `Down` | Prompt history |
 | `Ctrl+W` | Delete word |
 | `Ctrl+U` | Clear line |
-| `Ctrl+K` | Kill to end (opens the session picker when the composer is empty) |
-| `Ctrl+E` | Open `$EDITOR`/`$VISUAL` |
-| `Ctrl+Y` | Copy the transcript to the clipboard |
+| `Ctrl+K` | Kill to end (opens the session picker when the composer is empty and idle) |
+| `Ctrl+E` | Open `$VISUAL`/`$EDITOR` |
+| `Ctrl+Y` | Copy the redacted transcript to the clipboard |
 | `Home` / `End` | Line start/end; `Ctrl+Home`/`Ctrl+End` scroll to top/bottom |
 
 Type `/` for command completion and `@` for project-file completion;
@@ -30,15 +30,15 @@ Type `/` for command completion and `@` for project-file completion;
 
 ## Run control
 
-- `Esc` interrupts a running turn; with no run it clears the composer; pressed twice it recalls the last submitted prompt.
-- `Tab` while a run is active queues the typed prompt for after the run.
-- `Ctrl+C` cancels the run (also rejects a pending permission ask). With an empty composer it arms quit: press again within a second to exit.
+- `Esc` interrupts a running turn; with no run it clears the composer; pressed twice within 3 seconds it recalls the last submitted prompt.
+- `Tab` cycles primary agents when idle (`Shift+Tab` cycles backward); while a run is active, `Tab` queues the typed prompt for after the run.
+- `Ctrl+C` cancels the run (also rejects a pending permission ask). With an empty composer it arms quit: press again within 3 seconds to exit.
 - `Ctrl+D` exits immediately.
 
 ## Scrolling and overlays
 
 - `PgUp`/`PgDn` and the mouse wheel scroll the transcript.
-- `Ctrl+T` opens the transcript view; `Ctrl+R` opens transcript search.
+- `Ctrl+T` opens the transcript view; `Ctrl+R` opens prompt history search; `Ctrl+F` opens transcript search.
 - `?` or `F1` opens the shortcuts list; `Ctrl+P` or `Ctrl+H` opens help.
 
 ## Pickers
@@ -72,8 +72,8 @@ to the global config:
 
 - `/new` starts a session; `/sessions` or `Ctrl+K` switches, forks, renames, deletes, or exports.
 - `/archive` hides a session without deleting it; `/delete` removes it.
-- Enter steers a running turn; `/goal` keeps a persistent session goal; `/recap` summarizes without compaction; `/btw` asks a side question without mutating history.
-- `/diff` inspects the working tree; Ctrl+F searches the transcript; `/ps` and `/stop` manage background shell sessions; `/vim` toggles modal editing; `/theme` changes the color theme.
+- `Enter` on plain text while a run is active queues a steer message at the next step boundary; `/goal` keeps a persistent session goal; `/recap` summarizes without compaction; `/btw` asks a side question without mutating history.
+- `/diff` inspects the working tree; `Ctrl+F` searches the transcript; `/ps` and `/stop` manage background shell processes; `/vim` toggles modal editing; `/theme` changes the color theme; `/sandbox` inspects or updates the session sandbox policy; `/plan` switches to the `plan` agent.
 
 - `freedas --continue` resumes the most recent session; `freedas --session <id>` resumes a specific one; `--fork` with either creates a forked copy first.
 - `/undo` and `/redo` restore files from shadow-git snapshots. The snapshot
@@ -81,10 +81,10 @@ to the global config:
   read-only messages create none. If the project root contains the Freedas
   data directory (for example launching in your home directory) or exceeds
   the size caps, the snapshot is skipped and `/undo` is unavailable for
-  that message — the run itself still proceeds.
+  that message, though the run itself still proceeds.
 
 ## Non-interactive terminals
 
 With no TTY, `freedas` prints
-`Interactive UI requires a TTY. Use freedas run "task" for headless runs.` and
-exits. See [Headless runs](./headless.md).
+`Interactive UI requires a TTY. Use `freedas run "task"` for headless runs.` to
+stderr and exits 2. See [Headless runs](./headless.md).

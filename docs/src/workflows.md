@@ -69,9 +69,10 @@ model. See [Model router](./router.md).
 /deep-plan add OAuth login with refresh tokens
 ```
 
-`/deep-plan` runs the read-only `plan` agent on the strongest tier;
-`/quick-plan` runs `plan-quick` on a cheaper tier. Switch back to `build` to
-implement. See [Plan mode](./plan-mode.md).
+`/deep-plan` runs one turn on the read-only `plan` agent; `/quick-plan` runs
+one turn on `plan-quick`, then both restore your previous agent. Use `/plan`
+to stay in plan mode and switch back to `build` to implement. See
+[Plan mode](./plan-mode.md).
 
 ## Run two agents in parallel
 

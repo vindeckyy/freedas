@@ -17,8 +17,8 @@ freedas stats --project /path/to/repo
 - `--project` filters to one project (path or relative name); omitted aggregates every project.
 
 Every model call records provider, model, input/output/cache token counts,
-computed cost, and a `kind` (`primary`, `compaction`, `title`, `memory`,
-`review`). If a provider does not report usage, token counts are estimated.
+computed cost, and a `kind` (`primary`, `compaction`, `title`). If a provider
+does not report usage, token counts are estimated.
 
 See [Model router](./router.md) for how the recorded model is chosen and
 [CLI reference](./cli.md) for the flag list.

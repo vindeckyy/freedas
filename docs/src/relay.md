@@ -19,25 +19,27 @@ the current session.
 
 `relay start` re-executes itself with `--foreground` and writes logs to
 `<state>/relay.log`; `share`/`unshare` update `<state>/relay.json`, which the
-daemon polls every 2 seconds. `relay status` prints `running`/`stopped` and
-the shared session IDs.
+daemon polls every 2 seconds. `relay status` reads `running` and `shared` from
+`<state>/relay.json` (the daemon writes its PID to `<state>/relay.pid`).
 
 Connection details:
 
 - URL: `FREEDAS_RELAY_URL`, default `ws://127.0.0.1:4098/ws`.
 - Token: `FREEDAS_RELAY_TOKEN`, else the stored `relay` credential.
-- Machine id: generated once into `<config>/machine-id` (mode 0600).
+- Machine id: generated once into `<state>/machine-id` (mode 0600) by the daemon (`<config>/machine-id` via `freedas_relay::machine_id()`).
 
 ## Frames
 
 JSON frames tagged `type`:
 
-- Client → server: `hello` (`machine_id`, `version`, `scope`, `token`), `heartbeat` every 15 s, `event` (`session_id`, monotonic `seq`, event payload), `share`/`unshare`, `permission` (`permission_id`, `action`, `resource`), `prompt`, `abort`, `error`.
-- Server → client: `prompt` (`session_id`, `text`), `abort`, `permission_reply`, `error`.
+- Client → server: `hello` (`machine_id`, `version`, `scope`, `token`), `heartbeat` (`ts`) every 15 s, `event` (`session_id`, monotonic `seq`, event payload), `share`/`unshare` (`session_id`), `permission` (`session_id`, `permission_id`, `action`, `resource`).
+- Server → client: `prompt` (`session_id`, `text`), `abort` (`session_id`), `permission_reply` (`session_id`, `permission_id`, `response`), `error`.
 
-Frames over 1 MiB are replaced by a marker event. The daemon mirrors the
-local server's SSE stream as `event` frames and raises `permission` frames
-when a `permission.asked` appears; a `permission_reply` answers the ask.
+Frames over 1 MiB are replaced by a marker event. The daemon polls the local
+SQLite database (`messages`, `parts`, and `usage`) every 2 seconds to emit
+`event` frames, runs incoming `prompt` and `abort` frames via the session
+runner, and emits `permission` frames on asks until `permission_reply` arrives
+(or times out after 300 s).
 
 ## Relay server
 
@@ -48,24 +50,25 @@ freedas-relay-server --token <token>           # ws://127.0.0.1:8082/ws
 freedas-relay-server --host 0.0.0.0 --token <token>
 ```
 
-Refuses to bind a non-loopback host without `--token` (env `RELAY_TOKEN`;
-`FREEDAS_RELAY_TOKEN` is the client-side name). Per-machine credentials can
-be layered on with `RELAY_MACHINE_TOKENS` (`id=token,id=token`) and scope
-allowlists with `RELAY_MACHINE_SCOPES`; failed authentication backs off.
-The server assigns event sequence numbers itself — client-supplied `seq`
-values are ignored — and discards exact replayed payloads. Machine-originated
-events go to the dashboard channel only, never to peer machine sockets, and
-history plus tracked sessions are bounded. The dashboard API needs the same
-bearer token as the `hello` frame; for browser `EventSource` clients,
-`GET /events/ticket` first mints a short-lived one-time ticket accepted as
-`/events?token=`:
+Refuses to bind a non-loopback host without `--token` (env
+`FREEDAS_RELAY_TOKEN`; library callers also fall back to `RELAY_TOKEN`).
+Per-machine credentials can be layered on with `RELAY_MACHINE_TOKENS`
+(`id=token,id=token`) and scope allowlists with `RELAY_MACHINE_SCOPES`; failed
+authentication backs off. The server assigns event sequence numbers itself
+(client-supplied `seq` values are ignored) and discards exact replayed
+payloads. Machine-originated events go to the dashboard channel only, never to
+peer machine sockets, and history plus tracked sessions are bounded. The
+dashboard API needs the same bearer token as the `hello` frame; for browser
+`EventSource` clients, `POST /events/ticket` first mints a short-lived
+one-time ticket accepted as `/events?ticket=`:
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/` | Dashboard SPA |
 | GET | `/health` | Health |
 | GET | `/ws` | Machine WebSocket upgrade |
-| GET | `/events` | SSE fan-out to dashboards (`Authorization`, or `?token=` for browser `EventSource`) |
-| GET | `/events/ticket` | Mint a one-time SSE ticket for `/events?token=` |
+| GET | `/events` | SSE fan-out to dashboards (`Authorization`, `?ticket=`, or `?token=`) |
+| POST | `/events/ticket` | Mint a one-time SSE ticket (30 s TTL) for `/events?ticket=` |
 | GET | `/machines` | Connected machines and exposed session counts |
 | GET | `/sessions` | Every exposed session |
 | GET | `/sessions/{id}/summary` | Latest usage totals |

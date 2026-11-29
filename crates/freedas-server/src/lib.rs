@@ -80,6 +80,10 @@ pub struct AppState {
     /// Permission requests waiting on a client reply; the key is a generated
     /// permission id.
     pub pending_perms: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>,
+    /// Structured question asks waiting on a client reply; the key is a
+    /// generated question id.
+    pub pending_questions:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, PendingQuestion>>>,
     /// Monotonic ids plus a bounded replay buffer for SSE `Last-Event-ID`.
     events: EventLog,
     /// Serializes config read-modify-write cycles.
@@ -96,6 +100,7 @@ impl AppState {
             aborts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             steers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_perms: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            pending_questions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             events: EventLog::new(),
             config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -353,23 +358,86 @@ pub struct PendingPerm {
     pub session_id: String,
     pub action: String,
     pub resource: String,
+    pub preview: Option<String>,
+    pub suggested_prefix: Option<Vec<String>>,
+    pub danger_reason: Option<String>,
     /// Event id of the `permission.asked` frame. A client that connects
     /// later is told about the ask again unless it already saw this id.
     pub event_id: u64,
-    pub reply: std::sync::mpsc::Sender<freedas_tools::PermissionReply>,
+    pub reply: std::sync::mpsc::Sender<freedas_session::ApprovalDecision>,
 }
 
 impl PendingPerm {
-    /// What a client has to be told about the ask. The reply channel is not
-    /// cloneable, so it stays behind.
-    fn summary(&self) -> (String, String, String, u64) {
-        (
-            self.session_id.clone(),
-            self.action.clone(),
-            self.resource.clone(),
-            self.event_id,
+    /// SSE payload describing this parked ask.
+    fn event_json(&self, perm_id: &str) -> Value {
+        permission_asked_payload(
+            &self.session_id,
+            perm_id,
+            &self.action,
+            &self.resource,
+            self.preview.as_deref(),
+            self.suggested_prefix.as_deref(),
+            self.danger_reason.as_deref(),
         )
     }
+}
+
+fn permission_asked_payload(
+    session_id: &str,
+    perm_id: &str,
+    action: &str,
+    resource: &str,
+    preview: Option<&str>,
+    suggested_prefix: Option<&[String]>,
+    danger_reason: Option<&str>,
+) -> Value {
+    let mut obj = json!({
+        "type": "permission.asked",
+        "sessionID": session_id,
+        "permissionID": perm_id,
+        "action": action,
+        "resource": resource,
+    });
+    if let Some(map) = obj.as_object_mut() {
+        if let Some(p) = preview {
+            map.insert("preview".into(), json!(p));
+        }
+        if let Some(prefix) = suggested_prefix {
+            map.insert("suggested_prefix".into(), json!(prefix));
+        }
+        if let Some(reason) = danger_reason {
+            map.insert("danger_reason".into(), json!(reason));
+        }
+    }
+    obj
+}
+
+/// A structured question ask parked until a client answers.
+#[derive(Debug)]
+pub struct PendingQuestion {
+    pub session_id: String,
+    pub prompt: freedas_tools::QuestionPrompt,
+    pub event_id: u64,
+    pub reply: std::sync::mpsc::Sender<freedas_tools::QuestionReply>,
+}
+
+impl PendingQuestion {
+    fn event_json(&self, question_id: &str) -> Value {
+        question_asked_payload(&self.session_id, question_id, &self.prompt)
+    }
+}
+
+fn question_asked_payload(
+    session_id: &str,
+    question_id: &str,
+    prompt: &freedas_tools::QuestionPrompt,
+) -> Value {
+    json!({
+        "type": "question.asked",
+        "sessionID": session_id,
+        "questionID": question_id,
+        "prompt": prompt,
+    })
 }
 
 /// Answers pending permissions for a session with `Reject`; used when a run is
@@ -386,67 +454,97 @@ fn drain_pending(
         .collect();
     for id in ids {
         if let Some(perm) = pending.remove(&id) {
-            let _ = perm.reply.send(freedas_tools::PermissionReply::Reject);
+            let _ = perm.reply.send(freedas_session::ApprovalDecision::Reject);
         }
     }
 }
 
-/// Approver that surfaces asks as `permission.asked` SSE events and parks the
-/// tool call until a client posts a reply, the run is aborted, or it times out.
+/// Answers pending structured questions for a session with `Declined`.
+fn drain_pending_questions(
+    pending: &Arc<std::sync::Mutex<std::collections::HashMap<String, PendingQuestion>>>,
+    session_id: &str,
+) {
+    let mut pending = pending.lock().expect("pending_questions");
+    let ids: Vec<String> = pending
+        .iter()
+        .filter(|(_, q)| q.session_id == session_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        if let Some(q) = pending.remove(&id) {
+            let _ = q.reply.send(freedas_tools::QuestionReply::Declined);
+        }
+    }
+}
+
+/// Approver that surfaces permission and question asks as SSE events and parks
+/// the tool call until a client posts a reply, the run is aborted, or it times out.
 #[derive(Debug)]
 struct SseApprover {
     session_id: String,
     bus: broadcast::Sender<Value>,
     events: EventLog,
     pending: AppStatePendingPerms,
+    pending_questions: AppStatePendingQuestions,
     paths: Paths,
 }
 type AppStatePendingPerms = Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>;
+type AppStatePendingQuestions =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, PendingQuestion>>>;
 
 const PERMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-impl freedas_tools::PermissionApprover for SseApprover {
-    fn ask(&self, action: &str, resource: &str) -> freedas_tools::PermissionReply {
+fn wait_for_reply<T>(rx: std::sync::mpsc::Receiver<T>, fallback: T) -> T {
+    // The reply arrives on a plain channel from another task. `block_in_place`
+    // keeps the async worker from stalling; on a single-threaded runtime
+    // there is no worker to hand off to, so wait directly.
+    let wait = || rx.recv_timeout(PERMISSION_TIMEOUT).unwrap_or(fallback);
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if multi_thread {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
+}
+
+impl freedas_session::InteractiveApprover for SseApprover {
+    fn ask_permission(
+        &self,
+        request: &freedas_session::PermissionRequest,
+    ) -> freedas_session::ApprovalDecision {
         let perm_id = format!("perm_{}", ulid::Ulid::new());
         let (tx, rx) = std::sync::mpsc::channel();
         // Assign the event id before the ask goes out: the parked entry
         // carries it so a client that connects later knows whether it already
         // saw this ask. The entry is in place before the event is sent, so a
         // fast reply always finds it.
-        let event = self.events.push(json!({
-            "type": "permission.asked",
-            "sessionID": self.session_id,
-            "permissionID": perm_id,
-            "action": action,
-            "resource": resource,
-        }));
+        let event = self.events.push(permission_asked_payload(
+            &self.session_id,
+            &perm_id,
+            &request.action,
+            &request.resource,
+            request.preview.as_deref(),
+            request.suggested_prefix.as_deref(),
+            request.danger_reason.as_deref(),
+        ));
         let event_id = event.get("id").and_then(Value::as_u64).unwrap_or(0);
         self.pending.lock().expect("pending_perms").insert(
             perm_id.clone(),
             PendingPerm {
                 session_id: self.session_id.clone(),
-                action: action.to_owned(),
-                resource: resource.to_owned(),
+                action: request.action.clone(),
+                resource: request.resource.clone(),
+                preview: request.preview.clone(),
+                suggested_prefix: request.suggested_prefix.clone(),
+                danger_reason: request.danger_reason.clone(),
                 event_id,
                 reply: tx,
             },
         );
         let _ = self.bus.send(event);
-        // The reply arrives on a plain channel from another task. `block_in_place`
-        // keeps the async worker from stalling; on a single-threaded runtime
-        // there is no worker to hand off to, so wait directly.
-        let wait = || {
-            rx.recv_timeout(PERMISSION_TIMEOUT)
-                .unwrap_or(freedas_tools::PermissionReply::Reject)
-        };
-        let multi_thread = tokio::runtime::Handle::try_current()
-            .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-            .unwrap_or(false);
-        let reply = if multi_thread {
-            tokio::task::block_in_place(wait)
-        } else {
-            wait()
-        };
+        let decision = wait_for_reply(rx, freedas_session::ApprovalDecision::Reject);
         // Timeouts and stray replies must not leave an entry behind; an abort
         // may already have drained it.
         if let Ok(mut pending) = self.pending.lock()
@@ -457,20 +555,197 @@ impl freedas_tools::PermissionApprover for SseApprover {
         {
             pending.remove(&perm_id);
         }
-        emit(
-            &self.bus,
-            &self.events,
-            json!({
-                "type": "permission.replied",
-                "sessionID": self.session_id,
-                "permissionID": perm_id,
-                "response": format!("{reply:?}").to_lowercase(),
-            }),
-        );
+        let mut replied = json!({
+            "type": "permission.replied",
+            "sessionID": self.session_id,
+            "permissionID": perm_id,
+            "response": decision.label(),
+        });
+        if let freedas_session::ApprovalDecision::AllowPrefix(prefix) = &decision
+            && let Some(map) = replied.as_object_mut()
+        {
+            map.insert("prefix".into(), json!(prefix));
+        }
+        emit(&self.bus, &self.events, replied);
+        decision
+    }
+
+    fn ask_question(&self, prompt: &freedas_tools::QuestionPrompt) -> freedas_tools::QuestionReply {
+        let qid = format!("qst_{}", ulid::Ulid::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let event = self
+            .events
+            .push(question_asked_payload(&self.session_id, &qid, prompt));
+        let event_id = event.get("id").and_then(Value::as_u64).unwrap_or(0);
+        self.pending_questions
+            .lock()
+            .expect("pending_questions")
+            .insert(
+                qid.clone(),
+                PendingQuestion {
+                    session_id: self.session_id.clone(),
+                    prompt: prompt.clone(),
+                    event_id,
+                    reply: tx,
+                },
+            );
+        let _ = self.bus.send(event);
+        let reply = wait_for_reply(rx, freedas_tools::QuestionReply::Declined);
+        if let Ok(mut pending) = self.pending_questions.lock()
+            && pending
+                .get(&qid)
+                .map(|q| q.session_id == self.session_id)
+                .unwrap_or(false)
+        {
+            pending.remove(&qid);
+        }
+        let (response, declined) = match &reply {
+            freedas_tools::QuestionReply::Answered(r) => (Some(r.clone()), r.declined),
+            freedas_tools::QuestionReply::Approved => (None, false),
+            freedas_tools::QuestionReply::Declined => (None, true),
+        };
+        let mut answered = json!({
+            "type": "question.answered",
+            "sessionID": self.session_id,
+            "questionID": qid,
+            "declined": declined,
+        });
+        if let Some(r) = response
+            && let Some(map) = answered.as_object_mut()
+        {
+            map.insert("response".into(), json!(r));
+        }
+        emit(&self.bus, &self.events, answered);
         reply
     }
+
+    fn elicit(
+        &self,
+        request: &freedas_mcp::ElicitationRequest,
+    ) -> freedas_mcp::ElicitationResponse {
+        match request {
+            freedas_mcp::ElicitationRequest::Url {
+                server,
+                message,
+                url,
+                ..
+            } => {
+                let req = freedas_session::PermissionRequest::new(
+                    "mcp_elicitation",
+                    &format!("{server}: {message}"),
+                    Some(url),
+                );
+                match self.ask_permission(&req) {
+                    freedas_session::ApprovalDecision::Once
+                    | freedas_session::ApprovalDecision::Always
+                    | freedas_session::ApprovalDecision::AllowPrefix(_) => {
+                        freedas_mcp::ElicitationResponse::accept(None)
+                    }
+                    freedas_session::ApprovalDecision::Reject => {
+                        freedas_mcp::ElicitationResponse::decline()
+                    }
+                }
+            }
+            freedas_mcp::ElicitationRequest::Form {
+                server,
+                message,
+                requested_schema,
+            } => {
+                let props: Vec<String> = requested_schema
+                    .get("properties")
+                    .and_then(|p| p.as_object())
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                let prompt = freedas_tools::QuestionPrompt {
+                    question: if props.is_empty() {
+                        format!("[mcp server: {server}] {message}")
+                    } else {
+                        format!(
+                            "[mcp server: {server}] {message}\n(reply with JSON for fields: {})",
+                            props.join(", ")
+                        )
+                    },
+                    options: Vec::new(),
+                    allow_freeform: true,
+                };
+                match self.ask_question(&prompt) {
+                    freedas_tools::QuestionReply::Answered(r) if !r.declined => {
+                        let text = r
+                            .text
+                            .clone()
+                            .or_else(|| r.selected.first().cloned())
+                            .unwrap_or_default();
+                        match serde_json::from_str::<Value>(text.trim()) {
+                            Ok(v) if v.is_object() => {
+                                freedas_mcp::ElicitationResponse::accept(Some(v))
+                            }
+                            _ if props.len() == 1 => freedas_mcp::ElicitationResponse::accept(
+                                Some(json!({ props[0].clone(): text })),
+                            ),
+                            _ if props.is_empty() => {
+                                freedas_mcp::ElicitationResponse::accept(Some(json!({})))
+                            }
+                            _ => freedas_mcp::ElicitationResponse::decline(),
+                        }
+                    }
+                    freedas_tools::QuestionReply::Approved if props.is_empty() => {
+                        freedas_mcp::ElicitationResponse::accept(Some(json!({})))
+                    }
+                    _ => freedas_mcp::ElicitationResponse::decline(),
+                }
+            }
+        }
+    }
+
     fn remember(&self, action: &str, resource: &str) {
         let _ = freedas_core::config::remember_rule(&self.paths, action, resource);
+    }
+}
+
+impl freedas_tools::PermissionApprover for SseApprover {
+    fn ask(&self, action: &str, resource: &str) -> freedas_tools::PermissionReply {
+        self.ask_preview(action, resource, None)
+    }
+
+    fn ask_preview(
+        &self,
+        action: &str,
+        resource: &str,
+        preview: Option<&str>,
+    ) -> freedas_tools::PermissionReply {
+        use freedas_session::InteractiveApprover as _;
+        let request = freedas_session::PermissionRequest::new(action, resource, preview);
+        let decision = self.ask_permission(&request);
+        match &decision {
+            freedas_session::ApprovalDecision::AllowPrefix(prefix) => {
+                if request.action == "bash"
+                    && request.danger_reason.is_none()
+                    && !prefix.is_empty()
+                    && !freedas_tools::execpolicy::is_banned_prefix_suggestion(prefix)
+                    && freedas_session::interactive::prefix_matches_command(
+                        prefix,
+                        &request.resource,
+                    )
+                {
+                    let rules_path =
+                        freedas_tools::execpolicy::default_rules_path(&self.paths.config_dir);
+                    let _ = freedas_tools::execpolicy::append_prefix_rule(&rules_path, prefix);
+                }
+                freedas_tools::PermissionReply::Once
+            }
+            freedas_session::ApprovalDecision::Always if !request.can_remember() => {
+                freedas_tools::PermissionReply::Once
+            }
+            other => other.as_reply(),
+        }
+    }
+
+    fn ask_question(&self, prompt: &freedas_tools::QuestionPrompt) -> freedas_tools::QuestionReply {
+        <Self as freedas_session::InteractiveApprover>::ask_question(self, prompt)
+    }
+
+    fn remember(&self, action: &str, resource: &str) {
+        <Self as freedas_session::InteractiveApprover>::remember(self, action, resource);
     }
 }
 
@@ -535,11 +810,13 @@ fn router(state: AppState, auth: Auth) -> Router {
         .route("/session/{id}/usage", get(session_usage))
         .route("/session/{id}/revert", post(revert_session))
         .route("/session/{id}/permissions/{perm}", post(reply_permission))
+        .route("/session/{id}/questions/{qid}", post(reply_question))
         .route("/session/{id}/status", get(session_status))
         .route("/session/{id}/unrevert", post(unrevert_session))
         .route("/session/{id}/diff", get(session_diff))
         .route("/config", get(get_config).patch(patch_config))
         .route("/agent", get(list_agents))
+        .route("/model", get(list_models))
         .route("/event", get(sse_events))
         .route("/global/event", get(sse_events))
         .route("/command", get(list_commands))
@@ -690,6 +967,7 @@ async fn delete_session(State(s): State<AppState>, AxumPath(id): AxumPath<String
         token.cancel();
     }
     drain_pending(&s.pending_perms, &id);
+    drain_pending_questions(&s.pending_questions, &id);
     let deleted = s.db.delete_session(&id).map_err(internal)?;
     s.emit(json!({"type": "session.deleted", "sessionID": id}));
     Ok(Json(json!({"deleted": deleted})))
@@ -854,6 +1132,7 @@ struct RunGuard {
     >,
     steers: SteerMap,
     pending: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>,
+    pending_questions: AppStatePendingQuestions,
     bus: broadcast::Sender<Value>,
     events: EventLog,
     id: String,
@@ -876,7 +1155,7 @@ impl Drop for RunGuard {
                 steers.remove(&self.id);
             }
         }
-        // Parked permission asks must not outlive the run.
+        // Parked permission asks and questions must not outlive the run.
         if let Ok(mut pending) = self.pending.lock() {
             let ids: Vec<String> = pending
                 .iter()
@@ -885,7 +1164,19 @@ impl Drop for RunGuard {
                 .collect();
             for id in ids {
                 if let Some(perm) = pending.remove(&id) {
-                    let _ = perm.reply.send(freedas_tools::PermissionReply::Reject);
+                    let _ = perm.reply.send(freedas_session::ApprovalDecision::Reject);
+                }
+            }
+        }
+        if let Ok(mut pending_q) = self.pending_questions.lock() {
+            let ids: Vec<String> = pending_q
+                .iter()
+                .filter(|(_, q)| q.session_id == self.id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if let Some(q) = pending_q.remove(&id) {
+                    let _ = q.reply.send(freedas_tools::QuestionReply::Declined);
                 }
             }
         }
@@ -975,11 +1266,13 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
     let aborts = s.aborts.clone();
     let steers = s.steers.clone();
     let pending = s.pending_perms.clone();
+    let pending_questions = s.pending_questions.clone();
     tokio::spawn(async move {
         let guard = RunGuard {
             aborts: aborts.clone(),
             steers: steers.clone(),
             pending: pending.clone(),
+            pending_questions: pending_questions.clone(),
             bus: bus.clone(),
             events: events.clone(),
             id: session_id.clone(),
@@ -1000,12 +1293,55 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                     .map(|r| r.agent)
             })
             .unwrap_or_else(|| cfg.default_agent.clone());
-        let runner = freedas_session::Runner::new(
-            db,
-            paths.clone(),
-            cfg.clone(),
-            freedas_catalog::builtin_catalog(),
-        );
+        let runner = freedas_session::Runner::with_builtin_catalog(db, paths.clone(), cfg.clone());
+        let sse_approver = Arc::new(SseApprover {
+            session_id: session_id.clone(),
+            bus: bus.clone(),
+            events: events.clone(),
+            pending: pending.clone(),
+            pending_questions: pending_questions.clone(),
+            paths: paths.clone(),
+        });
+        let run_events: freedas_session::RunEventSink = {
+            let bus = bus.clone();
+            let events = events.clone();
+            let session_id = session_id.clone();
+            Arc::new(move |ev: &freedas_session::RunEvent| match ev {
+                freedas_session::RunEvent::PermissionResolved {
+                    action,
+                    resource,
+                    persisted_prefix: Some(prefix),
+                    ..
+                } => {
+                    emit(
+                        &bus,
+                        &events,
+                        json!({
+                            "type": "permission.prefix_persisted",
+                            "sessionID": session_id,
+                            "action": action,
+                            "resource": resource,
+                            "prefix": prefix,
+                        }),
+                    );
+                }
+                freedas_session::RunEvent::Warning {
+                    message,
+                    source: Some(source),
+                } if source == "permission" => {
+                    emit(
+                        &bus,
+                        &events,
+                        json!({
+                            "type": "session.marker",
+                            "sessionID": session_id,
+                            "marker": format!("warning: {message}"),
+                        }),
+                    );
+                }
+                _ => {}
+            })
+        };
         emit(
             &bus,
             &events,
@@ -1088,13 +1424,9 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                     }),
                     headless: false,
                     mcp_disabled: Vec::new(),
-                    approver: Some(Arc::new(SseApprover {
-                        session_id: session_id.clone(),
-                        bus: bus.clone(),
-                        events: events.clone(),
-                        pending: pending.clone(),
-                        paths: paths.clone(),
-                    })),
+                    approver: Some(sse_approver.clone()),
+                    interactive: Some(sse_approver),
+                    events: Some(run_events),
                     session_rules: Default::default(),
                     output_schema,
                     steer_queue: Some(steer_queue),
@@ -1215,12 +1547,7 @@ fn runner_for(s: &AppState) -> freedas_session::Runner {
         eprintln!("config: {e}");
         Default::default()
     });
-    freedas_session::Runner::new(
-        s.db.clone(),
-        s.paths.clone(),
-        cfg,
-        freedas_catalog::builtin_catalog(),
-    )
+    freedas_session::Runner::with_builtin_catalog(s.db.clone(), s.paths.clone(), cfg)
 }
 
 async fn abort_session(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
@@ -1237,8 +1564,9 @@ async fn abort_session(State(s): State<AppState>, AxumPath(id): AxumPath<String>
             true
         })
         .unwrap_or(false);
-    // Unblock a tool parked on a permission prompt; the run is going away.
+    // Unblock any tool parked on a permission or question prompt; the run is going away.
     drain_pending(&s.pending_perms, &id);
+    drain_pending_questions(&s.pending_questions, &id);
     Ok(Json(json!({"aborted": cancelled})))
 }
 
@@ -1298,38 +1626,134 @@ async fn unrevert_session(State(s): State<AppState>, AxumPath(id): AxumPath<Stri
     }
 }
 
-/// Diff between this session's first and last snapshots. Scoping to the
-/// session's shadow-git commits keeps unrelated working-tree changes out.
-async fn session_diff(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
+#[derive(Deserialize, Default)]
+struct DiffQuery {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn working_tree_diff(root: &std::path::Path) -> (String, Vec<String>) {
+    let inside = freedas_git::git_text(&["rev-parse", "--is-inside-work-tree"], root)
+        .await
+        .map(|t| t.trim() == "true")
+        .unwrap_or(false);
+    if !inside {
+        return (String::new(), Vec::new());
+    }
+    let diff =
+        match freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff", "HEAD"], root).await {
+            Ok(text) => text,
+            Err(_) => freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff"], root)
+                .await
+                .unwrap_or_default(),
+        };
+    let status =
+        freedas_git::git_text(&["status", "--porcelain", "--untracked-files=normal"], root)
+            .await
+            .unwrap_or_default();
+    let untracked = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("?? "))
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    (diff, untracked)
+}
+
+/// Diff for a session: compares shadow-git snapshots when available and falls
+/// back to working-tree `git diff HEAD` (plus untracked files) when requested
+/// via `?scope=working` or when snapshots have no recorded diff yet.
+async fn session_diff(
+    State(s): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<DiffQuery>,
+) -> ApiResult {
     let Some(full) = session_for(&s, &id)? else {
         return Err(missing(format!("session {id} not found")));
     };
-    let snapshots = s.db.list_snapshot_rows(&id).map_err(internal)?;
+    let scope = q.scope.as_deref().unwrap_or("auto");
     let mut diff = String::new();
-    if snapshots.len() >= 2 {
-        let repo = s
-            .paths
-            .snapshot_dir(&full.project_id)
-            .join("repo.git")
-            .to_string_lossy()
-            .to_string();
-        let first = snapshots[0].commit_sha.clone();
-        let last = snapshots[snapshots.len() - 1].commit_sha.clone();
-        diff = freedas_git::git_text(
-            &[
-                "--git-dir",
-                repo.as_str(),
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                first.as_str(),
-                last.as_str(),
-            ],
-            &s.paths.project_root,
-        )
-        .await
-        .unwrap_or_default();
+    let mut untracked: Vec<String> = Vec::new();
+    let mut source = "snapshot";
+
+    if scope == "working" {
+        (diff, untracked) = working_tree_diff(&s.paths.project_root).await;
+        source = "working_tree";
+    } else {
+        let snapshots = s.db.list_snapshot_rows(&id).map_err(internal)?;
+        let repo = s.paths.snapshot_dir(&full.project_id).join("repo.git");
+        if !snapshots.is_empty() && repo.exists() {
+            let repo_str = repo.to_string_lossy().to_string();
+            let first = snapshots[0].commit_sha.as_str();
+            if scope == "snapshot" && snapshots.len() >= 2 {
+                let last = snapshots[snapshots.len() - 1].commit_sha.as_str();
+                diff = freedas_git::git_text(
+                    &[
+                        "--git-dir",
+                        repo_str.as_str(),
+                        "diff",
+                        "--no-color",
+                        "--no-ext-diff",
+                        first,
+                        last,
+                    ],
+                    &s.paths.project_root,
+                )
+                .await
+                .unwrap_or_default();
+            } else {
+                // Compare the session's initial snapshot against the working
+                // tree when in `auto` mode (so 1-turn and latest-turn edits
+                // are included), or fall back to `first..last` if needed.
+                let wt_arg = format!("--work-tree={}", s.paths.project_root.display());
+                diff = freedas_git::git_text(
+                    &[
+                        "--git-dir",
+                        repo_str.as_str(),
+                        wt_arg.as_str(),
+                        "diff",
+                        "--no-color",
+                        "--no-ext-diff",
+                        first,
+                    ],
+                    &s.paths.project_root,
+                )
+                .await
+                .unwrap_or_default();
+                if diff.is_empty() && snapshots.len() >= 2 {
+                    let last = snapshots[snapshots.len() - 1].commit_sha.as_str();
+                    diff = freedas_git::git_text(
+                        &[
+                            "--git-dir",
+                            repo_str.as_str(),
+                            "diff",
+                            "--no-color",
+                            "--no-ext-diff",
+                            first,
+                            last,
+                        ],
+                        &s.paths.project_root,
+                    )
+                    .await
+                    .unwrap_or_default();
+                }
+            }
+        }
+        if scope == "auto" {
+            let (wt_diff, wt_untracked) = working_tree_diff(&s.paths.project_root).await;
+            if diff.is_empty() && !wt_diff.is_empty() {
+                diff = wt_diff;
+                source = "working_tree";
+            }
+            if !wt_untracked.is_empty() {
+                untracked = wt_untracked;
+                if diff.is_empty() {
+                    source = "working_tree";
+                }
+            }
+        }
     }
+
     let mut files = Vec::new();
     let mut current: Option<(String, u32, u32)> = None;
     for line in diff.lines() {
@@ -1352,8 +1776,8 @@ async fn session_diff(State(s): State<AppState>, AxumPath(id): AxumPath<String>)
     Ok(Json(json!({
         "diff": diff,
         "files": files.iter().map(|(p, a, d)| json!({"path": p, "added": a, "removed": d})).collect::<Vec<_>>(),
-        // Snapshot diffs already include new files; kept for API shape.
-        "untracked": [],
+        "untracked": untracked,
+        "source": source,
     })))
 }
 
@@ -1802,28 +2226,35 @@ async fn sse_events(
             sent = sent.max(event.get("id").and_then(Value::as_u64).unwrap_or(0));
             yield Ok(sse_event(&event));
         }
-        // A parked permission ask this client never saw would leave the run
-        // waiting out the ten-minute timeout: hand it over now. The replay
-        // above already covered the asks inside the retained window, so only
-        // the ones it missed are sent again.
-        let parked: Vec<(String, (String, String, String, u64))> = s
+        // A parked permission or question ask this client never saw would leave
+        // the run waiting out the ten-minute timeout: hand it over now. The
+        // replay above already covered the asks inside the retained window, so
+        // only the ones it missed are sent again.
+        let parked_perms: Vec<(u64, Value)> = s
             .pending_perms
             .lock()
             .expect("pending_perms")
             .iter()
-            .map(|(id, perm)| (id.clone(), perm.summary()))
+            .map(|(id, perm)| (perm.event_id, perm.event_json(id)))
             .collect();
-        for (perm_id, (session_id, action, resource, event_id)) in parked {
+        for (event_id, payload) in parked_perms {
             if event_id <= sent || replayed.contains(&event_id) {
                 continue;
             }
-            yield Ok(sse_event(&json!({
-                "type": "permission.asked",
-                "sessionID": session_id,
-                "permissionID": perm_id,
-                "action": action,
-                "resource": resource,
-            })));
+            yield Ok(sse_event(&payload));
+        }
+        let parked_questions: Vec<(u64, Value)> = s
+            .pending_questions
+            .lock()
+            .expect("pending_questions")
+            .iter()
+            .map(|(id, q)| (q.event_id, q.event_json(id)))
+            .collect();
+        for (event_id, payload) in parked_questions {
+            if event_id <= sent || replayed.contains(&event_id) {
+                continue;
+            }
+            yield Ok(sse_event(&payload));
         }
         loop {
             match rx.recv().await {
@@ -1962,6 +2393,7 @@ async fn shutdown_signal(state: AppState) {
         .collect();
     for id in &sessions {
         drain_pending(&state.pending_perms, id);
+        drain_pending_questions(&state.pending_questions, id);
     }
     for token in state.aborts.lock().expect("aborts").values() {
         token.cancel();
@@ -2029,6 +2461,9 @@ mod tests {
                 session_id: "ses_1".into(),
                 action: "bash".into(),
                 resource: "git push".into(),
+                preview: None,
+                suggested_prefix: Some(vec!["git".into(), "push".into()]),
+                danger_reason: None,
                 event_id,
                 reply: tx,
             },
@@ -2402,11 +2837,288 @@ mod tests {
         assert!(merge_init_section("user prose\n<!-- freedas:init:begin -->\n", section).is_err());
         assert!(merge_init_section("user prose\n", section).is_ok());
     }
+
+    #[tokio::test]
+    async fn providers_and_models_expose_auth_and_variants() {
+        let (_dir, db, paths) = setup();
+        let server = app_with_auth(db, paths, Auth::default());
+        let json_hdr = [("content-type", "application/json")];
+
+        let (status, providers) = send(&server, "GET", "/provider", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let list = providers.as_array().expect("provider array");
+        for id in ["openai", "openai-codex", "anthropic", "ollama", "deepseek"] {
+            assert!(
+                list.iter().any(|p| p["id"] == id),
+                "missing provider {id} in {list:?}"
+            );
+        }
+
+        let (status, auth_map) = send(&server, "GET", "/provider/auth", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !auth_map["openai"]["oauth"]
+                .as_array()
+                .expect("oauth array")
+                .is_empty(),
+            "openai should advertise oauth login methods: {auth_map}"
+        );
+        assert!(
+            !auth_map["anthropic"]["oauth"]
+                .as_array()
+                .expect("oauth array")
+                .is_empty(),
+            "anthropic should advertise oauth login methods: {auth_map}"
+        );
+
+        let (status, saved) = send(
+            &server,
+            "PUT",
+            "/auth/anthropic",
+            Some(r#"{"api_key":"sk-ant-test-123456"}"#),
+            &json_hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["ok"], true);
+        assert_eq!(saved["id"], "anthropic");
+
+        let (status, providers_after) = send(&server, "GET", "/provider", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let anth = providers_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "anthropic")
+            .expect("anthropic entry");
+        assert_eq!(anth["connected"], true);
+
+        let (status, models) = send(&server, "GET", "/model?configured=true", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let mlist = models.as_array().expect("models array");
+        assert!(!mlist.is_empty());
+        assert!(mlist.iter().all(|m| m["configured"] == true));
+        assert!(
+            mlist.iter().any(|m| {
+                m["provider"] == "anthropic"
+                    && m["variants"].as_array().is_some_and(|v| !v.is_empty())
+            }),
+            "expected anthropic model with reasoning variants: {mlist:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_prefix_and_question_roundtrip() {
+        let (_dir, db, paths) = setup();
+        let state = AppState::new(db.clone(), paths.clone());
+        let pid = db.ensure_project(&paths.project_root).expect("project");
+        let sid = db
+            .create_session(&pid, "build", "t", None)
+            .expect("session");
+
+        let (ptx, prx) = std::sync::mpsc::channel();
+        state.pending_perms.lock().expect("perms").insert(
+            "perm_prefix".into(),
+            PendingPerm {
+                session_id: sid.clone(),
+                action: "bash".into(),
+                resource: "cargo test -p freedas-server".into(),
+                preview: None,
+                suggested_prefix: Some(vec!["cargo".into(), "test".into()]),
+                danger_reason: None,
+                event_id: 1,
+                reply: ptx,
+            },
+        );
+        let (dtx, drx) = std::sync::mpsc::channel();
+        state.pending_perms.lock().expect("perms").insert(
+            "perm_danger".into(),
+            PendingPerm {
+                session_id: sid.clone(),
+                action: "bash".into(),
+                resource: "rm -rf /tmp/x".into(),
+                preview: None,
+                suggested_prefix: None,
+                danger_reason: Some("recursive delete".into()),
+                event_id: 2,
+                reply: dtx,
+            },
+        );
+        let (qtx, qrx) = std::sync::mpsc::channel();
+        state.pending_questions.lock().expect("questions").insert(
+            "qst_1".into(),
+            PendingQuestion {
+                session_id: sid.clone(),
+                prompt: freedas_tools::QuestionPrompt {
+                    question: "Which DB?".into(),
+                    options: vec![freedas_tools::QuestionOption {
+                        label: "SQLite".into(),
+                        description: "Embedded".into(),
+                    }],
+                    allow_freeform: true,
+                },
+                event_id: 3,
+                reply: qtx,
+            },
+        );
+
+        let sse_initial = sse_frames(state.clone(), None).await;
+        assert!(sse_initial.contains("question.asked"), "{sse_initial}");
+        assert!(sse_initial.contains("qst_1"), "{sse_initial}");
+        assert!(sse_initial.contains("suggested_prefix"), "{sse_initial}");
+
+        let server = router(state, Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        // Danger prompt without suggested_prefix refuses `prefix` with 400 and stays parked.
+        let (status, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/permissions/perm_danger"),
+            Some(r#"{"response":"prefix"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/permissions/perm_danger"),
+            Some(r#"{"response":"once"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(drx.recv().unwrap(), freedas_session::ApprovalDecision::Once);
+
+        // Prefix prompt accepts `prefix` and unblocks AllowPrefix.
+        let (status, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/permissions/perm_prefix"),
+            Some(r#"{"response":"prefix"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            prx.recv().unwrap(),
+            freedas_session::ApprovalDecision::AllowPrefix(vec!["cargo".into(), "test".into()])
+        );
+
+        // Question reply supports structured choice + text.
+        let (status, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/questions/qst_1"),
+            Some(r#"{"selected":["SQLite"],"text":"local only"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            qrx.recv().unwrap(),
+            freedas_tools::QuestionReply::Answered(freedas_tools::QuestionResponse {
+                selected: vec!["SQLite".into()],
+                text: Some("local only".into()),
+                declined: false,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_and_working_tree_diff_work() {
+        let (_dir, db, paths) = setup();
+        let state = AppState::new(db.clone(), paths.clone());
+        let pid = db.ensure_project(&paths.project_root).expect("project");
+        let sid = db
+            .create_session(&pid, "build", "t", None)
+            .expect("session");
+
+        // Prepare a git repo with an edited file and an untracked file.
+        let root = &paths.project_root;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "a.txt"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("new.txt"), "fresh\n").unwrap();
+
+        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        state
+            .steers
+            .lock()
+            .unwrap()
+            .insert(sid.clone(), queue.clone());
+        let server = router(state, Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        let (status, steered) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/steer"),
+            Some(r#"{"text":"focus on tests"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(steered["queued"], true);
+        assert_eq!(
+            queue.lock().unwrap().pop_front().as_deref(),
+            Some("focus on tests")
+        );
+
+        let (status, diff) = send(
+            &server,
+            "GET",
+            &format!("/session/{sid}/diff?scope=working"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(diff["source"], "working_tree");
+        assert!(diff["diff"].as_str().unwrap().contains("+two"));
+        assert_eq!(diff["files"][0]["path"], "a.txt");
+        assert_eq!(diff["files"][0]["added"], 1);
+        assert_eq!(diff["untracked"][0], "new.txt");
+    }
 }
 
 #[derive(serde::Deserialize)]
 pub struct PermissionReplyBody {
     pub response: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<Vec<String>>,
 }
 
 async fn reply_permission(
@@ -2414,14 +3126,12 @@ async fn reply_permission(
     AxumPath((session_id, perm)): AxumPath<(String, String)>,
     Json(body): Json<PermissionReplyBody>,
 ) -> ApiResult {
-    let reply = match body.response.as_deref() {
-        Some("always") => freedas_tools::PermissionReply::Always,
-        Some("once") => freedas_tools::PermissionReply::Once,
-        _ => freedas_tools::PermissionReply::Reject,
-    };
+    if session_for(&s, &session_id)?.is_none() {
+        return Err(missing(format!("session {session_id} not found")));
+    }
     let mut pending = s.pending_perms.lock().expect("pending_perms");
-    match pending.get(&perm) {
-        Some(p) if p.session_id == session_id => {}
+    let suggested = match pending.get(&perm) {
+        Some(p) if p.session_id == session_id => p.suggested_prefix.clone(),
         Some(_) => {
             return Err((
                 StatusCode::CONFLICT,
@@ -2429,9 +3139,119 @@ async fn reply_permission(
             ));
         }
         None => return Err(missing("unknown or answered permission")),
-    }
+    };
+    let raw = body.response.as_deref().unwrap_or("reject").trim();
+    let lower = raw.to_ascii_lowercase();
+    let decision = if matches!(lower.as_str(), "p" | "prefix" | "allow_prefix") {
+        let words: Vec<String> = body
+            .prefix
+            .unwrap_or_else(|| suggested.unwrap_or_default())
+            .into_iter()
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.is_empty() {
+            return Err(bad_request("prefix not available for this request"));
+        }
+        freedas_session::ApprovalDecision::AllowPrefix(words)
+    } else if let Some(rest) = lower
+        .strip_prefix("prefix:")
+        .or_else(|| lower.strip_prefix("allow_prefix:"))
+    {
+        let start = raw.len() - rest.len();
+        let words: Vec<String> = raw[start..]
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        if words.is_empty() {
+            return Err(bad_request("non-empty prefix required"));
+        }
+        freedas_session::ApprovalDecision::AllowPrefix(words)
+    } else {
+        match lower.as_str() {
+            "always" | "allow_always" | "a" => freedas_session::ApprovalDecision::Always,
+            "once" | "allow_once" | "allow" | "y" | "yes" => {
+                freedas_session::ApprovalDecision::Once
+            }
+            _ => freedas_session::ApprovalDecision::Reject,
+        }
+    };
     let perm = pending.remove(&perm).expect("checked above");
-    let _ = perm.reply.send(reply);
+    let _ = perm.reply.send(decision);
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct QuestionReplyBody {
+    #[serde(default)]
+    pub selected: Vec<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub declined: bool,
+    #[serde(default)]
+    pub response: Option<String>,
+}
+
+async fn reply_question(
+    State(s): State<AppState>,
+    AxumPath((session_id, qid)): AxumPath<(String, String)>,
+    Json(body): Json<QuestionReplyBody>,
+) -> ApiResult {
+    if session_for(&s, &session_id)?.is_none() {
+        return Err(missing(format!("session {session_id} not found")));
+    }
+    let mut pending = s.pending_questions.lock().expect("pending_questions");
+    let prompt = match pending.get(&qid) {
+        Some(q) if q.session_id == session_id => q.prompt.clone(),
+        Some(_) => {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({"error": "question belongs to another session"})),
+            ));
+        }
+        None => return Err(missing("unknown or answered question")),
+    };
+    let selected: Vec<String> = body
+        .selected
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let text = body
+        .text
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let reply = if body.declined {
+        freedas_tools::QuestionReply::Declined
+    } else if !selected.is_empty() || text.is_some() {
+        if selected.is_empty() && !prompt.allow_freeform {
+            if let Some(raw) = text.as_deref() {
+                match freedas_tools::QuestionReply::parse(raw, Some(&prompt)) {
+                    freedas_tools::QuestionReply::Declined => {
+                        return Err(bad_request("select one of the offered options"));
+                    }
+                    other => other,
+                }
+            } else {
+                return Err(bad_request("select one of the offered options"));
+            }
+        } else {
+            freedas_tools::QuestionReply::Answered(freedas_tools::QuestionResponse {
+                selected,
+                text,
+                declined: false,
+            })
+        }
+    } else if let Some(raw) = body.response.as_deref() {
+        freedas_tools::QuestionReply::parse(raw, Some(&prompt))
+    } else {
+        return Err(bad_request(
+            "question reply requires selected, text, response, or declined=true",
+        ));
+    };
+    let q = pending.remove(&qid).expect("checked above");
+    let _ = q.reply.send(reply);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -2446,7 +3266,7 @@ async fn session_status(State(s): State<AppState>, AxumPath(id): AxumPath<String
 }
 
 async fn openapi_doc() -> Json<Value> {
-    let routes: [(&str, &[&str]); 45] = [
+    let routes: [(&str, &[&str]); 47] = [
         ("/global/health", &["get"]),
         ("/global/event", &["get"]),
         ("/event", &["get"]),
@@ -2481,6 +3301,7 @@ async fn openapi_doc() -> Json<Value> {
         ("/session/{id}/usage", &["get"]),
         ("/session/{id}/status", &["get"]),
         ("/session/{id}/permissions/{perm}", &["post"]),
+        ("/session/{id}/questions/{qid}", &["post"]),
         ("/find", &["get"]),
         ("/find/file", &["get"]),
         ("/find/symbol", &["get"]),
@@ -2491,6 +3312,7 @@ async fn openapi_doc() -> Json<Value> {
         ("/formatter", &["get"]),
         ("/mcp", &["get", "post"]),
         ("/agent", &["get"]),
+        ("/model", &["get"]),
         ("/command", &["get"]),
     ];
     let mut paths = serde_json::Map::new();
@@ -2717,6 +3539,7 @@ async fn shell_session(
             bus: s.bus.clone(),
             events: s.events.clone(),
             pending: s.pending_perms.clone(),
+            pending_questions: s.pending_questions.clone(),
             paths: s.paths.clone(),
         })),
         db: Some(s.db.clone()),
@@ -2963,32 +3786,140 @@ async fn formatter_status() -> Json<Value> {
     Json(json!({"status": "none"}))
 }
 
-const PROVIDER_IDS: [&str; 7] = [
-    "anthropic",
-    "openai",
-    "google",
-    "openrouter",
-    "opencode-go",
-    "opencode-zen",
-    "fake",
-];
+#[derive(Deserialize, Default)]
+struct ModelQuery {
+    #[serde(default)]
+    configured: Option<bool>,
+}
+
+fn model_entry(model: &freedas_catalog::ModelInfo, configured: bool) -> Value {
+    let mut v = serde_json::to_value(model).unwrap_or_default();
+    if let Some(map) = v.as_object_mut() {
+        map.insert("full_id".into(), json!(model.full_id()));
+        map.insert("configured".into(), json!(configured));
+        map.insert("routable".into(), json!(model.routable()));
+    }
+    v
+}
+
+async fn list_models(State(s): State<AppState>, Query(q): Query<ModelQuery>) -> Json<Value> {
+    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_else(|e| {
+        eprintln!("config: {e}");
+        Default::default()
+    });
+    let configured = freedas_provider::configured_catalog_with_home(
+        &s.paths.data_dir,
+        Some(&s.paths.home),
+        Some(&cfg),
+    );
+    let configured_ids: std::collections::HashSet<(String, String)> = configured
+        .iter()
+        .map(|m| (m.provider.clone(), m.id.clone()))
+        .collect();
+    let mut out: Vec<Value> = configured.iter().map(|m| model_entry(m, true)).collect();
+    if q.configured != Some(true) {
+        for m in freedas_catalog::builtin() {
+            if cfg.provider_enabled(&m.provider)
+                && !configured_ids.contains(&(m.provider.clone(), m.id.clone()))
+            {
+                out.push(model_entry(m, false));
+            }
+        }
+    }
+    Json(json!(out))
+}
 
 async fn list_providers(State(s): State<AppState>) -> Json<Value> {
+    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_else(|e| {
+        eprintln!("config: {e}");
+        Default::default()
+    });
+    let auth = freedas_provider::active_auth_status(&s.paths.data_dir, Some(&cfg));
+    let mut ids: Vec<String> = freedas_provider::known_provider_ids()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for p in &auth.providers {
+        if !ids.iter().any(|existing| existing == &p.provider) {
+            ids.push(p.provider.clone());
+        }
+    }
     Json(json!(
-        PROVIDER_IDS
-            .iter()
-            .map(|id| json!({
-                "id": id,
-                "connected": freedas_provider::credentials::api_key_for(&s.paths.data_dir, id).is_some(),
-            }))
+        ids.into_iter()
+            .map(|id| {
+                let status = auth.providers.iter().find(|p| p.provider == id);
+                let methods = freedas_provider::provider_login_methods(&id);
+                let oauth: Vec<&str> = methods
+                    .iter()
+                    .filter(|m| {
+                        matches!(
+                            m.kind,
+                            freedas_provider::LoginMethodKind::OAuthBrowser
+                                | freedas_provider::LoginMethodKind::OAuthDevice
+                        )
+                    })
+                    .map(|m| m.login_id.as_str())
+                    .collect();
+                let connected = status.is_some_and(|p| p.enabled && !p.expired);
+                json!({
+                    "id": id,
+                    "connected": connected,
+                    "enabled": cfg.provider_enabled(&id),
+                    "source": status.map(|p| &p.source),
+                    "sources": status.map(|p| p.sources.as_slice()).unwrap_or(&[]),
+                    "detail": status.map(|p| p.detail.as_str()).unwrap_or(""),
+                    "masked_preview": status.and_then(|p| p.masked_preview.as_deref()),
+                    "expired": status.is_some_and(|p| p.expired),
+                    "supports_chat": status.map(|p| p.supports_chat).unwrap_or(true),
+                    "oauth": oauth,
+                    "login_methods": methods,
+                })
+            })
             .collect::<Vec<_>>()
     ))
 }
 
 async fn provider_auth() -> Json<Value> {
     let mut out = serde_json::Map::new();
-    for id in PROVIDER_IDS {
-        out.insert(id.to_string(), json!({"api_key": ["api_key"], "oauth": []}));
+    for id in freedas_provider::known_provider_ids() {
+        let methods = freedas_provider::provider_login_methods(id);
+        let api_key: Vec<&str> = if methods
+            .iter()
+            .any(|m| m.kind == freedas_provider::LoginMethodKind::ApiKey)
+        {
+            vec!["api_key"]
+        } else {
+            Vec::new()
+        };
+        let oauth: Vec<Value> = methods
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.kind,
+                    freedas_provider::LoginMethodKind::OAuthBrowser
+                        | freedas_provider::LoginMethodKind::OAuthDevice
+                )
+            })
+            .map(|m| {
+                json!({
+                    "id": m.login_id,
+                    "kind": m.kind,
+                    "label": m.label,
+                })
+            })
+            .collect();
+        let local = methods
+            .iter()
+            .any(|m| m.kind == freedas_provider::LoginMethodKind::LocalNoAuth);
+        out.insert(
+            id.to_string(),
+            json!({
+                "api_key": api_key,
+                "oauth": oauth,
+                "local": local,
+                "methods": methods,
+            }),
+        );
     }
     Json(Value::Object(out))
 }
@@ -3004,11 +3935,16 @@ async fn set_auth(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<AuthBody>,
 ) -> ApiResult {
-    let Some(key) = body.api_key.filter(|k| !k.is_empty()) else {
+    let Some(key) = body.api_key.filter(|k| !k.trim().is_empty()) else {
         return Err(bad_request("api_key required"));
     };
-    freedas_provider::credentials::store(&s.paths.data_dir, &id, &key).map_err(internal)?;
-    Ok(Json(json!({"ok": true, "id": id})))
+    let outcome =
+        freedas_provider::save_api_key(&s.paths.data_dir, &id, &key).map_err(bad_request)?;
+    Ok(Json(json!({
+        "ok": true,
+        "id": outcome.provider,
+        "masked_preview": outcome.masked_preview,
+    })))
 }
 
 /// Remote MCP endpoints must be https and resolve to public addresses;

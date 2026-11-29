@@ -13,16 +13,19 @@ permission rules. `freedas agent list` prints what is active.
 | `explore` | subagent | `edit` deny, `bash` deny | Codebase search returning a file map |
 | `general` | subagent | `task` deny | Research subagent that cannot spawn further subagents |
 
-Start a session on another agent with `--agent <id>`, `/agents`, or `Tab`.
-`default_agent` in config sets the initial one.
+Start a session on another agent with `--agent <id>`, `/agents`, `Tab`, or
+`Shift+Tab`. `default_agent` in config sets the initial one.
 
 ## Custom agents
 
-Project agents only load when the project layer is trusted: set
-`trust_project_code` in a global config (or `FREEDAS_TRUST_PROJECT_CODE=1`)
-or they are ignored. A project file also cannot disable a built-in, change a
-built-in's `mode` to anything but `subagent`, pin `model`, or deny more than
-its own rules subsume.
+Project agents under `.freedas/agents/` only load when the project layer is
+trusted (`trust_project_code` in global config or `FREEDAS_TRUST_PROJECT_CODE=1`,
+unless `FREEDAS_DISABLE_PROJECT_CONFIG=1`). Even when trusted to load, project
+agent files keep repository constraints: their `mode` defaults to `subagent` and
+`primary` is demoted to `subagent`, their `model` pin is ignored, their prompt
+body is fenced, `disable: true` cannot remove a built-in, custom non-deny
+overrides cannot widen a built-in `deny`, and project rules can only narrow
+permissions (`ask`/`deny`).
 
 A custom agent is a Markdown file in `.freedas/agents/` (project) or
 `~/.config/freedas/agents/` (global). Nested paths become IDs

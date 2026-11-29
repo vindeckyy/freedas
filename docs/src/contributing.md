@@ -7,7 +7,7 @@ at the repository root. Summary:
 
 - Rust pinned by `rust-toolchain.toml` (edition 2024); `rustup` installs it.
 - No Node.js, Python, or Go needed to build or run.
-- `just` is optional; every recipe maps to a `cargo` command.
+- `just` is optional; its recipes wrap the `cargo` and helper commands below.
 
 ```sh
 rustup show

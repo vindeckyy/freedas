@@ -14,7 +14,7 @@ freedas serve --cors http://localhost:3000 --cors https://app.example.com
 
 - Default bind is `127.0.0.1`, port `server.port` (default 4096).
 - A non-loopback `--hostname` is refused without `--allow-remote` **and** one of `FREEDAS_SERVER_TOKEN` or `FREEDAS_SERVER_PASSWORD`; the server exits with an error otherwise.
-- On loopback, requests whose `Host` header is not loopback are rejected (HTTP/1.0 requests without a Host pass).
+- On loopback, requests whose `Host` header is not loopback are rejected (missing `Host` headers are also rejected unless `FREEDAS_SERVER_ALLOW_MISSING_HOST=1` is set).
 
 Authentication (both optional, env-configured):
 
@@ -41,8 +41,9 @@ All JSON, camelCase.
 | GET | `/vcs` | branch, default branch, status |
 | GET/PATCH | `/config` | Read / update effective config |
 | GET | `/agent` | Agents |
-| GET | `/provider` | Providers |
-| GET | `/provider/auth` | Auth methods |
+| GET | `/model` | Catalog models and reasoning variants (`?configured=true` filters to ready providers) |
+| GET | `/provider` | Known providers, active auth status, and login methods |
+| GET | `/provider/auth` | Supported API key, OAuth, and local auth methods per provider |
 | PUT | `/auth/{id}` | Set a credential |
 | GET/POST | `/mcp` | MCP status / add server |
 | GET | `/command` | Commands |
@@ -60,37 +61,42 @@ All JSON, camelCase.
 | GET | `/session/{id}/children` | Child sessions |
 | GET | `/session/{id}/todo` | Todos |
 | GET | `/session/{id}/message` | List messages |
-| POST | `/session/{id}/message` | Prompt and wait (`{"text","auto"}`) |
-| POST | `/session/{id}/prompt_async` | Prompt without waiting |
+| POST | `/session/{id}/message` | Admit a prompt (`{"text","auto","manual","model","variant","output_schema","goal"}`) and stream on `/event` |
+| POST | `/session/{id}/prompt_async` | Alias that admits a prompt and streams on `/event` |
 | POST | `/session/{id}/command` | Run a slash command (`{"name","args"}`) |
 | POST | `/session/{id}/shell` | Run a shell command through the permission-checked bash tool |
 | POST | `/session/{id}/init` | Create/update `AGENTS.md` |
 | POST | `/session/{id}/fork` | Fork at a message |
 | POST | `/session/{id}/abort` | Cancel the run |
 | GET | `/session/{id}/usage` | Tokens and cost |
-| GET | `/session/{id}/diff` | Working-tree diff, per-file stat, untracked list |
+| GET | `/session/{id}/diff` | Session snapshot or working-tree diff (`?scope=auto\|working\|snapshot`), per-file stats, untracked list |
 | GET | `/session/{id}/status` | Status |
 | POST | `/session/{id}/summarize` | Compact the transcript |
 | POST | `/session/{id}/revert` | Undo the last turn (`{"redo": true}` re-applies) |
 | POST | `/session/{id}/unrevert` | Redo |
-| POST | `/session/{id}/permissions/{perm}` | Reply to a permission ask |
-| GET | `/session/{id}/message/{messageID}` | One message |
+| POST | `/session/{id}/archive` | Archive an idle session |
+| POST | `/session/{id}/unarchive` | Unarchive an idle session |
+| POST | `/session/{id}/steer` | Queue a live steering message for an active run |
+| POST | `/session/{id}/permissions/{perm}` | Reply to a permission ask (`once`, `always`, `reject`, `prefix` / `allow_prefix`) |
+| POST | `/session/{id}/questions/{qid}` | Reply to a structured question ask (`selected`, `text`, `declined`, `response`) |
 
 ## SSE events
 
 `GET /event` streams typed events: `server.connected`, `server.lagged`,
 `server.gap`, `session.created`, `session.deleted`, `session.updated`, `session.status`,
-`session.idle`, `session.stopped`, `session.error`, `session.reverted`,
+`session.idle`, `session.stopped`, `session.steered`, `session.error`, `session.reverted`,
 `session.marker`, `message.updated`, `message.part.delta`,
 `message.part.updated`, `permission.asked`, `permission.replied`,
+`permission.prefix_persisted`, `question.asked`, `question.answered`,
 `tool.result`. Each carries `id`, `timestamp`, and `sessionID` where
 applicable. Usage totals are pulled from `GET /session/{id}/usage` rather
 than streamed.
 
-A client that connects while a permission request is still parked is sent
-that `permission.asked` event, unless it already received it - the frame is
-repeated without an `id`, so the client's replay position does not move past
-events it has not seen.
+`permission.asked` includes optional `preview`, `suggested_prefix`, and
+`danger_reason` fields. A client that connects while a permission or question
+request is still parked is sent that `permission.asked` or `question.asked`
+event, unless it already received it - the frame is repeated without an `id`, so
+the client's replay position does not move past events it has not seen.
 
 `server.lagged` and `server.gap` mean the client missed events. The web UI
 refetches the transcript, and `freedas attach` prints a warning that the view

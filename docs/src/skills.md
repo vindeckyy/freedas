@@ -8,12 +8,13 @@ command (`/<id>`) and the model can load it through the `skill` tool.
 
 Project-scoped skills (`.freedas/skills`, `.claude/skills`, `.agents/skills`)
 load only when the project layer is trusted (`trust_project_code` or
-`FREEDAS_TRUST_PROJECT_CODE=1`); untrusted sources are skipped with a
-warning. A shadowed skill — one whose ID collides with an earlier source —
-is flagged in `skill list` at every scope it appears in.
+`FREEDAS_TRUST_PROJECT_CODE=1`); untrusted sources are skipped. When a skill
+ID collides with an earlier source, discovery logs a shadowing warning to
+stderr.
 
 Sources are searched in this order; a later source replaces an earlier skill
-with the same ID:
+with the same ID, except a project-scoped skill keeps winning over a global
+one:
 
 1. `~/.claude/skills`, then project `.claude/skills` from the project root down to the cwd
 2. `~/.agents/skills`, then project `.agents/skills` the same way
@@ -52,13 +53,14 @@ learner only replaces an auto-generated skill when the new draft is shorter.
 
 ## Skill learner
 
-After a session completes a multi-tool run (3+ tool calls) with
-`memory.distill.enabled`, Freedas drafts a skill into
-`~/.config/freedas/skills/auto-<slug>/SKILL.md` from the last successful
-prompt and result. A hand-written skill with the same ID is never overwritten.
+After a non-subagent session completes a multi-tool run (3+ tool calls),
+Freedas drafts a skill into `~/.config/freedas/skills/auto-<slug>/SKILL.md`
+from the last successful prompt and result, asking for approval before
+writing (`freedas/needs-review: true`; headless runs without an approver skip
+the write). A hand-written skill with the same ID is never overwritten.
 
 - `freedas skill list --auto` lists learned skills.
-- `freedas skill forget <id>` deletes a skill directory from the project or global folder.
+- `freedas skill forget <id>` deletes a skill directory or flat `.md` file from every matching project or global root.
 
 ## Team registry
 
@@ -67,14 +69,14 @@ control plane (`/registry/skills/...`), using the stored `control` credential.
 
 ```bash
 freedas skill list               # registry skills (needs control-plane auth)
-freedas skill list --local       # discovered local skills
+freedas skill list --local       # discovered global local skills
 freedas skill list --auto        # learned skills
 freedas skill push <name> [--dir <path>]
 freedas skill pull <name> [--global] [--force]
 ```
 
 `push` packs the directory into a gzip tarball and uploads it with a SHA-256
-— registry writes need an owner/admin role on the workspace. `pull` verifies
+(registry writes need an owner/admin role on the workspace). `pull` verifies
 the hash, requires the registry URL to be HTTPS (loopback exempt), and
 extracts to `.freedas/skills/<name>` (or `~/.config/freedas/skills/` with
 `--global`), rejecting entries that escape the target directory. If the
