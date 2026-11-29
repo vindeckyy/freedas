@@ -1,5 +1,7 @@
 //! Permission rule engine: allow/ask/deny with whole-string globs, last match wins.
 
+pub mod execpolicy;
+
 use freedas_core::FreedasError;
 use freedas_core::config::{Config, PermissionRule};
 
@@ -119,7 +121,7 @@ fn fold_rules<'a>(
 ) -> Option<Effect> {
     let mut effect = None;
     for r in rules {
-        if r.action != "*" && r.action != action {
+        if r.action != "*" && r.action != action && !glob_match(&r.action, action) {
             continue;
         }
         let mut pat = r.resource.as_str();
@@ -1448,6 +1450,25 @@ mod tests {
         assert_eq!(resolve(&cfg, "read", "src/main.rs", &[]), Effect::Allow);
         assert_eq!(
             resolve(&cfg, "external_directory", "/etc/passwd", &[]),
+            Effect::Ask
+        );
+    }
+
+    #[test]
+    fn action_globs_group_related_tools() {
+        let mut config = Config::default();
+        config.permission.rules.clear();
+        config
+            .permission
+            .rules
+            .push(PermissionRule::new("mcp_linear__*", "*", "deny"));
+        assert_eq!(
+            resolve(&config, "mcp_linear__create_issue", "*", &[]),
+            Effect::Deny
+        );
+        // A non-matching MCP bridge still falls through to the default ask.
+        assert_eq!(
+            resolve(&config, "mcp_github__create_issue", "*", &[]),
             Effect::Ask
         );
     }

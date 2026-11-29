@@ -39,6 +39,80 @@ pub struct ModelRef {
     pub variant: Option<String>,
 }
 
+/// Maximum raw size accepted for one attached image (10 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum number of images carried in one run/step batch.
+pub const MAX_IMAGE_COUNT: usize = 8;
+/// Maximum combined decoded image payload in one run/step batch (20 MiB).
+pub const MAX_TOTAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Conservative decoded-size estimate for base64 image data.
+pub fn image_decoded_size_estimate(img: &ImageInput) -> usize {
+    img.data_base64.len() / 4 * 3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageInput {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+/// Read an image file from disk, validate its size and MIME type from magic
+/// bytes (with extension fallback), and base64-encode it.
+pub fn load_image_file(path: &std::path::Path) -> Result<ImageInput, String> {
+    use base64::Engine;
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat image: {e}"))?;
+    if !meta.is_file() {
+        return Err("image path is not a regular file".into());
+    }
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "image exceeds {} MiB limit ({} bytes)",
+            MAX_IMAGE_BYTES / (1024 * 1024),
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read image: {e}"))?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("image exceeds size limit".into());
+    }
+    let media_type = sniff_image_mime(&bytes, path)
+        .ok_or_else(|| "unsupported image format (expected png, jpeg, webp, or gif)".to_string())?;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(ImageInput {
+        media_type: media_type.to_string(),
+        data_base64,
+    })
+}
+
+/// Detect standard vision image MIME types via magic bytes first, then extension.
+pub fn sniff_image_mime(bytes: &[u8], path: &std::path::Path) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChatMessage {
     pub role: String,
@@ -49,6 +123,9 @@ pub struct ChatMessage {
     /// Set on a tool result so OpenAI-compatible APIs can pair it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Optional multimodal image attachments on user messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,7 +142,13 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            images: Vec::new(),
         }
+    }
+
+    pub fn with_images(mut self, images: Vec<ImageInput>) -> Self {
+        self.images = images;
+        self
     }
 }
 
@@ -85,6 +168,8 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub metadata: std::collections::BTreeMap<String, String>,
+    /// Optional JSON Schema enforcing structured final output.
+    pub output_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +233,44 @@ pub fn provider_with_key(
     key: Option<String>,
     gateway_base: &str,
 ) -> Option<std::sync::Arc<dyn Provider>> {
+    provider_for_config(provider_id, key, gateway_base, None)
+}
+
+/// Build a provider from an already-resolved key plus optional custom provider
+/// config (`config.providers.<id>`). Rejects non-HTTPS non-loopback endpoints.
+pub fn provider_for_config(
+    provider_id: &str,
+    key: Option<String>,
+    gateway_base: &str,
+    custom: Option<&freedas_core::config::CustomProviderConfig>,
+) -> Option<std::sync::Arc<dyn Provider>> {
+    if let Some(cfg) = custom
+        && !cfg.base_url.trim().is_empty()
+    {
+        if !endpoint_url_ok(&cfg.base_url) {
+            return None;
+        }
+        let resolved_key = cfg
+            .env_key
+            .as_deref()
+            .and_then(|var| std::env::var(var).ok())
+            .filter(|v| !v.trim().is_empty())
+            .or(key);
+        let extra_headers: Vec<(String, String)> = cfg
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if cfg.wire_api == "responses" {
+            return Some(std::sync::Arc::new(
+                responses::OpenAiResponses::new(&cfg.base_url, resolved_key)
+                    .with_extra_headers(extra_headers),
+            ));
+        }
+        let mut client = openai_compatible::OpenAiCompatible::new(&cfg.base_url, resolved_key);
+        client.headers = extra_headers;
+        return Some(std::sync::Arc::new(client));
+    }
     match provider_id {
         "anthropic" => Some(std::sync::Arc::new(anthropic::Anthropic::new(key))),
         "google" | "gemini" => Some(std::sync::Arc::new(gemini::Gemini::new(key))),
@@ -165,9 +288,54 @@ pub fn provider_with_key(
         "openrouter" => Some(std::sync::Arc::new(
             openai_compatible::OpenAiCompatible::new("https://openrouter.ai/api/v1", key),
         )),
-        "openai" => Some(std::sync::Arc::new(
-            openai_compatible::OpenAiCompatible::new("https://api.openai.com/v1", key),
-        )),
+        "openai" => {
+            if std::env::var("FREEDAS_OPENAI_WIRE_API")
+                .map(|v| v.eq_ignore_ascii_case("responses"))
+                .unwrap_or(false)
+            {
+                Some(std::sync::Arc::new(responses::OpenAiResponses::new(
+                    "https://api.openai.com/v1",
+                    key,
+                )))
+            } else {
+                Some(std::sync::Arc::new(
+                    openai_compatible::OpenAiCompatible::new("https://api.openai.com/v1", key),
+                ))
+            }
+        }
+        "openai-responses" => Some(std::sync::Arc::new(responses::OpenAiResponses::new(
+            "https://api.openai.com/v1",
+            key,
+        ))),
+        "ollama" => {
+            let base = std::env::var("OLLAMA_HOST")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|h| {
+                    let h = if h.contains("://") {
+                        h
+                    } else {
+                        format!("http://{h}")
+                    };
+                    normalize_v1_base(&h)
+                })
+                .filter(|u| endpoint_url_ok(u))
+                .unwrap_or_else(|| "http://127.0.0.1:11434/v1".into());
+            Some(std::sync::Arc::new(
+                openai_compatible::OpenAiCompatible::new(&base, key),
+            ))
+        }
+        "lmstudio" => {
+            let base = std::env::var("LMSTUDIO_BASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|h| normalize_v1_base(&h))
+                .filter(|u| endpoint_url_ok(u))
+                .unwrap_or_else(|| "http://127.0.0.1:1234/v1".into());
+            Some(std::sync::Arc::new(
+                openai_compatible::OpenAiCompatible::new(&base, key),
+            ))
+        }
         "freedas" => Some(std::sync::Arc::new(
             openai_compatible::OpenAiCompatible::new(gateway_base, key),
         )),
@@ -1110,6 +1278,18 @@ pub mod openai_compatible {
                         "tool_call_id": call_id,
                         "content": m.content,
                     }));
+                } else if !m.images.is_empty() {
+                    let mut parts: Vec<serde_json::Value> = Vec::new();
+                    if !m.content.is_empty() {
+                        parts.push(serde_json::json!({"type": "text", "text": m.content}));
+                    }
+                    for img in &m.images {
+                        parts.push(serde_json::json!({
+                            "type": "image_url",
+                            "image_url": {"url": format!("data:{};base64,{}", img.media_type, img.data_base64)},
+                        }));
+                    }
+                    messages.push(serde_json::json!({"role": m.role, "content": parts}));
                 } else {
                     messages.push(serde_json::json!({"role": m.role, "content": m.content}));
                 }
@@ -1133,6 +1313,28 @@ pub mod openai_compatible {
             );
             if !tools.is_empty() {
                 body.insert("tools".into(), serde_json::json!(tools));
+            }
+            if !self.strip_variant_suffix
+                && let Some(variant) = request.model.variant.as_deref()
+                && let Some(effort) = crate::responses::map_reasoning_effort(variant)
+            {
+                let compat_effort = if effort == "xhigh" { "high" } else { effort };
+                if compat_effort != "none" {
+                    body.insert("reasoning_effort".into(), serde_json::json!(compat_effort));
+                }
+            }
+            if let Some(schema) = &request.output_schema {
+                body.insert(
+                    "response_format".into(),
+                    serde_json::json!({
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "output",
+                            "strict": true,
+                            "schema": schema,
+                        }
+                    }),
+                );
             }
             if let Some(temperature) = request.temperature {
                 body.insert("temperature".into(), serde_json::json!(temperature));
@@ -1551,11 +1753,36 @@ pub mod anthropic {
                             }));
                         }
                     }
+                    _ if !m.images.is_empty() => {
+                        let mut blocks: Vec<serde_json::Value> = Vec::new();
+                        for img in &m.images {
+                            blocks.push(serde_json::json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": img.media_type,
+                                    "data": img.data_base64,
+                                },
+                            }));
+                        }
+                        if !m.content.is_empty() {
+                            blocks.push(serde_json::json!({"type": "text", "text": m.content}));
+                        }
+                        messages.push(serde_json::json!({
+                            "role": "user",
+                            "content": blocks,
+                        }));
+                    }
                     _ => messages.push(serde_json::json!({
                         "role": "user",
                         "content": m.content,
                     })),
                 }
+            }
+            if let Some(schema) = &request.output_schema {
+                system.push(format!(
+                    "Return ONLY valid JSON conforming to this JSON Schema (no markdown fences):\n{schema}"
+                ));
             }
             let mut tools = Vec::new();
             for t in &request.tools {
@@ -1886,9 +2113,21 @@ pub mod gemini {
                         contents.push(serde_json::json!({"role": "model", "parts": parts}));
                     }
                 } else {
+                    let mut parts = Vec::new();
+                    if !m.content.is_empty() || m.images.is_empty() {
+                        parts.push(serde_json::json!({"text": m.content}));
+                    }
+                    for img in &m.images {
+                        parts.push(serde_json::json!({
+                            "inlineData": {
+                                "mimeType": img.media_type,
+                                "data": img.data_base64,
+                            }
+                        }));
+                    }
                     contents.push(serde_json::json!({
                         "role": "user",
-                        "parts": [{"text": m.content}],
+                        "parts": parts,
                     }));
                 }
             }
@@ -1909,6 +2148,18 @@ pub mod gemini {
             );
             if let Some(temperature) = request.temperature {
                 generation.insert("temperature".into(), serde_json::json!(temperature));
+            }
+            if let Some(schema) = &request.output_schema {
+                let mut cleaned = schema.clone();
+                if let Some(obj) = cleaned.as_object_mut() {
+                    obj.remove("additionalProperties");
+                    obj.remove("$schema");
+                }
+                generation.insert(
+                    "responseMimeType".into(),
+                    serde_json::json!("application/json"),
+                );
+                generation.insert("responseSchema".into(), cleaned);
             }
             let mut body = serde_json::Map::new();
             if !system.is_empty() {
@@ -1953,6 +2204,7 @@ pub mod gemini {
 
 pub mod credentials;
 pub mod oauth;
+pub mod responses;
 
 #[cfg(test)]
 mod tests {
@@ -1976,6 +2228,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             metadata: Default::default(),
+            output_schema: None,
         }
     }
 
@@ -2278,6 +2531,7 @@ mod tests {
                     arguments: "{\"path\":\"a.txt\"}".into(),
                 }],
                 tool_call_id: None,
+                images: Vec::new(),
             },
             ChatMessage {
                 tool_call_id: Some("toolu_1".into()),
@@ -2620,6 +2874,7 @@ mod tests {
                     arguments: serde_json::json!({"path": "x.txt", "content": "hello"}).to_string(),
                 }],
                 tool_call_id: None,
+                images: Vec::new(),
             },
             ChatMessage {
                 tool_call_id: Some("call_fake_1".into()),
@@ -2641,5 +2896,127 @@ mod tests {
         }
         assert_eq!(calls, 0, "the already-issued call must not repeat");
         assert_eq!(text, "Fake response.");
+    }
+
+    #[tokio::test]
+    async fn openai_responses_streams_text_reasoning_tool_calls_and_usage() {
+        let server = MockServer::start().await;
+        let body = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking...\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello \"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_42\",\"name\":\"read\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_43\",\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.rs\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"input_tokens_details\":{\"cached_tokens\":40}}}}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(sse(body))
+            .mount(&server)
+            .await;
+
+        let provider = responses::OpenAiResponses::new(
+            &format!("{}/v1", server.uri()),
+            Some("sk-test".into()),
+        );
+        let mut req = request("openai-responses", "gpt-5.3-codex");
+        req.model.variant = Some("high".into());
+        req.system = vec!["system prompt".into()];
+        req.output_schema = Some(serde_json::json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        }));
+        req.messages = vec![
+            ChatMessage::new("user", "inspect").with_images(vec![ImageInput {
+                media_type: "image/png".into(),
+                data_base64: "AAAA".into(),
+            }]),
+        ];
+
+        let mut stream = provider
+            .stream(req, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tool_end = None;
+        let mut tool_ids = Vec::new();
+        let mut usage = None;
+        while let Some(ev) = stream.next().await {
+            match ev.unwrap() {
+                ChatEvent::TextDelta(t) => text.push_str(&t),
+                ChatEvent::ReasoningDelta(r) => reasoning.push_str(&r),
+                ChatEvent::ToolCallEnd { id, args } => {
+                    tool_ids.push(id.clone());
+                    tool_end = Some((id, args));
+                }
+                ChatEvent::Usage {
+                    input,
+                    output,
+                    cache_read,
+                    ..
+                } => usage = Some((input, output, cache_read)),
+                _ => {}
+            }
+        }
+        assert_eq!(text, "hello world");
+        assert_eq!(reasoning, "thinking...");
+        assert_eq!(
+            tool_end,
+            Some(("call_43".into(), serde_json::json!({"pattern": "*.rs"})))
+        );
+        assert_eq!(tool_ids, vec!["call_42".to_string(), "call_43".to_string()]);
+        assert_eq!(usage, Some((120, 30, 40)));
+
+        let received = server.received_requests().await.unwrap();
+        let sent: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(sent["instructions"], "system prompt");
+        assert_eq!(sent["reasoning"]["effort"], "high");
+        assert_eq!(sent["text"]["format"]["type"], "json_schema");
+        assert_eq!(sent["input"][0]["content"][1]["type"], "input_image");
+    }
+
+    #[test]
+    fn sniff_image_mime_detects_png_and_rejects_plain_text() {
+        assert_eq!(
+            sniff_image_mime(b"\x89PNG\r\n\x1a\nxxxx", std::path::Path::new("a.bin")),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_mime(b"\xFF\xD8\xFF\xE0", std::path::Path::new("a.bin")),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            sniff_image_mime(b"hello world", std::path::Path::new("notes.txt")),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_provider_respects_wire_api_and_rejects_remote_http() {
+        let ok_cfg = freedas_core::config::CustomProviderConfig {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            wire_api: "responses".into(),
+            env_key: None,
+            headers: Default::default(),
+        };
+        let p = provider_for_config("my-local", None, "http://127.0.0.1:8081/v1", Some(&ok_cfg))
+            .unwrap();
+        assert_eq!(p.id(), "openai-responses");
+
+        let bad_cfg = freedas_core::config::CustomProviderConfig {
+            base_url: "http://example.com/v1".into(),
+            wire_api: "chat".into(),
+            env_key: None,
+            headers: Default::default(),
+        };
+        assert!(
+            provider_for_config("evil", None, "http://127.0.0.1:8081/v1", Some(&bad_cfg)).is_none()
+        );
     }
 }

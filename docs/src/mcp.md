@@ -2,7 +2,8 @@
 
 Freedas connects to Model Context Protocol servers over stdio (local) or
 streamable HTTP (remote), using the `rmcp` client. Tools appear to the model
-as `<server>_<tool>`; prompts become slash commands `/<server>:<prompt>`.
+as provider-safe bridge names such as `mcp_<server>__<tool>` (non-alphanumeric bytes
+are escaped); prompts become slash commands `/<server>:<prompt>`.
 
 ## Configure
 
@@ -63,10 +64,11 @@ never credentials.
 
 ## In a session
 
-- Tools: `linear_create_issue` style names (server and tool sanitized to
-  `[a-zA-Z0-9_]`). Each call follows the permission action `<server>_<tool>`
+- Tools: provider-safe `mcp_<server>__<tool>` bridge names (non-alphanumeric
+  bytes escaped, capped at provider length limits). Each call follows the
+  permission action of that bridge name
   with resource `*`; add rules like
-  `{ "action": "linear_*", "resource": "*", "effect": "ask" }` to prompt.
+  `{ "action": "mcp_linear__*", "resource": "*", "effect": "ask" }` to prompt.
 - Prompts: `/<server>:<prompt>` runs the server's prompt template.
 - `/mcps` toggles individual servers for the session without editing config;
   `Alt+M` opens the same picker. `disabled: true` in config keeps a server

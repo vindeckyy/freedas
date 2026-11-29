@@ -1,23 +1,20 @@
-//! `patch` (unified diff) and `apply_patch` (Codex-style) tools.
+//! `patch` (unified diff via platform `patch`) and `apply_patch` (pure-Rust
+//! Codex-format multi-file patch engine).
 //!
-//! Both resolve every target path through `resolve_path`/`check_perm` first,
-//! then delegate the actual application to the platform `patch` binary so
-//! malformed hunks are rejected by a battle-tested parser instead of ours.
-//! A failed dry-run leaves files untouched.
-//!
-//! Application is NOT atomic across files: `patch` applies file-by-file, and
-//! a mid-run failure (or a tree change during the dry-run→apply window) can
-//! leave a partial result. Containment is re-verified post-apply and every
-//! existing target is hash-checked before and after, but there is no
-//! rollback — treat `patch`/`apply_patch` output as best-effort and re-check
-//! the tree on failure.
+//! Both resolve every target path through `resolve_path_as`, containment, and
+//! `check_perm_path` first, and enforce stale-read hash verification.
+//! `apply_patch` validates every hunk and target in memory before touching disk
+//! and commits each file via `atomic_write`. `patch` delegates to the platform
+//! `patch` binary with a dry-run first and post-apply containment verification.
 
 use async_trait::async_trait;
 use freedas_core::{FreedasError, Result};
 use serde_json::{Value, json};
 
 use crate::{Tool, ToolContext, ToolOutput, resolve_path_as};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// `patch`: apply a unified diff. Input: `{diff}` (required) or `{path, diff}`
 /// to pin a single file. `-p1` strips `a/`/`b/` prefixes; `-d` scopes to the
@@ -119,10 +116,10 @@ impl Tool for PatchTool {
     }
 }
 
-/// `apply_patch`: Codex-style multi-hunk patch — `*** Begin Patch` ... blocks of
-/// `*** Update File: <path>` / `*** Add File:` / `*** Delete File:` with
-/// `@@` context lines and `+`/`-`/` ` lines. We translate it to a unified diff
-/// and feed it through `patch` for atomicity.
+/// `apply_patch`: Codex-style multi-hunk patch (`*** Begin Patch` ... blocks of
+/// `*** Update File: <path>` (with optional `*** Move to: <dest>`),
+/// `*** Add File:`, and `*** Delete File:`). Validated in memory across all
+/// targets before writing atomically in pure Rust.
 pub struct ApplyPatchTool;
 
 #[async_trait]
@@ -155,11 +152,37 @@ impl Tool for ApplyPatchTool {
         if ops.is_empty() {
             return Err(FreedasError::Tool("patch has no file operations".into()));
         }
-        let mut delete_paths: Vec<(String, PathBuf)> = Vec::new();
         let preview = crate::preview_cap(text);
-        // Stale-read parity with write/edit: hash each existing target at
-        // resolve time and fail on drift since the last `read`.
+
+        // Staged file mutations verified in memory before touching disk.
+        enum Staged {
+            Write {
+                rel: String,
+                abs: PathBuf,
+                bytes: Vec<u8>,
+                old_text: String,
+                new_text: String,
+            },
+            MoveWrite {
+                old_rel: String,
+                old_abs: PathBuf,
+                new_rel: String,
+                new_abs: PathBuf,
+                bytes: Vec<u8>,
+                old_text: String,
+                new_text: String,
+            },
+            Delete {
+                rel: String,
+                abs: PathBuf,
+                old_text: String,
+            },
+        }
+
         let mut target_hashes: Vec<(PathBuf, String)> = Vec::new();
+        let mut staged: Vec<Staged> = Vec::new();
+        let mut write_targets: Vec<PathBuf> = Vec::new();
+
         for op in &ops {
             let path = op.path();
             if std::path::Path::new(path).is_absolute() {
@@ -168,34 +191,127 @@ impl Tool for ApplyPatchTool {
                 )));
             }
             let abs = resolve_path_as(ctx, path, "edit")?;
-            // Containment before the write: the generated unified diff keeps
-            // the `../` spelling, and the `patch` binary honours it.
             crate::require_inside_project(ctx, &abs, path)?;
             crate::check_perm_path(ctx, "edit", path, &abs, Some(&preview))?;
-            if let Ok(bytes) = tokio::fs::read(&abs).await {
-                let h = crate::hash_bytes(&bytes);
-                if crate::is_stale(ctx, &abs, &h) {
-                    return Err(FreedasError::StaleRead(format!("{path} changed on disk")));
+
+            match op {
+                CodexOp::Add { path, lines } => {
+                    if tokio::fs::symlink_metadata(&abs).await.is_ok() {
+                        return Err(FreedasError::Tool(format!(
+                            "add target already exists: {path}"
+                        )));
+                    }
+                    if write_targets.contains(&abs) {
+                        return Err(FreedasError::Tool(format!(
+                            "apply_patch: multiple operations write {path}"
+                        )));
+                    }
+                    write_targets.push(abs.clone());
+                    let mut new_text = lines.join("\n");
+                    if !lines.is_empty() {
+                        new_text.push('\n');
+                    }
+                    staged.push(Staged::Write {
+                        rel: path.clone(),
+                        abs,
+                        bytes: new_text.as_bytes().to_vec(),
+                        old_text: String::new(),
+                        new_text,
+                    });
                 }
-                target_hashes.push((abs.clone(), h));
-            }
-            if matches!(op, CodexOp::Delete { .. }) {
-                delete_paths.push((path.to_string(), abs));
+                CodexOp::Delete { path } => {
+                    let exists = tokio::fs::metadata(&abs)
+                        .await
+                        .map(|m| m.is_file())
+                        .unwrap_or(false);
+                    if !exists {
+                        return Err(FreedasError::Tool(format!("delete target missing: {path}")));
+                    }
+                    let bytes = tokio::fs::read(&abs).await.map_err(|e| {
+                        FreedasError::Tool(format!("delete target unreadable: {path}: {e}"))
+                    })?;
+                    let h = crate::hash_bytes(&bytes);
+                    if crate::is_stale(ctx, &abs, &h) {
+                        return Err(FreedasError::StaleRead(format!("{path} changed on disk")));
+                    }
+                    target_hashes.push((abs.clone(), h));
+                    staged.push(Staged::Delete {
+                        rel: path.clone(),
+                        abs,
+                        old_text: String::from_utf8_lossy(&bytes).to_string(),
+                    });
+                }
+                CodexOp::Update {
+                    path,
+                    move_to,
+                    hunks,
+                } => {
+                    let raw = tokio::fs::read(&abs).await.map_err(|e| {
+                        FreedasError::Tool(format!("update target unreadable: {path}: {e}"))
+                    })?;
+                    let h = crate::hash_bytes(&raw);
+                    if crate::is_stale(ctx, &abs, &h) {
+                        return Err(FreedasError::StaleRead(format!("{path} changed on disk")));
+                    }
+                    target_hashes.push((abs.clone(), h));
+                    let old_text = String::from_utf8(raw).map_err(|_| {
+                        FreedasError::Tool(format!("apply_patch: {path} is not valid UTF-8"))
+                    })?;
+                    let new_text = apply_hunks_in_memory(path, &old_text, hunks)?;
+                    if let Some(dest) = move_to {
+                        if std::path::Path::new(dest).is_absolute() {
+                            return Err(FreedasError::Tool(format!(
+                                "apply_patch: absolute destination rejected: {dest}"
+                            )));
+                        }
+                        let dest_abs = resolve_path_as(ctx, dest, "edit")?;
+                        crate::require_inside_project(ctx, &dest_abs, dest)?;
+                        crate::check_perm_path(ctx, "edit", dest, &dest_abs, Some(&preview))?;
+                        if dest_abs == abs {
+                            return Err(FreedasError::Tool(format!(
+                                "apply_patch: move destination is the source: {dest}"
+                            )));
+                        }
+                        if tokio::fs::symlink_metadata(&dest_abs).await.is_ok() {
+                            return Err(FreedasError::Tool(format!(
+                                "move destination already exists: {dest}"
+                            )));
+                        }
+                        if write_targets.contains(&dest_abs) {
+                            return Err(FreedasError::Tool(format!(
+                                "apply_patch: multiple operations write {dest}"
+                            )));
+                        }
+                        write_targets.push(dest_abs.clone());
+                        staged.push(Staged::MoveWrite {
+                            old_rel: path.clone(),
+                            old_abs: abs,
+                            new_rel: dest.clone(),
+                            new_abs: dest_abs,
+                            bytes: new_text.as_bytes().to_vec(),
+                            old_text,
+                            new_text,
+                        });
+                    } else {
+                        if write_targets.contains(&abs) {
+                            return Err(FreedasError::Tool(format!(
+                                "apply_patch: multiple operations write {path}"
+                            )));
+                        }
+                        write_targets.push(abs.clone());
+                        staged.push(Staged::Write {
+                            rel: path.clone(),
+                            abs,
+                            bytes: new_text.as_bytes().to_vec(),
+                            old_text,
+                            new_text,
+                        });
+                    }
+                }
             }
         }
-        // Validate deletes before touching anything: a missing target must not
-        // surface after the edits already landed.
-        for (path, abs) in &delete_paths {
-            let exists = tokio::fs::metadata(abs)
-                .await
-                .map(|m| m.is_file())
-                .unwrap_or(false);
-            if !exists {
-                return Err(FreedasError::Tool(format!("delete target missing: {path}")));
-            }
-        }
-        // Drift between permission checks and the real `patch` spawn is a
-        // lost-update the binary cannot see; fail like a stale read.
+
+        // Re-verify hashes right before commit so concurrent writes fail closed.
         for (abs, h) in &target_hashes {
             if let Ok(bytes) = tokio::fs::read(abs).await
                 && crate::hash_bytes(&bytes) != *h
@@ -205,58 +321,73 @@ impl Tool for ApplyPatchTool {
                 ));
             }
         }
-        let unified = codex_to_unified(&ops, &ctx.project_root)?;
-        let target_strs: Vec<String> = ops.iter().map(|op| op.path().to_string()).collect();
-        // Empty deletes contribute headers only (no hunks); `patch` skips
-        // hunk-less files, so the removal below does the actual delete.
-        let has_hunks = unified.lines().any(|l| l.starts_with("@@"));
-        let out = if unified.trim().is_empty() || !has_hunks {
-            None
-        } else {
-            // Non-empty deletes are part of `unified`, so the `--dry-run`
-            // in `apply_via_patch_bin` validates them atomically.
-            Some(apply_via_patch_bin(ctx, &unified, None).await?)
-        };
-        // TOCTOU: re-verify containment after the external `patch` run before
-        // touching deletes natively.
-        crate::verify_targets_contained(ctx, &target_strs)?;
-        for (abs, _) in &target_hashes {
-            if let Ok(bytes) = tokio::fs::read(abs).await {
-                crate::record_hash(ctx, abs, crate::hash_bytes(&bytes));
-            }
-        }
-        // macOS BSD patch exits 0 on `--- a/f +++ /dev/null` deletes but
-        // leaves the file behind emptied, not unlinked: complete every
-        // delete natively. Missing means GNU patch already unlinked it.
-        for (path, abs) in &delete_paths {
-            // Re-canonicalize right before the native delete: a symlink swap
-            // since resolve must not redirect the unlink outside the project.
-            crate::reverify_abs(ctx, abs, path)?;
-            match tokio::fs::metadata(abs).await {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    return Err(FreedasError::Tool(format!(
-                        "delete target unreadable: {path}: {e}"
-                    )));
+
+        let mut summary = Vec::new();
+        let mut diffs = Vec::new();
+        for item in staged {
+            match item {
+                Staged::Write {
+                    rel,
+                    abs,
+                    bytes,
+                    old_text,
+                    new_text,
+                } => {
+                    crate::atomic_write(&abs, &bytes, ctx).await?;
+                    crate::record_hash(ctx, &abs, crate::hash_bytes(&bytes));
+                    let d = crate::unified_diff(&rel, &old_text, &new_text, 200);
+                    if !d.is_empty() {
+                        diffs.push(d);
+                    }
+                    summary.push(format!(
+                        "{} {rel}",
+                        if old_text.is_empty() { "A" } else { "M" }
+                    ));
                 }
-                Ok(_) => {}
-            }
-            let content = tokio::fs::read(abs).await.map_err(|e| {
-                FreedasError::Tool(format!("delete target unreadable: {path}: {e}"))
-            })?;
-            if content.is_empty() {
-                tokio::fs::remove_file(abs)
-                    .await
-                    .map_err(|e| FreedasError::Tool(format!("delete failed: {path}: {e}")))?;
-            } else {
-                return Err(FreedasError::Tool(format!("delete did not remove {path}")));
+                Staged::MoveWrite {
+                    old_rel,
+                    old_abs,
+                    new_rel,
+                    new_abs,
+                    bytes,
+                    old_text,
+                    new_text,
+                } => {
+                    crate::atomic_write(&new_abs, &bytes, ctx).await?;
+                    crate::record_hash(ctx, &new_abs, crate::hash_bytes(&bytes));
+                    if old_abs != new_abs {
+                        crate::reverify_abs(ctx, &old_abs, &old_rel)?;
+                        let _ = tokio::fs::remove_file(&old_abs).await;
+                    }
+                    let d = crate::unified_diff(&new_rel, &old_text, &new_text, 200);
+                    if !d.is_empty() {
+                        diffs.push(d);
+                    }
+                    summary.push(format!("R {old_rel} -> {new_rel}"));
+                }
+                Staged::Delete { rel, abs, old_text } => {
+                    crate::reverify_abs(ctx, &abs, &rel)?;
+                    tokio::fs::remove_file(&abs)
+                        .await
+                        .map_err(|e| FreedasError::Tool(format!("delete failed: {rel}: {e}")))?;
+                    let d = crate::unified_diff(&rel, &old_text, "", 200);
+                    if !d.is_empty() {
+                        diffs.push(d);
+                    }
+                    summary.push(format!("D {rel}"));
+                }
             }
         }
-        Ok(out.unwrap_or(ToolOutput {
-            content: "patch applied".to_string(),
-            metadata: json!({}),
+        let combined_diff = crate::cap_lines(&diffs.join("\n"), 200);
+        let mut metadata = json!({"files": summary});
+        if !combined_diff.is_empty() {
+            metadata["diff"] = Value::String(combined_diff);
+        }
+        Ok(ToolOutput {
+            content: format!("patch applied:\n{}", summary.join("\n")),
+            metadata,
             truncated: false,
-        }))
+        })
     }
 }
 
@@ -536,9 +667,18 @@ fn strip_diff_path(raw: &str) -> Option<String> {
 
 #[derive(Debug)]
 enum CodexOp {
-    Update { path: String, hunks: Vec<CodexHunk> },
-    Add { path: String, lines: Vec<String> },
-    Delete { path: String },
+    Update {
+        path: String,
+        move_to: Option<String>,
+        hunks: Vec<CodexHunk>,
+    },
+    Add {
+        path: String,
+        lines: Vec<String>,
+    },
+    Delete {
+        path: String,
+    },
 }
 
 impl CodexOp {
@@ -551,19 +691,17 @@ impl CodexOp {
 
 #[derive(Debug)]
 struct CodexHunk {
+    /// Optional context anchor after `@@ ` (e.g. `@@ fn main()`).
+    anchor: Option<String>,
     /// `-` lines must match the original file; ` ` lines are kept; `+` added.
-    /// Each element is (kind, text) with kind in {' ', '-', '+'}.
     lines: Vec<(char, String)>,
+    /// Set when the hunk ends with `*** End of File`.
+    end_of_file: bool,
 }
 
 fn parse_codex_patch(text: &str) -> std::result::Result<Vec<CodexOp>, String> {
     let mut ops = Vec::new();
     let mut lines = text.lines().peekable();
-    // Skip to the Begin marker; tolerate missing marker by starting at the
-    // first `*** ` op line.
-    if !text.contains("*** Begin Patch") {
-        // Best effort: the model may emit just the ops.
-    }
     while let Some(line) = lines.next() {
         let line = line.trim_end();
         if line == "*** End Patch" {
@@ -571,22 +709,45 @@ fn parse_codex_patch(text: &str) -> std::result::Result<Vec<CodexOp>, String> {
         }
         if let Some(path) = line.strip_prefix("*** Update File:") {
             let path = path.trim().to_string();
+            let mut move_to: Option<String> = None;
+            if let Some(&next) = lines.peek()
+                && let Some(dest) = next.trim_end().strip_prefix("*** Move to:")
+            {
+                lines.next();
+                move_to = Some(dest.trim().to_string());
+            }
             let mut hunks = Vec::new();
             let mut current: Option<CodexHunk> = None;
             while let Some(&next) = lines.peek() {
                 let next = next.trim_end();
+                if next == "*** End of File" {
+                    lines.next();
+                    if let Some(h) = current.as_mut() {
+                        h.end_of_file = true;
+                    }
+                    continue;
+                }
                 if next.starts_with("*** ") {
                     break;
                 }
                 lines.next();
-                if next.starts_with("@@") {
+                if let Some(rest) = next.strip_prefix("@@") {
                     if let Some(h) = current.take() {
                         hunks.push(h);
                     }
-                    current = Some(CodexHunk { lines: Vec::new() });
+                    let anchor = rest.trim();
+                    current = Some(CodexHunk {
+                        anchor: (!anchor.is_empty()).then(|| anchor.to_string()),
+                        lines: Vec::new(),
+                        end_of_file: false,
+                    });
                     continue;
                 }
-                let h = current.get_or_insert_with(|| CodexHunk { lines: Vec::new() });
+                let h = current.get_or_insert_with(|| CodexHunk {
+                    anchor: None,
+                    lines: Vec::new(),
+                    end_of_file: false,
+                });
                 if let Some(body) = next.strip_prefix('-') {
                     h.lines.push(('-', body.to_string()));
                 } else if let Some(body) = next.strip_prefix('+') {
@@ -594,7 +755,6 @@ fn parse_codex_patch(text: &str) -> std::result::Result<Vec<CodexOp>, String> {
                 } else if let Some(body) = next.strip_prefix(' ') {
                     h.lines.push((' ', body.to_string()));
                 } else if next.is_empty() {
-                    // Blank context line in Codex format is a space-less empty line.
                     h.lines.push((' ', String::new()));
                 } else {
                     return Err(format!("update {path}: bad hunk line `{next}`"));
@@ -603,7 +763,11 @@ fn parse_codex_patch(text: &str) -> std::result::Result<Vec<CodexOp>, String> {
             if let Some(h) = current.take() {
                 hunks.push(h);
             }
-            ops.push(CodexOp::Update { path, hunks });
+            ops.push(CodexOp::Update {
+                path,
+                move_to,
+                hunks,
+            });
         } else if let Some(path) = line.strip_prefix("*** Add File:") {
             let path = path.trim().to_string();
             let mut body = Vec::new();
@@ -631,10 +795,153 @@ fn parse_codex_patch(text: &str) -> std::result::Result<Vec<CodexOp>, String> {
     Ok(ops)
 }
 
-/// Translate Codex ops into a unified diff `patch -p1` can consume. Update
-/// hunk headers use the real start line found from the hunk's context/removed
-/// lines in the target file, so context occurring earlier in the file cannot
-/// misplace the hunk.
+/// Apply parsed Codex hunks to `original` in memory, preserving line endings
+/// and trailing newline state.
+fn apply_hunks_in_memory(path: &str, original: &str, hunks: &[CodexHunk]) -> Result<String> {
+    if hunks.is_empty() {
+        return Ok(original.to_string());
+    }
+    let crlf = original.contains("\r\n");
+    let had_trailing_nl = original.ends_with('\n');
+    let mut file_lines: Vec<String> = original
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+    if had_trailing_nl && file_lines.last().is_some_and(String::is_empty) {
+        file_lines.pop();
+    }
+
+    let mut cursor = 0usize;
+    let mut replacements: Vec<(usize, usize, Vec<String>)> = Vec::new();
+
+    for (idx, h) in hunks.iter().enumerate() {
+        if let Some(anchor) = &h.anchor {
+            if let Some(found) = seek_sequence(&file_lines, &[anchor.as_str()], cursor, false)
+                .or_else(|| {
+                    (cursor..file_lines.len()).find(|&i| file_lines[i].contains(anchor.as_str()))
+                })
+            {
+                cursor = found + 1;
+            } else {
+                return Err(FreedasError::Tool(format!(
+                    "apply_patch: {path}: hunk {} anchor not found: `{anchor}`",
+                    idx + 1
+                )));
+            }
+        }
+        let old_lines: Vec<&str> = h
+            .lines
+            .iter()
+            .filter(|(k, _)| *k != '+')
+            .map(|(_, l)| l.as_str())
+            .collect();
+        let new_lines: Vec<String> = h
+            .lines
+            .iter()
+            .filter(|(k, _)| *k != '-')
+            .map(|(_, l)| l.clone())
+            .collect();
+
+        if old_lines.is_empty() {
+            let at = if h.end_of_file {
+                file_lines.len()
+            } else {
+                cursor.min(file_lines.len())
+            };
+            replacements.push((at, 0, new_lines));
+            continue;
+        }
+        let start = seek_sequence(&file_lines, &old_lines, cursor, h.end_of_file)
+            .or_else(|| seek_sequence(&file_lines, &old_lines, 0, h.end_of_file))
+            .ok_or_else(|| {
+                FreedasError::Tool(format!(
+                    "apply_patch: {path}: hunk {} failed to match target file",
+                    idx + 1
+                ))
+            })?;
+        replacements.push((start, old_lines.len(), new_lines));
+        cursor = start + old_lines.len();
+    }
+
+    // Apply from bottom to top so earlier indices remain valid.
+    replacements.sort_by_key(|(start, _, _)| *start);
+    for pair in replacements.windows(2) {
+        if pair[0].0 + pair[0].1 > pair[1].0 {
+            return Err(FreedasError::Tool(format!(
+                "apply_patch: {path}: overlapping hunks"
+            )));
+        }
+    }
+    for (start, old_len, new_lines) in replacements.into_iter().rev() {
+        file_lines.splice(start..start + old_len, new_lines);
+    }
+
+    let sep = if crlf { "\r\n" } else { "\n" };
+    let mut out = file_lines.join(sep);
+    if had_trailing_nl || original.is_empty() {
+        out.push_str(sep);
+    }
+    Ok(out)
+}
+
+/// Normalize Unicode punctuation variants to ASCII for tolerant patch matching.
+fn normalize_punct(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// 4-tier sequence matcher: exact -> trim_end -> trim -> Unicode punctuation fold.
+fn seek_sequence(lines: &[String], needle: &[&str], from: usize, eof: bool) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(from.min(lines.len()));
+    }
+    if needle.len() > lines.len() {
+        return None;
+    }
+    let start_at = if eof {
+        lines.len().saturating_sub(needle.len())
+    } else {
+        from
+    };
+    if start_at > lines.len() - needle.len() {
+        return None;
+    }
+    let mut range = start_at..=lines.len() - needle.len();
+
+    if let Some(i) = range
+        .clone()
+        .find(|&i| (0..needle.len()).all(|j| lines[i + j] == needle[j]))
+    {
+        return Some(i);
+    }
+    if let Some(i) = range
+        .clone()
+        .find(|&i| (0..needle.len()).all(|j| lines[i + j].trim_end() == needle[j].trim_end()))
+    {
+        return Some(i);
+    }
+    if let Some(i) = range
+        .clone()
+        .find(|&i| (0..needle.len()).all(|j| lines[i + j].trim() == needle[j].trim()))
+    {
+        return Some(i);
+    }
+    range.find(|&i| {
+        (0..needle.len()).all(|j| normalize_punct(&lines[i + j]) == normalize_punct(needle[j]))
+    })
+}
+
+/// Translate Codex ops into a unified diff `patch -p1` can consume. Kept for
+/// diagnostic formatting and tests.
+#[cfg(test)]
 fn codex_to_unified(ops: &[CodexOp], root: &Path) -> Result<String> {
     let mut out = String::new();
     for op in ops {
@@ -646,13 +953,9 @@ fn codex_to_unified(ops: &[CodexOp], root: &Path) -> Result<String> {
         }
         match op {
             CodexOp::Delete { path } => {
-                // Emit the delete as a unified diff so `patch --dry-run`
-                // validates it atomically instead of a native `remove_file`.
                 let content = std::fs::read_to_string(root.join(path)).unwrap_or_default();
                 let lines: Vec<&str> = content.lines().collect();
                 out.push_str(&format!("--- a/{path}\n+++ /dev/null\n"));
-                // No hunk for empty files: `@@ -0,0 +0,0 @@` is rejected
-                // by GNU patch; the caller completes the delete natively.
                 if !lines.is_empty() {
                     out.push_str(&format!("@@ -1,{} +0,0 @@\n", lines.len()));
                     for l in lines {
@@ -671,7 +974,7 @@ fn codex_to_unified(ops: &[CodexOp], root: &Path) -> Result<String> {
                     out.push('\n');
                 }
             }
-            CodexOp::Update { path, hunks } => {
+            CodexOp::Update { path, hunks, .. } => {
                 out.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
                 let file = std::fs::read_to_string(root.join(path)).unwrap_or_default();
                 let file_lines: Vec<&str> = file.lines().collect();
@@ -705,6 +1008,7 @@ fn codex_to_unified(ops: &[CodexOp], root: &Path) -> Result<String> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn locate(lines: &[&str], needle: &[&str], from: usize) -> Option<usize> {
     if needle.is_empty() || needle.len() > lines.len() || from > lines.len() - needle.len() {
         return None;
@@ -979,5 +1283,111 @@ mod tests {
         let u = codex_to_unified(&ops, dir.path()).unwrap();
         assert!(u.contains("--- /dev/null"));
         assert!(u.contains("+hello"));
+    }
+
+    #[tokio::test]
+    async fn codex_patch_supports_move_anchor_crlf_and_fuzzy_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("old.rs"),
+            "fn alpha() {\r\n    let x = 1;  \r\n}\r\n\r\nfn beta() {\r\n    let x = 1;\r\n}\r\n",
+        )
+        .unwrap();
+        let patch = "*** Begin Patch\n\
+*** Update File: old.rs\n\
+*** Move to: sub/renamed.rs\n\
+@@ fn beta()\n\
+-    let x = 1;\n\
++    let x = 2;\n\
+*** End Patch\n";
+        ApplyPatchTool
+            .execute(&json!({ "patch": patch }), &ctx(&root))
+            .await
+            .unwrap();
+        assert!(!root.join("old.rs").exists());
+        let body = std::fs::read_to_string(root.join("sub/renamed.rs")).unwrap();
+        assert!(
+            body.contains("\r\n"),
+            "CRLF line endings should be preserved"
+        );
+        assert!(body.contains("fn alpha() {\r\n    let x = 1;"));
+        assert!(body.contains("fn beta() {\r\n    let x = 2;"));
+    }
+
+    #[test]
+    fn hunks_preserve_missing_trailing_newline() {
+        let hunks = vec![CodexHunk {
+            anchor: None,
+            lines: vec![('-', "old".into()), ('+', "new".into())],
+            end_of_file: false,
+        }];
+        let out = apply_hunks_in_memory("f.txt", "old", &hunks).unwrap();
+        assert_eq!(out, "new", "no trailing newline may be added");
+        let out = apply_hunks_in_memory("f.txt", "old\n", &hunks).unwrap();
+        assert_eq!(out, "new\n");
+    }
+
+    #[tokio::test]
+    async fn codex_add_and_move_never_overwrite_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("exists.txt"), "keep\n").unwrap();
+        std::fs::write(root.join("src.txt"), "one\n").unwrap();
+        let add = "*** Begin Patch\n*** Add File: exists.txt\n+replacement\n*** End Patch\n";
+        assert!(
+            ApplyPatchTool
+                .execute(&json!({ "patch": add }), &ctx(&root))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("exists.txt")).unwrap(),
+            "keep\n"
+        );
+
+        let mv = "*** Begin Patch\n*** Update File: src.txt\n*** Move to: exists.txt\n@@\n-one\n+two\n*** End Patch\n";
+        assert!(
+            ApplyPatchTool
+                .execute(&json!({ "patch": mv }), &ctx(&root))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("exists.txt")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_patch_is_atomic_across_files_on_bad_hunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+        let patch = "*** Begin Patch\n\
+*** Update File: a.txt\n\
+@@\n\
+-one\n\
++ONE\n\
+*** Update File: b.txt\n\
+@@\n\
+-DOES_NOT_EXIST\n\
++TWO\n\
+*** End Patch\n";
+        assert!(
+            ApplyPatchTool
+                .execute(&json!({ "patch": patch }), &ctx(&root))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\n"
+        );
     }
 }

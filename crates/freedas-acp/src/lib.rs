@@ -598,6 +598,7 @@ impl AcpServer {
                 mcp_disabled: Vec::new(),
                 approver: Some(approver),
                 session_rules: rules,
+                ..Default::default()
             };
             let result = runtime.block_on(runner.run_task_opts(opts, token));
             let lines = match result {

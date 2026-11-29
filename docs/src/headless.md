@@ -98,3 +98,13 @@ freedas run "add a test for the rate limiter" --auto
 freedas run "explain the cache module" --format json | jq -r '.text' | tail -1
 echo "the diff follows" | git diff | freedas run "review this diff" -f -
 ```
+
+## Inputs and outputs
+
+`freedas run` reads the positional task, `--file` attachments, and piped stdin.
+`--image <path>` attaches validated png/jpeg/webp/gif data for vision-capable
+models (at most 8 images and 20 MiB combined; one image may be at most 10 MiB). `--output-schema <file>` sends a JSON Schema to providers that support
+structured outputs. `--output-last-message <path>` writes only the final answer.
+`--ephemeral` keeps the run in memory instead of the session database. These
+local-input flags are rejected with `--attach` when the server cannot honor
+them.

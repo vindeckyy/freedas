@@ -47,21 +47,64 @@ pub(crate) fn detailed_row(
     }
 }
 
-/// Prefix matches first, then substring matches, capped at `limit`.
+/// Prefix matches first, then contiguous substring matches, then fuzzy
+/// subsequence matches scored by boundary hits and shorter paths, capped at `limit`.
 pub(crate) fn rank(query: &str, rows: &[Row], limit: usize) -> Vec<usize> {
     let query = query.to_lowercase();
     let (mut prefix, mut contains) = (Vec::new(), Vec::new());
+    let mut fuzzy: Vec<(i32, usize, usize)> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let key = row.key.to_lowercase();
         if query.is_empty() || key.starts_with(&query) {
             prefix.push(i);
         } else if key.contains(&query) {
             contains.push(i);
+        } else if let Some(score) = fuzzy_score(&query, &key) {
+            fuzzy.push((score, key.len(), i));
         }
     }
     prefix.extend(contains);
+    if prefix.len() < limit && !fuzzy.is_empty() {
+        fuzzy.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        prefix.extend(fuzzy.into_iter().map(|(_, _, i)| i));
+    }
     prefix.truncate(limit);
     prefix
+}
+
+/// Subsequence matcher rewarding path-segment boundaries and contiguous runs.
+fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
+    let mut score = 0i32;
+    let mut last_hit: Option<usize> = None;
+    let hchars: Vec<char> = hay.chars().collect();
+    let mut hi = 0usize;
+    for nc in needle.chars() {
+        let mut found = None;
+        while hi < hchars.len() {
+            if hchars[hi] == nc {
+                found = Some(hi);
+                hi += 1;
+                break;
+            }
+            hi += 1;
+        }
+        let pos = found?;
+        score += 10;
+        if pos == 0 || matches!(hchars[pos - 1], '/' | '_' | '-' | '.' | ' ') {
+            score += 15;
+        }
+        if let Some(prev) = last_hit
+            && pos == prev + 1
+        {
+            score += 12;
+        }
+        last_hit = Some(pos);
+    }
+    Some(score - (hchars.len() as i32 / 4))
 }
 
 pub(crate) fn clamp(picks: &[usize], selected: usize) -> usize {

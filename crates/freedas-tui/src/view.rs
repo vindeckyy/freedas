@@ -95,6 +95,8 @@ pub(crate) struct FooterState {
     pub permission: bool,
     pub shortcuts: bool,
     pub help: bool,
+    pub diff_view: bool,
+    pub transcript_find: bool,
     pub search: bool,
     pub transcript: bool,
     pub login: bool,
@@ -106,13 +108,15 @@ pub(crate) struct FooterState {
     pub quit_armed: bool,
     pub esc_armed: bool,
     pub draft: bool,
+    pub vim_enabled: bool,
+    pub vim_normal: bool,
     pub unseen: usize,
 }
 
 pub(crate) fn footer_hint(s: &FooterState) -> String {
     let mut hint = if s.permission {
         PERMISSION_KEYS
-    } else if s.help {
+    } else if s.help || s.diff_view {
         "Esc close · PgUp/PgDn scroll · Home/End jump"
     } else if s.shortcuts {
         "Esc close"
@@ -120,6 +124,8 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
         "Up/Down move · type to filter · Enter select · Esc close"
     } else if s.slash || s.file {
         "Up/Down move · Tab/Enter complete · Esc dismiss"
+    } else if s.transcript_find {
+        "Type to search transcript · Up/Down move · Esc close"
     } else if s.search {
         "Type to filter · Enter insert · Esc cancel"
     } else if s.transcript {
@@ -129,7 +135,7 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
     } else if s.sync {
         "Enter import · Esc cancel"
     } else if s.running {
-        "Esc interrupt · Tab queue · Ctrl+C cancel"
+        "Enter steer · Tab queue · Esc interrupt · Ctrl+C cancel"
     } else if s.quit_armed {
         "Press Ctrl+C again to quit"
     } else if s.esc_armed {
@@ -140,6 +146,20 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
         "Enter send · ? shortcuts · Ctrl+C quit"
     }
     .to_string();
+    let modal = s.permission
+        || s.help
+        || s.diff_view
+        || s.shortcuts
+        || s.picker
+        || s.search
+        || s.transcript_find
+        || s.transcript
+        || s.login
+        || s.sync;
+    if s.vim_enabled && !modal {
+        let mode = if s.vim_normal { "[NORMAL]" } else { "[INSERT]" };
+        hint = format!("{mode} · {hint}");
+    }
     if s.unseen > 0 {
         hint.push_str(&format!(" · ↓ {} new", s.unseen));
     }
@@ -468,6 +488,74 @@ pub(crate) fn draw_transcript_overlay(
     draw_pane(f, inner, lines, scroll);
 }
 
+/// Scrollable colored diff viewer for `/diff`. Returns the max scroll offset.
+pub(crate) fn draw_diff_overlay(f: &mut Frame, area: Rect, lines: &[String], scroll: u16) -> u16 {
+    let block = overlay_block("Git diff");
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let styled: Vec<Line<'static>> = lines
+        .iter()
+        .map(|row| {
+            let s = if row.starts_with("diff --git")
+                || row.starts_with("+++ ")
+                || row.starts_with("--- ")
+            {
+                style::accent().add_modifier(Modifier::BOLD)
+            } else if row.starts_with("@@") {
+                style::dim()
+            } else if row.starts_with('+') {
+                style::success()
+            } else if row.starts_with('-') {
+                style::error()
+            } else if row.starts_with("?? ") || row.starts_with("Untracked") {
+                style::warning()
+            } else {
+                Style::default()
+            };
+            Line::styled(row.clone(), s)
+        })
+        .collect();
+    let max = (styled.len().min(u16::MAX as usize) as u16).saturating_sub(inner.height);
+    f.render_widget(Paragraph::new(styled).scroll((scroll.min(max), 0)), inner);
+    max
+}
+
+/// Ctrl+F transcript search overlay.
+pub(crate) fn draw_transcript_find(
+    f: &mut Frame,
+    area: Rect,
+    query: &str,
+    lines: &[String],
+    selected: usize,
+) {
+    let block = overlay_block("Search transcript");
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    let [input_area, list_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let keep = input_area.width.saturating_sub(4).max(1) as usize;
+    let shown: String = query
+        .chars()
+        .rev()
+        .take(keep)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let input = Line::from(vec![
+        Span::styled("/ ", style::accent()),
+        Span::raw(shown),
+        Span::styled("▏", style::dim()),
+    ]);
+    f.render_widget(Paragraph::new(input), input_area);
+    draw_rows(f, list_area, lines, selected);
+}
+
 pub(crate) fn draw_permission(
     f: &mut Frame,
     area: Rect,
@@ -622,11 +710,11 @@ pub(crate) fn draw_shortcuts(f: &mut Frame, area: Rect) {
     let groups = [
         (
             "Composer",
-            "Enter send · Shift+Enter or Ctrl+J newline · Ctrl+W delete word · Ctrl+U clear line · Ctrl+K kill to end · Left/Right/Home/End cursor · Delete forward · Bracketed paste keeps text",
+            "Enter send (or steer while running) · !<cmd> run local shell · Shift+Enter or Ctrl+J newline · Ctrl+W delete word · Ctrl+U clear line · Ctrl+K kill to end · /vim toggles Vim keys · Bracketed paste keeps text",
         ),
         (
             "Session",
-            "Ctrl+R history search · Ctrl+E editor · Ctrl+Y copy · Esc interrupt run / clear draft / recall last message · Ctrl+C cancel, twice to quit · Ctrl+D quit",
+            "Ctrl+R history search · Ctrl+F search transcript · Ctrl+E editor · Ctrl+Y copy · Esc interrupt run / clear draft / recall last message · Ctrl+C cancel, twice to quit · Ctrl+D quit",
         ),
         (
             "Panels",
@@ -820,7 +908,7 @@ mod tests {
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
         assert!(text.contains("recall.limit"), "{text}");
         assert!(text.contains("Enter edit/toggle"), "{text}");
-        assert!(text.contains("1/36"), "{text}");
+        assert!(text.contains("1/40"), "{text}");
         // Tiny terminals degrade instead of panicking.
         terminal
             .draw(|f| draw_config(f, Rect::new(0, 0, 4, 2), &panel))
@@ -895,5 +983,50 @@ mod tests {
     fn short_thinking_starts_with_the_label() {
         let lines = reasoning_lines("planning", 20);
         assert_eq!(lines[0].spans[0].content, "  thinking: ");
+    }
+
+    #[test]
+    fn diff_overlay_renders_colored_lines_and_clamps_scroll() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        let diff = vec![
+            "diff --git a/a.rs b/a.rs".to_string(),
+            "@@ -1,2 +1,2 @@".to_string(),
+            "-old line".to_string(),
+            "+new line".to_string(),
+        ];
+        let mut max = 99;
+        terminal
+            .draw(|f| {
+                max = draw_diff_overlay(f, f.area(), &diff, 0);
+            })
+            .unwrap();
+        assert_eq!(max, 0);
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Git diff"), "{text}");
+        assert!(text.contains("+new line"), "{text}");
+    }
+
+    #[test]
+    fn footer_hint_shows_vim_mode_and_live_steering() {
+        let s = FooterState {
+            vim_enabled: true,
+            vim_normal: true,
+            ..Default::default()
+        };
+        assert!(footer_hint(&s).starts_with("[NORMAL] · "));
+        let r = FooterState {
+            running: true,
+            ..Default::default()
+        };
+        assert!(footer_hint(&r).contains("Enter steer"));
     }
 }

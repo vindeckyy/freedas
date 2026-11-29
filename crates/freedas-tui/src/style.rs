@@ -1,19 +1,54 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use ratatui::style::{Color, Modifier, Style};
 
-fn colors_enabled() -> bool {
-    !std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+const THEME_DARK: u8 = 0;
+const THEME_LIGHT: u8 = 1;
+const THEME_HIGH_CONTRAST: u8 = 2;
+const THEME_MONO: u8 = 3;
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(THEME_DARK);
+
+pub(crate) fn set_theme(name: &str) -> Option<&'static str> {
+    let (code, canonical) = match name.trim().to_ascii_lowercase().as_str() {
+        "dark" | "default" => (THEME_DARK, "dark"),
+        "light" => (THEME_LIGHT, "light"),
+        "high-contrast" | "hc" => (THEME_HIGH_CONTRAST, "high-contrast"),
+        "mono" | "monochrome" => (THEME_MONO, "mono"),
+        _ => return None,
+    };
+    ACTIVE_THEME.store(code, Ordering::Relaxed);
+    Some(canonical)
 }
 
-fn colored(color: Color) -> Style {
-    if colors_enabled() {
-        Style::default().fg(color)
-    } else {
-        Style::default()
+pub(crate) fn current_theme() -> &'static str {
+    match ACTIVE_THEME.load(Ordering::Relaxed) {
+        THEME_LIGHT => "light",
+        THEME_HIGH_CONTRAST => "high-contrast",
+        THEME_MONO => "mono",
+        _ => "dark",
     }
 }
 
+fn colors_enabled() -> bool {
+    ACTIVE_THEME.load(Ordering::Relaxed) != THEME_MONO
+        && !std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+fn colored(dark: Color, light: Color, hc: Color) -> Style {
+    if !colors_enabled() {
+        return Style::default();
+    }
+    let color = match ACTIVE_THEME.load(Ordering::Relaxed) {
+        THEME_LIGHT => light,
+        THEME_HIGH_CONTRAST => hc,
+        _ => dark,
+    };
+    Style::default().fg(color)
+}
+
 pub(crate) fn accent() -> Style {
-    colored(Color::Cyan)
+    colored(Color::Cyan, Color::Blue, Color::LightCyan)
 }
 
 /// Selected list row: a reversed bar stays visible under `NO_COLOR`.
@@ -22,19 +57,19 @@ pub(crate) fn selected() -> Style {
 }
 
 pub(crate) fn muted() -> Style {
-    colored(Color::Gray)
+    colored(Color::Gray, Color::DarkGray, Color::White)
 }
 
 pub(crate) fn error() -> Style {
-    colored(Color::Red)
+    colored(Color::Red, Color::Red, Color::LightRed)
 }
 
 pub(crate) fn success() -> Style {
-    colored(Color::Green)
+    colored(Color::Green, Color::Green, Color::LightGreen)
 }
 
 pub(crate) fn warning() -> Style {
-    colored(Color::Yellow)
+    colored(Color::Yellow, Color::Magenta, Color::LightYellow)
 }
 
 pub(crate) fn dim() -> Style {

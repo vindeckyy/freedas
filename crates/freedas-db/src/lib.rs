@@ -221,6 +221,18 @@ impl Db {
             .to_string();
         let now = freedas_core::paths::now_ms();
         let conn = self.lock();
+        // Fast read-only hit for an already-registered project: avoids a
+        // SQLite WAL write transaction on every CLI/TUI startup.
+        if let Some(id) = conn
+            .query_row(
+                "SELECT id FROM projects WHERE canonical = ?1",
+                params![canonical],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(id);
+        }
         // `canonical` is UNIQUE, so a losing cross-process insert is a no-op and
         // the re-select returns the winner's id.
         conn.execute(
@@ -270,12 +282,12 @@ impl Db {
             .optional()?)
     }
 
-    /// Most recently updated top-level session. Subagent children carry
-    /// `parent_id` and must not win `--continue` over their parent.
+    /// Most recently updated non-archived top-level session. Subagent children
+    /// carry `parent_id` and must not win `--continue` over their parent.
     pub fn latest_root_session(&self, project_id: &str) -> Result<Option<SessionRow>> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 AND parent_id IS NULL ORDER BY updated_at DESC LIMIT 1",
+            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 AND parent_id IS NULL AND archived = 0 ORDER BY updated_at DESC LIMIT 1",
             params![project_id],
             |r| {
                 Ok(SessionRow {
@@ -294,9 +306,25 @@ impl Db {
     }
 
     pub fn list_sessions(&self, project_id: &str, limit: usize) -> Result<Vec<SessionRow>> {
+        self.list_sessions_filtered(project_id, limit, false, false)
+    }
+
+    pub fn list_sessions_filtered(
+        &self,
+        project_id: &str,
+        limit: usize,
+        include_archived: bool,
+        only_archived: bool,
+    ) -> Result<Vec<SessionRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2")?;
+        let sql = if only_archived {
+            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 AND archived = 1 ORDER BY updated_at DESC LIMIT ?2"
+        } else if include_archived {
+            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2"
+        } else {
+            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 AND archived = 0 ORDER BY updated_at DESC LIMIT ?2"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt
             .query_map(params![project_id, limit_i64(limit)], |r| {
                 Ok(SessionRow {
@@ -311,6 +339,61 @@ impl Db {
             })?
             .collect::<std::result::Result<Vec<_>, SqlError>>()?;
         Ok(rows)
+    }
+
+    /// List sessions across every project (with each session's project root),
+    /// for `freedas resume --all` and cross-project inspection.
+    pub fn list_all_sessions(
+        &self,
+        limit: usize,
+        include_archived: bool,
+    ) -> Result<Vec<(SessionRow, String)>> {
+        let conn = self.lock();
+        let sql = if include_archived {
+            "SELECT s.id, s.title, s.agent, s.status, s.parent_id, s.created_at, s.updated_at, p.root FROM sessions s JOIN projects p ON p.id = s.project_id ORDER BY s.updated_at DESC LIMIT ?1"
+        } else {
+            "SELECT s.id, s.title, s.agent, s.status, s.parent_id, s.created_at, s.updated_at, p.root FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.archived = 0 ORDER BY s.updated_at DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![limit_i64(limit)], |r| {
+                Ok((
+                    SessionRow {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        agent: r.get(2)?,
+                        status: r.get(3)?,
+                        parent_id: r.get(4)?,
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    },
+                    r.get::<_, String>(7)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, SqlError>>()?;
+        Ok(rows)
+    }
+
+    /// Archive or unarchive a session. Returns `true` when the row existed.
+    pub fn set_session_archived(&self, session_id: &str, archived: bool) -> Result<bool> {
+        let updated = self.lock().execute(
+            "UPDATE sessions SET archived = ?1, updated_at = ?2 WHERE id = ?3",
+            params![
+                i64::from(archived),
+                freedas_core::paths::now_ms(),
+                session_id
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Database health summary for `freedas doctor`: `(integrity_ok, sessions, memories)`.
+    pub fn quick_check(&self) -> Result<(bool, i64, i64)> {
+        let conn = self.lock();
+        let status: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        let sessions: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        let memories: i64 = conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))?;
+        Ok((status.eq_ignore_ascii_case("ok"), sessions, memories))
     }
     /// Remove a message and everything after it (used by revert), creating the
     /// redo entry in the same transaction. The redo row id is returned

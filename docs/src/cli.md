@@ -8,6 +8,12 @@ Start the terminal UI in the project (default current directory).
 
 | Flag | Behavior |
 |---|---|
+| `-C, --cd <dir>` | Start in a different working directory |
+| `-p, --profile <name>` | Apply a named config profile |
+| `--config key=value` | Inline dotted config override (repeatable) |
+| `--sandbox <policy>` | `read-only`, `workspace-write`, or `full-access` |
+| `--add-dir <dir>` | Extra writable sandbox directory (repeatable) |
+| `--full-auto` | Alias for `--auto` plus workspace-write sandboxing |
 | `-c, --continue` | Resume the most recent session |
 | `-s, --session <id>` | Resume a specific session |
 | `--fork` | Fork the resumed session first (requires `-c` or `-s`) |
@@ -23,15 +29,19 @@ Start the terminal UI in the project (default current directory).
 Non-TTY invocations print `Interactive UI requires a TTY. Use freedas run
 "task" for headless runs.` and exit 0.
 
-## `freedas run <task>`
+## `freedas run [task]`
 
-Run one task headlessly and print the result.
+Run one task headlessly and print the result. `exec` is an alias. The task may be omitted or `-` when the prompt comes from stdin.
 
 | Flag | Behavior |
 |---|---|
 | `--format text\|json` | Output format (default `text`) |
 | `-f, --file <path>` | Attach a file's contents (repeatable) |
-| `--attach <url>` | Run against a remote server |
+| `-i, --image <path>` | Attach a png/jpeg/webp/gif image (repeatable or comma-separated) |
+| `--output-schema <file>` | JSON Schema the final answer must satisfy |
+| `-o, --output-last-message <file>` | Write only the final assistant message to a file |
+| `--ephemeral` | Run in memory without writing the session to SQLite |
+| `--attach <url>` | Run against a remote server (`--image` and `--output-schema` are rejected here) |
 | `--title <title>` | Session title |
 | `--worktree [name]` | Create a worktree first |
 | `-c, --continue` / `-s, --session <id>` / `--fork` | Session resume/fork |
@@ -40,6 +50,63 @@ Run one task headlessly and print the result.
 
 See [Headless runs](./headless.md) for the JSONL events and permission
 semantics.
+
+
+## `freedas resume [id]` and `freedas fork [id]`
+
+`resume` opens a saved session in the TUI (or prints its id when stdin is not
+a terminal). `--last` picks the most recent session in the current project;
+`--all` only lists sessions across projects and cannot be combined with a
+resume target. `fork` copies the selected or latest session before opening it.
+
+## `freedas review`
+
+Run a non-interactive review of the working tree (default), `--base <branch>`,
+or `--commit <sha>`. `--uncommitted` explicitly selects working-tree review;
+a positional prompt adds review focus. Supports `--format text|json`, `-o`,
+`--model`, `--variant`, and `--auto`.
+
+## `freedas doctor`
+
+Read-only local health check for the binary, config layers, credentials (never
+secret values), sandbox backend, SQLite integrity, git state, hooks, rules,
+skills, and MCP surface. `--json` emits machine-readable output; `--summary`
+prints only check names and statuses. Exits 1 when any check fails.
+
+## `freedas sandbox`
+
+Run a command inside the same OS sandbox used for tools:
+
+```sh
+freedas sandbox --mode read-only --network deny -- cargo test
+freedas sandbox --print-profile
+```
+
+`--mode` is `read-only`, `workspace-write`, or `full-access`; `--network` is
+`deny` or `allow`. The command follows `--`. Exit 5 means no sandbox backend
+was available.
+
+## `freedas completion [shell]`
+
+Generate a completion script for `bash`, `zsh`, `fish`, or `powershell`.
+
+## `freedas hooks [list|test]`
+
+List lifecycle hooks loaded from `<config>/hooks.json` and (for trusted
+projects) `.freedas/hooks.json`. `hooks test <EVENT> [--target <name>]` runs
+the matching hooks once with a dry-run payload. `--json` prints the parsed
+entries.
+
+## `freedas execpolicy check`
+
+Evaluate a command against `.rules` files. User rules live in
+`<config>/rules/*.rules`; trusted project rules live in
+`.freedas/rules/*.rules`. Use `--rules <file>` for an explicit file and `--json`
+for machine-readable output:
+
+```sh
+freedas execpolicy check --json -- git push --force
+```
 
 ## `freedas attach <url>`
 
@@ -53,7 +120,8 @@ pull/<n>/head:pr-<n>`) and start the TUI in the checkout.
 
 ## `freedas session <command>`
 
-- `list` - recent sessions in this project (`id`, `status`, `agent`, `title`).
+- `list [--all] [--archived]` - recent sessions in this project; `--all` includes archived rows, `--archived` shows only them.
+- `archive <id>` / `unarchive <id>` - hide or restore a session without deleting history.
 - `delete <id>` - delete a session and its snapshot trees.
 - `fork <id> [--at <message>]` - fork a session at a message.
 - `rename <id> <title>` - rename a session.

@@ -1,0 +1,497 @@
+//! Persistent background shell sessions for long-running commands, stdin
+//! interaction, and TUI `/ps` / `/stop` management.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use freedas_core::{FreedasError, Result};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::Mutex as AsyncMutex;
+
+/// Maximum concurrent live background processes across the process.
+const MAX_BG_PROCESSES: usize = 16;
+/// Ring buffer cap per background process (256 KiB).
+const BG_BUFFER_CAP: usize = 256 * 1024;
+/// Default initial yield wait before returning a running background handle.
+pub const DEFAULT_YIELD_MS: u64 = 1500;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BackgroundProcessInfo {
+    pub id: String,
+    pub session_id: String,
+    pub command: String,
+    pub pid: Option<u32>,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BgPoll {
+    pub id: String,
+    pub output: String,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+}
+
+struct OutputRing {
+    buf: VecDeque<u8>,
+    dropped: usize,
+}
+
+impl OutputRing {
+    fn new() -> Self {
+        Self {
+            buf: VecDeque::with_capacity(4096),
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        for &b in data {
+            if self.buf.len() >= BG_BUFFER_CAP {
+                self.buf.pop_front();
+                self.dropped += 1;
+            }
+            self.buf.push_back(b);
+        }
+    }
+
+    fn drain_text(&mut self) -> String {
+        let mut out = String::new();
+        if self.dropped > 0 {
+            out.push_str(&format!("[... {} bytes truncated ...]\n", self.dropped));
+            self.dropped = 0;
+        }
+        let bytes: Vec<u8> = self.buf.drain(..).collect();
+        out.push_str(&String::from_utf8_lossy(&bytes));
+        out
+    }
+}
+
+struct BgEntry {
+    id: String,
+    session_id: String,
+    command: String,
+    pid: Option<u32>,
+    started_at_ms: i64,
+    child: Arc<AsyncMutex<Child>>,
+    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    output: Arc<Mutex<OutputRing>>,
+    exit_code: Arc<Mutex<Option<i32>>>,
+    private_tmp: Option<PathBuf>,
+}
+
+impl BgEntry {
+    async fn refresh_exit(&self) -> Option<i32> {
+        if let Ok(guard) = self.exit_code.lock()
+            && guard.is_some()
+        {
+            return *guard;
+        }
+        let mut child = self.child.lock().await;
+        if let Ok(Some(status)) = child.try_wait() {
+            let code = status.code().unwrap_or(-1);
+            if let Ok(mut guard) = self.exit_code.lock() {
+                *guard = Some(code);
+            }
+            if let Some(tmp) = &self.private_tmp {
+                let _ = std::fs::remove_dir_all(tmp);
+            }
+            return Some(code);
+        }
+        None
+    }
+
+    fn info(&self) -> BackgroundProcessInfo {
+        let exit_code = self.exit_code.lock().ok().and_then(|g| *g);
+        BackgroundProcessInfo {
+            id: self.id.clone(),
+            session_id: self.session_id.clone(),
+            command: self.command.clone(),
+            pid: self.pid,
+            running: exit_code.is_none(),
+            exit_code,
+            started_at_ms: self.started_at_ms,
+        }
+    }
+
+    async fn terminate(&self) {
+        {
+            let mut stdin = self.stdin.lock().await;
+            stdin.take();
+        }
+        let mut child = self.child.lock().await;
+        if child.try_wait().ok().flatten().is_none() {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                unsafe {
+                    crate::killpg(pid as i32, 15);
+                }
+                for _ in 0..12 {
+                    if child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                if child.try_wait().ok().flatten().is_none() {
+                    unsafe {
+                        crate::killpg(pid as i32, 9);
+                    }
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        if let Ok(mut guard) = self.exit_code.lock()
+            && guard.is_none()
+        {
+            *guard = Some(-1);
+        }
+        if let Some(tmp) = &self.private_tmp {
+            let _ = std::fs::remove_dir_all(tmp);
+        }
+    }
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static TABLE: LazyLock<Mutex<HashMap<String, Arc<BgEntry>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn pump_pipe<R: AsyncRead + Unpin>(mut reader: R, ring: Arc<Mutex<OutputRing>>) {
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if let Ok(mut g) = ring.lock() {
+            g.push(&chunk[..n]);
+        }
+    }
+}
+
+/// Spawn a prepared `tokio::process::Command` in background mode, wait up to
+/// `yield_ms` for initial output or fast completion, and return a handle if
+/// the process is still running.
+pub async fn spawn_background(
+    session_id: &str,
+    command_display: &str,
+    mut cmd: tokio::process::Command,
+    private_tmp: Option<PathBuf>,
+    yield_ms: u64,
+) -> Result<BgPoll> {
+    // Reap completed entries before checking the live process cap.
+    reap_finished().await;
+    {
+        let table = TABLE.lock().expect("bg table");
+        let live = table
+            .values()
+            .filter(|e| e.exit_code.lock().ok().and_then(|g| *g).is_none())
+            .count();
+        if live >= MAX_BG_PROCESSES {
+            return Err(FreedasError::Tool(format!(
+                "background process limit reached ({MAX_BG_PROCESSES}); stop one before starting another"
+            )));
+        }
+    }
+
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| FreedasError::Tool(format!("spawn: {e}")))?;
+    let pid = child.id();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let ring = Arc::new(Mutex::new(OutputRing::new()));
+    if let Some(out) = stdout {
+        tokio::spawn(pump_pipe(out, ring.clone()));
+    }
+    if let Some(err) = stderr {
+        tokio::spawn(pump_pipe(err, ring.clone()));
+    }
+
+    let id = format!("bg_{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    let entry = Arc::new(BgEntry {
+        id: id.clone(),
+        session_id: session_id.to_string(),
+        command: command_display.to_string(),
+        pid,
+        started_at_ms: freedas_core::paths::now_ms(),
+        child: Arc::new(AsyncMutex::new(child)),
+        stdin: Arc::new(AsyncMutex::new(stdin)),
+        output: ring,
+        exit_code: Arc::new(Mutex::new(None)),
+        private_tmp,
+    });
+
+    let wait = Duration::from_millis(yield_ms.clamp(50, 30_000));
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut exit_code = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(code) = entry.refresh_exit().await {
+            exit_code = Some(code);
+            // Allow pipe reader tasks one tick to flush remaining bytes.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let output = entry
+        .output
+        .lock()
+        .map(|mut g| g.drain_text())
+        .unwrap_or_default();
+
+    if let Some(code) = exit_code {
+        return Ok(BgPoll {
+            id,
+            output,
+            running: false,
+            exit_code: Some(code),
+        });
+    }
+
+    TABLE
+        .lock()
+        .expect("bg table")
+        .insert(id.clone(), entry.clone());
+    Ok(BgPoll {
+        id,
+        output,
+        running: true,
+        exit_code: None,
+    })
+}
+
+/// Poll a background process for new output, optionally writing to its stdin
+/// or terminating it.
+pub async fn interact(
+    id: &str,
+    session_id: &str,
+    input: Option<&str>,
+    wait_ms: u64,
+    kill: bool,
+) -> Result<BgPoll> {
+    let entry = TABLE
+        .lock()
+        .expect("bg table")
+        .get(id)
+        .cloned()
+        .ok_or_else(|| FreedasError::Tool(format!("unknown background session `{id}`")))?;
+    if entry.session_id != session_id {
+        return Err(FreedasError::Tool(format!(
+            "unknown background session `{id}`"
+        )));
+    }
+
+    if kill {
+        entry.terminate().await;
+        TABLE.lock().expect("bg table").remove(id);
+        let output = entry
+            .output
+            .lock()
+            .map(|mut g| g.drain_text())
+            .unwrap_or_default();
+        return Ok(BgPoll {
+            id: id.to_string(),
+            output,
+            running: false,
+            exit_code: Some(-1),
+        });
+    }
+
+    if let Some(text) = input {
+        let mut guard = entry.stdin.lock().await;
+        if let Some(stdin) = guard.as_mut() {
+            stdin
+                .write_all(text.as_bytes())
+                .await
+                .map_err(|e| FreedasError::Tool(format!("write stdin: {e}")))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| FreedasError::Tool(format!("flush stdin: {e}")))?;
+        } else {
+            return Err(FreedasError::Tool(format!(
+                "background session `{id}` stdin is closed"
+            )));
+        }
+    }
+
+    let wait = Duration::from_millis(wait_ms.min(30_000));
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut exit_code = entry.refresh_exit().await;
+    while exit_code.is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        exit_code = entry.refresh_exit().await;
+        if entry
+            .output
+            .lock()
+            .map(|g| !g.buf.is_empty())
+            .unwrap_or(false)
+            && input.is_none()
+        {
+            break;
+        }
+    }
+    if exit_code.is_some() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        TABLE.lock().expect("bg table").remove(id);
+    }
+
+    let output = entry
+        .output
+        .lock()
+        .map(|mut g| g.drain_text())
+        .unwrap_or_default();
+    Ok(BgPoll {
+        id: id.to_string(),
+        output,
+        running: exit_code.is_none(),
+        exit_code,
+    })
+}
+
+async fn reap_finished() {
+    let entries: Vec<Arc<BgEntry>> = TABLE.lock().expect("bg table").values().cloned().collect();
+    for e in entries {
+        let _ = e.refresh_exit().await;
+    }
+}
+
+/// Snapshot of tracked background processes (optionally filtered to one session).
+pub fn list_processes(session_id: Option<&str>) -> Vec<BackgroundProcessInfo> {
+    let table = TABLE.lock().expect("bg table");
+    let mut list: Vec<BackgroundProcessInfo> = table
+        .values()
+        .filter(|e| session_id.is_none_or(|sid| e.session_id == sid))
+        .map(|e| e.info())
+        .collect();
+    list.sort_by_key(|p| p.started_at_ms);
+    list
+}
+
+/// Terminate all tracked background processes (or those belonging to `session_id`).
+pub async fn stop_all(session_id: Option<&str>) -> usize {
+    let victims: Vec<Arc<BgEntry>> = {
+        let mut table = TABLE.lock().expect("bg table");
+        let keys: Vec<String> = table
+            .iter()
+            .filter(|(_, e)| session_id.is_none_or(|sid| e.session_id == sid))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter().filter_map(|k| table.remove(&k)).collect()
+    };
+    let count = victims.len();
+    for entry in victims {
+        entry.terminate().await;
+    }
+    count
+}
+
+/// Blocking wrapper for TUI `/stop` when running outside an async context.
+pub fn stop_all_blocking(session_id: Option<&str>) -> usize {
+    let victims: Vec<Arc<BgEntry>> = {
+        let mut table = TABLE.lock().expect("bg table");
+        let keys: Vec<String> = table
+            .iter()
+            .filter(|(_, e)| session_id.is_none_or(|sid| e.session_id == sid))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter().filter_map(|k| table.remove(&k)).collect()
+    };
+    let count = victims.len();
+    for entry in victims {
+        #[cfg(unix)]
+        if let Some(pid) = entry.pid {
+            unsafe {
+                crate::killpg(pid as i32, 15);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        #[cfg(unix)]
+        if let Some(pid) = entry.pid {
+            unsafe {
+                crate::killpg(pid as i32, 9);
+            }
+        }
+        if let Some(tmp) = &entry.private_tmp {
+            let _ = std::fs::remove_dir_all(tmp);
+        }
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_process_streams_output_accepts_stdin_and_stops() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo ready; read line; echo got:$line; sleep 30"]);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let poll = spawn_background("ses_bg_test", "interactive sh", cmd, None, 250)
+            .await
+            .unwrap();
+        assert!(poll.running, "process should stay running");
+        assert!(poll.output.contains("ready"), "output: {}", poll.output);
+        assert!(
+            list_processes(Some("ses_bg_test"))
+                .iter()
+                .any(|p| p.id == poll.id)
+        );
+
+        let reply = interact(&poll.id, "ses_bg_test", Some("hello\n"), 400, false)
+            .await
+            .unwrap();
+        assert!(reply.running);
+        assert!(
+            reply.output.contains("got:hello"),
+            "reply: {}",
+            reply.output
+        );
+
+        let stopped = interact(&poll.id, "ses_bg_test", None, 100, true)
+            .await
+            .unwrap();
+        assert!(!stopped.running);
+        assert!(
+            !list_processes(Some("ses_bg_test"))
+                .iter()
+                .any(|p| p.id == poll.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn background_process_is_bound_to_its_owner_session() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30"]);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let poll = spawn_background("ses_owner", "sleep", cmd, None, 100)
+            .await
+            .unwrap();
+        assert!(poll.running);
+        let err = interact(&poll.id, "ses_other", None, 10, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown background session"));
+        assert!(
+            !interact(&poll.id, "ses_owner", None, 10, true)
+                .await
+                .unwrap()
+                .running
+        );
+    }
+}

@@ -4,6 +4,35 @@
 
 Fixes and hardening since 0.1.0:
 
+- Codex-compatible operator controls: named config profiles, `-c key=value`
+  overrides, custom OpenAI-compatible/Responses providers, lifecycle hooks,
+  `.rules` prefix policies, `doctor`, shell completions, sandbox inspection,
+  and non-interactive `review`.
+- Headless runs accept stdin-only prompts, image attachments, structured-output
+  schemas, `--ephemeral`, and `--output-last-message`; `exec` is an alias for
+  `run`.
+- Sessions can be archived without deletion, resumed or forked through dedicated
+  commands, steered while running through the server/TUI, summarized with
+  `/recap`, and questioned ephemerally with `/btw`.
+- Tool subprocesses support read-only/workspace-write/full-access filesystem
+  postures, extra writable roots, background shell sessions, and `.git` write
+  protection inside the OS sandbox.
+- The TUI adds Vim mode, themes, fuzzy file completion, transcript search and
+  diff overlays, background-process management, config provenance, and live
+  steering.
+- MCP bridge names are provider-safe, collision-resistant, and length-capped;
+  permission actions support globs such as `mcp_linear__*`, and large MCP
+  catalogs can be loaded on demand through `tool_search`.
+- Image attachments are count- and byte-capped and initial attachments survive
+  session resume instead of silently disappearing.
+- Local review rejects option-looking revisions and includes untracked file
+  contents rather than only their names.
+- Security hardening: untrusted projects cannot select profiles or disable
+  hooks; execpolicy allows satisfy only the shell subcommand they match and
+  cannot erase unrelated file permission asks; background shells are bound to
+  their owning session; patch moves/adds no longer overwrite existing files;
+  server steering is size- and queue-limited; cross-project resume corruption
+  and silently ignored attach options are rejected.
 - The local server keeps answering while a permission prompt is parked. A
   parked ask no longer freezes every request, a client that connects while
   one is parked is told about it, and `SIGTERM` ends the run instead of

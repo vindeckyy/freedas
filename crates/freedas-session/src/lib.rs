@@ -1,6 +1,8 @@
 //! Session runner: the agent loop.
 
-use std::collections::{HashMap, HashSet};
+pub mod hooks;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -127,6 +129,14 @@ pub struct RunOpts {
     /// Rules remembered with "allow always"; shared so a continued run keeps
     /// them.
     pub session_rules: std::sync::Arc<std::sync::Mutex<Vec<freedas_core::config::PermissionRule>>>,
+    /// Optional image attachments sent with the initial user prompt.
+    pub images: Vec<freedas_provider::ImageInput>,
+    /// Optional JSON Schema enforcing structured final output.
+    pub output_schema: Option<serde_json::Value>,
+    /// Optional live steering queue drained between tool steps.
+    pub steer_queue: Option<Arc<Mutex<VecDeque<String>>>>,
+    /// Optional persistent session goal reminder.
+    pub goal: Option<String>,
 }
 /// Per-project async mutex: shadow snapshots (`git add -A` reads the whole
 /// tree), filesystem tool writes, and undo/redo restores must not interleave
@@ -217,6 +227,8 @@ impl Runner {
         catalog.retain(|m| {
             config.provider_enabled(&m.provider)
                 && (fake
+                    || config.providers.contains_key(&m.provider)
+                    || matches!(m.provider.as_str(), "ollama" | "lmstudio")
                     || freedas_provider::oauth::credential_key_for(&paths.data_dir, &m.provider)
                         .is_some_and(|key| !key.trim().is_empty()))
         });
@@ -234,54 +246,40 @@ impl Runner {
     async fn ensure_provider_credential(&self, provider_id: &str) {
         let _ = freedas_provider::oauth::access_token_for(&self.paths.data_dir, provider_id).await;
     }
-    fn provider_for(&self, provider_id: &str) -> Arc<dyn Provider> {
-        // Offline runs (tests, e2e) can force the fake provider.
+    fn provider_for_model(&self, provider_id: &str, model_id: &str) -> Arc<dyn Provider> {
         #[cfg(debug_assertions)]
         if std::env::var("FREEDAS_TEST_PROVIDER").as_deref() == Ok("fake") {
             return Arc::new(FakeProvider);
         }
         let stored = freedas_provider::oauth::credential_key_for(&self.paths.data_dir, provider_id);
-        match provider_id {
-            "anthropic" => Arc::new(freedas_provider::anthropic::Anthropic::new(stored)),
-            "google" | "gemini" => Arc::new(freedas_provider::gemini::Gemini::new(stored)),
-            #[cfg(debug_assertions)]
-            "fake" => Arc::new(FakeProvider),
-            "opencode-go" => Arc::new(
-                freedas_provider::openai_compatible::OpenAiCompatible::opencode(
-                    "https://opencode.ai/inference/go/v1",
-                    stored,
-                ),
-            ),
-            "opencode-zen" => Arc::new(
-                freedas_provider::openai_compatible::OpenAiCompatible::opencode(
-                    "https://opencode.ai/zen/v1",
-                    stored,
-                ),
-            ),
-            "openrouter" => Arc::new(freedas_provider::openai_compatible::OpenAiCompatible::new(
-                "https://openrouter.ai/api/v1",
-                stored,
-            )),
-            "openai" => Arc::new(freedas_provider::openai_compatible::OpenAiCompatible::new(
+        if let Some(custom) = self.config.providers.get(provider_id) {
+            if let Some(p) = freedas_provider::provider_for_config(
+                provider_id,
+                stored.clone(),
+                &gateway_base(),
+                Some(custom),
+            ) {
+                return p;
+            }
+            return Arc::new(MissingProvider(format!(
+                "{provider_id} (invalid custom provider base_url)"
+            )));
+        }
+        // Codex models on OpenAI require the Responses API.
+        if provider_id == "openai" && model_id.to_ascii_lowercase().contains("codex") {
+            return Arc::new(freedas_provider::responses::OpenAiResponses::new(
                 "https://api.openai.com/v1",
                 stored,
-            )),
-            // Meta Model API is OpenAI-compatible; key from META_MODEL_API_KEY,
-            // META_API_KEY, or the stored `meta` credential.
-            "meta" => Arc::new(freedas_provider::openai_compatible::OpenAiCompatible::new(
+            ));
+        }
+        if provider_id == "meta" {
+            return Arc::new(freedas_provider::openai_compatible::OpenAiCompatible::new(
                 "https://api.meta.ai/v1",
                 stored,
-            )),
-            // The self-hosted gateway bills the workspace and routes
-            // `freedas/auto` server-side (docs: the gateway provider).
-            "freedas" => Arc::new(freedas_provider::openai_compatible::OpenAiCompatible::new(
-                &gateway_base(),
-                stored,
-            )),
-            // A typo must fail loudly; returning canned text would look like a
-            // working model and silently corrupt the session.
-            other => Arc::new(MissingProvider(other.to_string())),
+            ));
         }
+        freedas_provider::provider_for_config(provider_id, stored, &gateway_base(), None)
+            .unwrap_or_else(|| Arc::new(MissingProvider(provider_id.to_string())))
     }
 
     async fn connect_mcp_servers(
@@ -546,6 +544,28 @@ impl Runner {
         if chat.is_empty() {
             return Err(FreedasError::Other("nothing to compact".into()));
         }
+        let hook_reg = hooks::HookRegistry::load(
+            &self.paths.config_dir,
+            &self.paths.project_root,
+            self.config.trust_project_code,
+            self.config.hooks_enabled,
+        );
+        let pre_compact = hook_reg
+            .run(
+                "PreCompact",
+                Some("manual"),
+                session_id,
+                &self.paths.project_root,
+                serde_json::json!({"trigger": "manual", "message_count": msgs.len()}),
+            )
+            .await;
+        if pre_compact.blocked || pre_compact.stop {
+            return Err(FreedasError::Other(
+                pre_compact
+                    .reason
+                    .unwrap_or_else(|| "blocked by PreCompact hook".into()),
+            ));
+        }
         let model = self
             .db
             .session_full(session_id)?
@@ -584,6 +604,15 @@ impl Runner {
             "compaction",
             &serde_json::json!({"summary": summary, "replaced": msgs.len()}),
         )?;
+        let _ = hook_reg
+            .run(
+                "PostCompact",
+                Some("manual"),
+                session_id,
+                &self.paths.project_root,
+                serde_json::json!({"trigger": "manual", "replaced": msgs.len()}),
+            )
+            .await;
         Ok(summary)
     }
 
@@ -632,6 +661,7 @@ impl Runner {
                 mcp_disabled: Vec::new(),
                 approver: None,
                 session_rules: Default::default(),
+                ..Default::default()
             },
             tokio_util::sync::CancellationToken::new(),
         )
@@ -671,6 +701,7 @@ impl Runner {
                 mcp_disabled: Vec::new(),
                 approver: None,
                 session_rules: Default::default(),
+                ..Default::default()
             },
             cancel,
         )
@@ -701,6 +732,10 @@ impl Runner {
             mcp_disabled,
             approver,
             session_rules,
+            images,
+            output_schema,
+            steer_queue,
+            goal,
         } = opts;
         // Subagent runs keep their transcript out of session-end learning.
         let is_subagent = parent_id.is_some();
@@ -744,6 +779,34 @@ impl Runner {
                 &self.paths.config_dir,
             )
         };
+        let hook_reg = hooks::HookRegistry::load(
+            &self.paths.config_dir,
+            &project_root,
+            self.config.trust_project_code,
+            self.config.hooks_enabled,
+        );
+        let start_event = if is_subagent {
+            "SubagentStart"
+        } else {
+            "SessionStart"
+        };
+        let start_hook = hook_reg
+            .run(
+                start_event,
+                Some(agent),
+                &session_id,
+                &project_root,
+                serde_json::json!({"agent": agent}),
+            )
+            .await;
+        if start_hook.blocked || start_hook.stop {
+            return Err(FreedasError::Other(
+                start_hook
+                    .reason
+                    .unwrap_or_else(|| format!("stopped by {start_event} hook")),
+            ));
+        }
+
         for plugin in &plugins {
             let _ = plugin.plugin.hook(
                 "session.start",
@@ -776,13 +839,33 @@ impl Runner {
                 }
             }
         }
+        let prompt_hook = hook_reg
+            .run(
+                "UserPromptSubmit",
+                None,
+                &session_id,
+                &project_root,
+                serde_json::json!({"prompt": prompt_owned}),
+            )
+            .await;
+        if prompt_hook.blocked || prompt_hook.stop {
+            return Err(FreedasError::Other(
+                prompt_hook
+                    .reason
+                    .unwrap_or_else(|| "blocked by UserPromptSubmit hook".into()),
+            ));
+        }
+        let mut hook_extra_context = start_hook.additional_context;
+        hook_extra_context.extend(prompt_hook.additional_context);
         let prompt = prompt_owned.as_str();
 
         let user_msg = self
             .db
             .add_message(&session_id, "user", &serde_json::json!({}))?;
         // Persist the canonical prompt (after any plugin rewrite) so the
-        // transcript, export, and web UI show what was asked.
+        // transcript, export, and web UI show what was asked. Initial image
+        // attachments are bounded by the run image budget and must survive
+        // resume; otherwise a continued vision session silently loses them.
         let _ = self.db.add_part(
             &session_id,
             &user_msg,
@@ -790,6 +873,17 @@ impl Runner {
             "text",
             &serde_json::json!({"text": prompt}),
         );
+        if !images.is_empty()
+            && let Ok(images_json) = serde_json::to_value(&images)
+        {
+            let _ = self.db.add_part(
+                &session_id,
+                &user_msg,
+                1,
+                "images",
+                &serde_json::json!({"images": images_json}),
+            );
+        }
         // Files the prompt names are the model's most likely first reads;
         // fetch them while the request streams so a `read` lands as a hit.
         let read_prefetch =
@@ -924,6 +1018,16 @@ impl Runner {
                 model.as_deref().unwrap_or("freedas/auto"),
             ));
         }
+        if let Some(g) = goal.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+            system.push(format!("Active session goal: {g}"));
+        }
+        if !hook_extra_context.is_empty() {
+            system.push(freedas_core::fence::fenced(
+                "Hook context:\n--- begin hook context ---",
+                "--- end hook context ---",
+                &hook_extra_context.join("\n"),
+            ));
+        }
         // The registry is built once: the browser tool in it owns a process
         // that must survive across steps.
         let mut tools: Vec<ToolSchema> = registry
@@ -940,6 +1044,7 @@ impl Runner {
         }
         let mcp_servers = self.connect_mcp_servers(&project_root, &mcp_disabled).await;
         let mut mcp_tools: Vec<McpBridge> = Vec::new();
+        let mut mcp_schemas: Vec<ToolSchema> = Vec::new();
         for (idx, (server_name, server)) in mcp_servers.iter().enumerate() {
             if let Ok(list) = freedas_mcp::list_tools(server).await {
                 for tool in list.tools {
@@ -956,7 +1061,7 @@ impl Runner {
                         );
                         continue;
                     }
-                    tools.push(ToolSchema {
+                    mcp_schemas.push(ToolSchema {
                         name: bridge.clone(),
                         // Server-supplied text is untrusted; mark its origin
                         // so injected instructions stand out to the model.
@@ -978,13 +1083,44 @@ impl Runner {
                 }
             }
         }
+        // Defer large MCP tool catalogs behind `tool_search` so token overhead
+        // stays small when many MCP servers are configured.
+        let mut deferred_mcp_schemas: Vec<ToolSchema> = Vec::new();
+        if self.config.mcp_defer_threshold > 0
+            && mcp_schemas.len() > self.config.mcp_defer_threshold
+        {
+            deferred_mcp_schemas = mcp_schemas;
+            tools.push(ToolSchema {
+                name: "tool_search".into(),
+                description: format!(
+                    "Search and load deferred MCP tools ({} available)",
+                    deferred_mcp_schemas.len()
+                ),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }),
+            });
+        } else {
+            tools.extend(mcp_schemas);
+        }
 
         // Prior turns, so a continued session keeps its context. Roles and tool
         // call pairing are restored so strict providers accept the request.
         let (history_system, history) = load_history(&self.db, &session_id, &user_msg);
         system.extend(history_system);
         let mut messages = history;
-        messages.push(ChatMessage::new("user", prompt.to_string()));
+        let mut run_image_count = images.len();
+        let mut run_image_bytes: usize = images
+            .iter()
+            .map(freedas_provider::image_decoded_size_estimate)
+            .sum();
+        messages.push(ChatMessage::new("user", prompt.to_string()).with_images(images));
         let mut blocked = Vec::new();
         let mut files_read: Vec<String> = Vec::new();
         let mut completed = false;
@@ -1123,6 +1259,15 @@ impl Runner {
                 force_compact = false;
                 let keep = compaction_split(&messages, 8, 4);
                 if keep > 0 {
+                    let pre_compact = hook_reg
+                        .run(
+                            "PreCompact",
+                            Some("auto"),
+                            &session_id,
+                            &project_root,
+                            serde_json::json!({"trigger": "auto", "messages": keep}),
+                        )
+                        .await;
                     let mut head = messages[..keep].to_vec();
                     // A second compaction must not drop the first summary:
                     // the original request lives in it. Fold it into the new
@@ -1131,7 +1276,7 @@ impl Runner {
                         head.insert(0, ChatMessage::new("user", prev.to_string()));
                     }
                     // An empty head is not worth a model call.
-                    if head.iter().any(|m| !m.content.trim().is_empty()) {
+                    if !pre_compact.blocked && head.iter().any(|m| !m.content.trim().is_empty()) {
                         let (summary, usage) = summarize_messages(
                             &head,
                             Some(&chosen),
@@ -1173,6 +1318,15 @@ impl Runner {
                                     "compaction",
                                 );
                             }
+                            let _ = hook_reg
+                                .run(
+                                    "PostCompact",
+                                    Some("auto"),
+                                    &session_id,
+                                    &project_root,
+                                    serde_json::json!({"replaced": keep}),
+                                )
+                                .await;
                             compaction_note = Some(format!("[compaction summary]\n{summary}"));
                         }
                     }
@@ -1190,7 +1344,7 @@ impl Runner {
                 split_id
             };
             self.ensure_provider_credential(&provider_id).await;
-            let provider = self.provider_for(&provider_id);
+            let provider = self.provider_for_model(&provider_id, &_model_id);
             let request = ChatRequest {
                 model: ModelRef {
                     provider: provider_id.clone(),
@@ -1203,6 +1357,7 @@ impl Runner {
                 temperature: None,
                 max_tokens: config_max_tokens(&self.config, &self.catalog, &chosen),
                 metadata: std::collections::BTreeMap::from([("agent".into(), agent.to_string())]),
+                output_schema: output_schema.clone(),
             };
             for plugin in &plugins {
                 let _ = plugin.plugin.hook(
@@ -1528,10 +1683,47 @@ impl Runner {
                     )));
                     break;
                 }
+                // Live mid-turn steering: if the user steered the run while
+                // the model finished this step, inject their message and continue.
+                if let Some(steered) = drain_steer(&steer_queue) {
+                    for msg in steered {
+                        if let Ok(um) = self.db.add_message(
+                            &session_id,
+                            "user",
+                            &serde_json::json!({"steered": true}),
+                        ) {
+                            self.persist_part(
+                                &session_id,
+                                &um,
+                                "text",
+                                &serde_json::json!({"text": msg}),
+                            );
+                        }
+                        if let Some(p) = &progress {
+                            p(format!(
+                                "\u{1}steered: {}",
+                                msg.chars().take(60).collect::<String>()
+                            ));
+                        }
+                        messages.push(ChatMessage::new("user", msg));
+                    }
+                    continue 'run;
+                }
                 completed = true;
                 break;
             }
             // Execute tools and append results as user messages.
+            let effective_approver: Option<Arc<dyn freedas_tools::PermissionApprover>> =
+                if hook_reg.has_event("PermissionRequest") {
+                    Some(Arc::new(HookApprover {
+                        hooks: hook_reg.clone(),
+                        session_id: session_id.clone(),
+                        project_root: project_root.clone(),
+                        inner: approver.clone(),
+                    }))
+                } else {
+                    approver.clone()
+                };
             let tool_ctx = ToolContext {
                 session_id: session_id.clone(),
                 project_root: project_root.clone(),
@@ -1548,7 +1740,7 @@ impl Runner {
                 session_rules: session_rules.clone(),
                 bypass: false,
                 plans_dir: Some(self.paths.plans_dir()),
-                approver: approver.clone(),
+                approver: effective_approver,
                 db: Some(self.db.clone()),
                 project_id: Some(project_id.clone()),
                 prefetch: Some(read_prefetch.clone()),
@@ -1567,6 +1759,7 @@ impl Runner {
                     })
                     .collect(),
                 tool_call_id: None,
+                images: Vec::new(),
             });
             // Every branch that produces a tool result persists it, so resume
             // keeps tool context even when a call is denied or bridged.
@@ -1600,7 +1793,196 @@ impl Runner {
                     });
                 }};
             }
-            'tool: for (call_id, name, args) in &tool_calls {
+            let mut pending_images: Vec<freedas_provider::ImageInput> = Vec::new();
+            let mut omitted_images = 0usize;
+            let mut call_idx = 0usize;
+            'tool: while call_idx < tool_calls.len() {
+                // Batch consecutive `parallel_safe()` built-in calls (read/glob/grep/lsp)
+                // and run them concurrently, preserving exact result order.
+                let batch_end = {
+                    let mut end = call_idx;
+                    while end < tool_calls.len() && end - call_idx < 8 {
+                        let (_, ref cname, ref cargs) = tool_calls[end];
+                        let is_par = cargs.is_object()
+                            && cname != "task"
+                            && cname != "tool_search"
+                            && !mcp_tools.iter().any(|b| b.name == *cname)
+                            && registry
+                                .iter()
+                                .find(|t| t.name() == cname.as_str())
+                                .is_some_and(|t| t.parallel_safe());
+                        if is_par {
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    end
+                };
+                if batch_end > call_idx + 1 {
+                    let slice = &tool_calls[call_idx..batch_end];
+                    call_idx = batch_end;
+                    let mut prepared = Vec::with_capacity(slice.len());
+                    for (call_id, name, args) in slice {
+                        if let Some(p) = &progress {
+                            p(format!("\u{1}{name}"));
+                        }
+                        let mut cur_args = args.clone();
+                        let mut blocked_msg: Option<String> = None;
+                        for plugin in &plugins {
+                            match plugin.plugin.hook(
+                                "tool.before",
+                                &serde_json::json!({"tool": name, "input": cur_args}).to_string(),
+                            ) {
+                                Ok(None) => {}
+                                Ok(Some(out)) => {
+                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out)
+                                        && let Some(input) = v.get("input")
+                                        && hook_input_in_bounds(input, &project_root)
+                                    {
+                                        cur_args = input.clone();
+                                    }
+                                }
+                                Err(e) => {
+                                    blocked_msg = Some(format!(
+                                        "required plugin {} tool.before hook failed: {e}",
+                                        plugin.plugin.id
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if blocked_msg.is_none() {
+                            let pre = hook_reg
+                                .run(
+                                    "PreToolUse",
+                                    Some(name),
+                                    &session_id,
+                                    &project_root,
+                                    serde_json::json!({"tool_name": name, "tool_input": cur_args}),
+                                )
+                                .await;
+                            if pre.blocked || pre.stop {
+                                blocked_msg = Some(pre.reason.unwrap_or_else(|| {
+                                    format!("blocked by PreToolUse hook: {name}")
+                                }));
+                            } else if let Some(upd) = pre.updated_input
+                                && hook_input_in_bounds(&upd, &project_root)
+                            {
+                                cur_args = upd;
+                            }
+                        }
+                        prepared.push((call_id.clone(), name.clone(), cur_args, blocked_msg));
+                    }
+                    let futs = prepared.iter().map(|(_, name, cur_args, blocked_msg)| {
+                        let tool_ref = registry.iter().find(|t| t.name() == name.as_str());
+                        let ctx_clone = tool_ctx.clone();
+                        let args_clone = cur_args.clone();
+                        let blocked_clone = blocked_msg.clone();
+                        async move {
+                            if let Some(msg) = blocked_clone {
+                                return (0i64, Err(FreedasError::Tool(msg)));
+                            }
+                            let t0 = std::time::Instant::now();
+                            let res = match tool_ref {
+                                Some(t) => t.execute(&args_clone, &ctx_clone).await,
+                                None => Err(FreedasError::Tool(format!("unknown tool: {name}"))),
+                            };
+                            (t0.elapsed().as_millis() as i64, res)
+                        }
+                    });
+                    let batch_results = tokio::select! {
+                        results = futures::future::join_all(futs) => Some(results),
+                        _ = cancel.cancelled() => None,
+                    };
+                    let Some(batch_results) = batch_results else {
+                        run_error = Some(FreedasError::Cancelled);
+                        break 'run;
+                    };
+                    for ((call_id, name, cur_args, _), (elapsed_ms, executed)) in
+                        prepared.into_iter().zip(batch_results)
+                    {
+                        let mut ok = false;
+                        let mut diff: Option<String> = None;
+                        let result_text = match executed {
+                            Ok(out) => {
+                                ok = true;
+                                diff = out
+                                    .metadata
+                                    .get("diff")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_owned);
+                                if let Some(img) = extract_image_metadata(&out.metadata) {
+                                    let size = freedas_provider::image_decoded_size_estimate(&img);
+                                    if run_image_count < freedas_provider::MAX_IMAGE_COUNT
+                                        && run_image_bytes + size
+                                            <= freedas_provider::MAX_TOTAL_IMAGE_BYTES
+                                    {
+                                        run_image_bytes += size;
+                                        run_image_count += 1;
+                                        pending_images.push(img);
+                                    } else {
+                                        omitted_images += 1;
+                                    }
+                                }
+                                if name == "read"
+                                    && let Some(path) = cur_args
+                                        .get("path")
+                                        .or_else(|| cur_args.get("filePath"))
+                                        .or_else(|| cur_args.get("file_path"))
+                                        .and_then(|v| v.as_str())
+                                {
+                                    note_file_read(&mut files_read, path, &project_root);
+                                }
+                                out.content
+                            }
+                            Err(FreedasError::PermissionAsked { action, resource }) => {
+                                blocked.push(format!("{action}: {resource}"));
+                                format!("permission asked: {action}: {resource}")
+                            }
+                            Err(FreedasError::PermissionDenied { action, resource }) => {
+                                blocked.push(format!("{action}: {resource}"));
+                                format!("permission denied: {action}: {resource}")
+                            }
+                            Err(e) => {
+                                last_error = Some(format!("{name}: {e}"));
+                                failure_count += 1;
+                                step_failed = true;
+                                format!("tool error: {e}")
+                            }
+                        };
+                        let _ = self.db.record_tool_usage(&session_id, &name, elapsed_ms);
+                        for plugin in &plugins {
+                            let _ = plugin.plugin.hook(
+                                "tool.after",
+                                &serde_json::json!({"tool": name, "output": result_text})
+                                    .to_string(),
+                            );
+                        }
+                        let post = hook_reg
+                            .run(
+                                "PostToolUse",
+                                Some(&name),
+                                &session_id,
+                                &project_root,
+                                serde_json::json!({"tool_name": name, "ok": ok, "output": result_text}),
+                            )
+                            .await;
+                        let mut final_out = result_text;
+                        if !post.additional_context.is_empty() {
+                            final_out.push_str("\n[hook]\n");
+                            final_out.push_str(&post.additional_context.join("\n"));
+                        }
+                        if let Some(p) = &progress {
+                            p(tool_result_event(&name, ok, &final_out, diff.as_deref()));
+                        }
+                        persist_result!(&call_id, &name, final_out);
+                    }
+                    continue 'tool;
+                }
+
+                let (call_id, name, args) = &tool_calls[call_idx];
+                call_idx += 1;
                 // Announce the call before dispatch so UIs can show a running
                 // tool instead of only learning about it at completion.
                 if let Some(p) = &progress {
@@ -1641,6 +2023,53 @@ impl Runner {
                             continue 'tool;
                         }
                     }
+                }
+                let pre_hook = hook_reg
+                    .run(
+                        "PreToolUse",
+                        Some(name),
+                        &session_id,
+                        &project_root,
+                        serde_json::json!({"tool_name": name, "tool_input": args}),
+                    )
+                    .await;
+                if pre_hook.blocked || pre_hook.stop {
+                    let text = pre_hook
+                        .reason
+                        .unwrap_or_else(|| format!("blocked by PreToolUse hook: {name}"));
+                    if let Some(p) = &progress {
+                        p(tool_result_event(name, false, &text, None));
+                    }
+                    persist_result!(call_id, name, text.clone());
+                    blocked.push(format!("{name}: hook blocked"));
+                    last_error = Some(text);
+                    failure_count += 1;
+                    continue 'tool;
+                }
+                if let Some(upd) = pre_hook.updated_input
+                    && hook_input_in_bounds(&upd, &project_root)
+                {
+                    args = upd;
+                }
+                // On-demand MCP tool loader when MCP schemas were deferred.
+                if name == "tool_search" {
+                    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(8)
+                        .clamp(1, 25) as usize;
+                    let text = load_deferred_mcp_tools(
+                        query,
+                        limit,
+                        &mut deferred_mcp_schemas,
+                        &mut tools,
+                    );
+                    if let Some(p) = &progress {
+                        p(tool_result_event(name, true, &text, None));
+                    }
+                    persist_result!(call_id, name, text);
+                    continue 'tool;
                 }
                 // Arguments that are not a JSON object cannot be a tool call:
                 // the model streamed invalid JSON (the provider hands the raw
@@ -1728,6 +2157,7 @@ impl Runner {
                                     mcp_disabled: mcp_disabled.clone(),
                                     approver: approver.clone(),
                                     session_rules: session_rules.clone(),
+                                    ..Default::default()
                                 },
                                 cancel.clone(),
                             ))
@@ -1879,6 +2309,19 @@ impl Runner {
                                     .get("diff")
                                     .and_then(|v| v.as_str())
                                     .map(str::to_owned);
+                                if let Some(img) = extract_image_metadata(&out.metadata) {
+                                    let size = freedas_provider::image_decoded_size_estimate(&img);
+                                    if run_image_count < freedas_provider::MAX_IMAGE_COUNT
+                                        && run_image_bytes + size
+                                            <= freedas_provider::MAX_TOTAL_IMAGE_BYTES
+                                    {
+                                        run_image_bytes += size;
+                                        run_image_count += 1;
+                                        pending_images.push(img);
+                                    } else {
+                                        omitted_images += 1;
+                                    }
+                                }
                                 result_text = out.content;
                                 if name.as_str() == "read"
                                     && let Some(path) = args
@@ -1953,6 +2396,20 @@ impl Runner {
                         &serde_json::json!({"tool": name, "output": result_text}).to_string(),
                     );
                 }
+                let post_hook = hook_reg
+                    .run(
+                        "PostToolUse",
+                        Some(name),
+                        &session_id,
+                        &project_root,
+                        serde_json::json!({"tool_name": name, "ok": ok, "output": result_text}),
+                    )
+                    .await;
+                let mut result_text = result_text;
+                if !post_hook.additional_context.is_empty() {
+                    result_text.push_str("\n[hook]\n");
+                    result_text.push_str(&post_hook.additional_context.join("\n"));
+                }
                 // Persist the result so resume and export keep tool outputs;
                 // without this a continued session loses all tool context.
                 if let Some(p) = &progress {
@@ -1964,6 +2421,41 @@ impl Runner {
                 // report pre-existing breakage as the run's own.
                 if ok && matches!(name.as_str(), "write" | "edit" | "patch" | "apply_patch") {
                     edited_files += 1;
+                }
+            }
+            if !pending_images.is_empty() || omitted_images > 0 {
+                let mut image_note = "Image(s) loaded via read tool:".to_string();
+                if omitted_images > 0 {
+                    image_note.push_str(&format!(
+                        " ({omitted_images} additional image(s) omitted: attachment budget reached)"
+                    ));
+                }
+                messages.push(
+                    ChatMessage::new("user", image_note)
+                        .with_images(std::mem::take(&mut pending_images)),
+                );
+            }
+            if let Some(steered) = drain_steer(&steer_queue) {
+                for msg in steered {
+                    if let Ok(um) = self.db.add_message(
+                        &session_id,
+                        "user",
+                        &serde_json::json!({"steered": true}),
+                    ) {
+                        self.persist_part(
+                            &session_id,
+                            &um,
+                            "text",
+                            &serde_json::json!({"text": msg}),
+                        );
+                    }
+                    if let Some(p) = &progress {
+                        p(format!(
+                            "\u{1}steered: {}",
+                            msg.chars().take(60).collect::<String>()
+                        ));
+                    }
+                    messages.push(ChatMessage::new("user", msg));
                 }
             }
         }
@@ -1998,7 +2490,7 @@ impl Runner {
                 split_id
             };
             self.ensure_provider_credential(&provider_id).await;
-            let provider = self.provider_for(&provider_id);
+            let provider = self.provider_for_model(&provider_id, &fallback_id);
             let request = ChatRequest {
                 model: ModelRef {
                     provider: provider_id.clone(),
@@ -2011,6 +2503,7 @@ impl Runner {
                 temperature: None,
                 max_tokens: config_max_tokens(&self.config, &self.catalog, &fallback),
                 metadata: std::collections::BTreeMap::from([("agent".into(), agent.to_string())]),
+                output_schema: None,
             };
             if let Ok(mut stream) = provider.stream(request, cancel.clone()).await {
                 let mut text = String::new();
@@ -2162,6 +2655,53 @@ impl Runner {
                 &serde_json::json!({"sessionID": session_id, "completed": completed}).to_string(),
             );
         }
+        if cancel.is_cancelled() {
+            let _ = hook_reg
+                .run(
+                    "Interrupt",
+                    None,
+                    &session_id,
+                    &project_root,
+                    serde_json::json!({"agent": agent}),
+                )
+                .await;
+        } else {
+            let _ = hook_reg
+                .run(
+                    "Stop",
+                    None,
+                    &session_id,
+                    &project_root,
+                    serde_json::json!({"agent": agent, "completed": completed}),
+                )
+                .await;
+        }
+        let end_event = if is_subagent {
+            "SubagentStop"
+        } else {
+            "SessionEnd"
+        };
+        let _ = hook_reg
+            .run(
+                end_event,
+                Some(agent),
+                &session_id,
+                &project_root,
+                serde_json::json!({"agent": agent, "completed": completed}),
+            )
+            .await;
+        if !is_subagent {
+            hooks::fire_notify(
+                self.config.notify.as_deref(),
+                &project_root,
+                serde_json::json!({
+                    "type": "turn.completed",
+                    "session_id": session_id,
+                    "completed": completed,
+                    "last_message": final_text.chars().take(240).collect::<String>(),
+                }),
+            );
+        }
         if let Some(e) = run_error {
             return Err(e);
         }
@@ -2172,6 +2712,212 @@ impl Runner {
             completed,
             blocked,
             files_read,
+        })
+    }
+
+    /// Ephemeral read-only side question (`/btw` / `/side`) that reads the
+    /// session transcript for context without mutating the database or tools.
+    pub async fn ask_side(
+        &self,
+        session_id: Option<&str>,
+        project_root: &std::path::Path,
+        model: Option<&str>,
+        variant: Option<&str>,
+        question: &str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<String> {
+        let mut messages = match session_id {
+            Some(sid) => {
+                let (_, history) = load_history(&self.db, sid, "");
+                history
+                    .into_iter()
+                    .filter(|m| m.role != "tool")
+                    .map(|mut m| {
+                        m.tool_calls.clear();
+                        m.tool_call_id = None;
+                        m
+                    })
+                    .collect::<Vec<_>>()
+            }
+            None => Vec::new(),
+        };
+        messages.push(ChatMessage::new("user", question.to_string()));
+        let chosen = model
+            .map(str::to_string)
+            .or_else(|| self.config.small_model.clone())
+            .or_else(|| self.config.model.clone())
+            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap")
+            .or_else(|| self.catalog.first().map(|m| m.full_id()))
+            .unwrap_or_else(|| "fake/fake-1".into());
+        let (provider_id, model_id) = split_model(&chosen);
+        let model_id = if provider_id == "freedas" {
+            chosen.clone()
+        } else {
+            model_id
+        };
+        self.ensure_provider_credential(&provider_id).await;
+        let provider = self.provider_for_model(&provider_id, &model_id);
+        let req = ChatRequest {
+            model: ModelRef {
+                provider: provider_id.clone(),
+                id: model_id.clone(),
+                variant: variant.map(str::to_string),
+            },
+            system: vec![format!(
+                "Answer this side question concisely using the conversation context. Do not propose edits or tool calls. Project: {}",
+                project_root.display()
+            )],
+            messages,
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: Some(1500),
+            metadata: Default::default(),
+            output_schema: None,
+        };
+        let mut stream = provider.stream(req, cancel.clone()).await?;
+        let mut out = String::new();
+        while let Some(ev) = stream.next().await {
+            if cancel.is_cancelled() {
+                return Err(FreedasError::Cancelled);
+            }
+            match ev {
+                Ok(ChatEvent::TextDelta(t)) => out.push_str(&t),
+                Ok(ChatEvent::Error(e)) | Err(e) => {
+                    return Err(FreedasError::Provider(format!("{}: {}", e.kind, e.message)));
+                }
+                _ => {}
+            }
+        }
+        Ok(out.trim().to_string())
+    }
+
+    /// Summarize the current session without compacting or modifying history (`/recap`).
+    pub async fn recap(
+        &self,
+        session_id: &str,
+        model: Option<&str>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<String> {
+        let (_, history) = load_history(&self.db, session_id, "");
+        if history.is_empty() {
+            return Ok("No messages in this session yet.".into());
+        }
+        let transcript: String = history
+            .iter()
+            .map(|m| format!("[{}] {}", m.role, m.content))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let chosen = model
+            .map(str::to_string)
+            .or_else(|| self.config.small_model.clone())
+            .or_else(|| self.config.model.clone())
+            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap")
+            .or_else(|| self.catalog.first().map(|m| m.full_id()))
+            .unwrap_or_else(|| "fake/fake-1".into());
+        let (provider_id, model_id) = split_model(&chosen);
+        let model_id = if provider_id == "freedas" {
+            chosen.clone()
+        } else {
+            model_id
+        };
+        self.ensure_provider_credential(&provider_id).await;
+        let provider = self.provider_for_model(&provider_id, &model_id);
+        let req = ChatRequest {
+            model: ModelRef {
+                provider: provider_id,
+                id: model_id,
+                variant: None,
+            },
+            system: vec![
+                "Write a concise session recap: current goal, completed work, touched files, and open next steps."
+                    .into(),
+            ],
+            messages: vec![ChatMessage::new(
+                "user",
+                transcript.chars().take(40_000).collect::<String>(),
+            )],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: Some(800),
+            metadata: Default::default(),
+            output_schema: None,
+        };
+        let mut stream = provider.stream(req, cancel.clone()).await?;
+        let mut out = String::new();
+        while let Some(ev) = stream.next().await {
+            if cancel.is_cancelled() {
+                return Err(FreedasError::Cancelled);
+            }
+            if let Ok(ChatEvent::TextDelta(t)) = ev {
+                out.push_str(&t);
+            }
+        }
+        Ok(out.trim().to_string())
+    }
+
+    /// Assemble the model-visible system blocks, tool schemas, and token estimate
+    /// without sending a provider request (`freedas debug prompt`).
+    pub fn preview_prompt(
+        &self,
+        project_root: &std::path::Path,
+        agent: &str,
+        prompt: Option<&str>,
+    ) -> serde_json::Value {
+        let agents = freedas_agent::merged_agents(project_root, self.config.trust_project_code);
+        let agent_def = freedas_agent::find(&agents, agent);
+        let mut system = vec![freedas_agent::CORE_PROMPT.to_string()];
+        if let Some(def) = agent_def {
+            let extra = def
+                .system
+                .strip_prefix(freedas_agent::CORE_PROMPT)
+                .map(str::trim_start)
+                .unwrap_or(def.system.as_str());
+            if !extra.is_empty() {
+                system.push(extra.to_string());
+            }
+        }
+        let instructions = collect_instructions(project_root, &self.paths, &self.config);
+        if !instructions.is_empty() {
+            system.push(instructions);
+        }
+        let skills = freedas_skill::discover_with(
+            project_root,
+            &self.config.skills,
+            self.config.trust_project_code,
+        );
+        let advertised = freedas_skill::advertised_skills(&skills);
+        if !advertised.is_empty() {
+            let mut s = String::from("Available skills:\n");
+            for sk in advertised {
+                s.push_str(&format!(
+                    "- {}: {}\n",
+                    sk.id,
+                    skill_summary(&sk.description)
+                ));
+            }
+            system.push(s);
+        }
+        let registry = tool_registry();
+        let tools: Vec<ToolSchema> = registry
+            .iter()
+            .map(|t| ToolSchema {
+                name: t.name().into(),
+                description: t.description().into(),
+                schema: t.schema(),
+            })
+            .collect();
+        let messages = prompt
+            .map(|p| vec![ChatMessage::new("user", p)])
+            .unwrap_or_default();
+        let est_tokens = estimate_tokens(&system, &tools, &messages);
+        serde_json::json!({
+            "agent": agent,
+            "estimated_input_tokens": est_tokens,
+            "system_bytes": system.iter().map(String::len).sum::<usize>(),
+            "system_blocks": system,
+            "tool_count": tools.len(),
+            "tools": tools.iter().map(|t| serde_json::json!({"name": t.name, "description": t.description})).collect::<Vec<_>>(),
+            "prompt": prompt,
         })
     }
 
@@ -2233,7 +2979,7 @@ impl Runner {
             model_id
         };
         self.ensure_provider_credential(&provider_id).await;
-        let provider = self.provider_for(&provider_id);
+        let provider = self.provider_for_model(&provider_id, &model_id);
         let request = ChatRequest {
             model: ModelRef {
                 provider: provider_id.clone(),
@@ -2249,6 +2995,7 @@ impl Runner {
             temperature: None,
             max_tokens: Some(24),
             metadata: Default::default(),
+            output_schema: None,
         };
         let mut stream = provider
             .stream(request, tokio_util::sync::CancellationToken::new())
@@ -2504,6 +3251,7 @@ fn compaction_split(messages: &[ChatMessage], keep_recent: usize, keep_tools: us
 /// pair them again.
 fn stored_message(role: &str, parts: &[(String, serde_json::Value)]) -> Option<Stored> {
     let mut text = String::new();
+    let mut images: Vec<freedas_provider::ImageInput> = Vec::new();
     let mut calls: Vec<ToolCallRef> = Vec::new();
     let mut call_id: Option<String> = None;
     for (kind, data) in parts {
@@ -2511,6 +3259,14 @@ fn stored_message(role: &str, parts: &[(String, serde_json::Value)]) -> Option<S
             "text" => {
                 if let Some(t) = data["text"].as_str() {
                     text.push_str(t);
+                }
+            }
+            "images" => {
+                if let Some(list) = data["images"].as_array() {
+                    images.extend(
+                        list.iter()
+                            .filter_map(|v| serde_json::from_value(v.clone()).ok()),
+                    );
                 }
             }
             "tool" => {
@@ -2544,6 +3300,7 @@ fn stored_message(role: &str, parts: &[(String, serde_json::Value)]) -> Option<S
     }
     let mut msg = ChatMessage::new(role, text);
     msg.tool_calls = calls;
+    msg.images = images;
     if role == "tool" {
         msg.tool_call_id = Some(call_id?);
     }
@@ -2580,6 +3337,7 @@ fn trim_history(mut messages: Vec<ChatMessage>, budget: usize) -> Vec<ChatMessag
     let mut start = messages.len();
     for (i, m) in messages.iter().enumerate().rev() {
         let cost = m.content.len()
+            + m.images.iter().map(|i| i.data_base64.len()).sum::<usize>()
             + m.tool_calls
                 .iter()
                 .map(|c| c.arguments.len())
@@ -2644,30 +3402,49 @@ struct McpBridge {
     tool: String,
 }
 
-/// `<server>:<tool>` with unsupported characters replaced, matching the
-/// documented MCP naming. The `:` separator never appears in a sanitized
-/// component, so unlike a `_` join this cannot collide (`a_b`+`c` vs `a`+`b_c`
-/// stay distinct) and permission actions match across the MCP/session boundary.
-/// Callers pass the result through unchanged: it is the tool name, the bridge
-/// lookup key, and the permission action.
+/// Provider-safe MCP bridge name. OpenAI-compatible and Anthropic tool names
+/// are limited to roughly `[A-Za-z0-9_-]`; a raw `<server>:<tool>` separator is
+/// rejected by strict providers. Escape every non-alphanumeric byte (including
+/// underscore) so distinct server/tool pairs cannot alias, then cap the result
+/// with a stable hash because several providers also enforce a 64-character
+/// tool-name limit.
 fn bridge_name(server: &str, tool: &str) -> String {
-    format!(
-        "{}:{}",
-        sanitize_component(server),
-        sanitize_component(tool)
-    )
+    let raw = format!(
+        "mcp_{}__{}",
+        escape_component(server),
+        escape_component(tool)
+    );
+    if raw.len() <= 64 {
+        return raw;
+    }
+    let hash = stable_fnv1a(&format!("{server}\u{1f}{tool}"));
+    let keep = 64 - 17; // underscore plus sixteen hex digits
+    let mut end = keep;
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}_{hash:016x}", &raw[..end])
 }
 
-fn sanitize_component(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+fn escape_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("_x{b:02x}"));
+        }
+    }
+    out
+}
+
+fn stable_fnv1a(s: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in s.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 /// A `prompt` hook returns `{"text": ...}`; only a string is honored, capped
@@ -2909,7 +3686,8 @@ async fn summarize_messages(
         .or(config.small_model.as_deref())
         .unwrap_or("freedas/auto-cheap");
     if small != "freedas/auto-cheap"
-        && let Some((sum, usage)) = summarize_with_provider(&transcript, small, data_dir).await
+        && let Some((sum, usage)) =
+            summarize_with_provider(&transcript, small, config, data_dir).await
     {
         return (sum, usage);
     }
@@ -2919,42 +3697,108 @@ async fn summarize_messages(
     )
 }
 
+/// Bridges synchronous `PermissionApprover` asks to async `PermissionRequest`
+/// lifecycle hooks without blocking or nesting on a single-thread Tokio runtime.
+#[derive(Debug)]
+struct HookApprover {
+    hooks: hooks::HookRegistry,
+    session_id: String,
+    project_root: PathBuf,
+    inner: Option<Arc<dyn freedas_tools::PermissionApprover>>,
+}
+
+impl HookApprover {
+    fn eval_hook(&self, action: &str, resource: &str) -> hooks::HookOutcome {
+        let reg = self.hooks.clone();
+        let action_s = action.to_string();
+        let res_s = resource.to_string();
+        let sid = self.session_id.clone();
+        let root = self.project_root.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return hooks::HookOutcome::default();
+            };
+            rt.block_on(reg.run(
+                "PermissionRequest",
+                Some(&action_s),
+                &sid,
+                &root,
+                serde_json::json!({"action": action_s, "resource": res_s}),
+            ))
+        })
+        .join()
+        .unwrap_or_default()
+    }
+}
+
+impl freedas_tools::PermissionApprover for HookApprover {
+    fn ask(&self, action: &str, resource: &str) -> freedas_tools::PermissionReply {
+        let out = self.eval_hook(action, resource);
+        if out.blocked || out.stop {
+            return freedas_tools::PermissionReply::Reject;
+        }
+        if out.allowed {
+            return freedas_tools::PermissionReply::Once;
+        }
+        match &self.inner {
+            Some(inner) => inner.ask(action, resource),
+            None => freedas_tools::PermissionReply::Reject,
+        }
+    }
+
+    fn ask_preview(
+        &self,
+        action: &str,
+        resource: &str,
+        preview: Option<&str>,
+    ) -> freedas_tools::PermissionReply {
+        let out = self.eval_hook(action, resource);
+        if out.blocked || out.stop {
+            return freedas_tools::PermissionReply::Reject;
+        }
+        if out.allowed {
+            return freedas_tools::PermissionReply::Once;
+        }
+        match &self.inner {
+            Some(inner) => inner.ask_preview(action, resource, preview),
+            None => freedas_tools::PermissionReply::Reject,
+        }
+    }
+
+    fn remember(&self, action: &str, resource: &str) {
+        if let Some(inner) = &self.inner {
+            inner.remember(action, resource);
+        }
+    }
+}
+
 async fn summarize_with_provider(
     transcript: &str,
     model: &str,
+    config: &Config,
     data_dir: &std::path::Path,
 ) -> Option<(String, UsageTotals)> {
     let (provider_id, model_id) = split_model(model);
-    // Same backends as `provider_for`: OpenAI-compatible and Gemini go
-    // through their providers with the stored credential; anything else
-    // (notably the offline fake) falls back to the inline summary.
-    let provider = match provider_id.as_str() {
-        "anthropic" => {
-            let key = freedas_provider::oauth::access_token_for(data_dir, "anthropic").await?;
-            Box::new(freedas_provider::anthropic::Anthropic::new(Some(key)))
-                as Box<dyn freedas_provider::Provider>
-        }
-        "google" | "gemini" => {
-            let key = freedas_provider::oauth::access_token_for(data_dir, &provider_id).await?;
-            Box::new(freedas_provider::gemini::Gemini::new(Some(key)))
-                as Box<dyn freedas_provider::Provider>
-        }
-        "openai" => {
-            let key = freedas_provider::oauth::access_token_for(data_dir, "openai").await?;
-            Box::new(freedas_provider::openai_compatible::OpenAiCompatible::new(
+    let key = freedas_provider::oauth::access_token_for(data_dir, &provider_id).await;
+    let provider: Arc<dyn freedas_provider::Provider> =
+        if let Some(custom) = config.providers.get(&provider_id) {
+            freedas_provider::provider_for_config(&provider_id, key, &gateway_base(), Some(custom))?
+        } else if provider_id == "openai" && model_id.to_ascii_lowercase().contains("codex") {
+            let key = key?;
+            Arc::new(freedas_provider::responses::OpenAiResponses::new(
                 "https://api.openai.com/v1",
                 Some(key),
-            )) as Box<dyn freedas_provider::Provider>
-        }
-        "freedas" => {
-            let key = freedas_provider::oauth::access_token_for(data_dir, "freedas").await?;
-            Box::new(freedas_provider::openai_compatible::OpenAiCompatible::new(
-                &gateway_base(),
-                Some(key),
-            )) as Box<dyn freedas_provider::Provider>
-        }
-        _ => return None,
-    };
+            ))
+        } else {
+            let requires_key = !matches!(provider_id.as_str(), "ollama" | "lmstudio");
+            if requires_key && key.is_none() {
+                return None;
+            }
+            freedas_provider::provider_for_config(&provider_id, key, &gateway_base(), None)?
+        };
     // The gateway routes the full `freedas/...` id.
     let model_id = if provider_id == "freedas" {
         model.to_string()
@@ -2973,6 +3817,7 @@ async fn summarize_with_provider(
         temperature: None,
         max_tokens: Some(1000),
         metadata: Default::default(),
+        output_schema: None,
     };
     let mut stream = provider
         .stream(request, tokio_util::sync::CancellationToken::new())
@@ -3182,6 +4027,77 @@ fn clamp_chars(s: &str, max: usize) -> String {
         Some((i, _)) => format!("{}\n... (truncated)", &s[..i]),
         None => s.to_string(),
     }
+}
+
+fn drain_steer(queue: &Option<Arc<Mutex<VecDeque<String>>>>) -> Option<Vec<String>> {
+    let q = queue.as_ref()?;
+    let mut guard = q.lock().ok()?;
+    if guard.is_empty() {
+        return None;
+    }
+    Some(guard.drain(..).collect())
+}
+
+fn extract_image_metadata(meta: &serde_json::Value) -> Option<freedas_provider::ImageInput> {
+    let img = meta.get("image")?;
+    let media_type = img.get("media_type")?.as_str()?.to_string();
+    let data_base64 = img.get("data_base64")?.as_str()?.to_string();
+    Some(freedas_provider::ImageInput {
+        media_type,
+        data_base64,
+    })
+}
+
+fn load_deferred_mcp_tools(
+    query: &str,
+    limit: usize,
+    deferred: &mut Vec<ToolSchema>,
+    active: &mut Vec<ToolSchema>,
+) -> String {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut scored: Vec<(usize, usize)> = deferred
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let hay = format!("{} {}", t.name, t.description).to_ascii_lowercase();
+            let score = if terms.is_empty() {
+                1
+            } else {
+                terms
+                    .iter()
+                    .filter(|term| hay.contains(term.as_str()))
+                    .count()
+            };
+            (score > 0).then_some((score, i))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let chosen_indices: Vec<usize> = scored.into_iter().take(limit).map(|(_, i)| i).collect();
+    if chosen_indices.is_empty() {
+        return format!(
+            "no deferred MCP tools matched `{query}` ({} remaining)",
+            deferred.len()
+        );
+    }
+    let mut loaded = Vec::new();
+    let mut sorted_desc = chosen_indices;
+    sorted_desc.sort_unstable_by(|a, b| b.cmp(a));
+    for idx in sorted_desc {
+        let schema = deferred.remove(idx);
+        loaded.push(format!("- {}: {}", schema.name, schema.description));
+        active.push(schema);
+    }
+    loaded.reverse();
+    format!(
+        "Loaded {} deferred MCP tool(s):\n{}\n({} still deferred)",
+        loaded.len(),
+        loaded.join("\n"),
+        deferred.len()
+    )
 }
 
 #[cfg(test)]
@@ -3469,14 +4385,49 @@ mod tests {
     }
 
     #[test]
-    fn mcp_bridge_names_are_sanitized() {
-        assert_eq!(
-            bridge_name("my-server", "list.items"),
-            "my_server:list_items"
+    fn mcp_bridge_names_are_provider_safe_and_collision_resistant() {
+        let simple = bridge_name("srv", "tool");
+        assert_eq!(simple, "mcp_srv__tool");
+        assert!(
+            simple
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "{simple}"
         );
-        assert_eq!(bridge_name("srv", "tool"), "srv:tool");
-        // The `:` join cannot collide where `_` could.
+        let punct = bridge_name("my-server", "list.items");
+        assert!(
+            punct
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "{punct}"
+        );
         assert_ne!(bridge_name("a_b", "c"), bridge_name("a", "b_c"));
+        let long = bridge_name(&"server".repeat(30), &"tool".repeat(30));
+        assert!(long.len() <= 64, "{} len {}", long, long.len());
+        assert_eq!(long, bridge_name(&"server".repeat(30), &"tool".repeat(30)));
+    }
+
+    #[test]
+    fn stored_user_message_restores_image_attachments() {
+        let parts = vec![
+            (
+                "text".to_string(),
+                serde_json::json!({"text": "inspect this"}),
+            ),
+            (
+                "images".to_string(),
+                serde_json::json!({"images": [{
+                    "media_type": "image/png",
+                    "data_base64": "AAAA"
+                }]}),
+            ),
+        ];
+        let parts: Vec<(String, serde_json::Value)> = parts;
+        let Some(Stored::Chat(msg)) = stored_message("user", &parts) else {
+            panic!("user message should restore");
+        };
+        assert_eq!(msg.images.len(), 1);
+        assert_eq!(msg.images[0].media_type, "image/png");
     }
 
     #[test]
@@ -3620,6 +4571,7 @@ mod tests {
                     mcp_disabled: Vec::new(),
                     approver: None,
                     session_rules: Default::default(),
+                    ..Default::default()
                 },
                 tokio_util::sync::CancellationToken::new(),
             )
@@ -3864,5 +4816,146 @@ mod tests {
         let hits = prefetch_candidates("explain @a.txt and missing.rs please", root);
         assert_eq!(hits, vec![root.join("a.txt").canonicalize().unwrap()]);
         assert!(prefetch_candidates("no files here", root).is_empty());
+    }
+
+    #[test]
+    fn deferred_mcp_tool_search_loads_matching_schemas_on_demand() {
+        let mut deferred = vec![
+            ToolSchema {
+                name: "gh_list_prs".into(),
+                description: "List GitHub pull requests".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+            ToolSchema {
+                name: "slack_post".into(),
+                description: "Send a Slack channel message".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+        ];
+        let mut active = Vec::new();
+        let out = load_deferred_mcp_tools("github pull", 5, &mut deferred, &mut active);
+        assert!(out.contains("gh_list_prs"), "{out}");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].name, "gh_list_prs");
+        assert_eq!(deferred.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_steer_and_side_question_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let db = Arc::new(Db::memory().unwrap());
+        let paths = Paths::resolve(root.clone());
+        let runner = Runner::new(
+            db.clone(),
+            paths,
+            Config::default(),
+            freedas_catalog::builtin_catalog(),
+        );
+        let steer = Arc::new(Mutex::new(VecDeque::from(["ECHO:steered-ok".to_string()])));
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("fake/fake-1".into()),
+                    prompt: "first".into(),
+                    auto: true,
+                    steer_queue: Some(steer),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "steered-ok");
+
+        let before = db.list_messages(&res.session_id).unwrap().len();
+        let side = runner
+            .ask_side(
+                Some(&res.session_id),
+                &root,
+                Some("fake/fake-1"),
+                None,
+                "ECHO:side-answer",
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(side, "side-answer");
+        // Side questions must not mutate the persisted session transcript.
+        assert_eq!(db.list_messages(&res.session_id).unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn permission_request_and_manual_compact_hooks_fire() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=42\n").unwrap();
+        let marker = dir.path().join("compact-post.txt");
+        // PermissionRequest allows `.env` reads via hook decision; PostCompact writes marker.
+        std::fs::write(
+            cfg_dir.join("hooks.json"),
+            serde_json::json!({
+                "hooks": {
+                    "PermissionRequest": [{
+                        "matcher": "read",
+                        "hooks": [{
+                            "type": "command",
+                            "command": "printf '{\"decision\":\"allow\"}'"
+                        }]
+                    }],
+                    "PostCompact": [{
+                        "matcher": "manual",
+                        "hooks": [{
+                            "type": "command",
+                            "command": format!("printf ok > '{}'", marker.display())
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let mut paths = Paths::resolve(root.clone());
+        paths.config_dir = cfg_dir;
+        let mut cfg = Config::default();
+        cfg.permission
+            .rules
+            .push(freedas_core::config::PermissionRule {
+                action: "read".into(),
+                resource: ".env".into(),
+                effect: "ask".into(),
+                source: Some("test".into()),
+            });
+        let runner = Runner::new(db.clone(), paths, cfg, freedas_catalog::builtin_catalog());
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("fake/fake-1".into()),
+                    prompt: "READ:.env".into(),
+                    auto: false,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            res.blocked.is_empty(),
+            "hook should have approved read: {:?}",
+            res.blocked
+        );
+        assert!(res.completed);
+
+        let _ = runner.compact(&res.session_id).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ok");
     }
 }

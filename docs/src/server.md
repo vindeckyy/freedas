@@ -106,3 +106,11 @@ may be incomplete.
 
 The CLI client retries an idempotent read after a transient failure (a 429 or
 a 502 from a proxy); a prompt is never retried, so a second run cannot start.
+
+## Session control endpoints
+
+`POST /session/{id}/archive` and `/unarchive` hide or restore a session while
+it is idle. `POST /session/{id}/steer` queues a non-empty text message (16 KiB
+maximum, 32 queued messages maximum) for the active run; it returns 409 when
+no run is active or the queue is full. Prompt posts accept optional
+`output_schema` and `goal` fields.

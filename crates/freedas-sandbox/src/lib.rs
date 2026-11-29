@@ -14,6 +14,52 @@ pub struct SandboxPolicy {
     pub allow_all_reads: bool,
 }
 
+impl SandboxPolicy {
+    /// Build a sandbox policy from a named mode (`read-only`, `workspace-write`,
+    /// or `full-access`). Returns `None` for `full-access` (unsandboxed).
+    pub fn for_mode(
+        mode: &str,
+        project_root: &Path,
+        extra_writable: &[PathBuf],
+        network: &str,
+        timeout_ms: u64,
+    ) -> Option<Self> {
+        let root = project_root
+            .canonicalize()
+            .unwrap_or_else(|_| project_root.to_path_buf());
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "full-access" | "danger-full-access" => None,
+            "read-only" | "readonly" => Some(Self {
+                read: vec![root.clone()],
+                write: Vec::new(),
+                network: network.to_string(),
+                env_allowlist: Vec::new(),
+                timeout_ms,
+                cwd: Some(root),
+                allow_all_reads: false,
+            }),
+            _ => {
+                let mut write = vec![root.clone()];
+                for extra in extra_writable {
+                    let canon = extra.canonicalize().unwrap_or_else(|_| extra.clone());
+                    if !write.contains(&canon) {
+                        write.push(canon);
+                    }
+                }
+                Some(Self {
+                    read: vec![root.clone()],
+                    write,
+                    network: network.to_string(),
+                    env_allowlist: Vec::new(),
+                    timeout_ms,
+                    cwd: Some(root),
+                    allow_all_reads: false,
+                })
+            }
+        }
+    }
+}
+
 /// Readable regardless of policy: the toolchain needs them to start.
 const SYSTEM_READ_PATHS: &[&str] = &[
     "/usr",
@@ -212,7 +258,16 @@ pub fn macos_profile(policy: &SandboxPolicy) -> String {
     for p in &policy.write {
         s.push_str(&format!(" (subpath \"{}\")", esc(p)));
     }
-    s.push_str(")\n(allow sysctl-read)\n(allow mach-lookup)\n");
+    s.push_str(")\n");
+    // Protect `.git` inside writable roots from hook forgery and repo tampering.
+    for p in &policy.write {
+        let git_dir = p.join(".git");
+        s.push_str(&format!(
+            "(deny file-write* (subpath \"{}\"))\n",
+            esc(&git_dir)
+        ));
+    }
+    s.push_str("(allow sysctl-read)\n(allow mach-lookup)\n");
     if network_allowed(&policy.network) {
         s.push_str("(allow network*)\n");
     } else {
@@ -274,6 +329,12 @@ fn bwrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Vec<St
         out.push("--bind".to_string());
         out.push(p.to_string_lossy().to_string());
         out.push(p.to_string_lossy().to_string());
+        let git_dir = p.join(".git");
+        if git_dir.exists() {
+            out.push("--ro-bind".to_string());
+            out.push(git_dir.to_string_lossy().to_string());
+            out.push(git_dir.to_string_lossy().to_string());
+        }
     }
     if let Some(cwd) = &policy.cwd {
         // Canonicalize so `proj/../proj` or a symlinked cwd cannot pass a
@@ -379,5 +440,58 @@ mod tests {
             .map(|i| out[i + 1].as_str());
         assert_eq!(chdir, Some("/proj"));
         assert_eq!(out.last().map(String::as_str), Some("true"));
+    }
+
+    #[test]
+    fn sandbox_modes_and_git_protection() {
+        let dir = std::env::temp_dir().join(format!("freedas-sbx-mode-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ro = SandboxPolicy::for_mode("read-only", &dir, &[], "deny", 1000).unwrap();
+        assert!(ro.write.is_empty());
+        let ww = SandboxPolicy::for_mode("workspace-write", &dir, &[], "deny", 1000).unwrap();
+        assert_eq!(ww.write.len(), 1);
+        assert!(macos_profile(&ww).contains("(deny file-write* (subpath \""));
+        assert!(macos_profile(&ww).contains("/.git\"))"));
+        assert!(SandboxPolicy::for_mode("full-access", &dir, &[], "deny", 1000).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_blocks_writes_inside_dot_git() {
+        if which("sandbox-exec").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("freedas-sbx-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let pol = SandboxPolicy::for_mode("workspace-write", &root, &[], "deny", 5000).unwrap();
+        let ok_file = root.join("ok.txt");
+        let git_file = root.join(".git").join("pwn");
+        let wrapped_ok = wrap_command(
+            &pol,
+            "/bin/sh",
+            &["-c", &format!("echo ok > '{}'", ok_file.display())],
+        )
+        .unwrap();
+        let st_ok = std::process::Command::new(&wrapped_ok[0])
+            .args(&wrapped_ok[1..])
+            .status()
+            .unwrap();
+        assert!(st_ok.success(), "workspace write should succeed");
+        let wrapped_git = wrap_command(
+            &pol,
+            "/bin/sh",
+            &["-c", &format!("echo bad > '{}'", git_file.display())],
+        )
+        .unwrap();
+        let st_git = std::process::Command::new(&wrapped_git[0])
+            .args(&wrapped_git[1..])
+            .status()
+            .unwrap();
+        assert!(!st_git.success(), ".git write must be denied by seatbelt");
+        assert!(!git_file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

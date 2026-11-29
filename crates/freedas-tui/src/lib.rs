@@ -237,6 +237,37 @@ impl Transcript {
             .join("\n")
     }
 
+    fn last_assistant(&self) -> Option<&str> {
+        self.cells.iter().rev().find_map(|(_, c)| match c {
+            Cell::Assistant(text) if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    fn last_code_block(&self) -> Option<String> {
+        self.cells.iter().rev().find_map(|(_, c)| match c {
+            Cell::Assistant(text) => extract_last_code_block(text),
+            _ => None,
+        })
+    }
+
+    fn find_lines(&self, query: &str) -> Vec<String> {
+        let needle = query.trim().to_lowercase();
+        let rendered = self.render();
+        let lines: Vec<&str> = rendered.lines().collect();
+        lines
+            .into_iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, line)| {
+                !line.trim().is_empty()
+                    && (needle.is_empty() || line.to_lowercase().contains(&needle))
+            })
+            .take(100)
+            .map(|(i, line)| format!("L{}: {}", i + 1, one_line(line, 100)))
+            .collect()
+    }
+
     /// Lines as actually painted: stamped when toggled, with the in-flight
     /// stream text appended as a provisional assistant block.
     fn display_lines(&self, live: &str, width: usize) -> Vec<Line<'static>> {
@@ -428,6 +459,8 @@ pub struct TuiOptions {
     pub auto: bool,
     pub manual: bool,
     pub session_id: Option<String>,
+    pub profile: Option<String>,
+    pub config_overrides: Vec<String>,
 }
 
 impl Default for TuiOptions {
@@ -440,6 +473,8 @@ impl Default for TuiOptions {
             auto: false,
             manual: false,
             session_id: None,
+            profile: None,
+            config_overrides: Vec::new(),
         }
     }
 }
@@ -455,10 +490,179 @@ pub fn run_with(project_root: std::path::PathBuf) -> std::io::Result<()> {
     })
 }
 
+/// Extract the body of the last fenced markdown code block in `text`.
+fn extract_last_code_block(text: &str) -> Option<String> {
+    let mut in_fence = false;
+    let mut fence_marker = "";
+    let mut current = Vec::<&str>::new();
+    let mut last: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !in_fence {
+            if trimmed.starts_with("```") {
+                in_fence = true;
+                fence_marker = "```";
+                current.clear();
+            } else if trimmed.starts_with("~~~") {
+                in_fence = true;
+                fence_marker = "~~~";
+                current.clear();
+            }
+        } else if trimmed.starts_with(fence_marker) {
+            in_fence = false;
+            last = Some(current.join("\n"));
+            current.clear();
+        } else {
+            current.push(line);
+        }
+    }
+    last
+}
+
+fn is_valid_id_component(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Collect git diff against HEAD plus untracked file list for `/diff`.
+fn git_diff_lines(root: &std::path::Path) -> Vec<String> {
+    const MAX_DIFF_LINES: usize = 4000;
+    let mut out = Vec::new();
+    let diff = std::process::Command::new("git")
+        .args(["diff", "HEAD"])
+        .current_dir(root)
+        .output();
+    match diff {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            for line in text.lines() {
+                if out.len() >= MAX_DIFF_LINES {
+                    out.push("... diff truncated at 4000 lines ...".to_string());
+                    break;
+                }
+                out.push(sanitize_terminal(line));
+            }
+        }
+        Ok(o) => {
+            // Fresh repo without HEAD: fall back to unstaged + cached diff.
+            let unstaged = std::process::Command::new("git")
+                .args(["diff"])
+                .current_dir(root)
+                .output();
+            if let Ok(u) = unstaged
+                && u.status.success()
+            {
+                for line in String::from_utf8_lossy(&u.stdout)
+                    .lines()
+                    .take(MAX_DIFF_LINES)
+                {
+                    out.push(sanitize_terminal(line));
+                }
+            } else {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                return vec![if err.is_empty() {
+                    "Not a git repository or git diff unavailable.".to_string()
+                } else {
+                    sanitize_terminal(&err)
+                }];
+            }
+        }
+        Err(e) => return vec![format!("git unavailable: {e}")],
+    }
+    if let Ok(status) = std::process::Command::new("git")
+        .args(["status", "--short", "--untracked-files=normal"])
+        .current_dir(root)
+        .output()
+        && status.status.success()
+    {
+        let untracked: Vec<String> = String::from_utf8_lossy(&status.stdout)
+            .lines()
+            .filter(|l| l.starts_with("?? "))
+            .map(sanitize_terminal)
+            .collect();
+        if !untracked.is_empty() {
+            if !out.is_empty() {
+                out.push(String::new());
+            }
+            out.push("Untracked files:".to_string());
+            out.extend(untracked);
+        }
+    }
+    if out.is_empty() {
+        out.push("Working tree clean (no tracked diffs or untracked files).".to_string());
+    }
+    out
+}
+
+/// Create a git worktree matching `freedas-git`'s `<data_dir>/worktrees/<project_id>/<name>` layout.
+fn create_worktree_sync(
+    data_dir: &std::path::Path,
+    project_id: &str,
+    name: &str,
+    cwd: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    if !is_valid_id_component(name) {
+        return Err(format!(
+            "invalid worktree name `{name}` (use letters, digits, -, _)"
+        ));
+    }
+    if !is_valid_id_component(project_id) {
+        return Err(format!("invalid project id `{project_id}`"));
+    }
+    let dest = data_dir.join("worktrees").join(project_id).join(name);
+    if dest.exists() {
+        return Err(format!("worktree already exists: {}", dest.display()));
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let branch = format!("freedas/{name}");
+    let branch_existed = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", &branch])
+        .current_dir(cwd)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let out = std::process::Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            &branch,
+            &dest.to_string_lossy(),
+            "HEAD",
+        ])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        if !branch_existed {
+            let _ = std::process::Command::new("git")
+                .args(["branch", "-D", &branch])
+                .current_dir(cwd)
+                .output();
+        }
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(dest)
+}
+
+/// Index project files for `@` completion off the UI thread so frame 1 paints
+/// without walking the repository tree.
+fn spawn_file_index(root: std::path::PathBuf) -> mpsc::Receiver<Vec<popup::Row>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(project_file_rows(&root));
+    });
+    rx
+}
+
 pub fn run_with_opts(opts: TuiOptions) -> std::io::Result<()> {
     let timing = std::env::var_os("FREEDAS_TUI_TIMING").is_some();
     let t0 = Instant::now();
     let paths = Paths::resolve(opts.project_root.clone());
+    paths.ensure_dirs()?;
     if timing {
         eprintln!("paths: {:?}", t0.elapsed());
     }
@@ -468,7 +672,15 @@ pub fn run_with_opts(opts: TuiOptions) -> std::io::Result<()> {
     if timing {
         eprintln!("db: {:?}", t0.elapsed());
     }
-    let cfg = freedas_core::config::load(&paths, false)
+    let disable_project = std::env::var("FREEDAS_DISABLE_PROJECT_CONFIG")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let load_opts = freedas_core::config::LoadOptions {
+        disable_project,
+        profile: opts.profile.clone(),
+        overrides: opts.config_overrides.clone(),
+    };
+    let (cfg, layers) = freedas_core::config::load_detailed(&paths, &load_opts)
         .map_err(|e| std::io::Error::other(format!("config: {e}")))?;
     if timing {
         eprintln!("cfg: {:?}", t0.elapsed());
@@ -479,11 +691,29 @@ pub fn run_with_opts(opts: TuiOptions) -> std::io::Result<()> {
     if timing {
         eprintln!("ensure_project: {:?}", t0.elapsed());
     }
+    run_with_ready(db, paths, cfg, layers, project_id, opts)
+}
+
+/// Launch the TUI reusing an already-opened database and loaded config so the
+/// CLI does not open SQLite or parse config files twice on startup.
+pub fn run_with_ready(
+    db: Arc<Db>,
+    paths: Paths,
+    cfg: Config,
+    layers: Vec<freedas_core::config::ConfigLayerInfo>,
+    project_id: String,
+    opts: TuiOptions,
+) -> std::io::Result<()> {
+    let timing = std::env::var_os("FREEDAS_TUI_TIMING").is_some();
+    let t0 = Instant::now();
+    if let Some(theme) = cfg.theme.as_deref() {
+        let _ = style::set_theme(theme);
+    }
     let mut terminal = init_terminal();
     if timing {
         eprintln!("terminal: {:?}", t0.elapsed());
     }
-    let result = event_loop(&mut terminal, db, paths, cfg, project_id, opts);
+    let result = event_loop(&mut terminal, db, paths, cfg, layers, project_id, opts);
     restore_terminal();
     result
 }
@@ -578,12 +808,12 @@ fn one_line(text: &str, max: usize) -> String {
 /// `/help` text, shared with the Ctrl+P and Ctrl+H keybindings.
 fn help_lines(commands: &[SlashCommand]) -> Vec<String> {
     let mut out = vec![
-        "session: /new /sessions /rename /fork /compact /undo /redo /editor /move /export /copy /timestamps /thinking /status /debug /changelog /help /exit".to_string(),
-        "setup: /init /sync /config /agents /variants /mcps /login /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
+        "session: /new /sessions /rename /fork /archive /delete /compact /recap /btw /goal /undo /redo /diff /search /editor /move /cd /pwd /worktree /export /copy /timestamps /thinking /status /debug /debug-config /changelog /help /exit".to_string(),
+        "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /sandbox /variants /mcps /hooks /ps /stop /login /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
         "review: /review /standards-review /standards-audit /ui-review /ui-audit /quick-plan /deep-plan".to_string(),
-        "keys: Enter submit · Shift+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down history · PgUp/PgDn scroll · Tab/Shift+Tab agent · ? shortcuts".to_string(),
-        "keys: Ctrl+R search · Ctrl+T transcript · Ctrl+E editor · Ctrl+Y copy · ? shortcuts".to_string(),
-        "completion: / commands · @ files · Up/Down move · Tab/Enter complete · Esc dismiss".to_string(),
+        "keys: Enter submit (or steer while running) · !<cmd> shell · Shift+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down history · PgUp/PgDn scroll · Tab/Shift+Tab agent · ? shortcuts".to_string(),
+        "keys: Ctrl+R history search · Ctrl+F transcript search · Ctrl+T transcript · Ctrl+E editor · Ctrl+Y copy · /vim modal keys".to_string(),
+        "completion: / commands · @ files (fuzzy) · Up/Down move · Tab/Enter complete · Esc dismiss".to_string(),
         "permission prompt: a allow once · A allow always · d deny".to_string(),
         "commands:".to_string(),
     ];
@@ -604,17 +834,49 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ),
         ("rename", "rename the current session"),
         ("fork", "fork the current session"),
+        ("archive", "archive the current session"),
+        ("delete", "delete the current or specified session"),
         ("compact", "summarize older messages (alias: summarize)"),
+        (
+            "recap",
+            "summarize current session without mutating history",
+        ),
+        (
+            "btw",
+            "ask an ephemeral side question without mutating history (alias: side)",
+        ),
+        ("side", "alias for /btw"),
+        ("goal", "set, view, or clear the persistent session goal"),
         ("undo", "revert the last message and its edits"),
         ("redo", "reapply the last undone change"),
+        ("diff", "inspect git diff and untracked files"),
+        ("search", "search the current transcript"),
         ("editor", "compose the next message in $EDITOR"),
         ("move", "move the session to another project"),
+        ("cd", "change the active working directory"),
+        ("pwd", "show the active working directory and branch"),
+        ("worktree", "create and switch into a new git worktree"),
         ("export", "export the transcript"),
-        ("copy", "copy the transcript"),
+        (
+            "copy",
+            "copy transcript, last answer (/copy last), or code (/copy code)",
+        ),
         ("timestamps", "toggle message timestamps"),
         ("thinking", "show or hide reasoning"),
+        (
+            "theme",
+            "switch TUI color theme (dark, light, high-contrast, mono)",
+        ),
+        ("vim", "toggle Vim modal editing in the composer"),
         ("status", "session, model, token, and cost totals"),
         ("debug", "paths, providers, MCP, and last error"),
+        (
+            "debug-config",
+            "show config layers, profile, overrides, sandbox, hooks, and rules",
+        ),
+        ("ps", "list running background shell processes"),
+        ("stop", "stop all background shell processes (alias: clean)"),
+        ("hooks", "list active lifecycle hooks"),
         ("changelog", "open the changelog"),
         ("help", "commands, keys, version, and paths"),
         ("config", "open the settings browser"),
@@ -622,8 +884,16 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("init", "create or update AGENTS.md"),
         ("sync", "import setup from other agents (alias: adopt)"),
         ("agents", "switch the active agent"),
+        (
+            "plan",
+            "switch to plan agent (optionally with an inline prompt)",
+        ),
         ("model", "choose the model and reasoning level"),
         ("permissions", "choose how tool permissions ask"),
+        (
+            "sandbox",
+            "inspect or change sandbox policy (read-only, workspace-write, full-access)",
+        ),
         ("variants", "switch the model variant"),
         ("mcps", "toggle MCP servers"),
         ("login", "sign in to a provider"),
@@ -1044,12 +1314,18 @@ fn relay_state(paths: &Paths) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::json!({"running": false}))
 }
 
-/// Write one dotted key to the global config and reload it; a value the config
-/// layer rejects is rolled back so a typo cannot brick the next start.
-fn save_setting(paths: &Paths, path: &str, value: serde_json::Value) -> Result<Config, String> {
+/// Write one dotted key to the global config and reload it with the active
+/// profile/CLI overrides; a value the config layer rejects is rolled back so a
+/// typo cannot brick the next start.
+fn save_setting_with(
+    paths: &Paths,
+    load_opts: &freedas_core::config::LoadOptions,
+    path: &str,
+    value: serde_json::Value,
+) -> Result<(Config, Vec<freedas_core::config::ConfigLayerInfo>), String> {
     let (file, previous) = config_panel::save(paths, path, value).map_err(|e| e.to_string())?;
-    match freedas_core::config::load(paths, false) {
-        Ok(cfg) => Ok(cfg),
+    match freedas_core::config::load_detailed(paths, load_opts) {
+        Ok(pair) => Ok(pair),
         Err(e) => {
             // A save that created the file is undone by removing it; an empty
             // file would fail every later load.
@@ -1066,16 +1342,24 @@ fn save_setting(paths: &Paths, path: &str, value: serde_json::Value) -> Result<C
     }
 }
 
+#[cfg(test)]
+fn save_setting(paths: &Paths, path: &str, value: serde_json::Value) -> Result<Config, String> {
+    save_setting_with(paths, &Default::default(), path, value).map(|(cfg, _)| cfg)
+}
+
 /// Adopt a reloaded config in the UI and the runner; callers keep the old one
-/// when `save_setting` fails.
+/// when `save_setting_with` fails.
 fn reload_into(
     cfg: &mut Config,
+    layers: &mut Vec<freedas_core::config::ConfigLayerInfo>,
     runner: &mut Arc<freedas_session::Runner>,
     paths: &Paths,
     db: &Arc<Db>,
     next: Config,
+    next_layers: Vec<freedas_core::config::ConfigLayerInfo>,
 ) {
     *cfg = next;
+    *layers = next_layers;
     *runner = Arc::new(freedas_session::Runner::new(
         db.clone(),
         paths.clone(),
@@ -1086,18 +1370,21 @@ fn reload_into(
 
 /// Persist a setting and hand the reloaded config to the UI and the runner.
 /// Returns whether the value was saved.
+#[allow(clippy::too_many_arguments)]
 fn apply_setting(
     cfg: &mut Config,
+    layers: &mut Vec<freedas_core::config::ConfigLayerInfo>,
     runner: &mut Arc<freedas_session::Runner>,
     panel: &mut config_panel::Panel,
     paths: &Paths,
+    load_opts: &freedas_core::config::LoadOptions,
     db: &Arc<Db>,
     path: &str,
     value: serde_json::Value,
 ) -> bool {
-    match save_setting(paths, path, value) {
-        Ok(next) => {
-            reload_into(cfg, runner, paths, db, next);
+    match save_setting_with(paths, load_opts, path, value) {
+        Ok((next, next_layers)) => {
+            reload_into(cfg, layers, runner, paths, db, next, next_layers);
             panel.editing = None;
             panel.reload(cfg);
             panel.notice = Some((format!("saved {path}"), Instant::now()));
@@ -1113,12 +1400,21 @@ fn apply_setting(
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     db: Arc<Db>,
-    paths: Paths,
+    mut paths: Paths,
     mut cfg: Config,
+    mut layers: Vec<freedas_core::config::ConfigLayerInfo>,
     project_id: String,
     opts: TuiOptions,
 ) -> std::io::Result<()> {
     let mut project_root = opts.project_root.clone();
+    let disable_project = std::env::var("FREEDAS_DISABLE_PROJECT_CONFIG")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let mut load_opts = freedas_core::config::LoadOptions {
+        disable_project,
+        profile: opts.profile.clone(),
+        overrides: opts.config_overrides.clone(),
+    };
     let mut runner = Arc::new(freedas_session::Runner::new(
         db.clone(),
         paths.clone(),
@@ -1293,6 +1589,13 @@ fn event_loop(
     let mut shortcuts_open = false;
     let mut help_open = false;
     let mut help_scroll: u16 = 0;
+    let mut diff_view: Option<(Vec<String>, u16)> = None;
+    let mut transcript_find: Option<(String, usize)> = None;
+    let mut vim_mode = cfg.vim_mode;
+    let mut vim_normal = false;
+    let mut vim_pending_d = false;
+    let mut session_goal: Option<String> = None;
+    let steer_queue: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     // Whether the completion list was drawn last frame: a list that cannot
     // be drawn must not own the keys.
     let mut completion_visible = false;
@@ -1305,7 +1608,10 @@ fn event_loop(
     let mut transcript_scroll: u16 = 0;
     let mut picker: Option<popup::Picker> = None;
     let mut slash_items = slash_rows(&commands);
-    let mut file_items = project_file_rows(&project_root);
+    // Indexed asynchronously after frame 1 paints so launch stays fast on large repos.
+    let mut file_items: Vec<popup::Row> = Vec::new();
+    let mut file_index_rx: Option<mpsc::Receiver<Vec<popup::Row>>> = None;
+    let mut file_index_started = false;
     let mut slash_selected = 0usize;
     let mut file_selected = 0usize;
     let mut last_completion_draft = String::new();
@@ -1365,6 +1671,13 @@ fn event_loop(
         Orgs(Result<serde_json::Value, String>),
         Review(Result<freedas_review::ReviewResult, String>),
         Update(Result<String, String>),
+        Side(Result<String, String>),
+        Recap(Result<String, String>),
+        Shell {
+            cmd: String,
+            result: Result<String, String>,
+        },
+        Worktree(Result<std::path::PathBuf, String>),
     }
     let mut bg_pending: Option<mpsc::Receiver<BgDone>> = None;
     let mut bg_worker: Option<std::thread::JoinHandle<()>> = None;
@@ -1403,6 +1716,8 @@ fn event_loop(
                     mcp_disabled: disabled_mcps.clone(),
                     approver: Some(approver.clone()),
                     session_rules: session_rules.clone(),
+                    steer_queue: Some(steer_queue.clone()),
+                    goal: session_goal.clone(),
                     progress: Some({
                         let text = live_text.clone();
                         let events = live_events.clone();
@@ -1429,6 +1744,7 @@ fn event_loop(
                             }
                         })
                     }),
+                    ..Default::default()
                 };
                 let runner = runner.clone();
                 let (tx, rx) = mpsc::channel();
@@ -1752,6 +2068,8 @@ fn event_loop(
                 permission: pending_permission.is_some(),
                 shortcuts: shortcuts_open,
                 help: help_open,
+                diff_view: diff_view.is_some(),
+                transcript_find: transcript_find.is_some(),
                 search: search.is_some(),
                 transcript: transcript_open,
                 login: pending_login.is_some(),
@@ -1763,6 +2081,8 @@ fn event_loop(
                 quit_armed: quit_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
                 esc_armed: esc_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
                 draft: !composer.is_empty(),
+                vim_enabled: vim_mode,
+                vim_normal,
                 unseen,
             };
             view::draw_footer(
@@ -1783,6 +2103,8 @@ fn event_loop(
             let overlay = pending_permission.is_some()
                 || shortcuts_open
                 || help_open
+                || diff_view.is_some()
+                || transcript_find.is_some()
                 || search.is_some()
                 || transcript_open
                 || picker.is_some()
@@ -1815,6 +2137,20 @@ fn event_loop(
                 let max = view::draw_help(f, area, &help_text, help_scroll);
                 help_scroll = help_scroll.min(max);
             }
+            if let Some((lines, dscroll)) = diff_view.as_mut() {
+                let max = view::draw_diff_overlay(f, area, lines, *dscroll);
+                *dscroll = (*dscroll).min(max);
+            }
+            if let Some((query, selected)) = &transcript_find {
+                let found = transcript.find_lines(query);
+                view::draw_transcript_find(
+                    f,
+                    area,
+                    query,
+                    &found,
+                    (*selected).min(found.len().saturating_sub(1)),
+                );
+            }
             if let Some((query, selected)) = &search {
                 let found = search_matches(&history, query);
                 view::draw_search(
@@ -1842,6 +2178,23 @@ fn event_loop(
                 view::draw_config(f, area, panel);
             }
         })?;
+
+        if !file_index_started {
+            file_index_started = true;
+            file_index_rx = Some(spawn_file_index(project_root.clone()));
+        }
+        if let Some(rx) = &file_index_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    file_items = rows;
+                    file_index_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    file_index_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
 
         // A permission request from the worker thread shows the modal.
         // Parallel-safe tools can ask twice before the next poll; queue
@@ -2008,6 +2361,7 @@ fn event_loop(
             activity = String::from("Working");
             live_text.lock().unwrap().clear();
             live_reasoning.lock().unwrap().clear();
+            steer_queue.lock().unwrap().clear();
             let mut completed = false;
             match outcome {
                 Some(Outcome::Done(result)) => {
@@ -2179,6 +2533,87 @@ fn event_loop(
                             }
                             Err(e) => transcript.push(format!("review failed: {e}")),
                         },
+                        BgDone::Side(result) => match result {
+                            Ok(answer) => {
+                                let text = if answer.is_empty() {
+                                    "(no answer)".to_string()
+                                } else {
+                                    answer
+                                };
+                                transcript.push(format!("[side] {text}"));
+                            }
+                            Err(e) => transcript.push_error(format!("side question failed: {e}")),
+                        },
+                        BgDone::Recap(result) => match result {
+                            Ok(summary) => {
+                                transcript.push(format!("[recap]\n{summary}"));
+                            }
+                            Err(e) => transcript.push_error(format!("recap failed: {e}")),
+                        },
+                        BgDone::Shell { cmd, result } => match result {
+                            Ok(output) => {
+                                let trimmed = output.trim_end();
+                                if trimmed.is_empty() {
+                                    transcript.push(format!("! {cmd} (no output)"));
+                                } else {
+                                    transcript.push(format!("! {cmd}\n{trimmed}"));
+                                }
+                            }
+                            Err(e) => transcript.push_error(format!("! {cmd} failed: {e}")),
+                        },
+                        BgDone::Worktree(result) => match result {
+                            Ok(path) => match db.ensure_project(&path) {
+                                Ok(pid) => {
+                                    project_root = path.clone();
+                                    paths = Paths::resolve(project_root.clone());
+                                    project_id = pid;
+                                    if let Ok((next_cfg, next_layers)) =
+                                        freedas_core::config::load_detailed(&paths, &load_opts)
+                                    {
+                                        reload_into(
+                                            &mut cfg,
+                                            &mut layers,
+                                            &mut runner,
+                                            &paths,
+                                            &db,
+                                            next_cfg,
+                                            next_layers,
+                                        );
+                                        if let Some(theme) = cfg.theme.as_deref() {
+                                            let _ = style::set_theme(theme);
+                                        }
+                                        vim_mode = cfg.vim_mode;
+                                    } else {
+                                        runner = Arc::new(freedas_session::Runner::new(
+                                            db.clone(),
+                                            paths.clone(),
+                                            cfg.clone(),
+                                            freedas_catalog::builtin_catalog(),
+                                        ));
+                                    }
+                                    branch =
+                                        branch_of(&project_root).unwrap_or_else(|| "no git".into());
+                                    commands = discover_commands(
+                                        &project_root,
+                                        &paths,
+                                        &cfg.skills,
+                                        cfg.trust_project_code,
+                                    );
+                                    slash_items = slash_rows(&commands);
+                                    help_text = help_lines(&commands);
+                                    file_index_rx = Some(spawn_file_index(project_root.clone()));
+                                    transcript.push(format!(
+                                        "worktree created and active: {} ({branch})",
+                                        path.display()
+                                    ));
+                                }
+                                Err(e) => transcript.push_error(format!(
+                                    "worktree created at {} but failed to register: {e}",
+                                    path.display()
+                                )),
+                            },
+                            Err(e) => transcript.push_error(format!("worktree failed: {e}")),
+                        },
                     }
                     usage = usage_of(&db, &project_id);
                 }
@@ -2198,6 +2633,8 @@ fn event_loop(
                     if pending_permission.is_none()
                         && !shortcuts_open
                         && !help_open
+                        && diff_view.is_none()
+                        && transcript_find.is_none()
                         && search.is_none()
                         && !transcript_open
                         && picker.is_none()
@@ -2211,11 +2648,14 @@ fn event_loop(
                         if pending_permission.is_none()
                             && !shortcuts_open
                             && !help_open
+                            && transcript_find.is_none()
                             && search.is_none()
                             && picker.is_none()
                             && settings.is_none() =>
                     {
-                        if transcript_open {
+                        if let Some((_, dscroll)) = diff_view.as_mut() {
+                            *dscroll = dscroll.saturating_sub(3);
+                        } else if transcript_open {
                             transcript_scroll = transcript_scroll.saturating_add(3);
                         } else {
                             scroll = scroll.saturating_add(3);
@@ -2225,11 +2665,14 @@ fn event_loop(
                         if pending_permission.is_none()
                             && !shortcuts_open
                             && !help_open
+                            && transcript_find.is_none()
                             && search.is_none()
                             && picker.is_none()
                             && settings.is_none() =>
                     {
-                        if transcript_open {
+                        if let Some((_, dscroll)) = diff_view.as_mut() {
+                            *dscroll = dscroll.saturating_add(3);
+                        } else if transcript_open {
                             transcript_scroll = transcript_scroll.saturating_sub(3);
                         } else {
                             scroll = scroll.saturating_sub(3);
@@ -2403,13 +2846,23 @@ fn event_loop(
                                     };
                                     if apply_setting(
                                         &mut cfg,
+                                        &mut layers,
                                         &mut runner,
                                         panel,
                                         &paths,
+                                        &load_opts,
                                         &db,
                                         &path,
                                         value,
                                     ) {
+                                        if let Some(theme) = cfg.theme.as_deref() {
+                                            let _ = style::set_theme(theme);
+                                        }
+                                        vim_mode = cfg.vim_mode;
+                                        if !vim_mode {
+                                            vim_normal = false;
+                                            vim_pending_d = false;
+                                        }
                                         commands = discover_commands(
                                             &project_root,
                                             &paths,
@@ -2418,7 +2871,8 @@ fn event_loop(
                                         );
                                         slash_items = slash_rows(&commands);
                                         help_text = help_lines(&commands);
-                                        file_items = project_file_rows(&project_root);
+                                        file_index_rx =
+                                            Some(spawn_file_index(project_root.clone()));
                                     }
                                 }
                                 KeyCode::Backspace => {
@@ -2480,13 +2934,23 @@ fn event_loop(
                                         );
                                         if apply_setting(
                                             &mut cfg,
+                                            &mut layers,
                                             &mut runner,
                                             panel,
                                             &paths,
+                                            &load_opts,
                                             &db,
                                             &row.path,
                                             value,
                                         ) {
+                                            if let Some(theme) = cfg.theme.as_deref() {
+                                                let _ = style::set_theme(theme);
+                                            }
+                                            vim_mode = cfg.vim_mode;
+                                            if !vim_mode {
+                                                vim_normal = false;
+                                                vim_pending_d = false;
+                                            }
                                             commands = discover_commands(
                                                 &project_root,
                                                 &paths,
@@ -2495,7 +2959,8 @@ fn event_loop(
                                             );
                                             slash_items = slash_rows(&commands);
                                             help_text = help_lines(&commands);
-                                            file_items = project_file_rows(&project_root);
+                                            file_index_rx =
+                                                Some(spawn_file_index(project_root.clone()));
                                         }
                                     }
                                     _ => {
@@ -2523,6 +2988,53 @@ fn event_loop(
                             KeyCode::Home => help_scroll = 0,
                             KeyCode::End => help_scroll = u16::MAX,
                             _ => {}
+                        }
+                        continue;
+                    }
+
+                    if let Some((_, dscroll)) = diff_view.as_mut() {
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') => diff_view = None,
+                            KeyCode::PageUp => *dscroll = dscroll.saturating_sub(10),
+                            KeyCode::PageDown => *dscroll = dscroll.saturating_add(10),
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                *dscroll = dscroll.saturating_sub(1);
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                *dscroll = dscroll.saturating_add(1);
+                            }
+                            KeyCode::Home | KeyCode::Char('g') => *dscroll = 0,
+                            KeyCode::End | KeyCode::Char('G') => *dscroll = u16::MAX,
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    if let Some((query, selected)) = transcript_find.clone() {
+                        let mut query = query;
+                        let mut selected = selected;
+                        let mut keep = true;
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Enter => keep = false,
+                            KeyCode::Up => selected = selected.saturating_sub(1),
+                            KeyCode::Down => {
+                                let count = transcript.find_lines(&query).len();
+                                selected = (selected + 1).min(count.saturating_sub(1));
+                            }
+                            KeyCode::Backspace => {
+                                query.pop();
+                                selected = 0;
+                            }
+                            KeyCode::Char(c) if !ctrl => {
+                                query.push(c);
+                                selected = 0;
+                            }
+                            _ => {}
+                        }
+                        if keep {
+                            transcript_find = Some((query, selected));
+                        } else {
+                            transcript_find = None;
                         }
                         continue;
                     }
@@ -2627,14 +3139,21 @@ fn event_loop(
                                     }
                                     Some((popup::Kind::Models, id, picked_variant)) => {
                                         let mut failed = false;
-                                        match save_setting(&paths, "model", serde_json::json!(id)) {
-                                            Ok(next) => {
+                                        match save_setting_with(
+                                            &paths,
+                                            &load_opts,
+                                            "model",
+                                            serde_json::json!(id),
+                                        ) {
+                                            Ok((next, next_layers)) => {
                                                 reload_into(
                                                     &mut cfg,
+                                                    &mut layers,
                                                     &mut runner,
                                                     &paths,
                                                     &db,
                                                     next,
+                                                    next_layers,
                                                 );
                                                 model = Some(id.clone());
                                             }
@@ -2645,18 +3164,21 @@ fn event_loop(
                                         }
                                         if !failed {
                                             if let Some(v) = picked_variant.clone() {
-                                                match save_setting(
+                                                match save_setting_with(
                                                     &paths,
+                                                    &load_opts,
                                                     "variant",
                                                     serde_json::json!(v),
                                                 ) {
-                                                    Ok(next) => {
+                                                    Ok((next, next_layers)) => {
                                                         reload_into(
                                                             &mut cfg,
+                                                            &mut layers,
                                                             &mut runner,
                                                             &paths,
                                                             &db,
                                                             next,
+                                                            next_layers,
                                                         );
                                                         variant = Some(v);
                                                     }
@@ -2671,18 +3193,21 @@ fn event_loop(
                                                 // The model has no variant: the
                                                 // old one must not come back
                                                 // on the next start.
-                                                match save_setting(
+                                                match save_setting_with(
                                                     &paths,
+                                                    &load_opts,
                                                     "variant",
                                                     serde_json::Value::Null,
                                                 ) {
-                                                    Ok(next) => {
+                                                    Ok((next, next_layers)) => {
                                                         reload_into(
                                                             &mut cfg,
+                                                            &mut layers,
                                                             &mut runner,
                                                             &paths,
                                                             &db,
                                                             next,
+                                                            next_layers,
                                                         );
                                                         variant = None;
                                                     }
@@ -2715,18 +3240,21 @@ fn event_loop(
                                     }
                                     Some((popup::Kind::Permissions, mode, _)) => {
                                         if let Some(next_mode) = PermissionMode::parse(&mode) {
-                                            match save_setting(
+                                            match save_setting_with(
                                                 &paths,
+                                                &load_opts,
                                                 "permission_mode",
                                                 serde_json::json!(next_mode.as_str()),
                                             ) {
-                                                Ok(next) => {
+                                                Ok((next, next_layers)) => {
                                                     reload_into(
                                                         &mut cfg,
+                                                        &mut layers,
                                                         &mut runner,
                                                         &paths,
                                                         &db,
                                                         next,
+                                                        next_layers,
                                                     );
                                                     let (a, m) = next_mode.flags();
                                                     auto = a;
@@ -2779,6 +3307,10 @@ fn event_loop(
                     }
                     if ctrl && key.code == KeyCode::Char('r') {
                         search = Some((String::new(), 0));
+                        continue;
+                    }
+                    if ctrl && key.code == KeyCode::Char('f') {
+                        transcript_find = Some((String::new(), 0));
                         continue;
                     }
                     if key.code == KeyCode::Char('?') && composer.is_empty() && !ctrl {
@@ -2851,6 +3383,142 @@ fn event_loop(
                         }
                     }
 
+                    if vim_mode
+                        && vim_normal
+                        && !ctrl
+                        && pending_login.is_none()
+                        && pending_sync.is_none()
+                    {
+                        match key.code {
+                            KeyCode::Enter => {
+                                vim_pending_d = false;
+                            }
+                            KeyCode::Char('i') => {
+                                vim_normal = false;
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('a') => {
+                                composer.right();
+                                vim_normal = false;
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('I') => {
+                                composer.home();
+                                vim_normal = false;
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('A') => {
+                                composer.end();
+                                vim_normal = false;
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('o') => {
+                                composer.end();
+                                composer.newline();
+                                vim_normal = false;
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('h') | KeyCode::Left => {
+                                composer.left();
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('l') | KeyCode::Right => {
+                                composer.right();
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('0') => {
+                                composer.home();
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('$') => {
+                                composer.end();
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('w') => {
+                                if vim_pending_d {
+                                    composer.delete_word_forward();
+                                    vim_pending_d = false;
+                                } else {
+                                    composer.word_forward();
+                                }
+                                continue;
+                            }
+                            KeyCode::Char('b') => {
+                                composer.word_backward();
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('x') => {
+                                composer.delete();
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('D') => {
+                                composer.kill_to_end();
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('C') => {
+                                composer.kill_to_end();
+                                vim_normal = false;
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('u') => {
+                                composer.undo_edit();
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('d') => {
+                                if vim_pending_d {
+                                    composer.clear();
+                                    vim_pending_d = false;
+                                } else {
+                                    vim_pending_d = true;
+                                }
+                                continue;
+                            }
+                            KeyCode::Char('k') if composer.is_empty() => {
+                                if let Some(pos) = history_step(history.len(), history_pos, true) {
+                                    history_pos = Some(pos);
+                                    composer.set(history[pos].clone());
+                                }
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Char('j') if composer.is_empty() => {
+                                if history_pos.is_some() {
+                                    history_pos = history_step(history.len(), history_pos, false);
+                                    match history_pos {
+                                        Some(pos) => composer.set(history[pos].clone()),
+                                        None => composer.clear(),
+                                    }
+                                }
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Esc => {
+                                vim_pending_d = false;
+                            }
+                            KeyCode::Char(_) => {
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            _ => {
+                                vim_pending_d = false;
+                            }
+                        }
+                    }
+
                     match key.code {
                         KeyCode::Enter => {
                             if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -2913,19 +3581,48 @@ fn event_loop(
                                 if draft.is_empty() {
                                     continue;
                                 }
-                                // Slash commands are parsed by this arm, not by
-                                // the runner, so queuing one would send it to the
-                                // model as text.
-                                if draft.starts_with('/') {
+                                let safe_slash = draft
+                                    .strip_prefix('/')
+                                    .and_then(|c| c.split_whitespace().next())
+                                    .is_some_and(|n| {
+                                        matches!(
+                                            n,
+                                            "diff"
+                                                | "ps"
+                                                | "stop"
+                                                | "clean"
+                                                | "status"
+                                                | "pwd"
+                                                | "hooks"
+                                                | "debug"
+                                                | "debug-config"
+                                                | "copy"
+                                                | "theme"
+                                                | "vim"
+                                                | "goal"
+                                                | "search"
+                                                | "help"
+                                                | "timestamps"
+                                                | "thinking"
+                                                | "btw"
+                                                | "side"
+                                        )
+                                    });
+                                if !safe_slash {
+                                    if draft.starts_with('/') {
+                                        transcript.push(format!(
+                                            "· {draft} waits for the current run: press Enter after completion"
+                                        ));
+                                        continue;
+                                    }
+                                    // Live mid-turn steering: injected at the next step boundary.
+                                    let steered = composer.take_trimmed();
+                                    steer_queue.lock().unwrap().push_back(steered.clone());
                                     transcript.push(format!(
-                                        "· {draft} waits for the current run — press Enter then"
+                                        "· steer queued (applied next step): {steered}"
                                     ));
                                     continue;
                                 }
-                                let queued = composer.take_trimmed();
-                                transcript.push(format!("· queued ({}) {queued}", queue.len() + 1));
-                                queue.push_back((current_session.clone(), queued));
-                                continue;
                             }
                             let prompt = composer.take_trimmed();
                             if prompt.is_empty() {
@@ -2961,6 +3658,7 @@ fn event_loop(
                                         scroll = 0;
                                         tail_mark = 0;
                                         history_pos = None;
+                                        steer_queue.lock().unwrap().clear();
                                         let dropped = drop_queued_for_session(&mut queue, None);
                                         if dropped > 0 {
                                             transcript.push(format!(
@@ -3367,14 +4065,49 @@ fn event_loop(
                                             transcript.push("no session".into());
                                         }
                                     }
-                                    "copy" => match copy_to_clipboard(
-                                        &freedas_core::redact::redact(&transcript.render()),
-                                    ) {
-                                        Ok(()) => {
-                                            transcript.push("transcript copied to clipboard".into())
+                                    "copy" => {
+                                        let target = args.trim().to_ascii_lowercase();
+                                        let (label, payload) = match target.as_str() {
+                                            "last" => match transcript.last_assistant() {
+                                                Some(text) => (
+                                                    "last assistant response",
+                                                    Some(text.to_string()),
+                                                ),
+                                                None => {
+                                                    transcript.push(
+                                                        "no assistant response to copy".into(),
+                                                    );
+                                                    ("", None)
+                                                }
+                                            },
+                                            "code" => match transcript.last_code_block() {
+                                                Some(code) => ("last code block", Some(code)),
+                                                None => {
+                                                    transcript.push(
+                                                        "no fenced code block found in assistant responses".into(),
+                                                    );
+                                                    ("", None)
+                                                }
+                                            },
+                                            "" | "all" => ("transcript", Some(transcript.render())),
+                                            _ => {
+                                                transcript
+                                                    .push("usage: /copy [all|last|code]".into());
+                                                ("", None)
+                                            }
+                                        };
+                                        if let Some(raw) = payload {
+                                            match copy_to_clipboard(&freedas_core::redact::redact(
+                                                &raw,
+                                            )) {
+                                                Ok(()) => transcript
+                                                    .push(format!("{label} copied to clipboard")),
+                                                Err(e) => {
+                                                    transcript.push(format!("copy failed: {e}"))
+                                                }
+                                            }
                                         }
-                                        Err(e) => transcript.push(format!("copy failed: {e}")),
-                                    },
+                                    }
                                     "status" => {
                                         let (mut input, mut output, mut cost) = (0i64, 0i64, 0f64);
                                         if let Ok(rows) =
@@ -3488,16 +4221,108 @@ fn event_loop(
                                         }
                                     }
                                     "model" => {
-                                        let mut next = open_picker(
-                                            popup::Kind::Models,
-                                            &db,
-                                            &project_id,
-                                            &project_root,
-                                            &cfg,
-                                            &disabled_mcps,
-                                        );
-                                        next.follow(variant.as_deref());
-                                        picker = Some(next);
+                                        if args.is_empty() {
+                                            let mut next = open_picker(
+                                                popup::Kind::Models,
+                                                &db,
+                                                &project_id,
+                                                &project_root,
+                                                &cfg,
+                                                &disabled_mcps,
+                                            );
+                                            next.follow(variant.as_deref());
+                                            picker = Some(next);
+                                        } else {
+                                            match freedas_core::config::check_model(args) {
+                                                Ok(()) => {
+                                                    match save_setting_with(
+                                                        &paths,
+                                                        &load_opts,
+                                                        "model",
+                                                        serde_json::json!(args),
+                                                    ) {
+                                                        Ok((next, next_layers)) => {
+                                                            reload_into(
+                                                                &mut cfg,
+                                                                &mut layers,
+                                                                &mut runner,
+                                                                &paths,
+                                                                &db,
+                                                                next,
+                                                                next_layers,
+                                                            );
+                                                            model = Some(args.to_string());
+                                                            transcript
+                                                                .push(format!("model -> {args}"));
+                                                        }
+                                                        Err(e) => {
+                                                            model = Some(args.to_string());
+                                                            transcript.push(format!(
+                                                                "model -> {args} (session only: {e})"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    transcript.push(format!("invalid model: {e}"))
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "sandbox" => {
+                                        if args.is_empty() {
+                                            transcript.push(format!(
+                                                "sandbox: mode={} policy={} network={} writable_roots={}",
+                                                cfg.sandbox.mode,
+                                                cfg.sandbox.policy,
+                                                cfg.sandbox.network,
+                                                cfg.sandbox.writable_roots.len()
+                                            ));
+                                        } else {
+                                            match freedas_core::config::normalize_sandbox_policy(
+                                                args,
+                                            ) {
+                                                Ok(policy) => {
+                                                    let mode = if policy == "full-access" {
+                                                        "off"
+                                                    } else {
+                                                        "on"
+                                                    };
+                                                    load_opts.overrides.retain(|o| {
+                                                        !o.starts_with("sandbox.policy=")
+                                                            && !o.starts_with("sandbox.mode=")
+                                                    });
+                                                    load_opts
+                                                        .overrides
+                                                        .push(format!("sandbox.policy={policy}"));
+                                                    load_opts
+                                                        .overrides
+                                                        .push(format!("sandbox.mode={mode}"));
+                                                    match freedas_core::config::load_detailed(
+                                                        &paths, &load_opts,
+                                                    ) {
+                                                        Ok((next, next_layers)) => {
+                                                            reload_into(
+                                                                &mut cfg,
+                                                                &mut layers,
+                                                                &mut runner,
+                                                                &paths,
+                                                                &db,
+                                                                next,
+                                                                next_layers,
+                                                            );
+                                                            transcript.push(format!(
+                                                                "sandbox -> {policy} (mode={mode})"
+                                                            ));
+                                                        }
+                                                        Err(e) => transcript.push_error(format!(
+                                                            "sandbox update failed: {e}"
+                                                        )),
+                                                    }
+                                                }
+                                                Err(e) => transcript.push(e.to_string()),
+                                            }
+                                        }
                                     }
                                     "permissions" => {
                                         picker = Some(open_picker(
@@ -3557,18 +4382,21 @@ fn event_loop(
                                                     .unwrap_or_else(|| "personal".into())
                                             ));
                                         } else {
-                                            match save_setting(
+                                            match save_setting_with(
                                                 &paths,
+                                                &load_opts,
                                                 "workspace",
                                                 serde_json::json!(args),
                                             ) {
-                                                Ok(next) => {
+                                                Ok((next, next_layers)) => {
                                                     reload_into(
                                                         &mut cfg,
+                                                        &mut layers,
                                                         &mut runner,
                                                         &paths,
                                                         &db,
                                                         next,
+                                                        next_layers,
                                                     );
                                                     transcript.push(format!("workspace → {args}"));
                                                 }
@@ -3719,6 +4547,7 @@ fn event_loop(
                                                             mcp_disabled: Vec::new(),
                                                             approver: None,
                                                             session_rules: Default::default(),
+                                                            ..Default::default()
                                                         },
                                                         tokio_util::sync::CancellationToken::new(),
                                                     ))
@@ -3944,18 +4773,21 @@ fn event_loop(
                                     }
                                     "org" | "orgs" | "switch-org" => {
                                         if !args.is_empty() {
-                                            match save_setting(
+                                            match save_setting_with(
                                                 &paths,
+                                                &load_opts,
                                                 "workspace",
                                                 serde_json::json!(args),
                                             ) {
-                                                Ok(next) => {
+                                                Ok((next, next_layers)) => {
                                                     reload_into(
                                                         &mut cfg,
+                                                        &mut layers,
                                                         &mut runner,
                                                         &paths,
                                                         &db,
                                                         next,
+                                                        next_layers,
                                                     );
                                                     transcript
                                                         .push(format!("organization → {args}"));
@@ -4046,14 +4878,41 @@ fn event_loop(
                                                 }) {
                                                     Ok(pid) => {
                                                         project_root = target.clone();
+                                                        paths =
+                                                            Paths::resolve(project_root.clone());
                                                         project_id = pid;
+                                                        if let Ok((next_cfg, next_layers)) =
+                                                            freedas_core::config::load_detailed(
+                                                                &paths, &load_opts,
+                                                            )
+                                                        {
+                                                            reload_into(
+                                                                &mut cfg,
+                                                                &mut layers,
+                                                                &mut runner,
+                                                                &paths,
+                                                                &db,
+                                                                next_cfg,
+                                                                next_layers,
+                                                            );
+                                                        } else {
+                                                            runner = Arc::new(
+                                                                freedas_session::Runner::new(
+                                                                    db.clone(),
+                                                                    paths.clone(),
+                                                                    cfg.clone(),
+                                                                    freedas_catalog::builtin_catalog(),
+                                                                ),
+                                                            );
+                                                        }
                                                         branch = branch_of(&project_root)
                                                             .unwrap_or_else(|| {
                                                                 "no git".to_string()
                                                             });
                                                         usage = usage_of(&db, &project_id);
-                                                        file_items =
-                                                            project_file_rows(&project_root);
+                                                        file_index_rx = Some(spawn_file_index(
+                                                            project_root.clone(),
+                                                        ));
                                                         transcript.push(format!(
                                                             "moved {sid} → {}",
                                                             target.display()
@@ -4106,6 +4965,454 @@ fn event_loop(
                                                 }
                                             }
                                         }
+                                    }
+                                    "diff" => {
+                                        diff_view = Some((git_diff_lines(&project_root), 0));
+                                    }
+                                    "search" => {
+                                        transcript_find = Some((args.to_string(), 0));
+                                    }
+                                    "btw" | "side" => {
+                                        if args.is_empty() {
+                                            transcript.push("usage: /btw <question>".into());
+                                        } else if bg_pending.is_some() {
+                                            transcript.push("busy: background task running".into());
+                                        } else {
+                                            let runner2 = runner.clone();
+                                            let sid2 = current_session.clone();
+                                            let root2 = project_root.clone();
+                                            let model2 = model.clone();
+                                            let variant2 = variant.clone();
+                                            let q = args.to_string();
+                                            let (tx, rx) = mpsc::channel();
+                                            bg_pending = Some(rx);
+                                            bg_worker = Some(std::thread::spawn(move || {
+                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                                    .enable_all()
+                                                    .build()
+                                                {
+                                                    Ok(rt2) => rt2,
+                                                    Err(e) => {
+                                                        let _ = tx.send(BgDone::Side(Err(format!(
+                                                            "cannot start runtime: {e}"
+                                                        ))));
+                                                        return;
+                                                    }
+                                                };
+                                                let result = rt2
+                                                    .block_on(runner2.ask_side(
+                                                        sid2.as_deref(),
+                                                        &root2,
+                                                        model2.as_deref(),
+                                                        variant2.as_deref(),
+                                                        &q,
+                                                        tokio_util::sync::CancellationToken::new(),
+                                                    ))
+                                                    .map_err(|e| e.to_string());
+                                                let _ = tx.send(BgDone::Side(result));
+                                            }));
+                                            transcript.push(format!("[side?] {args}"));
+                                        }
+                                    }
+                                    "recap" => {
+                                        if let Some(sid) = current_session.clone() {
+                                            if bg_pending.is_some() {
+                                                transcript
+                                                    .push("busy: background task running".into());
+                                            } else {
+                                                let runner2 = runner.clone();
+                                                let model2 = model.clone();
+                                                let (tx, rx) = mpsc::channel();
+                                                bg_pending = Some(rx);
+                                                bg_worker = Some(std::thread::spawn(move || {
+                                                    let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                                        .enable_all()
+                                                        .build()
+                                                    {
+                                                        Ok(rt2) => rt2,
+                                                        Err(e) => {
+                                                            let _ = tx.send(BgDone::Recap(Err(format!(
+                                                                "cannot start runtime: {e}"
+                                                            ))));
+                                                            return;
+                                                        }
+                                                    };
+                                                    let result = rt2
+                                                        .block_on(runner2.recap(
+                                                            &sid,
+                                                            model2.as_deref(),
+                                                            tokio_util::sync::CancellationToken::new(),
+                                                        ))
+                                                        .map_err(|e| e.to_string());
+                                                    let _ = tx.send(BgDone::Recap(result));
+                                                }));
+                                                transcript.push("summarizing session...".into());
+                                            }
+                                        } else {
+                                            transcript.push("no active session to recap".into());
+                                        }
+                                    }
+                                    "plan" => {
+                                        agent = "plan".to_string();
+                                        transcript.push("agent -> plan".into());
+                                        if !args.is_empty() {
+                                            transcript.push_user(args.to_string());
+                                            run_prompt!(args, auto);
+                                        }
+                                    }
+                                    "ps" => {
+                                        let procs = freedas_tools::bg::list_processes(None);
+                                        if procs.is_empty() {
+                                            transcript
+                                                .push("no running background processes".into());
+                                        } else {
+                                            for p in procs {
+                                                let state = if p.running {
+                                                    "running".to_string()
+                                                } else {
+                                                    format!("exited({})", p.exit_code.unwrap_or(-1))
+                                                };
+                                                let pid = p
+                                                    .pid
+                                                    .map(|v| v.to_string())
+                                                    .unwrap_or_else(|| "-".into());
+                                                transcript.push(format!(
+                                                    "· {} pid={} [{}] {}",
+                                                    p.id,
+                                                    pid,
+                                                    state,
+                                                    one_line(&p.command, 72)
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    "stop" | "clean" => {
+                                        let count = freedas_tools::bg::stop_all_blocking(None);
+                                        transcript.push(format!(
+                                            "stopped {count} background process(es)"
+                                        ));
+                                    }
+                                    "hooks" => {
+                                        let reg = freedas_session::hooks::HookRegistry::load(
+                                            &paths.config_dir,
+                                            &project_root,
+                                            cfg.trust_project_code,
+                                            cfg.hooks_enabled,
+                                        );
+                                        if reg.entries().is_empty() {
+                                            transcript.push(format!(
+                                                "hooks: none configured (hooks_enabled={})",
+                                                cfg.hooks_enabled
+                                            ));
+                                        } else {
+                                            for e in reg.entries() {
+                                                let status =
+                                                    if e.active { "active" } else { "blocked" };
+                                                let matcher = e.matcher.as_deref().unwrap_or("*");
+                                                transcript.push(format!(
+                                                    "· {} [{}] ({status}) {} -> {}",
+                                                    e.event,
+                                                    matcher,
+                                                    e.source,
+                                                    one_line(&e.command, 64)
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    "pwd" => {
+                                        transcript
+                                            .push(format!("{} ({branch})", project_root.display()));
+                                    }
+                                    "cd" => {
+                                        if args.is_empty() {
+                                            transcript.push(format!(
+                                                "{} (usage: /cd <path>)",
+                                                project_root.display()
+                                            ));
+                                        } else {
+                                            let raw = std::path::PathBuf::from(args);
+                                            let candidate = if raw.is_absolute() {
+                                                raw
+                                            } else {
+                                                project_root.join(raw)
+                                            };
+                                            match candidate.canonicalize() {
+                                                Ok(target) if target.is_dir() => {
+                                                    match db.ensure_project(&target) {
+                                                        Ok(pid) => {
+                                                            project_root = target.clone();
+                                                            paths = Paths::resolve(
+                                                                project_root.clone(),
+                                                            );
+                                                            project_id = pid;
+                                                            if let Ok((next_cfg, next_layers)) =
+                                                                freedas_core::config::load_detailed(
+                                                                    &paths, &load_opts,
+                                                                )
+                                                            {
+                                                                reload_into(
+                                                                    &mut cfg,
+                                                                    &mut layers,
+                                                                    &mut runner,
+                                                                    &paths,
+                                                                    &db,
+                                                                    next_cfg,
+                                                                    next_layers,
+                                                                );
+                                                                if let Some(theme) =
+                                                                    cfg.theme.as_deref()
+                                                                {
+                                                                    let _ = style::set_theme(theme);
+                                                                }
+                                                                vim_mode = cfg.vim_mode;
+                                                            } else {
+                                                                runner = Arc::new(
+                                                                    freedas_session::Runner::new(
+                                                                        db.clone(),
+                                                                        paths.clone(),
+                                                                        cfg.clone(),
+                                                                        freedas_catalog::builtin_catalog(),
+                                                                    ),
+                                                                );
+                                                            }
+                                                            branch = branch_of(&project_root)
+                                                                .unwrap_or_else(|| "no git".into());
+                                                            usage = usage_of(&db, &project_id);
+                                                            file_index_rx = Some(spawn_file_index(
+                                                                project_root.clone(),
+                                                            ));
+                                                            transcript.push(format!(
+                                                                "cwd -> {} ({branch})",
+                                                                project_root.display()
+                                                            ));
+                                                        }
+                                                        Err(e) => transcript
+                                                            .push_error(format!("cd failed: {e}")),
+                                                    }
+                                                }
+                                                Ok(_) => transcript.push(format!(
+                                                    "not a directory: {}",
+                                                    candidate.display()
+                                                )),
+                                                Err(e) => transcript.push(format!(
+                                                    "cannot open {}: {e}",
+                                                    candidate.display()
+                                                )),
+                                            }
+                                        }
+                                    }
+                                    "archive" => {
+                                        let target = if args.is_empty() {
+                                            current_session.clone()
+                                        } else {
+                                            Some(args.to_string())
+                                        };
+                                        if let Some(sid) = target {
+                                            match db.set_session_archived(&sid, true) {
+                                                Ok(true) => {
+                                                    if current_session.as_deref()
+                                                        == Some(sid.as_str())
+                                                    {
+                                                        current_session = None;
+                                                        transcript.clear();
+                                                        last_message = None;
+                                                        context_pct = None;
+                                                        steer_queue.lock().unwrap().clear();
+                                                        let _ = drop_queued_for_session(
+                                                            &mut queue, None,
+                                                        );
+                                                    }
+                                                    transcript.push(format!(
+                                                        "archived {sid} (restore with `freedas session unarchive {sid}`)"
+                                                    ));
+                                                }
+                                                Ok(false) => transcript
+                                                    .push(format!("session not found: {sid}")),
+                                                Err(e) => transcript
+                                                    .push_error(format!("archive failed: {e}")),
+                                            }
+                                        } else {
+                                            transcript.push("no active session to archive".into());
+                                        }
+                                    }
+                                    "delete" => {
+                                        let target = if args.is_empty() {
+                                            current_session.clone()
+                                        } else {
+                                            Some(args.to_string())
+                                        };
+                                        if let Some(sid) = target {
+                                            match db.delete_session(&sid) {
+                                                Ok(_) => {
+                                                    if current_session.as_deref()
+                                                        == Some(sid.as_str())
+                                                    {
+                                                        current_session = None;
+                                                        transcript.clear();
+                                                        last_message = None;
+                                                        context_pct = None;
+                                                        steer_queue.lock().unwrap().clear();
+                                                        let _ = drop_queued_for_session(
+                                                            &mut queue, None,
+                                                        );
+                                                    }
+                                                    transcript.push(format!("deleted {sid}"));
+                                                }
+                                                Err(e) => transcript
+                                                    .push_error(format!("delete failed: {e}")),
+                                            }
+                                        } else {
+                                            transcript.push("no active session to delete".into());
+                                        }
+                                    }
+                                    "worktree" => {
+                                        if bg_pending.is_some() {
+                                            transcript.push("busy: background task running".into());
+                                        } else {
+                                            let wt_name = if args.is_empty() {
+                                                format!(
+                                                    "wt-{}",
+                                                    freedas_core::paths::now_ms() / 1000
+                                                )
+                                            } else {
+                                                args.to_string()
+                                            };
+                                            let data_dir = paths.data_dir.clone();
+                                            let pid = project_id.clone();
+                                            let cwd = project_root.clone();
+                                            let (tx, rx) = mpsc::channel();
+                                            bg_pending = Some(rx);
+                                            bg_worker = Some(std::thread::spawn(move || {
+                                                let result = create_worktree_sync(
+                                                    &data_dir, &pid, &wt_name, &cwd,
+                                                );
+                                                let _ = tx.send(BgDone::Worktree(result));
+                                            }));
+                                            transcript.push("creating git worktree...".into());
+                                        }
+                                    }
+                                    "theme" => {
+                                        if args.is_empty() {
+                                            transcript.push(format!(
+                                                "theme: {} (available: dark, light, high-contrast, mono)",
+                                                style::current_theme()
+                                            ));
+                                        } else if let Some(canonical) = style::set_theme(args) {
+                                            match save_setting_with(
+                                                &paths,
+                                                &load_opts,
+                                                "theme",
+                                                serde_json::json!(canonical),
+                                            ) {
+                                                Ok((next, next_layers)) => {
+                                                    reload_into(
+                                                        &mut cfg,
+                                                        &mut layers,
+                                                        &mut runner,
+                                                        &paths,
+                                                        &db,
+                                                        next,
+                                                        next_layers,
+                                                    );
+                                                    transcript
+                                                        .push(format!("theme -> {canonical}"));
+                                                }
+                                                Err(e) => transcript.push(format!(
+                                                    "theme -> {canonical} (session only: {e})"
+                                                )),
+                                            }
+                                        } else {
+                                            transcript.push(format!(
+                                                "unknown theme `{args}` (use: dark, light, high-contrast, mono)"
+                                            ));
+                                        }
+                                    }
+                                    "vim" => {
+                                        vim_mode = !vim_mode;
+                                        vim_normal = false;
+                                        vim_pending_d = false;
+                                        let state = if vim_mode { "on" } else { "off" };
+                                        match save_setting_with(
+                                            &paths,
+                                            &load_opts,
+                                            "vim_mode",
+                                            serde_json::json!(vim_mode),
+                                        ) {
+                                            Ok((next, next_layers)) => {
+                                                reload_into(
+                                                    &mut cfg,
+                                                    &mut layers,
+                                                    &mut runner,
+                                                    &paths,
+                                                    &db,
+                                                    next,
+                                                    next_layers,
+                                                );
+                                                transcript.push(format!("vim mode: {state}"));
+                                            }
+                                            Err(_) => transcript
+                                                .push(format!("vim mode: {state} (session only)")),
+                                        }
+                                    }
+                                    "goal" => {
+                                        if args.is_empty() {
+                                            match &session_goal {
+                                                Some(g) => transcript.push(format!("goal: {g}")),
+                                                None => transcript.push(
+                                                    "no session goal set (usage: /goal <text> | /goal clear)"
+                                                        .into(),
+                                                ),
+                                            }
+                                        } else if args.eq_ignore_ascii_case("clear")
+                                            || args.eq_ignore_ascii_case("off")
+                                        {
+                                            session_goal = None;
+                                            transcript.push("session goal cleared".into());
+                                        } else {
+                                            session_goal = Some(args.to_string());
+                                            transcript.push(format!("goal set: {args}"));
+                                        }
+                                    }
+                                    "debug-config" => {
+                                        transcript
+                                            .push("Config layers (lowest to highest):".into());
+                                        for layer in &layers {
+                                            transcript.push(format!(
+                                                "· [{}] {} ({})",
+                                                layer.layer, layer.source, layer.status
+                                            ));
+                                        }
+                                        transcript.push(format!(
+                                            "profile={} overrides={} sandbox={}/{} writable_roots={}",
+                                            opts.profile
+                                                .as_deref()
+                                                .or(cfg.profile.as_deref())
+                                                .unwrap_or("default"),
+                                            opts.config_overrides.len(),
+                                            cfg.sandbox.mode,
+                                            cfg.sandbox.policy,
+                                            cfg.sandbox.writable_roots.len()
+                                        ));
+                                        let reg = freedas_session::hooks::HookRegistry::load(
+                                            &paths.config_dir,
+                                            &project_root,
+                                            cfg.trust_project_code,
+                                            cfg.hooks_enabled,
+                                        );
+                                        let rules_n = freedas_tools::execpolicy::load_for_project(
+                                            &paths.config_dir,
+                                            &project_root,
+                                        )
+                                        .map(|p| p.rules.len())
+                                        .unwrap_or(0);
+                                        transcript.push(format!(
+                                            "hooks_enabled={} hooks={} execpolicy_rules={} mcp_defer_threshold={} vim_mode={}",
+                                            cfg.hooks_enabled,
+                                            reg.entries().len(),
+                                            rules_n,
+                                            cfg.mcp_defer_threshold,
+                                            vim_mode
+                                        ));
                                     }
                                     "exit" | "quit" | "q" => break,
                                     other => {
@@ -4173,6 +5480,68 @@ fn event_loop(
                                 slash_items = slash_rows(&commands);
                                 continue;
                             }
+                            if let Some(raw_cmd) = prompt.strip_prefix('!') {
+                                let cmd = raw_cmd.trim().to_string();
+                                if cmd.is_empty() {
+                                    continue;
+                                }
+                                if bg_pending.is_some() {
+                                    transcript.push("busy: background task running".into());
+                                    continue;
+                                }
+                                let tool_ctx = freedas_tools::ToolContext {
+                                    session_id: current_session
+                                        .clone()
+                                        .unwrap_or_else(|| "tui-shell".into()),
+                                    project_root: project_root.clone(),
+                                    cwd: project_root.clone(),
+                                    config: cfg.clone(),
+                                    agent_rules: Vec::new(),
+                                    auto,
+                                    manual,
+                                    read_hashes: Default::default(),
+                                    sandbox: cfg.sandbox.mode == "on",
+                                    session_rules: session_rules.clone(),
+                                    bypass: false,
+                                    plans_dir: Some(paths.plans_dir()),
+                                    approver: Some(approver.clone()),
+                                    db: Some(db.clone()),
+                                    project_id: Some(project_id.clone()),
+                                    prefetch: None,
+                                };
+                                let cmd_for_worker = cmd.clone();
+                                let (tx, rx) = mpsc::channel();
+                                bg_pending = Some(rx);
+                                bg_worker = Some(std::thread::spawn(move || {
+                                    let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                        .enable_all()
+                                        .build()
+                                    {
+                                        Ok(rt2) => rt2,
+                                        Err(e) => {
+                                            let _ = tx.send(BgDone::Shell {
+                                                cmd: cmd_for_worker,
+                                                result: Err(format!("cannot start runtime: {e}")),
+                                            });
+                                            return;
+                                        }
+                                    };
+                                    let bash = freedas_tools::Bash;
+                                    let args = serde_json::json!({"command": cmd_for_worker});
+                                    let res = rt2
+                                        .block_on(freedas_tools::Tool::execute(
+                                            &bash, &args, &tool_ctx,
+                                        ))
+                                        .map(|r| r.content)
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(BgDone::Shell {
+                                        cmd: cmd_for_worker,
+                                        result: res,
+                                    });
+                                }));
+                                transcript.push(format!("running ! {cmd}"));
+                                continue;
+                            }
                             transcript.push_user(prompt.clone());
                             run_prompt!(prompt, auto);
                         }
@@ -4218,6 +5587,9 @@ fn event_loop(
                                     token.cancel();
                                 }
                                 activity = "interrupting".to_string();
+                            } else if vim_mode && !vim_normal {
+                                vim_normal = true;
+                                vim_pending_d = false;
                             } else if !composer.is_empty() {
                                 composer.clear();
                             } else if armed {
@@ -4398,6 +5770,7 @@ fn event_loop(
     {
         let _ = handle.join();
     }
+    let _ = freedas_tools::bg::stop_all_blocking(current_session.as_deref());
     Ok(())
 }
 
@@ -4542,5 +5915,110 @@ mod keymap_tests {
         assert_eq!(view::model_label(Some("a/b"), Some("max")), "a/b · max");
         assert_eq!(view::model_label(Some("a/b"), None), "a/b");
         assert_eq!(view::model_label(None, None), "auto");
+    }
+
+    #[test]
+    fn codex_slash_commands_are_registered() {
+        let names: Vec<&str> = builtin_commands().iter().map(|(name, _)| *name).collect();
+        for expected in [
+            "diff",
+            "btw",
+            "side",
+            "recap",
+            "plan",
+            "ps",
+            "stop",
+            "hooks",
+            "cd",
+            "pwd",
+            "archive",
+            "delete",
+            "worktree",
+            "theme",
+            "vim",
+            "sandbox",
+            "debug-config",
+            "goal",
+            "search",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing builtin slash command /{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_last_code_block_picks_final_fence() {
+        let md = "Intro\n```rust\nlet a = 1;\n```\nMiddle\n```bash\necho hi\n```\n";
+        assert_eq!(extract_last_code_block(md).as_deref(), Some("echo hi"));
+        assert_eq!(extract_last_code_block("plain text"), None);
+    }
+
+    #[test]
+    fn transcript_helpers_find_lines_and_last_assistant() {
+        let mut t = Transcript::new();
+        t.push_user("hello world".into());
+        t.push_assistant("first reply\n```rust\nfn one() {}\n```".into());
+        t.push_assistant("second reply with Needle".into());
+        assert_eq!(t.last_assistant(), Some("second reply with Needle"));
+        assert_eq!(t.last_code_block().as_deref(), Some("fn one() {}"));
+        let hits = t.find_lines("needle");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].contains("Needle"));
+    }
+
+    #[test]
+    fn fuzzy_popup_rank_matches_path_subsequences() {
+        let rows = vec![
+            popup::row("crates/freedas-tui/src/lib.rs", "lib", "lib"),
+            popup::row("crates/freedas-core/src/config.rs", "cfg", "cfg"),
+            popup::row("README.md", "readme", "readme"),
+        ];
+        let picks = popup::rank("ftlb", &rows, 8);
+        assert_eq!(picks, vec![0]);
+    }
+
+    #[test]
+    fn composer_vim_helpers_move_delete_and_undo() {
+        let mut c = Composer::default();
+        c.set("alpha beta gamma");
+        c.home();
+        c.word_forward();
+        assert_eq!(c.cursor(), 6);
+        c.delete_word_forward();
+        assert_eq!(c.text(), "alpha gamma");
+        assert!(c.undo_edit());
+        assert_eq!(c.text(), "alpha beta gamma");
+        c.end();
+        c.word_backward();
+        assert_eq!(c.cursor(), 11);
+    }
+
+    #[test]
+    fn theme_switching_accepts_known_themes_and_rejects_invalid() {
+        assert_eq!(style::set_theme("light"), Some("light"));
+        assert_eq!(style::current_theme(), "light");
+        assert_eq!(style::set_theme("high-contrast"), Some("high-contrast"));
+        assert_eq!(style::set_theme("mono"), Some("mono"));
+        assert_eq!(style::set_theme("nope"), None);
+        assert_eq!(style::set_theme("dark"), Some("dark"));
+        assert_eq!(style::current_theme(), "dark");
+    }
+
+    #[test]
+    fn save_setting_with_preserves_cli_overrides_and_profile() {
+        let paths = temp_paths("overrides-kept");
+        let load_opts = freedas_core::config::LoadOptions {
+            disable_project: false,
+            profile: None,
+            overrides: vec!["sandbox.policy=read-only".into()],
+        };
+        let (cfg, layers) =
+            save_setting_with(&paths, &load_opts, "workspace", serde_json::json!("acme")).unwrap();
+        assert_eq!(cfg.workspace.as_deref(), Some("acme"));
+        assert_eq!(cfg.sandbox.policy, "read-only");
+        assert!(layers.iter().any(|l| l.layer == "override"));
+        std::fs::remove_dir_all(&paths.project_root).ok();
     }
 }

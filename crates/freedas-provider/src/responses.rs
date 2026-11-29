@@ -1,0 +1,539 @@
+//! OpenAI Responses API (`/v1/responses`) streaming provider adapter.
+
+use async_trait::async_trait;
+use std::collections::BTreeMap;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    BoxStream, ChatEvent, ChatRequest, ModelRef, Provider, ProviderError, SseHandler,
+    estimate_input_tokens, http_client, send_with_retry, sse_stream, truncate_body, usage_cost,
+};
+
+pub struct OpenAiResponses {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub client: reqwest::Client,
+    pub headers: Vec<(String, String)>,
+}
+
+impl OpenAiResponses {
+    pub fn new(base_url: &str, api_key: Option<String>) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            client: http_client(),
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    fn with_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(k) = &self.api_key {
+            req = req.bearer_auth(k);
+        }
+        for (name, value) in &self.headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
+        if let Some(id) =
+            crate::openai_compatible::sandbox_id(std::env::var("FREEDAS_SANDBOX_ID").ok())
+        {
+            req = req.header("x-freedas-sandbox", id);
+        }
+        req
+    }
+}
+
+struct PendingCall {
+    call_id: String,
+    name: String,
+    args: String,
+    emitted_end: bool,
+}
+
+struct ResponsesHandler {
+    model: ModelRef,
+    estimated_input: u64,
+    calls: BTreeMap<String, PendingCall>,
+    output_bytes: u64,
+    usage_emitted: bool,
+    finished: bool,
+    errored: bool,
+}
+
+impl ResponsesHandler {
+    fn emit_usage(
+        &mut self,
+        out: &mut Vec<Result<ChatEvent, ProviderError>>,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+    ) {
+        if self.usage_emitted {
+            return;
+        }
+        let cost = usage_cost(&self.model, input, output, cache_read, 0);
+        out.push(Ok(ChatEvent::Usage {
+            input,
+            output,
+            cache_read,
+            cache_write: 0,
+            cost,
+            estimated: false,
+        }));
+        self.usage_emitted = true;
+    }
+
+    fn emit_estimated_usage(&mut self, out: &mut Vec<Result<ChatEvent, ProviderError>>) {
+        if self.usage_emitted {
+            return;
+        }
+        let input = self.estimated_input;
+        let output = self.output_bytes / 4;
+        let cost = usage_cost(&self.model, input, output, 0, 0);
+        out.push(Ok(ChatEvent::Usage {
+            input,
+            output,
+            cache_read: 0,
+            cache_write: 0,
+            cost,
+            estimated: true,
+        }));
+        self.usage_emitted = true;
+    }
+
+    fn flush_call(call: &mut PendingCall, out: &mut Vec<Result<ChatEvent, ProviderError>>) {
+        if call.emitted_end || call.name.is_empty() {
+            return;
+        }
+        call.emitted_end = true;
+        let trimmed = call.args.trim();
+        let args = if trimmed.is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => serde_json::Value::String(trimmed.chars().take(2000).collect()),
+            }
+        };
+        out.push(Ok(ChatEvent::ToolCallEnd {
+            id: call.call_id.clone(),
+            args,
+        }));
+    }
+
+    fn finish(&mut self, out: &mut Vec<Result<ChatEvent, ProviderError>>, reason: &str) {
+        if self.finished {
+            return;
+        }
+        for call in self.calls.values_mut() {
+            Self::flush_call(call, out);
+        }
+        out.push(Ok(ChatEvent::Finish {
+            reason: reason.to_string(),
+        }));
+        self.finished = true;
+    }
+}
+
+impl SseHandler for ResponsesHandler {
+    fn event(&mut self, data: &str) -> Vec<Result<ChatEvent, ProviderError>> {
+        let mut out = Vec::new();
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return out;
+        }
+        let v = match serde_json::from_str::<serde_json::Value>(data) {
+            Ok(v) => v,
+            Err(e) => {
+                self.errored = true;
+                out.push(Ok(ChatEvent::Error(ProviderError {
+                    kind: "decode".into(),
+                    status: None,
+                    message: truncate_body(&e.to_string()),
+                    retryable: false,
+                })));
+                return out;
+            }
+        };
+        let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match kind {
+            "response.created" => {
+                out.push(Ok(ChatEvent::Start));
+            }
+            "response.output_text.delta" => {
+                if let Some(delta) = v.get("delta").and_then(|d| d.as_str())
+                    && !delta.is_empty()
+                {
+                    self.output_bytes += delta.len() as u64;
+                    out.push(Ok(ChatEvent::TextDelta(delta.to_string())));
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(delta) = v.get("delta").and_then(|d| d.as_str())
+                    && !delta.is_empty()
+                {
+                    self.output_bytes += delta.len() as u64;
+                    out.push(Ok(ChatEvent::ReasoningDelta(delta.to_string())));
+                }
+            }
+            "response.output_item.added" => {
+                let item = &v["item"];
+                if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
+                    let item_id = item
+                        .get("id")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("fc")
+                        .to_string();
+                    let call_id = item
+                        .get("call_id")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&item_id)
+                        .to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let initial_args = item
+                        .get("arguments")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !name.is_empty() {
+                        out.push(Ok(ChatEvent::ToolCallStart {
+                            id: call_id.clone(),
+                            name: name.clone(),
+                        }));
+                    }
+                    self.calls.insert(
+                        item_id,
+                        PendingCall {
+                            call_id,
+                            name,
+                            args: initial_args,
+                            emitted_end: false,
+                        },
+                    );
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let item_id = v.get("item_id").and_then(|s| s.as_str()).unwrap_or("");
+                if let Some(delta) = v.get("delta").and_then(|d| d.as_str())
+                    && let Some(call) = self.calls.get_mut(item_id)
+                {
+                    call.args.push_str(delta);
+                    out.push(Ok(ChatEvent::ToolCallArgsDelta {
+                        id: call.call_id.clone(),
+                        delta: delta.to_string(),
+                    }));
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let item_id = v.get("item_id").and_then(|s| s.as_str()).unwrap_or("");
+                if let Some(call) = self.calls.get_mut(item_id) {
+                    if let Some(full) = v.get("arguments").and_then(|a| a.as_str())
+                        && !full.is_empty()
+                    {
+                        call.args = full.to_string();
+                    }
+                    Self::flush_call(call, &mut out);
+                }
+            }
+            "response.output_item.done" => {
+                let item = &v["item"];
+                if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
+                    let item_id = item.get("id").and_then(|s| s.as_str()).unwrap_or("");
+                    if let Some(call) = self.calls.get_mut(item_id) {
+                        if let Some(full) = item.get("arguments").and_then(|a| a.as_str())
+                            && !full.is_empty()
+                        {
+                            call.args = full.to_string();
+                        }
+                        Self::flush_call(call, &mut out);
+                    } else if let Some(name) = item.get("name").and_then(|s| s.as_str()) {
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or(item_id)
+                            .to_string();
+                        let args_str = item.get("arguments").and_then(|s| s.as_str()).unwrap_or("");
+                        out.push(Ok(ChatEvent::ToolCallStart {
+                            id: call_id.clone(),
+                            name: name.to_string(),
+                        }));
+                        let mut call = PendingCall {
+                            call_id,
+                            name: name.to_string(),
+                            args: args_str.to_string(),
+                            emitted_end: false,
+                        };
+                        Self::flush_call(&mut call, &mut out);
+                    }
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                let resp = &v["response"];
+                if let Some(usage) = resp.get("usage").filter(|u| u.is_object()) {
+                    let input = usage
+                        .get("input_tokens")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    let output = usage
+                        .get("output_tokens")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    let cached = usage
+                        .get("input_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    if input > 0 || output > 0 {
+                        self.emit_usage(&mut out, input, output, cached);
+                    }
+                }
+                let reason = if kind == "response.incomplete" {
+                    resp.get("incomplete_details")
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("length")
+                } else {
+                    "stop"
+                };
+                self.finish(&mut out, reason);
+            }
+            "response.failed" | "error" => {
+                self.errored = true;
+                let err = v
+                    .get("response")
+                    .and_then(|r| r.get("error"))
+                    .or_else(|| v.get("error"))
+                    .unwrap_or(&v);
+                let code = err
+                    .get("code")
+                    .or_else(|| err.get("type"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("api_error");
+                let msg = err
+                    .get("message")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("responses stream failed");
+                let kind_out = if code.contains("context_length") || msg.contains("context length")
+                {
+                    "context_overflow"
+                } else if code.contains("rate_limit") {
+                    "rate_limit"
+                } else {
+                    code
+                };
+                let retryable = matches!(kind_out, "rate_limit" | "server_error");
+                out.push(Ok(ChatEvent::Error(ProviderError {
+                    kind: kind_out.into(),
+                    status: None,
+                    message: truncate_body(msg),
+                    retryable,
+                })));
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn end(&mut self) -> Vec<Result<ChatEvent, ProviderError>> {
+        let mut out = Vec::new();
+        if self.errored {
+            return out;
+        }
+        if !self.finished {
+            out.push(Err(ProviderError {
+                kind: "stream".into(),
+                status: None,
+                message: "provider closed the stream before the turn ended".into(),
+                retryable: true,
+            }));
+            return out;
+        }
+        self.emit_estimated_usage(&mut out);
+        out
+    }
+}
+
+pub(crate) fn map_reasoning_effort(variant: &str) -> Option<&'static str> {
+    match variant.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some("none"),
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+#[async_trait]
+impl Provider for OpenAiResponses {
+    fn id(&self) -> &str {
+        "openai-responses"
+    }
+
+    async fn models(&self) -> Result<Vec<String>, ProviderError> {
+        let url = format!("{}/models", self.base_url);
+        let cancel = CancellationToken::new();
+        let resp = send_with_retry(&cancel, || self.with_headers(self.client.get(&url))).await?;
+        let v: serde_json::Value = resp.json().await.map_err(|e| ProviderError {
+            kind: "decode".into(),
+            status: None,
+            message: truncate_body(&e.to_string()),
+            retryable: false,
+        })?;
+        let mut out = Vec::new();
+        if let Some(data) = v.get("data").and_then(|d| d.as_array()) {
+            for m in data {
+                if let Some(id) = m.get("id").and_then(|i| i.as_str()) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn stream(
+        &self,
+        request: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream, ProviderError> {
+        let url = format!("{}/responses", self.base_url);
+        let mut instructions = request.system.clone();
+        let mut input_items: Vec<serde_json::Value> = Vec::new();
+        for m in &request.messages {
+            match m.role.as_str() {
+                "system" => {
+                    if !m.content.is_empty() {
+                        instructions.push(m.content.clone());
+                    }
+                }
+                "tool" => {
+                    let call_id = m.tool_call_id.clone().unwrap_or_default();
+                    input_items.push(serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": m.content,
+                    }));
+                }
+                "assistant" => {
+                    if !m.content.is_empty() {
+                        input_items.push(serde_json::json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": m.content}],
+                        }));
+                    }
+                    for c in &m.tool_calls {
+                        input_items.push(serde_json::json!({
+                            "type": "function_call",
+                            "call_id": c.id,
+                            "name": c.name,
+                            "arguments": c.arguments,
+                        }));
+                    }
+                }
+                _ => {
+                    let mut content: Vec<serde_json::Value> = Vec::new();
+                    if !m.content.is_empty() || m.images.is_empty() {
+                        content.push(serde_json::json!({
+                            "type": "input_text",
+                            "text": m.content,
+                        }));
+                    }
+                    for img in &m.images {
+                        content.push(serde_json::json!({
+                            "type": "input_image",
+                            "image_url": format!("data:{};base64,{}", img.media_type, img.data_base64),
+                        }));
+                    }
+                    input_items.push(serde_json::json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": content,
+                    }));
+                }
+            }
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), serde_json::json!(request.model.id));
+        if !instructions.is_empty() {
+            body.insert(
+                "instructions".into(),
+                serde_json::json!(instructions.join("\n\n")),
+            );
+        }
+        body.insert("input".into(), serde_json::json!(input_items));
+        body.insert("stream".into(), serde_json::json!(true));
+        if !request.tools.is_empty() {
+            let tools: Vec<serde_json::Value> = request
+                .tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.schema,
+                    })
+                })
+                .collect();
+            body.insert("tools".into(), serde_json::json!(tools));
+        }
+        if let Some(variant) = request.model.variant.as_deref()
+            && let Some(effort) = map_reasoning_effort(variant)
+        {
+            body.insert(
+                "reasoning".into(),
+                serde_json::json!({"effort": effort, "summary": "auto"}),
+            );
+        }
+        if let Some(schema) = &request.output_schema {
+            body.insert(
+                "text".into(),
+                serde_json::json!({
+                    "format": {
+                        "type": "json_schema",
+                        "name": "output",
+                        "strict": true,
+                        "schema": schema,
+                    }
+                }),
+            );
+        }
+        if let Some(temperature) = request.temperature {
+            body.insert("temperature".into(), serde_json::json!(temperature));
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body.insert("max_output_tokens".into(), serde_json::json!(max_tokens));
+        }
+
+        let handler = ResponsesHandler {
+            model: request.model.clone(),
+            estimated_input: estimate_input_tokens(&request),
+            calls: BTreeMap::new(),
+            output_bytes: 0,
+            usage_emitted: false,
+            finished: false,
+            errored: false,
+        };
+        let resp = send_with_retry(&cancel, || {
+            self.with_headers(
+                self.client
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .json(&body),
+            )
+        })
+        .await?;
+        Ok(sse_stream(resp, cancel, handler))
+    }
+}

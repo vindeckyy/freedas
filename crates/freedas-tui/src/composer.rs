@@ -6,9 +6,68 @@ pub(crate) const MAX_COMPOSER_CHARS: usize = 100_000;
 pub(crate) struct Composer {
     text: String,
     cursor: usize,
+    undo: Vec<(String, usize)>,
 }
 
 impl Composer {
+    fn snapshot(&mut self) {
+        if self.undo.len() >= 64 {
+            self.undo.remove(0);
+        }
+        self.undo.push((self.text.clone(), self.cursor));
+    }
+
+    pub(crate) fn undo_edit(&mut self) -> bool {
+        if let Some((prev, cur)) = self.undo.pop() {
+            self.text = prev;
+            self.cursor = cur.min(self.text.chars().count());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn word_forward(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        self.cursor = i;
+    }
+
+    pub(crate) fn word_backward(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        self.cursor = i;
+    }
+
+    pub(crate) fn delete_word_forward(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let start = self.cursor.min(chars.len());
+        let mut end = start;
+        while end < chars.len() && !chars[end].is_whitespace() {
+            end += 1;
+        }
+        while end < chars.len() && chars[end].is_whitespace() {
+            end += 1;
+        }
+        if end > start {
+            self.snapshot();
+            let (from, to) = (self.byte_idx(start), self.byte_idx(end));
+            self.text.replace_range(from..to, "");
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -22,11 +81,15 @@ impl Composer {
     }
 
     pub(crate) fn set(&mut self, text: impl Into<String>) {
+        self.snapshot();
         self.text = text.into();
         self.cursor = self.text.chars().count();
     }
 
     pub(crate) fn clear(&mut self) {
+        if !self.text.is_empty() {
+            self.snapshot();
+        }
         self.text.clear();
         self.cursor = 0;
     }

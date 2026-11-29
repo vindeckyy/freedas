@@ -629,6 +629,7 @@ fn spawn_prompt(
                 mcp_disabled: Vec::new(),
                 approver: Some(approver),
                 session_rules: rules,
+                ..Default::default()
             };
             let event = match runner.run_task_opts(opts, cancel).await {
                 Ok(result) => json!({

@@ -79,12 +79,19 @@ const KEYS: [(&str, &[(&str, &str)]); 7] = [
     ),
     (
         "sandbox",
-        &[("mode", "sandbox.mode"), ("network", "sandbox.network")],
+        &[
+            ("mode", "sandbox.mode"),
+            ("policy", "sandbox.policy"),
+            ("network", "sandbox.network"),
+        ],
     ),
     (
         "ui",
         &[
             ("theme", "theme"),
+            ("vim_mode", "vim_mode"),
+            ("hooks_enabled", "hooks_enabled"),
+            ("mcp_defer_threshold", "mcp_defer_threshold"),
             ("snapshots", "snapshots"),
             ("telemetry", "telemetry"),
         ],

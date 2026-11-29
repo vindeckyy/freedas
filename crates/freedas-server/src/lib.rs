@@ -61,6 +61,9 @@ fn ensure_idle(s: &AppState, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+type SteerQueue = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+type SteerMap = Arc<std::sync::Mutex<std::collections::HashMap<String, SteerQueue>>>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Db>,
@@ -72,6 +75,8 @@ pub struct AppState {
             std::collections::HashMap<String, Arc<tokio_util::sync::CancellationToken>>,
         >,
     >,
+    /// Live steering queues for active runs, keyed by session id.
+    pub steers: SteerMap,
     /// Permission requests waiting on a client reply; the key is a generated
     /// permission id.
     pub pending_perms: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>,
@@ -89,6 +94,7 @@ impl AppState {
             paths,
             bus,
             aborts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            steers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_perms: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             events: EventLog::new(),
             config_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -516,6 +522,9 @@ fn router(state: AppState, auth: Auth) -> Router {
             get(list_messages).post(post_message),
         )
         .route("/session/{id}/prompt_async", post(prompt_async))
+        .route("/session/{id}/steer", post(steer_session))
+        .route("/session/{id}/archive", post(archive_session))
+        .route("/session/{id}/unarchive", post(unarchive_session))
         .route("/session/{id}/children", get(list_children))
         .route("/session/{id}/todo", get(list_todos))
         .route("/session/{id}/summarize", post(summarize_session))
@@ -581,6 +590,10 @@ async fn health() -> Json<Value> {
 struct PageQuery {
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    archived: bool,
 }
 
 async fn list_sessions(State(s): State<AppState>, Query(q): Query<PageQuery>) -> ApiResult {
@@ -589,7 +602,7 @@ async fn list_sessions(State(s): State<AppState>, Query(q): Query<PageQuery>) ->
             .map_err(internal)?;
     // Client-supplied limit is a cap, not a scan licence.
     let rows =
-        s.db.list_sessions(&pid, q.limit.unwrap_or(50).min(500))
+        s.db.list_sessions_filtered(&pid, q.limit.unwrap_or(50).min(500), q.all, q.archived)
             .map_err(internal)?;
     let aborts = s.aborts.lock().expect("aborts");
     Ok(Json(json!(
@@ -686,6 +699,8 @@ async fn delete_session(State(s): State<AppState>, AxumPath(id): AxumPath<String
 struct RenameBody {
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    archived: Option<bool>,
 }
 
 async fn rename_session(
@@ -693,13 +708,79 @@ async fn rename_session(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<RenameBody>,
 ) -> ApiResult {
-    let title = body.title.unwrap_or_default();
     if session_for(&s, &id)?.is_none() {
         return Err(missing(format!("session {id} not found")));
     }
-    s.db.rename_session(&id, &title).map_err(internal)?;
-    s.emit(json!({"type": "session.updated", "sessionID": id, "title": title}));
-    Ok(Json(json!({"id": id, "title": title})))
+    if let Some(archived) = body.archived {
+        s.db.set_session_archived(&id, archived).map_err(internal)?;
+    }
+    let title = body.title.unwrap_or_default();
+    if !title.is_empty() || body.archived.is_none() {
+        s.db.rename_session(&id, &title).map_err(internal)?;
+    }
+    s.emit(json!({
+        "type": "session.updated",
+        "sessionID": id,
+        "title": title,
+        "archived": body.archived,
+    }));
+    Ok(Json(
+        json!({"id": id, "title": title, "archived": body.archived}),
+    ))
+}
+
+async fn archive_session(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
+    if session_for(&s, &id)?.is_none() {
+        return Err(missing(format!("session {id} not found")));
+    }
+    ensure_idle(&s, &id)?;
+    s.db.set_session_archived(&id, true).map_err(internal)?;
+    s.emit(json!({"type": "session.updated", "sessionID": id, "archived": true}));
+    Ok(Json(json!({"id": id, "archived": true})))
+}
+
+async fn unarchive_session(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
+    if session_for(&s, &id)?.is_none() {
+        return Err(missing(format!("session {id} not found")));
+    }
+    s.db.set_session_archived(&id, false).map_err(internal)?;
+    s.emit(json!({"type": "session.updated", "sessionID": id, "archived": false}));
+    Ok(Json(json!({"id": id, "archived": false})))
+}
+
+#[derive(Deserialize)]
+struct SteerBody {
+    text: String,
+}
+
+async fn steer_session(
+    State(s): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SteerBody>,
+) -> ApiResult {
+    if session_for(&s, &id)?.is_none() {
+        return Err(missing(format!("session {id} not found")));
+    }
+    let msg = body.text.trim().to_string();
+    if msg.is_empty() {
+        return Err(bad_request("text required"));
+    }
+    if msg.len() > 16 * 1024 {
+        return Err(bad_request("text exceeds 16 KiB"));
+    }
+    let queue = s.steers.lock().expect("steers").get(&id).cloned();
+    let Some(queue) = queue else {
+        return Err(conflict(format!("session {id} has no active run to steer")));
+    };
+    {
+        let mut guard = queue.lock().expect("steer_queue");
+        if guard.len() >= 32 {
+            return Err(conflict("steer queue is full"));
+        }
+        guard.push_back(msg.clone());
+    }
+    s.emit(json!({"type": "session.steered", "sessionID": id, "text": msg}));
+    Ok(Json(json!({"ok": true, "sessionID": id, "queued": true})))
 }
 
 async fn list_messages(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
@@ -741,9 +822,16 @@ struct PostMessage {
     /// Reasoning variant for the pinned model.
     #[serde(default)]
     variant: Option<String>,
+    /// Optional JSON Schema enforcing structured final output.
+    #[serde(default)]
+    output_schema: Option<Value>,
+    /// Optional persistent session goal reminder.
+    #[serde(default)]
+    goal: Option<String>,
 }
 
 /// Options for one prompt run. Grouped so the spawn sites stay readable.
+#[derive(Default)]
 struct RunRequest {
     text: String,
     auto: bool,
@@ -751,6 +839,8 @@ struct RunRequest {
     agent: Option<String>,
     model: Option<String>,
     variant: Option<String>,
+    output_schema: Option<Value>,
+    goal: Option<String>,
 }
 
 /// Owns a live run's bookkeeping; dropped when the task finishes *or panics*.
@@ -762,6 +852,7 @@ struct RunGuard {
             std::collections::HashMap<String, Arc<tokio_util::sync::CancellationToken>>,
         >,
     >,
+    steers: SteerMap,
     pending: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>,
     bus: broadcast::Sender<Value>,
     events: EventLog,
@@ -781,6 +872,9 @@ impl Drop for RunGuard {
                 .unwrap_or(false)
         {
             aborts.remove(&self.id);
+            if let Ok(mut steers) = self.steers.lock() {
+                steers.remove(&self.id);
+            }
         }
         // Parked permission asks must not outlive the run.
         if let Ok(mut pending) = self.pending.lock() {
@@ -825,6 +919,8 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
         agent,
         model,
         variant,
+        output_schema,
+        goal,
     } = request;
     if auto && manual {
         return Err(bad_request("auto and manual are mutually exclusive"));
@@ -839,6 +935,7 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
         }
     }
     let cancel = Arc::new(tokio_util::sync::CancellationToken::new());
+    let steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     {
         let mut aborts = s.aborts.lock().expect("aborts");
         if aborts.contains_key(&id) {
@@ -848,6 +945,10 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
             ));
         }
         aborts.insert(id.clone(), cancel.clone());
+        s.steers
+            .lock()
+            .expect("steers")
+            .insert(id.clone(), steer_queue.clone());
     }
     // Name the session from its first prompt, like the CLI does.
     if let Ok(pid) = s.db.ensure_project(&s.paths.project_root)
@@ -872,10 +973,12 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
     let events = s.events.clone();
     let session_id = id.clone();
     let aborts = s.aborts.clone();
+    let steers = s.steers.clone();
     let pending = s.pending_perms.clone();
     tokio::spawn(async move {
         let guard = RunGuard {
             aborts: aborts.clone(),
+            steers: steers.clone(),
             pending: pending.clone(),
             bus: bus.clone(),
             events: events.clone(),
@@ -993,6 +1096,10 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                         paths: paths.clone(),
                     })),
                     session_rules: Default::default(),
+                    output_schema,
+                    steer_queue: Some(steer_queue),
+                    goal,
+                    ..Default::default()
                 },
                 (*cancel).clone(),
             )
@@ -1063,6 +1170,8 @@ async fn post_message(
             agent: None,
             model: body.model,
             variant: body.variant,
+            output_schema: body.output_schema,
+            goal: body.goal,
         },
     )?;
     Ok(Json(json!({
@@ -1092,6 +1201,8 @@ async fn prompt_async(
             agent: None,
             model: body.model,
             variant: body.variant,
+            output_schema: body.output_schema,
+            goal: body.goal,
         },
     )?;
     Ok(Json(json!({"ok": true, "accepted": true, "sessionID": id})))
@@ -1623,6 +1734,7 @@ async fn post_command(
             agent,
             model,
             variant: None,
+            ..Default::default()
         },
     )?;
     Ok(Json(json!({
@@ -2217,6 +2329,7 @@ mod tests {
                 agent: None,
                 model: None,
                 variant: None,
+                ..Default::default()
             },
         )
         .expect_err("second run must conflict");
@@ -2333,7 +2446,7 @@ async fn session_status(State(s): State<AppState>, AxumPath(id): AxumPath<String
 }
 
 async fn openapi_doc() -> Json<Value> {
-    let routes: [(&str, &[&str]); 42] = [
+    let routes: [(&str, &[&str]); 45] = [
         ("/global/health", &["get"]),
         ("/global/event", &["get"]),
         ("/event", &["get"]),
@@ -2351,6 +2464,9 @@ async fn openapi_doc() -> Json<Value> {
         ("/session/{id}", &["get", "delete", "patch"]),
         ("/session/{id}/message", &["get", "post"]),
         ("/session/{id}/prompt_async", &["post"]),
+        ("/session/{id}/steer", &["post"]),
+        ("/session/{id}/archive", &["post"]),
+        ("/session/{id}/unarchive", &["post"]),
         ("/session/{id}/command", &["post"]),
         ("/session/{id}/shell", &["post"]),
         ("/session/{id}/children", &["get"]),

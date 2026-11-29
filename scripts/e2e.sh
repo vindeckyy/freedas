@@ -132,6 +132,11 @@ SSEPID=$!; sleep 1
 curl -sf -X PATCH "http://127.0.0.1:$PORT/session/$SID2" -H 'content-type: application/json' -d '{"title":"renamed"}' >/dev/null
 sleep 1; kill $SSEPID 2>/dev/null
 check "sse session.updated" "grep -q 'session.updated' '$D/sse.log'"
+check "server archive"      "curl -sf -X POST http://127.0.0.1:$PORT/session/$SID2/archive | grep -q '\"archived\":true'"
+check "server list hides archived" "! (curl -sf http://127.0.0.1:$PORT/session | grep -q '$SID2')"
+check "server list ?archived=true" "curl -sf 'http://127.0.0.1:$PORT/session?archived=true' | grep -q '$SID2'"
+check "server unarchive"    "curl -sf -X POST http://127.0.0.1:$PORT/session/$SID2/unarchive | grep -q '\"archived\":false'"
+check "server steer idle 409" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:$PORT/session/$SID2/steer -H 'content-type: application/json' -d '{\"text\":\"focus\"}')\" = '409' ]"
 cd "$D"
 ATTACH_OUT=$($BIN run --attach "http://127.0.0.1:$PORT" "ECHO:attach" --auto --format json 2>/dev/null)
 check "attach started"   "echo '$ATTACH_OUT' | grep -q 'session.started'"
@@ -175,6 +180,32 @@ check "acp bad agent"   "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\"
 
 echo "== 15. spa =="
 check "spa script parses" "bash '$ROOT/scripts/check-spa.sh'"
+
+echo "== 16. codex parity =="
+cd "$D"
+check "doctor json"          "$BIN doctor --json | grep -q '\"ok\"'"
+check "completion zsh"       "$BIN completion zsh | grep -q '#compdef freedas'"
+check "sandbox print"        "$BIN sandbox --print-profile | grep -qE 'seatbelt|bwrap|version 1'"
+printf 'prefix_rule(pattern=["git", "push", "--force"], decision="forbidden", justification="no force push")\n' > "$D/test.rules"
+check "execpolicy forbidden" "$BIN execpolicy check --rules '$D/test.rules' --json -- git push --force | grep -q '\"decision\": \"forbidden\"'"
+check "execpolicy unmatched" "$BIN execpolicy check --rules '$D/test.rules' --json -- git status | grep -q '\"matched\": false'"
+check "hooks list"           "$BIN hooks list >/dev/null 2>&1"
+check "debug layers"         "$BIN debug layers | grep -q '\"layers\"'"
+check "debug prompt"         "$BIN debug prompt | grep -q '\"system_bytes\"'"
+check "exec alias + stdin + ephemeral + -o" "printf 'ECHO:from-stdin' | $BIN exec --ephemeral -o '$D/last.txt' >/dev/null 2>&1 && grep -q 'from-stdin' '$D/last.txt'"
+check "config override"      "$BIN --config theme=light debug layers | grep -q '\"layer\": \"override\"'"
+check "session archive"      "$BIN session archive '$SID' >/dev/null 2>&1 && ! ($BIN session list | grep -q '$SID') && ($BIN session list --archived | grep -q '$SID')"
+check "session unarchive"    "$BIN session unarchive '$SID' >/dev/null 2>&1 && ($BIN session list | grep -q '$SID')"
+check "sandbox read-only blocks write" "$BIN --sandbox read-only run 'WRITE:ro-blocked.txt:nope' --auto --format json >/dev/null 2>&1; test ! -e '$D/ro-blocked.txt'"
+EXTRA_DIR=$(mktemp -d)
+check "add-dir allows external write" "$BIN --add-dir '$EXTRA_DIR' run 'WRITE:$EXTRA_DIR/extra.txt:added' --auto --format json >/dev/null 2>&1 && grep -q added '$EXTRA_DIR/extra.txt'"
+rm -rf "$EXTRA_DIR"
+printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde' > "$D/pixel.png"
+printf '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}\n' > "$D/schema.json"
+check "exec image + output-schema" "$BIN exec 'ECHO:structured' -i '$D/pixel.png' --output-schema '$D/schema.json' --ephemeral --format json 2>/dev/null | grep -q '\"completed\":true'"
+check "review uncommitted"   "$BIN review --uncommitted --format json 2>/dev/null | grep -q 'review.completed'"
+check "resume prints sid"    "$BIN resume --last | grep -q '^ses_'"
+check "fork prints new sid"  "$BIN fork --last | grep -q '^ses_'"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

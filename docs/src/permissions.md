@@ -19,11 +19,11 @@ Tool permission actions:
 | `skill` | `skill` |
 | `question` | `question` |
 | `browser` | `browser` |
-| `<server>_<tool>` | each MCP tool, in its sanitized bridged name |
+| `mcp_<server>__<tool>` | each MCP tool, in its provider-safe escaped bridge name |
 
 ## Rule matching
 
-- The resource is a whole-string glob: `*` matches zero or more characters including `/`, `?` matches one.
+- The action and resource are whole-string globs: `*` matches zero or more characters including `/`, `?` matches one. Action globs are useful for MCP families such as `mcp_linear__*`.
 - A bash pattern ending in ` *` also matches the bare command (so `git push *` covers `git push` and `git push --force`).
 - The last matching rule wins; config rules are followed by agent rules appended at the end, so an agent can tighten or loosen what the config set.
 - For an operation touching several resources, any `deny` denies; otherwise any `ask` asks; otherwise allow.

@@ -1,10 +1,12 @@
 //! Built-in file/shell tools.
 
+pub mod bg;
 mod patch;
 
 use async_trait::async_trait;
 use freedas_core::config::Config;
 use freedas_core::{FreedasError, Result};
+pub use freedas_permission::execpolicy;
 use freedas_permission::{Effect, combine, scan_shell};
 pub use patch::{ApplyPatchTool, PatchTool};
 use serde_json::{Value, json};
@@ -234,9 +236,9 @@ fn record_hash(ctx: &ToolContext, abs: &Path, hash: String) {
 }
 
 /// Temp-file + rename with the original mode copied over, fsynced file and
-/// parent, and the temp removed when anything fails. `root` is the canonical
-/// project root used for the post-rename containment re-check.
-async fn atomic_write(abs: &Path, bytes: &[u8], root: &Path) -> Result<()> {
+/// parent, and the temp removed when anything fails. Re-verifies containment
+/// against allowed roots post-rename.
+pub(crate) async fn atomic_write(abs: &Path, bytes: &[u8], ctx: &ToolContext) -> Result<()> {
     let parent = abs
         .parent()
         .ok_or_else(|| FreedasError::Tool("path has no parent directory".into()))?;
@@ -252,10 +254,10 @@ async fn atomic_write(abs: &Path, bytes: &[u8], root: &Path) -> Result<()> {
         file.sync_all().await?;
         tokio::fs::rename(&tmp, abs).await?;
         // TOCTOU: a symlink swap between resolve and rename could redirect the
-        // write outside the project; re-canonicalize the landed path and
+        // write outside allowed roots; re-canonicalize the landed path and
         // re-verify containment before reporting success.
         let canon = canonicalize_lenient(abs);
-        if !canon.starts_with(root) {
+        if !bypassed(ctx, "edit") && !in_allowed_roots(ctx, &canon) {
             return Err(FreedasError::PermissionDenied {
                 action: "edit".into(),
                 resource: abs.to_string_lossy().to_string(),
@@ -327,8 +329,7 @@ pub(crate) fn resolve_path_as(ctx: &ToolContext, input: &str, action: &str) -> R
             resource: input.into(),
         });
     }
-    let root = canonical_root(ctx);
-    if !canon.starts_with(&root) {
+    if !in_allowed_roots(ctx, &canon) {
         if bypassed(ctx, action) {
             return Ok(canon);
         }
@@ -381,6 +382,24 @@ fn canonical_root(ctx: &ToolContext) -> PathBuf {
     ctx.project_root
         .canonicalize()
         .unwrap_or_else(|_| ctx.project_root.clone())
+}
+
+/// Canonical project root plus any operator-granted `sandbox.writable_roots`
+/// (`--add-dir`). Paths under these roots do not trigger `external_directory`.
+fn allowed_roots(ctx: &ToolContext) -> Vec<PathBuf> {
+    let mut roots = vec![canonical_root(ctx)];
+    for extra in &ctx.config.sandbox.writable_roots {
+        let p = PathBuf::from(extra);
+        let canon = canonicalize_lenient(&p);
+        if !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+fn in_allowed_roots(ctx: &ToolContext, canon: &Path) -> bool {
+    allowed_roots(ctx).iter().any(|r| canon.starts_with(r))
 }
 
 fn normalize_lexical(path: &Path) -> Option<PathBuf> {
@@ -443,9 +462,8 @@ fn canonicalize_lenient_depth(abs: &Path, depth: usize) -> PathBuf {
 /// `display` is the user-supplied spelling reported on failure — never the
 /// canonical absolute path, which leaks the host layout to the model.
 pub(crate) fn reverify_abs(ctx: &ToolContext, abs: &Path, display: &str) -> Result<()> {
-    let root = canonical_root(ctx);
     let canon = canonicalize_lenient(abs);
-    if !canon.starts_with(&root) {
+    if !in_allowed_roots(ctx, &canon) {
         return Err(FreedasError::PermissionDenied {
             action: "edit".into(),
             resource: display.to_string(),
@@ -455,13 +473,12 @@ pub(crate) fn reverify_abs(ctx: &ToolContext, abs: &Path, display: &str) -> Resu
 }
 
 /// Re-resolve raw diff/patch targets against the post-apply filesystem and
-/// verify each still lands inside the project root.
+/// verify each still lands inside allowed roots.
 pub(crate) fn verify_targets_contained(ctx: &ToolContext, targets: &[String]) -> Result<()> {
-    let root = canonical_root(ctx);
     for t in targets {
         let abs = resolve_abs(&ctx.project_root, t)?;
         let canon = canonicalize_lenient(&abs);
-        if !canon.starts_with(&root) {
+        if !in_allowed_roots(ctx, &canon) {
             return Err(FreedasError::PermissionDenied {
                 action: "edit".into(),
                 resource: t.clone(),
@@ -498,8 +515,7 @@ pub(crate) fn require_inside_project(ctx: &ToolContext, abs: &Path, display: &st
     if bypassed(ctx, "edit") {
         return Ok(());
     }
-    let root = canonical_root(ctx);
-    if !abs.starts_with(&root) {
+    if !in_allowed_roots(ctx, abs) {
         return Err(FreedasError::PermissionDenied {
             action: "edit".into(),
             resource: display.to_string(),
@@ -619,6 +635,12 @@ pub(crate) fn check_perm_with_preview(
     if bypassed(ctx, action) {
         return Ok(());
     }
+    if ctx.config.sandbox.policy == "read-only" && matches!(action, "edit" | "write") {
+        return Err(FreedasError::PermissionDenied {
+            action: action.to_string(),
+            resource: format!("{} (sandbox policy is read-only)", resource.unwrap_or("*")),
+        });
+    }
     let res = resource.unwrap_or("*").to_string();
     let effect = combine(
         &[(action.to_string(), res.clone())],
@@ -646,6 +668,12 @@ pub(crate) fn check_perm_path(
 ) -> Result<()> {
     if bypassed(ctx, action) {
         return Ok(());
+    }
+    if ctx.config.sandbox.policy == "read-only" && matches!(action, "edit" | "write") {
+        return Err(FreedasError::PermissionDenied {
+            action: action.to_string(),
+            resource: format!("{input} (sandbox policy is read-only)"),
+        });
     }
     let canon = abs.to_string_lossy().to_string();
     if canon == input {
@@ -815,6 +843,23 @@ impl Tool for Read {
                 truncated: false,
             });
         }
+        // Image files: load validated base64 image metadata for vision-capable models.
+        if freedas_provider::sniff_image_mime(&bytes, &abs).is_some()
+            && let Ok(img) = freedas_provider::load_image_file(&abs)
+        {
+            return Ok(ToolOutput {
+                content: format!("[image: {path} ({}, {} bytes)]", img.media_type, meta.len()),
+                metadata: json!({
+                    "path": path,
+                    "hash": hash,
+                    "image": {
+                        "media_type": img.media_type,
+                        "data_base64": img.data_base64,
+                    }
+                }),
+                truncated: false,
+            });
+        }
         // Binary heuristic: NUL byte in first 8KiB.
         if bytes.iter().take(8192).any(|&b| b == 0) {
             return Ok(ToolOutput {
@@ -895,7 +940,7 @@ impl Tool for Write {
             }
         }
         let old = String::from_utf8_lossy(&old_bytes).into_owned();
-        atomic_write(&abs, content.as_bytes(), &canonical_root(ctx)).await?;
+        atomic_write(&abs, content.as_bytes(), ctx).await?;
         record_hash(ctx, &abs, hash_bytes(content.as_bytes()));
         Ok(ToolOutput {
             content: format!("wrote {path} ({} bytes)", content.len()),
@@ -958,7 +1003,7 @@ impl Tool for Edit {
             )));
         }
         let updated = replace_bytes(&bytes, old.as_bytes(), new.as_bytes(), replace_all);
-        atomic_write(&abs, &updated, &canonical_root(ctx)).await?;
+        atomic_write(&abs, &updated, ctx).await?;
         record_hash(ctx, &abs, hash_bytes(&updated));
         let old_text = String::from_utf8_lossy(&bytes);
         let new_text = String::from_utf8_lossy(&updated);
@@ -1198,18 +1243,72 @@ impl Tool for Bash {
         "bash"
     }
     fn description(&self) -> &str {
-        "Run a shell command"
+        "Run a shell command (supports background sessions)"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"],"additionalProperties":false})
+        json!({
+            "type":"object",
+            "properties":{
+                "command":{"type":"string"},
+                "cwd":{"type":"string"},
+                "timeout_ms":{"type":"integer"},
+                "background":{"type":"boolean"},
+                "session_id":{"type":"string"},
+                "input":{"type":"string"},
+                "kill":{"type":"boolean"}
+            },
+            "additionalProperties":false
+        })
     }
     fn permission_action(&self) -> &str {
         "bash"
     }
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        if let Some(bg_id) = input.get("session_id").and_then(|v| v.as_str()) {
+            let stdin_data = input.get("input").and_then(|v| v.as_str());
+            let kill = input.get("kill").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wait_ms = input
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(500);
+            if let Some(data) = stdin_data {
+                let res = format!("stdin:{bg_id}:{data}");
+                let effect = combine(
+                    &[("bash".into(), res.clone())],
+                    &ctx.config,
+                    &rules_for(ctx),
+                );
+                finish(ctx, effect, ("bash".into(), res), None, false, false)?;
+            }
+            let poll = bg::interact(bg_id, &ctx.session_id, stdin_data, wait_ms, kill).await?;
+            let status_line = if poll.running {
+                format!("session_id={} status=running", poll.id)
+            } else {
+                format!(
+                    "session_id={} status=exited exit={}",
+                    poll.id,
+                    poll.exit_code.unwrap_or(-1)
+                )
+            };
+            let content = if poll.output.is_empty() {
+                format!("(no new output)\n{status_line}")
+            } else {
+                format!("{}\n{status_line}", poll.output)
+            };
+            return Ok(ToolOutput {
+                content,
+                metadata: json!({
+                    "session_id": poll.id,
+                    "running": poll.running,
+                    "exit": poll.exit_code,
+                }),
+                truncated: false,
+            });
+        }
+
         let command = input["command"]
             .as_str()
-            .ok_or_else(|| FreedasError::Tool("command required".into()))?;
+            .ok_or_else(|| FreedasError::Tool("command or session_id required".into()))?;
         // Catastrophic commands are denied outright unless an explicit
         // (non-`*`) bash rule allows this exact command — `--auto`, `* allow`
         // and the plans-dir bypass never cover them.
@@ -1222,6 +1321,15 @@ impl Tool for Bash {
             });
         }
         let scan = scan_shell(command);
+        // The read-only filesystem posture is a tool-contract, not merely an
+        // OS-sandbox tuning knob: even when interactive mode is intentionally
+        // unsandboxed, a statically visible shell write must be denied here.
+        if ctx.config.sandbox.policy == "read-only" && !scan.writes.is_empty() {
+            return Err(FreedasError::PermissionDenied {
+                action: "edit".into(),
+                resource: format!("{} (sandbox policy is read-only)", scan.writes[0]),
+            });
+        }
         // The caller-supplied cwd goes through the same containment rules as
         // any other path; relative values resolve against ctx.cwd.
         let cwd = match input.get("cwd").and_then(|v| v.as_str()) {
@@ -1318,6 +1426,44 @@ impl Tool for Bash {
         }
         let rules = rules_for(ctx);
         let mut effect = combine(&resources, &ctx.config, &rules);
+        // The sandbox containment upgrade covers only the subprocess's own
+        // action; an Ask raised by a read/edit/external_directory operand is
+        // about host files the sandbox cannot vouch for and must survive. It
+        // must also survive an execpolicy allow for one shell subcommand.
+        let nonbash_ask = resources.iter().any(|(a, r)| {
+            a != "bash" && freedas_permission::resolve(&ctx.config, a, r, &rules) == Effect::Ask
+        });
+        let mut bash_asks: Vec<bool> = scan
+            .commands
+            .iter()
+            .map(|sub| freedas_permission::resolve(&ctx.config, "bash", sub, &rules) == Effect::Ask)
+            .collect();
+        // Fold Codex-style `.rules` execpolicy decisions: forbidden always
+        // denies, prompt escalates allow to ask, and operator allow satisfies
+        // only the bash ask for the subcommand it actually matched. It never
+        // erases an unrelated read/write/external-directory ask.
+        let cfg_dir = freedas_core::paths::Paths::resolve(ctx.project_root.clone()).config_dir;
+        if let Ok(ep) =
+            freedas_permission::execpolicy::load_for_project(&cfg_dir, &ctx.project_root)
+            && !ep.rules.is_empty()
+        {
+            for (idx, sub) in scan.commands.iter().enumerate() {
+                if let Some(hit) = ep.check_command(sub, ctx.config.trust_project_code) {
+                    match hit.decision.to_effect() {
+                        Effect::Deny => effect = Effect::Deny,
+                        Effect::Ask if effect == Effect::Allow => effect = Effect::Ask,
+                        Effect::Allow if idx < bash_asks.len() => {
+                            bash_asks[idx] = false;
+                        }
+                        Effect::Allow => {}
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if effect == Effect::Ask && !nonbash_ask && !bash_asks.iter().any(|ask| *ask) {
+            effect = Effect::Allow;
+        }
         // Dynamic constructs the scanner cannot resolve statically always ask
         // unless a rule already denied the command. An unresolved `cd` target
         // is such a construct: the write targets after it cannot be placed.
@@ -1325,12 +1471,6 @@ impl Tool for Bash {
         if dynamic && effect == Effect::Allow {
             effect = Effect::Ask;
         }
-        // The sandbox containment upgrade covers only the subprocess's own
-        // action; an Ask raised by a read/edit/external_directory operand is
-        // about host files the sandbox cannot vouch for and must survive.
-        let nonbash_ask = resources.iter().any(|(a, r)| {
-            a != "bash" && freedas_permission::resolve(&ctx.config, a, r, &rules) == Effect::Ask
-        });
         finish(
             ctx,
             effect,
@@ -1343,6 +1483,10 @@ impl Tool for Bash {
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
             .unwrap_or(120_000);
+        let background = input
+            .get("background")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         // The all-reads hatch is a debug escape and must never apply under
         // `sandbox.mode = "on"`, which is the strict isolation contract.
         let allow_all_reads = ctx.config.sandbox.mode != "on"
@@ -1361,7 +1505,17 @@ impl Tool for Bash {
                 std::env::temp_dir().join(format!("freedas-run-{}-{nanos:x}", std::process::id()));
             std::fs::create_dir_all(&dir).ok().map(|()| dir)
         };
-        let mut write_roots = vec![root.clone()];
+        let mut write_roots = Vec::new();
+        if ctx.config.sandbox.policy != "read-only" {
+            write_roots.push(root.clone());
+            for extra in &ctx.config.sandbox.writable_roots {
+                let p = PathBuf::from(extra);
+                let canon = p.canonicalize().unwrap_or(p);
+                if !write_roots.contains(&canon) {
+                    write_roots.push(canon);
+                }
+            }
+        }
         if let Some(t) = &private_tmp {
             write_roots.push(t.clone());
         }
@@ -1375,7 +1529,7 @@ impl Tool for Bash {
             allow_all_reads,
         };
         let opted_out = freedas_sandbox::opted_out();
-        let sandbox_off = !ctx.sandbox || opted_out;
+        let sandbox_off = !ctx.sandbox || opted_out || ctx.config.sandbox.policy == "full-access";
         let no_backend_err = |ctx: &ToolContext| -> FreedasError {
             if ctx.config.sandbox.mode == "on" {
                 FreedasError::SandboxUnavailable(
@@ -1403,6 +1557,7 @@ impl Tool for Bash {
             if !ctx.sandbox
                 && !opted_out
                 && ctx.config.sandbox.mode != "off"
+                && ctx.config.sandbox.policy != "full-access"
                 && ctx.approver.is_none()
             {
                 return Err(no_backend_err(ctx));
@@ -1445,6 +1600,38 @@ impl Tool for Bash {
         }
         #[cfg(unix)]
         cmd.process_group(0);
+        if background {
+            let yield_ms = input
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(bg::DEFAULT_YIELD_MS);
+            let poll =
+                bg::spawn_background(&ctx.session_id, command, cmd, private_tmp, yield_ms).await?;
+            let status_line = if poll.running {
+                format!("session_id={} status=running", poll.id)
+            } else {
+                format!(
+                    "session_id={} status=exited exit={}",
+                    poll.id,
+                    poll.exit_code.unwrap_or(-1)
+                )
+            };
+            let content = if poll.output.is_empty() {
+                format!("(no output yet)\n{status_line}")
+            } else {
+                format!("{}\n{status_line}", poll.output)
+            };
+            return Ok(ToolOutput {
+                content,
+                metadata: json!({
+                    "command": command,
+                    "session_id": poll.id,
+                    "running": poll.running,
+                    "exit": poll.exit_code,
+                }),
+                truncated: false,
+            });
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| FreedasError::Tool(format!("spawn: {e}")))?;
@@ -1508,7 +1695,7 @@ impl Tool for Bash {
 
 /// Kill the whole process group; killing only the shell leaves its children running.
 #[cfg(unix)]
-async fn kill_group(child: &tokio::process::Child) {
+pub(crate) async fn kill_group(child: &tokio::process::Child) {
     if let Some(pid) = child.id() {
         // Direct killpg syscall: no /bin/kill dependency, no extra process.
         // ESRCH (already reaped) is fine; the group is gone either way.
@@ -1520,11 +1707,11 @@ async fn kill_group(child: &tokio::process::Child) {
 
 #[cfg(unix)]
 unsafe extern "C" {
-    fn killpg(pgrp: i32, sig: i32) -> i32;
+    pub(crate) fn killpg(pgrp: i32, sig: i32) -> i32;
 }
 
 #[cfg(not(unix))]
-async fn kill_group(_child: &tokio::process::Child) {}
+pub(crate) async fn kill_group(_child: &tokio::process::Child) {}
 
 pub struct Glob;
 #[async_trait]
@@ -3435,6 +3622,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execpolicy_allow_does_not_erase_unrelated_file_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join(".freedas/rules")).unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "secret").unwrap();
+        std::fs::write(
+            root.join(".freedas/rules/test.rules"),
+            r#"prefix_rule(pattern = ["echo"], decision = "allow")"#,
+        )
+        .unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut ctx = test_ctx(&root, false);
+        ctx.config.trust_project_code = true;
+        let err = Bash
+            .execute(
+                &json!({"command": "echo ok; cat ../secret.txt", "timeout_ms": 1000}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionAsked { .. }),
+            "unrelated external read must still ask: {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn read_slices_lines_and_rejects_directories() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -3778,5 +3992,86 @@ mod parity_tests {
         let d = unified_diff("x.txt", &old, &new, 4);
         assert_eq!(d.lines().count(), 5, "{d}");
         assert!(d.ends_with("more lines)"), "{d}");
+    }
+
+    #[tokio::test]
+    async fn read_only_sandbox_policy_blocks_write_edit_and_apply_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        let mut c = ctx(&root);
+        c.auto = true;
+        c.config.sandbox.policy = "read-only".into();
+
+        // Reading still works under read-only policy.
+        let r = Read
+            .execute(&json!({"path": "a.txt"}), &c)
+            .await
+            .expect("read allowed");
+        assert!(r.content.contains("hello"));
+
+        // Write, edit, and apply_patch are all denied even with --auto.
+        assert!(matches!(
+            Write
+                .execute(&json!({"path": "b.txt", "content": "nope"}), &c)
+                .await,
+            Err(FreedasError::PermissionDenied { .. })
+        ));
+        assert!(!root.join("b.txt").exists());
+        assert!(matches!(
+            Edit.execute(&json!({"path": "a.txt", "old": "hello", "new": "bye"}), &c)
+                .await,
+            Err(FreedasError::PermissionDenied { .. })
+        ));
+        let patch_text = "*** Begin Patch\n*** Update File: a.txt\n@@\n-hello\n+bye\n*** End Patch";
+        assert!(matches!(
+            patch::ApplyPatchTool
+                .execute(&json!({"patch": patch_text}), &c)
+                .await,
+            Err(FreedasError::PermissionDenied { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "hello\n"
+        );
+        assert!(matches!(
+            Bash.execute(&json!({"command": "echo nope > shell.txt"}), &c)
+                .await,
+            Err(FreedasError::PermissionDenied { .. })
+        ));
+        assert!(!root.join("shell.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn writable_roots_allow_file_tools_in_added_dir() {
+        let proj = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let root = proj.path().canonicalize().unwrap();
+        let extra_root = extra.path().canonicalize().unwrap();
+        let target = extra_root.join("shared.txt");
+        let mut c = ctx(&root);
+        c.config.sandbox.writable_roots = vec![extra_root.to_string_lossy().to_string()];
+
+        // Writing inside an explicitly added writable_root succeeds without
+        // raising external_directory ask, while .git inside it stays blocked.
+        Write
+            .execute(
+                &json!({"path": target.to_string_lossy(), "content": "ok\n"}),
+                &c,
+            )
+            .await
+            .expect("write inside writable_root allowed");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ok\n");
+
+        let dotgit = extra_root.join(".git/hooks/pre-commit");
+        assert!(matches!(
+            Write
+                .execute(
+                    &json!({"path": dotgit.to_string_lossy(), "content": "x"}),
+                    &c
+                )
+                .await,
+            Err(FreedasError::PermissionDenied { .. })
+        ));
     }
 }

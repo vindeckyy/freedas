@@ -33,7 +33,7 @@ or to a control plane/gateway you configured.
 
 ## OS sandbox
 
-When active, `bash` runs inside `sandbox-exec` (macOS) or `bubblewrap` (Linux): writes limited to the project and temp dirs, reads limited to the project plus system/toolchain paths, no network unless `sandbox.network = "allow"`, cleared environment, process-group kill on cancel. Details and flags in [Permissions](./permissions.md#os-sandbox-layering) and [Configuration](./configuration.md).
+When active, `bash` runs inside `sandbox-exec` (macOS) or `bubblewrap` (Linux): writes limited by `sandbox.policy` (`read-only`, `workspace-write`, or `full-access`) to the project, approved writable roots, and per-run temp dirs; reads limited to the project plus system/toolchain paths; no network unless `sandbox.network = "allow"`; cleared environment; process-group kill on cancel. `.git` inside writable roots is denied to block hook forgery. Details and flags in [Permissions](./permissions.md#os-sandbox-layering) and [Configuration](./configuration.md).
 
 `FREEDAS_EXPERIMENTAL_SANDBOX=false` opts out; `FREEDAS_SANDBOX_ALLOW_ALL_READS=1` relaxes read filtering on macOS where `sandbox-exec` rejects filtered profiles.
 
@@ -52,8 +52,8 @@ When active, `bash` runs inside `sandbox-exec` (macOS) or `bubblewrap` (Linux): 
 - WASM plugins have no WASI or host imports.
 - JS plugins run in QuickJS under memory and time caps with only the `freedas` global.
 - Process plugins are trusted executables; they run only after `FREEDAS_PLUGIN_TRUST=1` records the file hash, and again when the hash changes. Environment is cleared except a small allowlist.
-- MCP servers get the same permission rules as built-in tools (`<server>_<tool>` actions), a 5 MiB/timeout budget, and OAuth tokens stored like provider credentials. Remote URLs are checked against loopback/private/link-local/metadata hosts, and project-layer `mcp` entries only connect in a trusted project.
-- Project-supplied agents, skills, slash commands, plugins, and config execute only when the project is trusted (`trust_project_code` or `FREEDAS_TRUST_PROJECT_CODE=1`); untrusted layers are skipped and privileged keys are stripped.
+- MCP servers get the same permission rules as built-in tools (the provider-safe `mcp_<server>__<tool>` bridge action), a 5 MiB/timeout budget, and OAuth tokens stored like provider credentials. Remote URLs are checked against loopback/private/link-local/metadata hosts, and project-layer `mcp` entries only connect in a trusted project.
+- Project-supplied agents, skills, slash commands, plugins, hooks, exec rules, and config execute only when the project is trusted (`trust_project_code` or `FREEDAS_TRUST_PROJECT_CODE=1`); untrusted layers are skipped and privileged keys are stripped. Untrusted projects also cannot select a config profile or disable lifecycle hooks.
 - Permission rules from an untrusted project layer can only narrow the posture (`ask`, `deny`). A repository cannot widen it, and it cannot replace the operator's rules.
 - Untrusted content (instructions, agent files, skills, stored memories) is fenced, and the fence cannot be closed by the content itself.
 

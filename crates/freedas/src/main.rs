@@ -1,4 +1,5 @@
 mod cmd;
+mod codex_cmds;
 
 use clap::{Parser, Subcommand};
 
@@ -6,42 +7,79 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "freedas",
     version,
-    about = "Freedas — open-source coding agent"
+    about = "Freedas - open-source coding agent"
 )]
-struct Cli {
+pub(crate) struct Cli {
     /// Project directory (starts in directory)
-    project: Option<String>,
+    pub project: Option<String>,
     #[command(subcommand)]
-    command: Option<Commands>,
+    pub command: Option<Commands>,
+    /// Working directory override
+    #[arg(long = "cd", short = 'C', global = true, value_name = "DIR")]
+    pub cd: Option<String>,
+    /// Named configuration profile from freedas.jsonc
+    #[arg(long, short = 'p', global = true, value_name = "PROFILE")]
+    pub profile: Option<String>,
+    /// Inline config override as `key=value` (repeatable, dot-separated paths)
+    #[arg(
+        long = "config",
+        alias = "set",
+        global = true,
+        value_name = "KEY=VALUE"
+    )]
+    pub config_overrides: Vec<String>,
+    /// Sandbox filesystem posture: read-only, workspace-write, or full-access
+    #[arg(long, global = true, value_name = "POLICY")]
+    pub sandbox: Option<String>,
+    /// Extra writable directory for the sandbox (repeatable)
+    #[arg(long = "add-dir", global = true, value_name = "DIR")]
+    pub add_dir: Vec<String>,
+    /// Convenience alias for `--auto --sandbox workspace-write`
+    #[arg(long = "full-auto", global = true)]
+    pub full_auto: bool,
     #[arg(long, short = 'c')]
-    continue_: bool,
+    pub continue_: bool,
     #[arg(long, short = 's')]
-    session: Option<String>,
+    pub session: Option<String>,
     #[arg(long)]
-    fork: bool,
+    pub fork: bool,
     #[arg(long)]
-    worktree: Option<Option<String>>,
+    pub worktree: Option<Option<String>>,
     #[arg(long)]
-    agent: Option<String>,
+    pub agent: Option<String>,
     #[arg(long, short = 'm')]
-    model: Option<String>,
+    pub model: Option<String>,
     #[arg(long)]
-    variant: Option<String>,
+    pub variant: Option<String>,
     #[arg(long, conflicts_with = "manual")]
-    auto: bool,
+    pub auto: bool,
     #[arg(long, conflicts_with = "auto")]
-    manual: bool,
+    pub manual: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum Commands {
+pub(crate) enum Commands {
     /// Run one task headlessly
+    #[command(visible_alias = "exec")]
     Run {
-        task: String,
+        /// Task prompt (reads stdin when omitted or `-`)
+        task: Option<String>,
         #[arg(long, default_value = "text", value_parser = ["json", "text"])]
         format: String,
         #[arg(long, short = 'f')]
         file: Vec<String>,
+        /// Image(s) to attach to the prompt (png, jpeg, webp, gif)
+        #[arg(long = "image", short = 'i', value_delimiter = ',')]
+        image: Vec<String>,
+        /// Path to a JSON Schema file enforcing the final response shape
+        #[arg(long = "output-schema", value_name = "FILE")]
+        output_schema: Option<String>,
+        /// Write the final assistant message to a file
+        #[arg(long = "output-last-message", short = 'o', value_name = "FILE")]
+        output_last_message: Option<String>,
+        /// Run in memory without persisting session files to SQLite
+        #[arg(long)]
+        ephemeral: bool,
         #[arg(long)]
         attach: Option<String>,
         #[arg(long)]
@@ -64,6 +102,92 @@ enum Commands {
         auto: bool,
         #[arg(long, conflicts_with = "auto")]
         manual: bool,
+    },
+    /// Run a non-interactive code review against uncommitted changes, a branch, or a commit
+    Review {
+        /// Review staged, unstaged, and untracked changes
+        #[arg(long, conflicts_with_all = ["base", "commit"])]
+        uncommitted: bool,
+        /// Review changes against the given base branch
+        #[arg(long, value_name = "BRANCH", conflicts_with_all = ["uncommitted", "commit"])]
+        base: Option<String>,
+        /// Review the changes introduced by a commit SHA
+        #[arg(long, value_name = "SHA", conflicts_with_all = ["uncommitted", "base"])]
+        commit: Option<String>,
+        /// Optional commit title for context
+        #[arg(long, value_name = "TITLE", requires = "commit")]
+        title: Option<String>,
+        #[arg(long, default_value = "text", value_parser = ["json", "text"])]
+        format: String,
+        #[arg(long = "output-last-message", short = 'o', value_name = "FILE")]
+        output_last_message: Option<String>,
+        #[arg(long, short = 'm')]
+        model: Option<String>,
+        #[arg(long)]
+        variant: Option<String>,
+        #[arg(long)]
+        auto: bool,
+        /// Optional custom review focus instructions
+        prompt: Option<String>,
+    },
+    /// Resume a previous interactive session
+    Resume {
+        session_id: Option<String>,
+        /// Resume the most recent session in this project
+        #[arg(long)]
+        last: bool,
+        /// List sessions across all projects
+        #[arg(long)]
+        all: bool,
+    },
+    /// Fork a previous session and open it interactively
+    Fork {
+        session_id: Option<String>,
+        /// Fork the most recent session in this project
+        #[arg(long)]
+        last: bool,
+    },
+    /// Diagnose local installation, config, credentials, sandbox, and storage health
+    Doctor {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        summary: bool,
+    },
+    /// Run a command inside Freedas's OS sandbox
+    Sandbox {
+        /// Sandbox posture: read-only, workspace-write, or full-access
+        #[arg(long)]
+        mode: Option<String>,
+        /// Network posture: deny or allow
+        #[arg(long)]
+        network: Option<String>,
+        /// Print the generated sandbox policy instead of executing
+        #[arg(long = "print-profile")]
+        print_profile: bool,
+        /// Command to run inside the sandbox (after `--`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Generate shell completion scripts (bash, zsh, fish, powershell)
+    Completion {
+        #[arg(default_value = "bash")]
+        shell: String,
+    },
+    /// Inspect or test lifecycle hooks (`hooks.json`)
+    Hooks {
+        #[arg(default_value = "list")]
+        action: String,
+        event: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate prefix execution policy rules (`.rules`)
+    Execpolicy {
+        #[command(subcommand)]
+        command: ExecpolicyCommands,
     },
     /// Connect the TUI to a running server
     Attach { url: String },
@@ -189,10 +313,12 @@ enum Commands {
         #[command(subcommand)]
         command: BenchCommands,
     },
-    /// Print data/config/state paths
+    /// Print data/config/state paths, config layers, or prompt preview
     Debug {
         #[arg(default_value = "")]
         what: String,
+        /// Optional prompt text for `debug prompt`
+        prompt: Option<String>,
     },
     /// Upgrade to the latest version
     Upgrade { version: Option<String> },
@@ -209,9 +335,36 @@ enum Commands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum SessionCommands {
-    List,
+pub(crate) enum ExecpolicyCommands {
+    /// Check how loaded `.rules` evaluate a command
+    Check {
+        /// Additional `.rules` file(s) to evaluate (repeatable; skips default project/user rules if supplied)
+        #[arg(long = "rules", short = 'r', value_name = "PATH")]
+        rules: Vec<String>,
+        #[arg(long, alias = "pretty")]
+        json: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum SessionCommands {
+    List {
+        /// Include archived sessions
+        #[arg(long)]
+        all: bool,
+        /// Show only archived sessions
+        #[arg(long)]
+        archived: bool,
+    },
     Delete {
+        id: String,
+    },
+    Archive {
+        id: String,
+    },
+    Unarchive {
         id: String,
     },
     Fork {
@@ -226,7 +379,7 @@ enum SessionCommands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum AgentCommands {
+pub(crate) enum AgentCommands {
     Create {
         #[arg(long)]
         global: bool,
@@ -246,7 +399,7 @@ enum AgentCommands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum SkillCommands {
+pub(crate) enum SkillCommands {
     List {
         #[arg(long)]
         local: bool,
@@ -271,13 +424,14 @@ enum SkillCommands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum PluginCommands {
+pub(crate) enum PluginCommands {
     List,
     Remove { name: String },
     Update { name: Option<String> },
 }
+
 #[derive(Subcommand, Debug, Clone)]
-enum McpCommands {
+pub(crate) enum McpCommands {
     List,
     Add {
         name: String,
@@ -299,20 +453,20 @@ enum McpCommands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum ProvidersCommands {
+pub(crate) enum ProvidersCommands {
     Login { provider: Option<String> },
     List,
     Logout { provider: Option<String> },
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum WorkspaceCommands {
+pub(crate) enum WorkspaceCommands {
     List,
     Use { slug: String },
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum RelayCommands {
+pub(crate) enum RelayCommands {
     Start {
         #[arg(long)]
         foreground: bool,
@@ -328,7 +482,7 @@ enum RelayCommands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum RouterCommands {
+pub(crate) enum RouterCommands {
     Explain {
         #[arg(long)]
         last: bool,
@@ -337,7 +491,7 @@ enum RouterCommands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum MemoryCommands {
+pub(crate) enum MemoryCommands {
     List {
         /// Include every project's memories, not just this project's.
         #[arg(long)]
@@ -357,7 +511,7 @@ enum MemoryCommands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-enum BenchCommands {
+pub(crate) enum BenchCommands {
     Run {
         #[arg(long)]
         suite: String,
@@ -372,16 +526,55 @@ enum BenchCommands {
     },
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::try_init().ok();
+fn main() {
+    // Parse CLI before starting Tokio or initializing tracing so `--version`,
+    // `--help`, and pure-sync commands exit in ~2ms with minimal RSS.
     let cli = Cli::parse();
-    let project = cli.project.clone().unwrap_or_else(|| ".".into());
+
+    if let Some(Commands::Completion { ref shell }) = cli.command {
+        match codex_cmds::run_completion(shell) {
+            Ok(0) => return,
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("freedas: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    tracing_subscriber::fmt::try_init().ok();
+    let project = cli
+        .cd
+        .clone()
+        .or_else(|| cli.project.clone())
+        .unwrap_or_else(|| ".".into());
     let project_root = std::path::PathBuf::from(project);
     let project_root = freedas_core::paths::find_project_root(&project_root);
 
-    match cmd::run(cli, project_root).await {
-        Ok(0) => Ok(()),
+    if let Some(res) = cmd::try_run_tui_sync(&cli, project_root.clone()) {
+        match res {
+            Ok(0) => return,
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("freedas: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("freedas: runtime init failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    match rt.block_on(cmd::run(cli, project_root)) {
+        Ok(0) => {}
         // Distinct exit codes: 3 permission-blocked, 4 budget, 5 sandbox.
         Ok(code) => std::process::exit(code),
         Err(e) => {

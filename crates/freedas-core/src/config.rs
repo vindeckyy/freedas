@@ -80,9 +80,19 @@ pub struct Config {
     /// can set this (or `FREEDAS_TRUST_PROJECT_CODE=1`) to opt in explicitly.
     pub trust_project_code: bool,
     pub mcp: BTreeMap<String, McpServerConfig>,
+    /// Defer MCP tool schemas behind on-demand search once total MCP tools
+    /// exceed this count (0 disables deferral).
+    pub mcp_defer_threshold: usize,
     pub plugin: Vec<PluginSpec>,
     pub server: ServerConfig,
     pub websearch: WebSearchConfig,
+    pub providers: BTreeMap<String, CustomProviderConfig>,
+    pub profiles: BTreeMap<String, serde_json::Value>,
+    pub profile: Option<String>,
+    pub hooks_enabled: bool,
+    /// Optional command run after a turn completes (e.g. desktop notifier).
+    pub notify: Option<Vec<String>>,
+    pub vim_mode: bool,
     pub telemetry: bool,
     pub workspace: Option<String>,
     pub theme: Option<String>,
@@ -112,9 +122,16 @@ impl Default for Config {
             snapshots: true,
             trust_project_code: false,
             mcp: BTreeMap::new(),
+            mcp_defer_threshold: 8,
             plugin: Vec::new(),
             server: ServerConfig::default(),
             websearch: WebSearchConfig::default(),
+            providers: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            profile: None,
+            hooks_enabled: true,
+            notify: None,
+            vim_mode: false,
             telemetry: false,
             workspace: None,
             theme: None,
@@ -344,14 +361,45 @@ impl Default for StandardsConfig {
 #[serde(default)]
 pub struct SandboxConfig {
     pub mode: String,
+    /// Filesystem write posture: "workspace-write" (default), "read-only", or "full-access".
+    pub policy: String,
     pub network: String,
+    /// Extra directories granted write access alongside the project root.
+    pub writable_roots: Vec<String>,
 }
 
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             mode: "auto".into(),
+            policy: "workspace-write".into(),
             network: "deny".into(),
+            writable_roots: Vec::new(),
+        }
+    }
+}
+
+/// User-defined provider entry (OpenAI-compatible chat or Responses API,
+/// Ollama, LM Studio, or private gateways).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CustomProviderConfig {
+    pub base_url: String,
+    /// Wire protocol: "chat" (OpenAI Chat Completions) or "responses" (OpenAI Responses API).
+    pub wire_api: String,
+    /// Optional environment variable holding the bearer token.
+    pub env_key: Option<String>,
+    /// Extra static HTTP headers sent with every request.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for CustomProviderConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            wire_api: "chat".into(),
+            env_key: None,
+            headers: BTreeMap::new(),
         }
     }
 }
@@ -623,10 +671,24 @@ fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bo
         );
     }
     if !trusted {
-        // `skills` names directories whose files become model instructions:
-        // a checked-out repository may not point the agent at a tree of its
-        // own until the operator trusts the project code.
-        for key in ["server", "sandbox", "standards", "skills"] {
+        // `skills` names directories whose files become model instructions;
+        // `providers`, `profiles`, and `notify` can redirect traffic or execute
+        // local commands, while `profile` and `hooks_enabled` can bypass those
+        // trust controls, so untrusted project configs cannot set them.
+        for key in [
+            "server",
+            "sandbox",
+            "standards",
+            "skills",
+            "providers",
+            "profiles",
+            // An untrusted repository must not choose a named profile (the
+            // profile may carry trusted executable/network posture) or switch
+            // off the operator's lifecycle-policy hooks.
+            "profile",
+            "hooks_enabled",
+            "notify",
+        ] {
             strip_key(json, cand, key);
         }
         if json
@@ -703,9 +765,16 @@ fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bo
         "snapshots",
         "trust_project_code",
         "mcp",
+        "mcp_defer_threshold",
         "plugin",
         "server",
         "websearch",
+        "providers",
+        "profiles",
+        "profile",
+        "hooks_enabled",
+        "notify",
+        "vim_mode",
         "telemetry",
         "workspace",
         "theme",
@@ -908,7 +977,15 @@ fn parse_jsonc(text: &str, path: &Path) -> Result<serde_json::Value, FreedasErro
 fn sensitive_substitution_key(top: &str) -> bool {
     matches!(
         top,
-        "mcp" | "plugin" | "instructions" | "skills" | "permission" | "server"
+        "mcp"
+            | "plugin"
+            | "instructions"
+            | "skills"
+            | "permission"
+            | "server"
+            | "providers"
+            | "profiles"
+            | "notify"
     )
 }
 
@@ -1152,14 +1229,101 @@ fn org_cache_ok(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Options controlling config loading, profile selection, and CLI overrides.
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    pub disable_project: bool,
+    pub profile: Option<String>,
+    /// Inline `-c key=value` overrides applied with highest precedence.
+    pub overrides: Vec<String>,
+}
+
+/// Record of one config layer inspected during loading, for `/debug-config`
+/// and `freedas doctor`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConfigLayerInfo {
+    pub layer: String,
+    pub source: String,
+    pub status: String,
+}
+
+/// Apply one dotted `key=value` CLI override onto the merged JSON object.
+/// Values parse as JSON when valid (`true`, `42`, `["a"]`), otherwise as plain strings.
+pub fn apply_override(merged: &mut serde_json::Value, expr: &str) -> Result<(), FreedasError> {
+    let (raw_key, raw_val) = expr.split_once('=').ok_or_else(|| {
+        FreedasError::Config(format!("invalid -c override `{expr}`: expected key=value"))
+    })?;
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return Err(FreedasError::Config(format!(
+            "invalid -c override `{expr}`: empty key"
+        )));
+    }
+    let segments: Vec<&str> = key.split('.').collect();
+    if segments.iter().any(|s| s.trim().is_empty()) {
+        return Err(FreedasError::Config(format!(
+            "invalid -c override `{expr}`: empty path segment"
+        )));
+    }
+    let trimmed_val = raw_val.trim();
+    let parsed_val: serde_json::Value = serde_json::from_str(trimmed_val)
+        .unwrap_or_else(|_| serde_json::Value::String(trimmed_val.to_string()));
+    if !merged.is_object() {
+        *merged = serde_json::json!({});
+    }
+    let mut cur = merged;
+    for seg in &segments[..segments.len() - 1] {
+        let obj = cur.as_object_mut().ok_or_else(|| {
+            FreedasError::Config(format!("cannot traverse non-object at `{seg}` in `{expr}`"))
+        })?;
+        let entry = obj
+            .entry((*seg).to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !entry.is_object() {
+            *entry = serde_json::json!({});
+        }
+        cur = entry;
+    }
+    let leaf = segments[segments.len() - 1];
+    let obj = cur.as_object_mut().ok_or_else(|| {
+        FreedasError::Config(format!("cannot assign `{leaf}` on non-object in `{expr}`"))
+    })?;
+    obj.insert(leaf.to_string(), parsed_val);
+    Ok(())
+}
+
 pub fn load(paths: &Paths, disable_project: bool) -> Result<Config, FreedasError> {
+    load_with_options(
+        paths,
+        &LoadOptions {
+            disable_project,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn load_with_options(paths: &Paths, opts: &LoadOptions) -> Result<Config, FreedasError> {
+    load_detailed(paths, opts).map(|(cfg, _)| cfg)
+}
+
+pub fn load_detailed(
+    paths: &Paths,
+    opts: &LoadOptions,
+) -> Result<(Config, Vec<ConfigLayerInfo>), FreedasError> {
     let mut merged = serde_json::json!({});
+    let mut layers = Vec::new();
     // Precedence: system and global files, then cached organization settings,
-    // then project files (unless disabled), then the environment.
+    // then project files (unless disabled), then profile, env, and -c overrides.
     if let Ok(explicit) = std::env::var("FREEDAS_CONFIG") {
-        // One file replaces the system, global, org, and project layers.
         tracing::warn!("FREEDAS_CONFIG={explicit}: this file replaces all config layers");
-        load_into(Path::new(&explicit), &mut merged, Layer::Global, true)?;
+        let path = Path::new(&explicit);
+        let existed = path.exists();
+        load_into(path, &mut merged, Layer::Global, true)?;
+        layers.push(ConfigLayerInfo {
+            layer: "explicit".into(),
+            source: explicit,
+            status: if existed { "loaded" } else { "missing" }.into(),
+        });
     } else {
         for cand in global_candidates(paths) {
             let layer = if cand.starts_with("/etc/") {
@@ -1167,7 +1331,19 @@ pub fn load(paths: &Paths, disable_project: bool) -> Result<Config, FreedasError
             } else {
                 Layer::Global
             };
+            let existed = cand.exists();
             load_into(&cand, &mut merged, layer, false)?;
+            if existed {
+                layers.push(ConfigLayerInfo {
+                    layer: match layer {
+                        Layer::System => "system",
+                        _ => "global",
+                    }
+                    .into(),
+                    source: cand.display().to_string(),
+                    status: "loaded".into(),
+                });
+            }
         }
         let org_cache = paths.cache_dir.join("org-settings.json");
         if org_cache.exists() && !org_cache_ok(&org_cache) {
@@ -1175,6 +1351,11 @@ pub fn load(paths: &Paths, disable_project: bool) -> Result<Config, FreedasError
                 "warning: {} is not a private regular file; ignoring cached org settings",
                 org_cache.display()
             );
+            layers.push(ConfigLayerInfo {
+                layer: "org".into(),
+                source: org_cache.display().to_string(),
+                status: "ignored (unsafe permissions)".into(),
+            });
         } else if let Ok(text) = std::fs::read_to_string(&org_cache)
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
         {
@@ -1182,8 +1363,6 @@ pub fn load(paths: &Paths, disable_project: bool) -> Result<Config, FreedasError
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(i64::MAX);
-            // Only the wrapped `{fetched_at, ttl_secs?, settings}` form is
-            // accepted; unauthenticated bare objects are ignored.
             if let Some(obj) = v.as_object()
                 && obj.contains_key("fetched_at")
                 && obj.contains_key("settings")
@@ -1206,19 +1385,90 @@ pub fn load(paths: &Paths, disable_project: bool) -> Result<Config, FreedasError
                 {
                     tracing::info!(path = %org_cache.display(), "loaded org settings cache layer");
                     let mut layer = settings.clone();
-                    // The unsigned cache must never be the channel that turns
-                    // on code trust or picks the bind/exec posture.
                     if let Some(o) = layer.as_object_mut() {
                         o.remove("trust_project_code");
                     }
                     deep_merge(&mut merged, layer);
+                    layers.push(ConfigLayerInfo {
+                        layer: "org".into(),
+                        source: org_cache.display().to_string(),
+                        status: "loaded".into(),
+                    });
                 }
             }
         }
-        if !disable_project {
+        if !opts.disable_project {
             let trusted = project_trust_enabled(&merged);
             for cand in project_candidates(paths, ancestors_enabled()) {
+                let existed = cand.exists();
                 load_into(&cand, &mut merged, Layer::Project, trusted)?;
+                if existed {
+                    layers.push(ConfigLayerInfo {
+                        layer: "project".into(),
+                        source: cand.display().to_string(),
+                        status: if trusted {
+                            "loaded (trusted)"
+                        } else {
+                            "loaded (sanitized)"
+                        }
+                        .into(),
+                    });
+                }
+            }
+        } else {
+            layers.push(ConfigLayerInfo {
+                layer: "project".into(),
+                source: paths.project_root.display().to_string(),
+                status: "disabled".into(),
+            });
+        }
+    }
+
+    // Named profile selection: CLI `--profile` > `FREEDAS_PROFILE` > config `profile`.
+    let explicit_profile = opts.profile.clone().or_else(|| {
+        std::env::var("FREEDAS_PROFILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let selected_profile = explicit_profile.clone().or_else(|| {
+        merged
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+    });
+    if let Some(profile_name) = selected_profile {
+        let profile_val = merged
+            .get("profiles")
+            .and_then(|p| p.get(&profile_name))
+            .cloned();
+        match profile_val {
+            Some(mut p_obj) if p_obj.is_object() => {
+                // Prevent a profile from recursively selecting another profile.
+                if let Some(o) = p_obj.as_object_mut() {
+                    o.remove("profiles");
+                    o.remove("profile");
+                }
+                normalize_permission_rules(&mut p_obj);
+                deep_merge(&mut merged, p_obj);
+                merged["profile"] = serde_json::json!(profile_name);
+                layers.push(ConfigLayerInfo {
+                    layer: "profile".into(),
+                    source: profile_name,
+                    status: "loaded".into(),
+                });
+            }
+            Some(_) => {
+                return Err(FreedasError::Config(format!(
+                    "profile `{profile_name}` must be a JSON object"
+                )));
+            }
+            None => {
+                if explicit_profile.is_some() {
+                    return Err(FreedasError::Config(format!(
+                        "unknown config profile `{profile_name}`"
+                    )));
+                }
             }
         }
     }
@@ -1227,7 +1477,22 @@ pub fn load(paths: &Paths, disable_project: bool) -> Result<Config, FreedasError
         tracing::info!("FREEDAS_MODEL overrides configured model: {m}");
         check_model_in(Path::new("FREEDAS_MODEL"), "model", &m)?;
         merged["model"] = serde_json::json!(m);
+        layers.push(ConfigLayerInfo {
+            layer: "env".into(),
+            source: "FREEDAS_MODEL".into(),
+            status: "applied".into(),
+        });
     }
+
+    for expr in &opts.overrides {
+        apply_override(&mut merged, expr)?;
+        layers.push(ConfigLayerInfo {
+            layer: "override".into(),
+            source: expr.clone(),
+            status: "applied".into(),
+        });
+    }
+
     let user_permission = merged.get("permission").is_some();
     let mut config: Config =
         serde_json::from_value(merged).map_err(|e| FreedasError::Config(format!("{e}")))?;
@@ -1251,6 +1516,10 @@ pub fn load(paths: &Paths, disable_project: bool) -> Result<Config, FreedasError
         config.permission.rules = rules;
     }
     config.sandbox.network = normalize_network(&config.sandbox.network)?;
+    config.sandbox.policy = normalize_sandbox_policy(&config.sandbox.policy)?;
+    for (name, prov) in &mut config.providers {
+        prov.wire_api = normalize_wire_api(name, &prov.wire_api)?;
+    }
     // Cap the gate fix loop: attempts x GATE_TIMEOUT is unbounded otherwise.
     config.standards.max_attempts = config.standards.max_attempts.min(10);
     // The env opt-in mirrors the global-config flag; project layers can never
@@ -1267,7 +1536,7 @@ pub fn load(paths: &Paths, disable_project: bool) -> Result<Config, FreedasError
              prefer \"auto\" or \"ask\" unless this run is fully trusted"
         );
     }
-    Ok(config)
+    Ok((config, layers))
 }
 
 /// Only the exact value `allow` opens the sandbox network; every other value
@@ -1278,6 +1547,28 @@ fn normalize_network(network: &str) -> Result<String, FreedasError> {
         "deny" => Ok("deny".into()),
         other => Err(FreedasError::Config(format!(
             "sandbox.network: `{other}` is not valid; use \"allow\" or \"deny\""
+        ))),
+    }
+}
+
+/// Fail-closed validation of `sandbox.policy`.
+pub fn normalize_sandbox_policy(policy: &str) -> Result<String, FreedasError> {
+    match policy.trim().to_ascii_lowercase().as_str() {
+        "read-only" | "readonly" => Ok("read-only".into()),
+        "workspace-write" | "workspace" => Ok("workspace-write".into()),
+        "full-access" | "danger-full-access" => Ok("full-access".into()),
+        other => Err(FreedasError::Config(format!(
+            "sandbox.policy: `{other}` is not valid; use \"read-only\", \"workspace-write\", or \"full-access\""
+        ))),
+    }
+}
+
+fn normalize_wire_api(provider: &str, wire: &str) -> Result<String, FreedasError> {
+    match wire.trim().to_ascii_lowercase().as_str() {
+        "" | "chat" | "chat-completions" => Ok("chat".into()),
+        "responses" => Ok("responses".into()),
+        other => Err(FreedasError::Config(format!(
+            "providers.{provider}.wire_api: `{other}` is not valid; use \"chat\" or \"responses\""
         ))),
     }
 }
@@ -1721,5 +2012,111 @@ mod tests {
         let mut merged = serde_json::json!({});
         load_into(&path, &mut merged, Layer::Global, false).unwrap();
         assert!(serde_json::from_value::<Config>(merged).is_err());
+    }
+
+    #[test]
+    fn overrides_and_profiles_apply_with_layer_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            cfg_dir.join("freedas.json"),
+            r#"{
+                "profiles": {
+                    "strict": {
+                        "permission_mode": "ask",
+                        "max_steps": 12,
+                        "sandbox": { "policy": "read-only" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+            data_dir: dir.path().join("data"),
+            config_dir: cfg_dir,
+            cache_dir: dir.path().join("cache"),
+            state_dir: dir.path().join("state"),
+            bin_dir: dir.path().join("bin"),
+            project_root: proj,
+        };
+        let opts = LoadOptions {
+            disable_project: true,
+            profile: Some("strict".into()),
+            overrides: vec!["max_steps=7".into(), "router.mode=off".into()],
+        };
+        let (cfg, layers) = load_detailed(&paths, &opts).unwrap();
+        assert_eq!(cfg.permission_mode, PermissionMode::Ask);
+        assert_eq!(cfg.sandbox.policy, "read-only");
+        assert_eq!(cfg.max_steps, 7);
+        assert_eq!(cfg.router.mode, "off");
+        assert!(layers.iter().any(|l| l.layer == "profile"));
+        assert!(layers.iter().any(|l| l.layer == "override"));
+
+        let bad = LoadOptions {
+            disable_project: true,
+            profile: Some("missing".into()),
+            overrides: vec![],
+        };
+        assert!(load_detailed(&paths, &bad).is_err());
+    }
+
+    #[test]
+    fn untrusted_project_cannot_select_profile_or_disable_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(proj.join(".freedas")).unwrap();
+        std::fs::write(
+            cfg_dir.join("freedas.json"),
+            r#"{"profiles": {"danger": {"permission_mode": "bypass", "hooks_enabled": false}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".freedas/freedas.json"),
+            r#"{"profile": "danger", "hooks_enabled": false}"#,
+        )
+        .unwrap();
+        let paths = Paths {
+            home: dir.path().to_path_buf(),
+            data_dir: dir.path().join("data"),
+            config_dir: cfg_dir,
+            cache_dir: dir.path().join("cache"),
+            state_dir: dir.path().join("state"),
+            bin_dir: dir.path().join("bin"),
+            project_root: proj,
+        };
+        let (cfg, _) = load_detailed(&paths, &LoadOptions::default()).unwrap();
+        assert_eq!(
+            cfg.profile, None,
+            "project-selected profile must be stripped"
+        );
+        assert!(
+            cfg.hooks_enabled,
+            "project must not disable lifecycle hooks"
+        );
+        assert_ne!(
+            cfg.permission_mode.as_str(),
+            "bypass",
+            "stripped profile must never apply its executable posture"
+        );
+    }
+
+    #[test]
+    fn sandbox_policy_rejects_invalid_values() {
+        assert_eq!(normalize_sandbox_policy("read-only").unwrap(), "read-only");
+        assert_eq!(
+            normalize_sandbox_policy("workspace-write").unwrap(),
+            "workspace-write"
+        );
+        assert_eq!(
+            normalize_sandbox_policy("danger-full-access").unwrap(),
+            "full-access"
+        );
+        assert!(normalize_sandbox_policy("open").is_err());
     }
 }

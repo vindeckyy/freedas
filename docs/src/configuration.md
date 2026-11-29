@@ -19,8 +19,11 @@ Lowest to highest:
 `FREEDAS_DISABLE_PROJECT_CONFIG=1` skips step 5. `FREEDAS_CONFIG`
 replaces steps 2-5 with one file. In an untrusted project layer,
 `trust_project_code` (always), `server`, `sandbox`, `standards`, `skills`,
+`providers`, `profiles`, `profile`, `hooks_enabled`, `notify`,
 `permission_mode: bypass`, and `{env:}`/`{file:}` under sensitive keys are
-ignored until `trust_project_code` is set in a global layer.
+ignored until `trust_project_code` is set in a global layer. In particular, a
+repository cannot choose an operator-defined profile or disable lifecycle
+policy hooks.
 
 Permission rules from an untrusted project layer may narrow the posture
 (`ask`, `deny`) but never widen it: a repository cannot turn an ask into an
@@ -68,9 +71,18 @@ Every top-level key, with its type and default:
 | `standards.block_on_failure` | bool | `true` | Feed failures back to the agent |
 | `standards.review` | bool | `false` | Reserved |
 | `sandbox.mode` | `auto\|on\|off` | `auto` | `auto` sandboxes headless runs only |
+| `sandbox.policy` | `read-only\|workspace-write\|full-access` | `workspace-write` | Filesystem posture for tool subprocesses |
+| `sandbox.writable_roots` | array | `[]` | Extra directories treated as writable roots |
 | `sandbox.network` | `deny\|allow` | `deny` | Only exactly `allow` opens the network; anything else errors |
 | `snapshots` | bool | `true` | Shadow-git snapshots for undo/redo |
 | `mcp` | object | `{}` | MCP server map (see [MCP](./mcp.md)) |
+| `mcp_defer_threshold` | number | `8` | Defer MCP schemas behind `tool_search` above this count; `0` disables deferral |
+| `providers` | object | `{}` | Custom OpenAI-compatible providers: `base_url`, `wire_api` (`chat`/`responses`), optional `env_key`, `headers` |
+| `profiles` | object | `{}` | Named config objects applied by `--profile`, `FREEDAS_PROFILE`, or trusted config |
+| `profile` | string | none | Default profile name (project layers cannot select it unless trusted) |
+| `hooks_enabled` | bool | `true` | Enable lifecycle hooks |
+| `notify` | array | none | Command run after a completed turn; receives a compact JSON summary argument |
+| `vim_mode` | bool | `false` | Start the TUI composer in Vim key mode |
 | `plugin` | array | `[]` | Plugin specs (see [Plugins](./plugins.md)) |
 | `server.hostname` | string | `127.0.0.1` | `serve` bind address |
 | `server.port` | number | `4096` | `serve`/`web` port |
@@ -84,6 +96,65 @@ Every top-level key, with its type and default:
 `model`/`small_model` validation accepts `freedas/auto`, `freedas/auto-cheap`,
 or a string with exactly one `/`. Anything else fails config load with
 `invalid model ...: expected provider/model or freedas/auto`.
+
+
+## Lifecycle hooks
+
+`hooks.json` in the config directory (and `.freedas/hooks.json` in a trusted
+project) registers command hooks for `SessionStart`, `SessionEnd`,
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`,
+`PreCompact`, `PostCompact`, `SubagentStart`, `SubagentStop`, `Stop`, and
+`Interrupt`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "bash",
+      "hooks": [{ "type": "command", "command": "./scripts/check-tool", "timeout": 10 }]
+    }]
+  }
+}
+```
+
+The hook receives JSON on stdin. Exit 2 blocks; JSON output may set
+`decision`, `hookSpecificOutput.permissionDecision`, `additionalContext`, or
+`updatedInput`. Hook commands run with a cleared environment except basic
+runtime variables, a 10 second default timeout (capped at 60), and 64 KiB
+output caps. Project hooks are loaded but inactive unless the project is
+trusted. `freedas hooks list` and `freedas hooks test` inspect them.
+
+## Profiles and custom providers
+
+`profiles` are objects merged after config layers. `--profile`,
+`FREEDAS_PROFILE`, or a trusted `profile` key selects one; explicit selection
+of an unknown profile is an error. A profile cannot recursively select another
+profile.
+
+A custom provider entry makes `provider/model` available when the model is in
+the catalog or pinned:
+
+```jsonc
+{
+  "providers": {
+    "local": {
+      "base_url": "http://127.0.0.1:11434/v1",
+      "wire_api": "chat",
+      "env_key": "LOCAL_API_KEY"
+    },
+    "corp": {
+      "base_url": "https://llm.example.com/v1",
+      "wire_api": "responses",
+      "headers": { "x-team": "platform" }
+    }
+  }
+}
+```
+
+Remote plain-HTTP endpoints are rejected; HTTPS and loopback HTTP are allowed.
+The built-in `ollama` and `lmstudio` providers default to their loopback
+endpoints and honor `OLLAMA_HOST`/`LMSTUDIO_BASE_URL`. OpenAI Codex models use
+the Responses API automatically; `openai-responses` forces that wire protocol.
 
 ## Instructions
 

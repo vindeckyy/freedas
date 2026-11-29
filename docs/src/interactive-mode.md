@@ -71,6 +71,10 @@ to the global config:
 ## Sessions
 
 - `/new` starts a session; `/sessions` or `Ctrl+K` switches, forks, renames, deletes, or exports.
+- `/archive` hides a session without deleting it; `/delete` removes it.
+- Enter steers a running turn; `/goal` keeps a persistent session goal; `/recap` summarizes without compaction; `/btw` asks a side question without mutating history.
+- `/diff` inspects the working tree; Ctrl+F searches the transcript; `/ps` and `/stop` manage background shell sessions; `/vim` toggles modal editing; `/theme` changes the color theme.
+
 - `freedas --continue` resumes the most recent session; `freedas --session <id>` resumes a specific one; `--fork` with either creates a forked copy first.
 - `/undo` and `/redo` restore files from shadow-git snapshots. The snapshot
   is taken just before the first file-mutating tool call of a message, so
