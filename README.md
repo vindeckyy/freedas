@@ -19,7 +19,7 @@ Freedas is one Rust workspace (31 crates) with one client binary plus optional s
 
 * You type in a terminal UI, run headless in CI, or drive the same session from a browser, an ACP client, or a second terminal.
 * You bring provider keys for OpenAI-compatible endpoints, Anthropic, Gemini, or OpenRouter, or you route through your own `freedas-gateway`.
-* Freedas stores sessions, todos, memory, usage, and snapshot metadata in local SQLite; snapshot contents live in a local shadow-git store. Telemetry is off by default.
+* Freedas stores sessions, todos, memory, usage, and snapshot metadata in local SQLite; snapshot contents live in a local shadow-git store. There is no telemetry implementation.
 * The relay, review service, sandbox runner, control plane, and model gateway live in this repo as crates, so you can run them or skip them.
 
 If you know Codex, Cursor, or Devin, the shape will feel familiar. The difference is where the state lives: on your disk, in a schema you can read, behind commands you can script.
@@ -48,13 +48,13 @@ cargo build --release -p freedas
 ./target/release/freedas              # open the terminal UI
 ```
 
-The release workflow already builds macOS and Linux archives for tagged versions, but no public release artifact has been published yet. Once one is available, `./install.sh` will download the matching archive, require the published SHA-256 (and verify a cosign signature when one ships), install to `~/.freedas/bin`, and define `fd` as a shell function without conflicting with fd-find. musl hosts (Alpine) will still build from source — only glibc Linux assets are planned.
+The release workflow is wired to build macOS and Linux archives for tagged versions, but no public release artifact has been published yet. Once one is available, `./install.sh` will download the matching archive, require the published SHA-256 (and verify a cosign signature when one ships), install to `~/.freedas/bin`, and define `fd` as a shell function without conflicting with fd-find. musl hosts (Alpine) will still build from source — only glibc Linux assets are planned.
 
 Native Windows is not a release target. You run the Linux artifacts inside WSL.
 
 ## First run
 
-Open a terminal inside a git repository and run `fd`. The TUI starts a local session against your configured provider. (`freedas` is the same binary when you need the full name in scripts.)
+Open a terminal inside a git repository and run `freedas` (or `./target/release/freedas` immediately after a source build). The TUI starts a local session against your configured provider.
 
 ```sh
 freedas providers login anthropic   # reads env first, stores to credentials.json mode 0600
@@ -90,7 +90,7 @@ Export when you need a record: JSON for tooling, Markdown for humans, `--sanitiz
 
 ### Permissions and sandbox
 
-You choose the posture per run: `--auto` approves asks but never overrides a deny, `--manual` asks every time, and remembered answers persist as allow/ask/deny rules with whole-string globs and last-match-wins. A shell scanner blocks catastrophic commands from a deny list, and dynamic constructs it cannot resolve fall back to ask (or deny in `--auto` for destructive ones).
+You choose the posture per run: `--auto` approves asks but never overrides a deny, `--manual` asks every time, and remembered answers persist as allow/ask/deny rules with whole-string globs and last-match-wins. A shell scanner blocks catastrophic commands from a deny list, and dynamic constructs it cannot resolve fall back to ask.
 
 Tool subprocesses run under the OS sandbox where available: `sandbox-exec` on macOS, `bwrap` on Linux. Headless runs stay sandboxed by default. Set `FREEDAS_EXPERIMENTAL_SANDBOX=false` only to opt out.
 
@@ -152,7 +152,7 @@ Recall uses FTS5 BM25 plus recency and confidence today. Provider-backed embeddi
 
 ### Server, web, ACP, relay
 
-One local server backs every client. `freedas` starts it in process with the TUI attached. `freedas serve` runs it alone, `freedas attach <url>` connects a second client, and `freedas run --attach` drives a remote server headlessly. The API is JSON over axum with an SSE event bus and OpenAPI at `/doc`.
+The same session engine backs every client. The TUI and headless CLI use it directly; `freedas serve` exposes it through a local server, `freedas attach <url>` connects a second terminal client, and `freedas run --attach` drives a remote server headlessly. The server API is JSON over axum with an SSE event bus and OpenAPI at `/doc`.
 
 | Surface | Entry point |
 |---|---|
@@ -183,11 +183,15 @@ Configured format, lint, and test commands run after edits. A failure appends a 
 
 ## Providers
 
-Provider ids match the catalog (`provider/model`):
+Provider and endpoint ids appear before the slash in `provider/model`:
 
 | Id | Notes |
 |---|---|
-| `openai` | OpenAI-compatible Chat Completions, also covers other compatible endpoints |
+| `openai` | OpenAI-compatible Chat Completions; Codex models can use the Responses wire API |
+| `openai-responses` | OpenAI Responses API explicitly |
+| `meta` | Meta Model API OpenAI-compatible endpoint |
+| `ollama` | Local OpenAI-compatible endpoint, default `127.0.0.1:11434` |
+| `lmstudio` | Local OpenAI-compatible endpoint, default `127.0.0.1:1234` |
 | `anthropic` | Anthropic Messages API |
 | `google` (`gemini` alias) | Gemini API |
 | `openrouter` | OpenRouter, OpenAI-compatible |
@@ -195,7 +199,7 @@ Provider ids match the catalog (`provider/model`):
 | `opencode-go` | OpenCode Go endpoints, free-tier models are pin-only |
 | `freedas` | Your self-hosted `freedas-gateway`, `freedas/auto` routes server-side |
 
-Freedas reads keys from the environment first (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_ZEN_API_KEY`, `OPENCODE_GO_API_KEY`), then from `<data>/credentials.json` written mode `0600` by `freedas providers login`.
+Freedas reads keys from the environment first (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_ZEN_API_KEY`, `OPENCODE_GO_API_KEY`), then from `<data>/credentials.json` written mode `0600` by `freedas providers login`. Additional OpenAI-compatible endpoints can be defined in config under `providers`, including custom headers and the Responses wire API.
 
 ## How a prompt becomes a tool call
 
@@ -210,7 +214,7 @@ flowchart LR
   DB --> PERM
 ```
 
-Sessions, tools, permissions, router, and model calls live in `crates/freedas-session`. The TUI, web app, and ACP server talk to the same JSON/SSE API in `crates/freedas-server`. The full crate map and trust boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
+Sessions, tools, permissions, router, and model calls live in `crates/freedas-session`. The web app and ACP server use the JSON/SSE API in `crates/freedas-server`; the TUI and CLI use the same runner directly. The full crate map and trust boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Security posture
 
