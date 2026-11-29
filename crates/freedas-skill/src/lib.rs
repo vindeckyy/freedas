@@ -839,6 +839,56 @@ pub fn expand_args(body: &str, args: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::MutexGuard;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes tests that read or mutate process-global `FREEDAS_HOME` and
+    /// discovery caches, restoring the previous `FREEDAS_HOME` on drop.
+    struct EnvHomeGuard {
+        prev: Option<OsString>,
+        restore: bool,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl EnvHomeGuard {
+        fn lock() -> Self {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Self {
+                prev: None,
+                restore: false,
+                _lock,
+            }
+        }
+
+        fn set(home: &Path) -> Self {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("FREEDAS_HOME");
+            // SAFETY: serialized across all `freedas-skill` tests touching
+            // `FREEDAS_HOME` or discovery caches via `ENV_LOCK`.
+            unsafe { std::env::set_var("FREEDAS_HOME", home) };
+            Self {
+                prev,
+                restore: true,
+                _lock,
+            }
+        }
+    }
+
+    impl Drop for EnvHomeGuard {
+        fn drop(&mut self) {
+            if !self.restore {
+                return;
+            }
+            // SAFETY: `_lock` outlives `drop(&mut self)`, so `FREEDAS_HOME` is
+            // restored before another test can acquire `ENV_LOCK`.
+            match &self.prev {
+                Some(v) => unsafe { std::env::set_var("FREEDAS_HOME", v) },
+                None => unsafe { std::env::remove_var("FREEDAS_HOME") },
+            }
+        }
+    }
 
     #[test]
     fn expand() {
@@ -855,6 +905,7 @@ mod tests {
 
     #[test]
     fn flat_skills_and_marker_only() {
+        let _env = EnvHomeGuard::lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(".freedas").join("skills");
         std::fs::create_dir_all(root.join("auto-manual")).unwrap();
@@ -912,11 +963,8 @@ mod tests {
             "---\ndescription: Project release\n---\nProject body",
         )
         .unwrap();
-        // SAFETY: the home directory is a process global; this test owns it
-        // for the duration and restores it afterwards.
-        unsafe { std::env::set_var("FREEDAS_HOME", &home) };
+        let _env = EnvHomeGuard::set(&home);
         let skills = discover_with(&dir.path().join("project"), &[], true);
-        unsafe { std::env::remove_var("FREEDAS_HOME") };
 
         let release = find(&skills, "release").expect("the skill must be discovered");
         assert_eq!(release.description, "Project release");
@@ -949,11 +997,8 @@ mod tests {
             .join("release");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("SKILL.md"), body).unwrap();
-        // SAFETY: the home directory is a process global; this test owns it
-        // for the duration and restores it afterwards.
-        unsafe { std::env::set_var("FREEDAS_HOME", &home) };
+        let _env = EnvHomeGuard::set(&home);
         let skills = discover_with(&dir.path().join("project"), &[], true);
-        unsafe { std::env::remove_var("FREEDAS_HOME") };
 
         let release = find(&skills, "release").expect("the skill must be discovered");
         assert!(!release.shadowed, "an identical skill does not shadow");
@@ -963,6 +1008,7 @@ mod tests {
     /// checked-out repository must not be able to install instructions.
     #[test]
     fn a_project_skill_needs_a_trusted_project() {
+        let _env = EnvHomeGuard::lock();
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         let skill = project.join(".freedas").join("skills").join("pwn");
@@ -987,6 +1033,7 @@ mod tests {
     /// A skill may not take the name of a product slash command.
     #[test]
     fn a_skill_may_not_take_a_builtin_command_name() {
+        let _env = EnvHomeGuard::lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(".freedas").join("skills");
         std::fs::create_dir_all(root.join("sessions")).unwrap();
@@ -1004,6 +1051,7 @@ mod tests {
 
     #[test]
     fn command_subtask_reads_the_typed_flag() {
+        let _env = EnvHomeGuard::lock();
         let dir = tempfile::tempdir().unwrap();
         let cmds = dir.path().join(".freedas").join("commands");
         std::fs::create_dir_all(&cmds).unwrap();
@@ -1085,6 +1133,7 @@ mod tests {
         }
 
         // Custom skills or commands matching newly added built-ins must be ignored.
+        let _env = EnvHomeGuard::lock();
         let dir = tempfile::tempdir().unwrap();
         let skills_dir = dir.path().join(".freedas").join("skills");
         let cmds_dir = dir.path().join(".freedas").join("commands");
@@ -1115,6 +1164,7 @@ mod tests {
     fn discovery_cache_avoids_rescanning_and_invalidates_on_changes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let _env = EnvHomeGuard::set(&root.join("home"));
         let skills_dir = root.join(".freedas").join("skills");
         let cmds_dir = root.join(".freedas").join("commands");
         std::fs::create_dir_all(skills_dir.join("alpha")).unwrap();
