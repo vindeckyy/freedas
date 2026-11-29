@@ -100,6 +100,10 @@ impl Paths {
         self.data_dir.join("plans")
     }
 
+    pub fn trusted_projects_file(&self) -> PathBuf {
+        self.data_dir.join("trusted_projects.json")
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);

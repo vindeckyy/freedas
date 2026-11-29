@@ -10,6 +10,8 @@ pub mod redact;
 
 pub use config::{
     Config, MemoryConfig, PermissionConfig, RouterConfig, SandboxConfig, StandardsConfig,
+    TuiConfig, is_project_trust_decided, is_project_trusted, save_config_key, save_config_patch,
+    set_project_trusted,
 };
 pub use error::FreedasError;
 pub use id::{MessageId, PartId, SessionId};

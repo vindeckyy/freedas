@@ -1,5 +1,6 @@
 //! OAuth 2.1 for remote MCP servers: protected-resource discovery, dynamic
-//! client registration, PKCE, and a loopback callback.
+//! client registration or pre-registered client credentials, PKCE, scopes,
+//! fixed redirect URIs, and `--no-browser` manual/device fallback.
 
 use base64::Engine;
 use sha2::Digest;
@@ -11,12 +12,45 @@ pub struct Discovery {
     pub registration_endpoint: Option<String>,
 }
 
+/// Extended discovery metadata including optional RFC 8628 device authorization.
+#[derive(Debug, Clone)]
+pub struct FullDiscovery {
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub registration_endpoint: Option<String>,
+    pub device_authorization_endpoint: Option<String>,
+    pub scopes_supported: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct TokenSet {
     pub access_token: String,
     pub refresh_token: Option<String>,
     /// Token endpoint the refresh token was issued by; persisted as
     /// `mcp-<name>-token-url` so `refresh_stored` can rotate the access token.
     pub token_endpoint: Option<String>,
+}
+
+/// Options controlling OAuth 2.1 login for remote MCP servers.
+#[derive(Debug, Clone, Default)]
+pub struct OAuthOptions {
+    /// Pre-registered OAuth client ID (skips Dynamic Client Registration).
+    pub client_id: Option<String>,
+    /// Optional OAuth client secret for confidential clients.
+    pub client_secret: Option<String>,
+    /// Explicit OAuth scopes to request (`scope` parameter).
+    pub scopes: Vec<String>,
+    /// Do not spawn a local browser; print the URL and allow manual paste or
+    /// device-code authorization.
+    pub no_browser: bool,
+    /// Fixed redirect URI (overrides default `http://127.0.0.1:<port>/callback`).
+    pub redirect_uri: Option<String>,
+    /// Fixed port for the loopback callback listener (`0` / `None` = ephemeral).
+    pub callback_port: Option<u16>,
+    /// Explicit RFC 8707 `resource` indicator (defaults to `server_url`).
+    pub resource: Option<String>,
+    /// Force RFC 8628 device authorization grant when supported by the AS.
+    pub device_flow: bool,
 }
 
 fn is_loopback(url: &reqwest::Url) -> bool {
@@ -56,6 +90,17 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Option<serde_json::Val
 
 /// Discover the authorization server for a remote MCP endpoint.
 pub async fn discover(server_url: &str) -> Result<Discovery, String> {
+    let full = discover_full(server_url).await?;
+    Ok(Discovery {
+        authorization_endpoint: full.authorization_endpoint,
+        token_endpoint: full.token_endpoint,
+        registration_endpoint: full.registration_endpoint,
+    })
+}
+
+/// Discover full authorization server metadata including device flow and
+/// advertised scopes.
+pub async fn discover_full(server_url: &str) -> Result<FullDiscovery, String> {
     require_https("mcp server url", server_url)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -73,18 +118,24 @@ pub async fn discover(server_url: &str) -> Result<Discovery, String> {
         .map(str::to_string)
         .unwrap_or_else(|| base.clone());
     require_https("authorization server issuer", &issuer)?;
-    let meta = get_json(
+    let issuer_trimmed = issuer.trim_end_matches('/');
+    let meta = match get_json(
         &client,
-        &format!("{issuer}/.well-known/oauth-authorization-server"),
+        &format!("{issuer_trimmed}/.well-known/oauth-authorization-server"),
     )
     .await
-    .or(get_json(
-        &client,
-        &format!("{issuer}/.well-known/openid-configuration"),
-    )
-    .await)
+    {
+        Some(m) => Some(m),
+        None => {
+            get_json(
+                &client,
+                &format!("{issuer_trimmed}/.well-known/openid-configuration"),
+            )
+            .await
+        }
+    }
     .ok_or("no authorization server metadata")?;
-    let discovery = Discovery {
+    let discovery = FullDiscovery {
         authorization_endpoint: meta["authorization_endpoint"]
             .as_str()
             .ok_or("no authorization_endpoint")?
@@ -94,9 +145,23 @@ pub async fn discover(server_url: &str) -> Result<Discovery, String> {
             .ok_or("no token_endpoint")?
             .to_string(),
         registration_endpoint: meta["registration_endpoint"].as_str().map(str::to_string),
+        device_authorization_endpoint: meta["device_authorization_endpoint"]
+            .as_str()
+            .map(str::to_string),
+        scopes_supported: meta["scopes_supported"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     require_https("authorization endpoint", &discovery.authorization_endpoint)?;
     require_https("token endpoint", &discovery.token_endpoint)?;
+    if let Some(dev) = &discovery.device_authorization_endpoint {
+        require_https("device authorization endpoint", dev)?;
+    }
     Ok(discovery)
 }
 
@@ -111,114 +176,158 @@ fn random_token(len: usize) -> String {
     b64url(&bytes)
 }
 
-/// Run the interactive flow and return the tokens.
+/// Build the authorization URL with PKCE, state, resource, and optional scopes.
+pub fn build_authorization_url(
+    authorization_endpoint: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    code_challenge: &str,
+    state: &str,
+    resource: &str,
+    scopes: &[String],
+) -> Result<String, String> {
+    let mut url = reqwest::Url::parse(authorization_endpoint)
+        .map_err(|e| format!("authorization endpoint: {e}"))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("response_type", "code")
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("code_challenge", code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", state)
+            .append_pair("resource", resource);
+        if !scopes.is_empty() {
+            qp.append_pair("scope", &scopes.join(" "));
+        }
+    }
+    Ok(url.into())
+}
+
+/// Parse a manually pasted OAuth callback URL (`http://.../callback?code=...&state=...`),
+/// query fragment (`code=...&state=...`), or raw authorization code.
+pub fn parse_manual_callback(input: &str, expected_state: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("no authorization code or callback URL entered".into());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed =
+            reqwest::Url::parse(trimmed).map_err(|e| format!("invalid callback URL: {e}"))?;
+        return extract_code_from_pairs(parsed.query_pairs(), expected_state);
+    }
+    if trimmed.contains("code=") || trimmed.contains("error=") {
+        let query = trimmed.trim_start_matches('?');
+        let fake = format!("http://127.0.0.1/callback?{query}");
+        let parsed =
+            reqwest::Url::parse(&fake).map_err(|e| format!("invalid callback parameters: {e}"))?;
+        return extract_code_from_pairs(parsed.query_pairs(), expected_state);
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("invalid authorization code (contains whitespace)".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn extract_code_from_pairs<'a>(
+    pairs: impl Iterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>,
+    expected_state: &str,
+) -> Result<String, String> {
+    let mut code = None;
+    let mut got_state = None;
+    let mut err = None;
+    let mut err_desc = None;
+    for (k, v) in pairs {
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => got_state = Some(v.into_owned()),
+            "error" => err = Some(v.into_owned()),
+            "error_description" => err_desc = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    if let Some(e) = err {
+        return Err(match err_desc {
+            Some(d) => format!("authorization failed: {e}: {d}"),
+            None => format!("authorization failed: {e}"),
+        });
+    }
+    if let Some(s) = got_state.as_deref()
+        && s != expected_state
+    {
+        return Err("OAuth state mismatch in callback".into());
+    }
+    code.filter(|c| !c.is_empty())
+        .ok_or_else(|| "callback carried no authorization code".to_string())
+}
+
+/// Run the interactive OAuth flow with default options.
 pub async fn authorize(server_url: &str) -> Result<TokenSet, String> {
-    let discovery = discover(server_url).await?;
+    authorize_with_options(server_url, &OAuthOptions::default()).await
+}
+
+/// Run OAuth 2.1 authorization with full support for pre-registered
+/// `client_id` / `client_secret`, `--scopes`, fixed `redirect_uri` /
+/// `callback_port`, and `--no-browser` manual paste / device-flow fallback.
+pub async fn authorize_with_options(
+    server_url: &str,
+    opts: &OAuthOptions,
+) -> Result<TokenSet, String> {
+    let discovery = discover_full(server_url).await?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    if (opts.device_flow
+        || (opts.no_browser && opts.redirect_uri.is_none() && opts.callback_port.is_none()))
+        && let Some(device_ep) = &discovery.device_authorization_endpoint
+    {
+        return authorize_device_flow(&client, server_url, &discovery, device_ep, opts).await;
+    }
+
+    let (listener, redirect) = resolve_redirect_and_listener(opts).await?;
+    let client_id = resolve_client_id(&client, &discovery, &redirect, opts).await?;
+
     let verifier = random_token(48);
     let challenge = b64url(&sha2::Sha256::digest(verifier.as_bytes()));
     let state = random_token(16);
+    let resource = opts.resource.as_deref().unwrap_or(server_url);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("callback listener: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let redirect = format!("http://127.0.0.1:{port}/callback");
+    let url = build_authorization_url(
+        &discovery.authorization_endpoint,
+        &client_id,
+        &redirect,
+        &challenge,
+        &state,
+        resource,
+        &opts.scopes,
+    )?;
 
-    let client = reqwest::Client::new();
-    let client_id = if let Some(reg) = &discovery.registration_endpoint {
-        require_https("registration endpoint", reg)?;
-        let resp = client
-            .post(reg)
-            .json(&serde_json::json!({
-                "client_name": "freedas",
-                "redirect_uris": [redirect],
-                "grant_types": ["authorization_code", "refresh_token"],
-                "response_types": ["code"],
-                "token_endpoint_auth_method": "none",
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("client registration: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("client registration failed: {}", resp.status()));
-        }
-        let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-        v["client_id"]
-            .as_str()
-            .ok_or("registration returned no client_id")?
-            .to_string()
-    } else {
-        return Err("authorization server has no registration endpoint".into());
-    };
-
-    let mut url = reqwest::Url::parse(&discovery.authorization_endpoint)
-        .map_err(|e| format!("authorization endpoint: {e}"))?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &client_id)
-        .append_pair("redirect_uri", &redirect)
-        .append_pair("code_challenge", &challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("state", &state)
-        .append_pair("resource", server_url);
     println!("open this URL to authorize:\n{url}");
-    let _ = std::process::Command::new("open")
-        .arg(url.as_str())
-        .status();
-    let _ = std::process::Command::new("xdg-open")
-        .arg(url.as_str())
-        .status();
+    if !opts.no_browser {
+        open_browser(&url);
+    } else {
+        println!(
+            "no-browser mode: paste the redirected callback URL or authorization code once authorized:"
+        );
+    }
 
-    let accept = async {
-        let (mut stream, _) = listener.accept().await.ok()?;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).await.ok()?;
-        let request = String::from_utf8_lossy(&buf[..n]).to_string();
-        let line = request.lines().next()?;
-        let path = line.split_whitespace().nth(1)?;
-        // Percent-decode via URL parsing; auth codes may carry reserved chars.
-        let mut code = None;
-        let mut got_state = None;
-        let fake = format!("http://127.0.0.1{path}");
-        if let Ok(url) = reqwest::Url::parse(&fake) {
-            for (k, v) in url.query_pairs() {
-                match k.as_ref() {
-                    "code" => code = Some(v.into_owned()),
-                    "state" => got_state = Some(v.into_owned()),
-                    _ => {}
-                }
-            }
-        }
-        let body = "<html><body>Authorization received. You can close this tab.</body></html>";
-        let _ = stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .await;
-        if got_state.as_deref() != Some(state.as_str()) {
-            return None;
-        }
-        code
-    };
-    let code = tokio::time::timeout(Duration::from_secs(180), accept)
-        .await
-        .map_err(|_| "timed out waiting for the browser")?
-        .ok_or("callback carried no code")?;
+    let code = wait_for_auth_code(listener, &state, opts.no_browser).await?;
 
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", redirect.as_str()),
+        ("client_id", client_id.as_str()),
+        ("code_verifier", verifier.as_str()),
+    ];
+    if let Some(secret) = opts.client_secret.as_deref().filter(|s| !s.is_empty()) {
+        form.push(("client_secret", secret));
+    }
     let resp = client
         .post(&discovery.token_endpoint)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
-            ("redirect_uri", redirect.as_str()),
-            ("client_id", client_id.as_str()),
-            ("code_verifier", verifier.as_str()),
-        ])
+        .form(&form)
         .send()
         .await
         .map_err(|e| format!("token exchange: {e}"))?;
@@ -232,23 +341,312 @@ pub async fn authorize(server_url: &str) -> Result<TokenSet, String> {
             .ok_or("no access_token")?
             .to_string(),
         refresh_token: v["refresh_token"].as_str().map(str::to_string),
-        token_endpoint: Some(discovery.token_endpoint.clone()),
+        token_endpoint: Some(discovery.token_endpoint),
     })
+}
+
+async fn resolve_redirect_and_listener(
+    opts: &OAuthOptions,
+) -> Result<(Option<tokio::net::TcpListener>, String), String> {
+    if let Some(custom_uri) = opts.redirect_uri.as_deref().filter(|s| !s.is_empty()) {
+        require_https("redirect_uri", custom_uri)?;
+        let parsed = reqwest::Url::parse(custom_uri)
+            .map_err(|e| format!("invalid redirect_uri `{custom_uri}`: {e}"))?;
+        if is_loopback(&parsed) {
+            let bind_port = opts.callback_port.or_else(|| parsed.port()).unwrap_or(0);
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
+                .await
+                .map_err(|e| format!("callback listener on port {bind_port}: {e}"))?;
+            if parsed.port().is_none() && opts.callback_port.is_none() {
+                let actual = listener.local_addr().map_err(|e| e.to_string())?.port();
+                let mut rebuilt = parsed;
+                let _ = rebuilt.set_port(Some(actual));
+                return Ok((Some(listener), rebuilt.into()));
+            }
+            return Ok((Some(listener), custom_uri.to_string()));
+        }
+        if !opts.no_browser {
+            return Err(
+                "non-loopback --redirect-uri requires --no-browser so the callback URL/code can be pasted"
+                    .into(),
+            );
+        }
+        return Ok((None, custom_uri.to_string()));
+    }
+
+    let bind_port = opts.callback_port.unwrap_or(0);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
+        .await
+        .map_err(|e| format!("callback listener: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    Ok((Some(listener), format!("http://127.0.0.1:{port}/callback")))
+}
+
+async fn resolve_client_id(
+    client: &reqwest::Client,
+    discovery: &FullDiscovery,
+    redirect_uri: &str,
+    opts: &OAuthOptions,
+) -> Result<String, String> {
+    if let Some(id) = opts.client_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Ok(id.to_string());
+    }
+    let Some(reg) = &discovery.registration_endpoint else {
+        return Err(
+            "authorization server has no registration endpoint; supply a pre-registered --oauth-client-id"
+                .into(),
+        );
+    };
+    require_https("registration endpoint", reg)?;
+    let auth_method = if opts.client_secret.as_deref().is_some_and(|s| !s.is_empty()) {
+        "client_secret_post"
+    } else {
+        "none"
+    };
+    let resp = client
+        .post(reg)
+        .json(&serde_json::json!({
+            "client_name": "freedas",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": auth_method,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("client registration: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("client registration failed: {}", resp.status()));
+    }
+    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    v["client_id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "registration returned no client_id".into())
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).status();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).status();
+    }
+}
+
+async fn accept_loopback(
+    listener: tokio::net::TcpListener,
+    expected_state: &str,
+) -> Result<String, String> {
+    let (mut stream, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("callback accept: {e}"))?;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = [0u8; 4096];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .map_err(|e| format!("callback read: {e}"))?;
+    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+    let line = request
+        .lines()
+        .next()
+        .ok_or("empty callback HTTP request")?;
+    let path = line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("malformed callback HTTP request")?;
+    let fake = format!("http://127.0.0.1{path}");
+    let parsed = reqwest::Url::parse(&fake).map_err(|e| format!("invalid callback path: {e}"))?;
+    let res = extract_code_from_pairs(parsed.query_pairs(), expected_state);
+    let body = if res.is_ok() {
+        "<html><body>Authorization received. You can close this tab.</body></html>"
+    } else {
+        "<html><body>Authorization failed. You can close this tab.</body></html>"
+    };
+    let _ = stream
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+    res
+}
+
+async fn read_manual_code_from_stdin(expected_state: &str) -> Result<String, String> {
+    let line = tokio::task::spawn_blocking(|| {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_line(&mut buf)
+            .map_err(|e| format!("reading authorization code from stdin: {e}"))?;
+        Ok::<String, String>(buf)
+    })
+    .await
+    .map_err(|e| format!("stdin reader failed: {e}"))??;
+    parse_manual_callback(&line, expected_state)
+}
+
+async fn wait_for_auth_code(
+    listener: Option<tokio::net::TcpListener>,
+    expected_state: &str,
+    no_browser: bool,
+) -> Result<String, String> {
+    let wait_fut = async {
+        match (listener, no_browser) {
+            (Some(l), false) => accept_loopback(l, expected_state).await,
+            (Some(l), true) => {
+                tokio::select! {
+                    res = accept_loopback(l, expected_state) => res,
+                    res = read_manual_code_from_stdin(expected_state) => res,
+                }
+            }
+            (None, _) => read_manual_code_from_stdin(expected_state).await,
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(180), wait_fut)
+        .await
+        .map_err(|_| "timed out waiting for authorization".to_string())?
+}
+
+async fn authorize_device_flow(
+    client: &reqwest::Client,
+    server_url: &str,
+    discovery: &FullDiscovery,
+    device_endpoint: &str,
+    opts: &OAuthOptions,
+) -> Result<TokenSet, String> {
+    require_https("device authorization endpoint", device_endpoint)?;
+    let client_id = resolve_client_id(
+        client,
+        discovery,
+        opts.redirect_uri
+            .as_deref()
+            .unwrap_or("http://127.0.0.1/callback"),
+        opts,
+    )
+    .await?;
+
+    let scope_str = opts.scopes.join(" ");
+    let resource = opts.resource.as_deref().unwrap_or(server_url);
+    let mut dev_form: Vec<(&str, &str)> =
+        vec![("client_id", client_id.as_str()), ("resource", resource)];
+    if !scope_str.is_empty() {
+        dev_form.push(("scope", scope_str.as_str()));
+    }
+    let resp = client
+        .post(device_endpoint)
+        .form(&dev_form)
+        .send()
+        .await
+        .map_err(|e| format!("device authorization: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("device authorization failed: {}", resp.status()));
+    }
+    let dev: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let device_code = dev["device_code"]
+        .as_str()
+        .ok_or("device authorization returned no device_code")?;
+    let user_code = dev["user_code"]
+        .as_str()
+        .ok_or("device authorization returned no user_code")?;
+    let verify_uri = dev["verification_uri_complete"]
+        .as_str()
+        .or_else(|| dev["verification_uri"].as_str())
+        .ok_or("device authorization returned no verification_uri")?;
+    let interval_secs = dev["interval"].as_u64().unwrap_or(5).max(1);
+    let expires_in = dev["expires_in"].as_u64().unwrap_or(300).clamp(10, 600);
+
+    println!("open this URL to authorize:\n{verify_uri}\nand enter code: {user_code}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(expires_in);
+    let mut poll_interval = Duration::from_secs(interval_secs);
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("device authorization timed out".into());
+        }
+        tokio::time::sleep(poll_interval).await;
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", device_code),
+            ("client_id", client_id.as_str()),
+        ];
+        if let Some(secret) = opts.client_secret.as_deref().filter(|s| !s.is_empty()) {
+            form.push(("client_secret", secret));
+        }
+        let tok_resp = client
+            .post(&discovery.token_endpoint)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| format!("device token poll: {e}"))?;
+        let status = tok_resp.status();
+        let body: serde_json::Value = tok_resp.json().await.map_err(|e| e.to_string())?;
+        if status.is_success()
+            && let Some(access_token) = body["access_token"].as_str()
+        {
+            return Ok(TokenSet {
+                access_token: access_token.to_string(),
+                refresh_token: body["refresh_token"].as_str().map(str::to_string),
+                token_endpoint: Some(discovery.token_endpoint.clone()),
+            });
+        }
+        match body["error"].as_str() {
+            Some("authorization_pending") => continue,
+            Some("slow_down") => {
+                poll_interval += Duration::from_secs(5);
+                continue;
+            }
+            Some(other) => {
+                let desc = body["error_description"]
+                    .as_str()
+                    .unwrap_or("authorization failed");
+                return Err(format!("device token error: {other}: {desc}"));
+            }
+            None if !status.is_success() => {
+                return Err(format!("device token exchange failed: {status}"));
+            }
+            None => continue,
+        }
+    }
 }
 
 /// Exchange a stored refresh token for a new access token.
 pub async fn refresh(token_endpoint: &str, refresh_token: &str) -> Result<TokenSet, String> {
+    refresh_with_client(token_endpoint, refresh_token, None, None).await
+}
+
+/// Exchange a stored refresh token using optional pre-registered client
+/// credentials.
+pub async fn refresh_with_client(
+    token_endpoint: &str,
+    refresh_token: &str,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+) -> Result<TokenSet, String> {
     require_https("token endpoint", token_endpoint)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
+    let mut form = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+    ];
+    if let Some(id) = client_id.filter(|s| !s.is_empty()) {
+        form.push(("client_id", id));
+    }
+    if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
+        form.push(("client_secret", secret));
+    }
     let resp = client
         .post(token_endpoint)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-        ])
+        .form(&form)
         .send()
         .await
         .map_err(|e| format!("token refresh: {e}"))?;
@@ -264,4 +662,255 @@ pub async fn refresh(token_endpoint: &str, refresh_token: &str) -> Result<TokenS
         refresh_token: v["refresh_token"].as_str().map(str::to_string),
         token_endpoint: Some(token_endpoint.to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorization_url_includes_scopes_and_pkce() {
+        let url = build_authorization_url(
+            "https://auth.example.com/authorize",
+            "cli-123",
+            "http://127.0.0.1:8765/callback",
+            "challenge_abc",
+            "state_xyz",
+            "https://mcp.example.com",
+            &["read:tools".into(), "write:data".into()],
+        )
+        .unwrap();
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        let pairs: std::collections::BTreeMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs.get("client_id").map(String::as_str), Some("cli-123"));
+        assert_eq!(
+            pairs.get("redirect_uri").map(String::as_str),
+            Some("http://127.0.0.1:8765/callback")
+        );
+        assert_eq!(
+            pairs.get("scope").map(String::as_str),
+            Some("read:tools write:data")
+        );
+        assert_eq!(
+            pairs.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(pairs.get("state").map(String::as_str), Some("state_xyz"));
+    }
+
+    #[test]
+    fn parse_manual_callback_validates_state_and_accepts_url_or_raw_code() {
+        assert_eq!(
+            parse_manual_callback(
+                "http://127.0.0.1:9000/callback?code=abc123&state=st1",
+                "st1"
+            )
+            .unwrap(),
+            "abc123"
+        );
+        let err = parse_manual_callback(
+            "http://127.0.0.1:9000/callback?code=abc123&state=wrong",
+            "st1",
+        )
+        .unwrap_err();
+        assert!(err.contains("state mismatch"), "{err}");
+        assert_eq!(
+            parse_manual_callback("raw_code_token", "st1").unwrap(),
+            "raw_code_token"
+        );
+        assert!(parse_manual_callback("   ", "st1").is_err());
+    }
+
+    #[tokio::test]
+    async fn authorize_without_dcr_works_with_pre_registered_client_and_device_flow() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let base_srv = base.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = req.lines().next().unwrap_or("");
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                let resp_json = if path == "/.well-known/oauth-protected-resource" {
+                    serde_json::json!({ "authorization_servers": [base_srv] })
+                } else if path == "/.well-known/oauth-authorization-server" {
+                    // Intentionally omit `registration_endpoint` to test DCR-less flow!
+                    serde_json::json!({
+                        "authorization_endpoint": format!("{base_srv}/authorize"),
+                        "token_endpoint": format!("{base_srv}/token"),
+                        "device_authorization_endpoint": format!("{base_srv}/device"),
+                    })
+                } else if path == "/device" {
+                    assert!(body_part.contains("client_id=pre-id"), "{body_part}");
+                    assert!(body_part.contains("scope=mcp.read"), "{body_part}");
+                    serde_json::json!({
+                        "device_code": "dev-123",
+                        "user_code": "ABCD-1234",
+                        "verification_uri": format!("{base_srv}/verify"),
+                        "interval": 1,
+                        "expires_in": 30,
+                    })
+                } else if path == "/token" {
+                    assert!(body_part.contains("client_id=pre-id"), "{body_part}");
+                    assert!(
+                        body_part.contains("client_secret=pre-secret"),
+                        "{body_part}"
+                    );
+                    serde_json::json!({
+                        "access_token": "tok-ok",
+                        "refresh_token": "ref-ok",
+                    })
+                } else {
+                    serde_json::json!({})
+                };
+                let body = resp_json.to_string();
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        let opts = OAuthOptions {
+            client_id: Some("pre-id".into()),
+            client_secret: Some("pre-secret".into()),
+            scopes: vec!["mcp.read".into()],
+            no_browser: true,
+            device_flow: true,
+            ..Default::default()
+        };
+        let tokens = authorize_with_options(&base, &opts).await.unwrap();
+        assert_eq!(tokens.access_token, "tok-ok");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("ref-ok"));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn authorize_without_dcr_works_with_fixed_redirect_and_pkce_callback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_port = srv_listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{srv_port}");
+        let base_srv = base.clone();
+
+        // Reserve a free port for the fixed redirect_uri test, then drop so
+        // authorize_with_options can bind it.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cb_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let fixed_redirect = format!("http://127.0.0.1:{cb_port}/cb");
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = srv_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = req.lines().next().unwrap_or("");
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                let resp_json = if path == "/.well-known/oauth-protected-resource" {
+                    serde_json::json!({ "authorization_servers": [base_srv] })
+                } else if path == "/.well-known/oauth-authorization-server" {
+                    serde_json::json!({
+                        "authorization_endpoint": format!("{base_srv}/authorize"),
+                        "token_endpoint": format!("{base_srv}/token"),
+                    })
+                } else if path == "/token" {
+                    assert!(body_part.contains("code=auth-code-9"), "{body_part}");
+                    assert!(body_part.contains("client_id=fixed-id"), "{body_part}");
+                    assert!(body_part.contains("client_secret=fixed-sec"), "{body_part}");
+                    assert!(
+                        body_part.contains(&format!(
+                            "redirect_uri=http%3A%2F%2F127.0.0.1%3A{cb_port}%2Fcb"
+                        )),
+                        "{body_part}"
+                    );
+                    serde_json::json!({
+                        "access_token": "pkce-tok",
+                        "refresh_token": "pkce-ref",
+                    })
+                } else {
+                    serde_json::json!({})
+                };
+                let body = resp_json.to_string();
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        // Verify resolve_redirect_and_listener binds the fixed port and preserves redirect_uri.
+        let opts = OAuthOptions {
+            client_id: Some("fixed-id".into()),
+            client_secret: Some("fixed-sec".into()),
+            scopes: vec!["tools".into()],
+            no_browser: true,
+            redirect_uri: Some(fixed_redirect.clone()),
+            callback_port: Some(cb_port),
+            ..Default::default()
+        };
+        let (listener_opt, resolved_redirect) = resolve_redirect_and_listener(&opts).await.unwrap();
+        assert_eq!(resolved_redirect, fixed_redirect);
+        let listener = listener_opt.unwrap();
+        let state = "fixed-state-42";
+        let cb_sender = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let _ = client
+                .get(format!(
+                    "http://127.0.0.1:{cb_port}/cb?code=auth-code-9&state=fixed-state-42"
+                ))
+                .send()
+                .await;
+        });
+        let got_code = accept_loopback(listener, state).await.unwrap();
+        assert_eq!(got_code, "auth-code-9");
+        let _ = cb_sender.await;
+        let tok_res = reqwest::Client::new()
+            .post(format!("{base}/token"))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", got_code.as_str()),
+                ("redirect_uri", resolved_redirect.as_str()),
+                ("client_id", "fixed-id"),
+                ("client_secret", "fixed-sec"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(tok_res["access_token"].as_str(), Some("pkce-tok"));
+        srv.abort();
+    }
 }

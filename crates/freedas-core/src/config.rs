@@ -97,8 +97,22 @@ pub struct Config {
     pub workspace: Option<String>,
     pub theme: Option<String>,
     pub max_steps: u32,
+    pub tui: TuiConfig,
+    pub project_doc_max_bytes: usize,
+    pub project_doc_fallback_filenames: Vec<String>,
+    pub project_root_markers: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+const DEFAULT_PROJECT_DOC_MAX_BYTES: usize = 32_768;
+
+fn default_project_doc_fallback_filenames() -> Vec<String> {
+    vec!["CLAUDE.md".into(), "CONTEXT.md".into()]
+}
+
+fn default_project_root_markers() -> Vec<String> {
+    vec![".git".into()]
 }
 
 impl Default for Config {
@@ -136,9 +150,26 @@ impl Default for Config {
             workspace: None,
             theme: None,
             max_steps: 50,
+            tui: TuiConfig::default(),
+            project_doc_max_bytes: DEFAULT_PROJECT_DOC_MAX_BYTES,
+            project_doc_fallback_filenames: default_project_doc_fallback_filenames(),
+            project_root_markers: default_project_root_markers(),
             extra: BTreeMap::new(),
         }
     }
+}
+
+/// Optional TUI behavior and display preferences.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct TuiConfig {
+    /// Disable alternate screen (`--no-alt-screen` inline scrollback viewport).
+    pub no_alt_screen: bool,
+    /// Ordered statusline items (`None` = built-in defaults, `Some([])` = hidden).
+    #[serde(alias = "status_line")]
+    pub statusline: Option<Vec<String>>,
+    /// Preferred collaboration mode (e.g. `"default"`, `"plan"`).
+    pub collaboration_mode: Option<String>,
 }
 
 impl Config {
@@ -523,6 +554,7 @@ fn load_into(
     merged: &mut serde_json::Value,
     layer: Layer,
     project_trusted: bool,
+    strict: bool,
 ) -> Result<(), FreedasError> {
     if !cand.exists() {
         return Ok(());
@@ -537,6 +569,16 @@ fn load_into(
             cand.display()
         )));
     }
+    if strict {
+        let unknown = check_unknown_fields(&json);
+        if !unknown.is_empty() {
+            return Err(FreedasError::Config(format!(
+                "{}: unknown config field(s): {}",
+                cand.display(),
+                unknown.join(", ")
+            )));
+        }
+    }
     tracing::info!(layer = ?layer, path = %cand.display(), "loaded config layer");
     missing_env_vars_error(&json, cand)?;
     let base = cand.parent().unwrap_or(Path::new("."));
@@ -546,7 +588,7 @@ fn load_into(
     // merge can append them instead of replacing the ones below.
     normalize_permission_rules(&mut substituted);
     if layer == Layer::Project {
-        sanitize_project_layer(&mut substituted, cand, project_trusted);
+        sanitize_project_layer(&mut substituted, cand, project_trusted, strict);
         // A checked-out repository may narrow the operator's posture, never
         // widen it. The tag lets the permission engine keep that boundary:
         // a project rule can deny or ask, it cannot allow.
@@ -657,7 +699,7 @@ fn warn_permissive_config(_cand: &Path, _layer: Layer) {}
 /// execution trust or sandbox/permission posture, so letting a repo set them
 /// would make the gates they control meaningless. The user can still set
 /// them in global config, `FREEDAS_CONFIG`, or CLI flags.
-fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bool) {
+fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bool, strict: bool) {
     // trust_project_code is always stripped from the project layer: the gate
     // cannot be opened by the very code it gates.
     if json
@@ -745,53 +787,210 @@ fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bo
         }
     }
     // Unknown keys ride through `extra` silently; name them for project files.
-    const KNOWN: &[&str] = &[
-        "$schema",
-        "schema",
-        "model",
-        "small_model",
-        "variant",
-        "permission_mode",
-        "default_agent",
-        "subagent_depth",
-        "disabled_providers",
-        "instructions",
-        "skills",
-        "permission",
-        "memory",
-        "router",
-        "standards",
-        "sandbox",
-        "snapshots",
-        "trust_project_code",
-        "mcp",
-        "mcp_defer_threshold",
-        "plugin",
-        "server",
-        "websearch",
-        "providers",
-        "profiles",
-        "profile",
-        "hooks_enabled",
-        "notify",
-        "vim_mode",
-        "telemetry",
-        "workspace",
-        "theme",
-        "max_steps",
-    ];
-    let unknown: Vec<&str> = obj
-        .keys()
-        .map(|k| k.as_str())
-        .filter(|k| !KNOWN.contains(k))
-        .collect();
-    if !unknown.is_empty() {
-        eprintln!(
-            "warning: {}: unknown config keys (ignored unless consumed downstream): {}",
-            cand.display(),
-            unknown.join(", ")
-        );
+    if !strict {
+        let top_known = top_level_known_keys();
+        let unknown: Vec<&str> = obj
+            .keys()
+            .map(|k| k.as_str())
+            .filter(|k| !top_known.contains(*k))
+            .collect();
+        if !unknown.is_empty() {
+            eprintln!(
+                "warning: {}: unknown config keys (ignored unless consumed downstream): {}",
+                cand.display(),
+                unknown.join(", ")
+            );
+        }
     }
+}
+
+fn struct_keys<T: serde::Serialize + Default>() -> std::collections::BTreeSet<String> {
+    match serde_json::to_value(T::default()) {
+        Ok(serde_json::Value::Object(map)) => map.into_iter().map(|(k, _)| k).collect(),
+        _ => std::collections::BTreeSet::new(),
+    }
+}
+
+fn top_level_known_keys() -> &'static std::collections::BTreeSet<String> {
+    static KEYS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys = struct_keys::<Config>();
+        keys.insert("$schema".to_string());
+        keys.insert("environment".to_string());
+        keys
+    })
+}
+
+fn check_object_keys(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    prefix: &str,
+    known: &std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    for k in obj.keys() {
+        if !known.contains(k) {
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            out.push(path);
+        }
+    }
+}
+
+fn validate_config_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    prefix: &str,
+    allow_profile_fields: bool,
+    out: &mut Vec<String>,
+) {
+    let top_known = top_level_known_keys();
+    for (k, v) in obj {
+        let field_path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        if !top_known.contains(k) {
+            out.push(field_path);
+            continue;
+        }
+        if !allow_profile_fields && matches!(k.as_str(), "profile" | "profiles") {
+            out.push(field_path);
+            continue;
+        }
+        match k.as_str() {
+            "tui" => {
+                if let Some(m) = v.as_object() {
+                    let mut known = struct_keys::<TuiConfig>();
+                    known.insert("status_line".to_string());
+                    check_object_keys(m, &field_path, &known, out);
+                }
+            }
+            "memory" => {
+                if let Some(m) = v.as_object() {
+                    let known = struct_keys::<MemoryConfig>();
+                    check_object_keys(m, &field_path, &known, out);
+                    if let Some(rec) = m.get("recall").and_then(|r| r.as_object()) {
+                        let rec_known = struct_keys::<RecallConfig>();
+                        check_object_keys(rec, &format!("{field_path}.recall"), &rec_known, out);
+                    }
+                    if let Some(dis) = m.get("distill").and_then(|d| d.as_object()) {
+                        let dis_known = struct_keys::<DistillConfig>();
+                        check_object_keys(dis, &format!("{field_path}.distill"), &dis_known, out);
+                    }
+                }
+            }
+            "router" => {
+                if let Some(m) = v.as_object() {
+                    let known = struct_keys::<RouterConfig>();
+                    check_object_keys(m, &field_path, &known, out);
+                }
+            }
+            "standards" => {
+                if let Some(m) = v.as_object() {
+                    let known = struct_keys::<StandardsConfig>();
+                    check_object_keys(m, &field_path, &known, out);
+                }
+            }
+            "sandbox" => {
+                if let Some(m) = v.as_object() {
+                    let known = struct_keys::<SandboxConfig>();
+                    check_object_keys(m, &field_path, &known, out);
+                }
+            }
+            "server" => {
+                if let Some(m) = v.as_object() {
+                    let known = struct_keys::<ServerConfig>();
+                    check_object_keys(m, &field_path, &known, out);
+                }
+            }
+            "websearch" => {
+                if let Some(m) = v.as_object() {
+                    let known = struct_keys::<WebSearchConfig>();
+                    check_object_keys(m, &field_path, &known, out);
+                }
+            }
+            "providers" => {
+                if let Some(provs) = v.as_object() {
+                    let known = struct_keys::<CustomProviderConfig>();
+                    for (name, pv) in provs {
+                        if let Some(pm) = pv.as_object() {
+                            check_object_keys(pm, &format!("{field_path}.{name}"), &known, out);
+                        }
+                    }
+                }
+            }
+            "mcp" => {
+                if let Some(mcps) = v.as_object() {
+                    let known = struct_keys::<McpServerConfig>();
+                    for (name, mv) in mcps {
+                        if let Some(mm) = mv.as_object() {
+                            check_object_keys(mm, &format!("{field_path}.{name}"), &known, out);
+                        }
+                    }
+                }
+            }
+            "profiles" => {
+                if let Some(profiles) = v.as_object() {
+                    for (name, pv) in profiles {
+                        if let Some(pm) = pv.as_object() {
+                            validate_config_object(pm, &format!("{field_path}.{name}"), false, out);
+                        }
+                    }
+                }
+            }
+            "plugin" => {
+                if let Some(arr) = v.as_array() {
+                    for (idx, item) in arr.iter().enumerate() {
+                        if let Some(pm) = item.as_object() {
+                            let known = ["package", "options"]
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect();
+                            check_object_keys(pm, &format!("{field_path}[{idx}]"), &known, out);
+                        }
+                    }
+                }
+            }
+            "permission" => {
+                if let Some(perm) = v.as_object()
+                    && let Some(rules) = perm.get("rules").and_then(|r| r.as_array())
+                {
+                    let known = ["action", "resource", "effect", "source"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
+                    for (idx, rule) in rules.iter().enumerate() {
+                        if let Some(rm) = rule.as_object() {
+                            check_object_keys(
+                                rm,
+                                &format!("{field_path}.rules[{idx}]"),
+                                &known,
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Return dotted paths for any unknown configuration keys in a JSON object
+/// representing a config layer or CLI override tree.
+pub fn check_unknown_fields(value: &serde_json::Value) -> Vec<String> {
+    let Some(obj) = value.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    validate_config_object(obj, "", true, &mut out);
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn strip_key(json: &mut serde_json::Value, cand: &Path, key: &str) {
@@ -1306,9 +1505,28 @@ pub fn load_with_options(paths: &Paths, opts: &LoadOptions) -> Result<Config, Fr
     load_detailed(paths, opts).map(|(cfg, _)| cfg)
 }
 
+pub fn load_with_options_strict(paths: &Paths, opts: &LoadOptions) -> Result<Config, FreedasError> {
+    load_detailed_strict(paths, opts).map(|(cfg, _)| cfg)
+}
+
 pub fn load_detailed(
     paths: &Paths,
     opts: &LoadOptions,
+) -> Result<(Config, Vec<ConfigLayerInfo>), FreedasError> {
+    load_detailed_with_strict(paths, opts, false)
+}
+
+pub fn load_detailed_strict(
+    paths: &Paths,
+    opts: &LoadOptions,
+) -> Result<(Config, Vec<ConfigLayerInfo>), FreedasError> {
+    load_detailed_with_strict(paths, opts, true)
+}
+
+pub fn load_detailed_with_strict(
+    paths: &Paths,
+    opts: &LoadOptions,
+    strict: bool,
 ) -> Result<(Config, Vec<ConfigLayerInfo>), FreedasError> {
     let mut merged = serde_json::json!({});
     let mut layers = Vec::new();
@@ -1318,7 +1536,7 @@ pub fn load_detailed(
         tracing::warn!("FREEDAS_CONFIG={explicit}: this file replaces all config layers");
         let path = Path::new(&explicit);
         let existed = path.exists();
-        load_into(path, &mut merged, Layer::Global, true)?;
+        load_into(path, &mut merged, Layer::Global, true, strict)?;
         layers.push(ConfigLayerInfo {
             layer: "explicit".into(),
             source: explicit,
@@ -1332,7 +1550,7 @@ pub fn load_detailed(
                 Layer::Global
             };
             let existed = cand.exists();
-            load_into(&cand, &mut merged, layer, false)?;
+            load_into(&cand, &mut merged, layer, false, strict)?;
             if existed {
                 layers.push(ConfigLayerInfo {
                     layer: match layer {
@@ -1383,6 +1601,16 @@ pub fn load_detailed(
                     && let Some(settings) = obj.get("settings")
                     && settings.is_object()
                 {
+                    if strict {
+                        let unknown = check_unknown_fields(settings);
+                        if !unknown.is_empty() {
+                            return Err(FreedasError::Config(format!(
+                                "{}: unknown config field(s): {}",
+                                org_cache.display(),
+                                unknown.join(", ")
+                            )));
+                        }
+                    }
                     tracing::info!(path = %org_cache.display(), "loaded org settings cache layer");
                     let mut layer = settings.clone();
                     if let Some(o) = layer.as_object_mut() {
@@ -1398,10 +1626,11 @@ pub fn load_detailed(
             }
         }
         if !opts.disable_project {
-            let trusted = project_trust_enabled(&merged);
+            let trusted =
+                project_trust_enabled(&merged) || is_project_trusted(paths, &paths.project_root);
             for cand in project_candidates(paths, ancestors_enabled()) {
                 let existed = cand.exists();
-                load_into(&cand, &mut merged, Layer::Project, trusted)?;
+                load_into(&cand, &mut merged, Layer::Project, trusted, strict)?;
                 if existed {
                     layers.push(ConfigLayerInfo {
                         layer: "project".into(),
@@ -1484,13 +1713,28 @@ pub fn load_detailed(
         });
     }
 
-    for expr in &opts.overrides {
-        apply_override(&mut merged, expr)?;
-        layers.push(ConfigLayerInfo {
-            layer: "override".into(),
-            source: expr.clone(),
-            status: "applied".into(),
-        });
+    if !opts.overrides.is_empty() {
+        let mut override_tree = serde_json::json!({});
+        for expr in &opts.overrides {
+            apply_override(&mut merged, expr)?;
+            if strict {
+                apply_override(&mut override_tree, expr)?;
+            }
+            layers.push(ConfigLayerInfo {
+                layer: "override".into(),
+                source: expr.clone(),
+                status: "applied".into(),
+            });
+        }
+        if strict {
+            let unknown = check_unknown_fields(&override_tree);
+            if !unknown.is_empty() {
+                return Err(FreedasError::Config(format!(
+                    "cli override: unknown config field(s): {}",
+                    unknown.join(", ")
+                )));
+            }
+        }
     }
 
     let user_permission = merged.get("permission").is_some();
@@ -1527,6 +1771,7 @@ pub fn load_detailed(
     if std::env::var("FREEDAS_TRUST_PROJECT_CODE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+        || (!opts.disable_project && is_project_trusted(paths, &paths.project_root))
     {
         config.trust_project_code = true;
     }
@@ -1604,6 +1849,528 @@ fn loaded_global_config(paths: &crate::paths::Paths) -> PathBuf {
     }
 }
 
+fn line_ending(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn line_indent_at(text: &str, byte_idx: usize) -> &str {
+    let line_start = text[..byte_idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let bytes = text.as_bytes();
+    let mut end = line_start;
+    while end < byte_idx && matches!(bytes[end], b' ' | b'\t') {
+        end += 1;
+    }
+    &text[line_start..end]
+}
+
+fn format_value_indented(
+    value: &serde_json::Value,
+    indent: &str,
+    eol: &str,
+) -> Result<String, FreedasError> {
+    let pretty =
+        serde_json::to_string_pretty(value).map_err(|e| FreedasError::Config(e.to_string()))?;
+    let mut out = String::with_capacity(pretty.len() + indent.len() * 4);
+    for (idx, line) in pretty.lines().enumerate() {
+        if idx > 0 {
+            out.push_str(eol);
+            out.push_str(indent);
+        }
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
+fn build_nested_value(segments: &[&str], value: &serde_json::Value) -> serde_json::Value {
+    let mut current = value.clone();
+    for seg in segments.iter().rev() {
+        let mut map = serde_json::Map::new();
+        map.insert((*seg).to_string(), current);
+        current = serde_json::Value::Object(map);
+    }
+    current
+}
+
+fn patch_object_at(
+    source: &str,
+    obj: &jsonc_parser::ast::Object<'_>,
+    tokens: &[jsonc_parser::tokens::TokenAndRange<'_>],
+    segments: &[&str],
+    value: &serde_json::Value,
+    eol: &str,
+) -> Result<String, FreedasError> {
+    use jsonc_parser::common::Ranged;
+    use jsonc_parser::tokens::Token;
+
+    let key = segments[0];
+    if let Some(prop) = obj.get(key) {
+        if segments.len() == 1 {
+            let val_range = prop.value.range();
+            let prop_indent = line_indent_at(source, prop.range().start);
+            let replacement = format_value_indented(value, prop_indent, eol)?;
+            let mut out = String::with_capacity(source.len() + replacement.len());
+            out.push_str(&source[..val_range.start]);
+            out.push_str(&replacement);
+            out.push_str(&source[val_range.end..]);
+            return Ok(out);
+        }
+        if let jsonc_parser::ast::Value::Object(child_obj) = &prop.value {
+            return patch_object_at(source, child_obj, tokens, &segments[1..], value, eol);
+        }
+        let val_range = prop.value.range();
+        let prop_indent = line_indent_at(source, prop.range().start);
+        let nested = build_nested_value(&segments[1..], value);
+        let replacement = format_value_indented(&nested, prop_indent, eol)?;
+        let mut out = String::with_capacity(source.len() + replacement.len());
+        out.push_str(&source[..val_range.start]);
+        out.push_str(&replacement);
+        out.push_str(&source[val_range.end..]);
+        return Ok(out);
+    }
+
+    let val_to_insert = if segments.len() == 1 {
+        value.clone()
+    } else {
+        build_nested_value(&segments[1..], value)
+    };
+    let key_json = serde_json::to_string(key).map_err(|e| FreedasError::Config(e.to_string()))?;
+    let obj_range = obj.range();
+    let close_brace = obj_range.end.saturating_sub(1);
+    let inner = &source[obj_range.start + 1..close_brace];
+    let obj_indent = line_indent_at(source, obj_range.start);
+
+    if obj.properties.is_empty() {
+        let child_indent = format!("{obj_indent}  ");
+        let val_str = format_value_indented(&val_to_insert, &child_indent, eol)?;
+        if !inner.contains('\n') {
+            if inner.trim().is_empty() {
+                let replacement =
+                    format!("{{{eol}{child_indent}{key_json}: {val_str}{eol}{obj_indent}}}");
+                let mut out = String::with_capacity(source.len() + replacement.len());
+                out.push_str(&source[..obj_range.start]);
+                out.push_str(&replacement);
+                out.push_str(&source[obj_range.end..]);
+                return Ok(out);
+            }
+            let addition = format!("{eol}{child_indent}{key_json}: {val_str}{eol}{obj_indent}");
+            let mut out = String::with_capacity(source.len() + addition.len());
+            out.push_str(&source[..close_brace]);
+            out.push_str(&addition);
+            out.push_str(&source[close_brace..]);
+            return Ok(out);
+        }
+        let insert_pos = scan_back_horizontal_ws(source, close_brace);
+        let addition = format!("{child_indent}{key_json}: {val_str}{eol}");
+        let mut out = String::with_capacity(source.len() + addition.len());
+        out.push_str(&source[..insert_pos]);
+        out.push_str(&addition);
+        out.push_str(&source[insert_pos..]);
+        return Ok(out);
+    }
+
+    let last = obj.properties.last().expect("non-empty properties");
+    let last_val_end = last.value.range().end;
+    let trailing_comma = tokens.iter().find(|t| {
+        matches!(t.token, Token::Comma)
+            && t.range.start >= last_val_end
+            && t.range.end <= close_brace
+    });
+
+    if !inner.contains('\n') {
+        let compact = serde_json::to_string(&val_to_insert)
+            .map_err(|e| FreedasError::Config(e.to_string()))?;
+        return if let Some(comma) = trailing_comma {
+            let addition = format!(" {key_json}: {compact},");
+            let mut out = String::with_capacity(source.len() + addition.len());
+            out.push_str(&source[..comma.range.end]);
+            out.push_str(&addition);
+            out.push_str(&source[comma.range.end..]);
+            Ok(out)
+        } else {
+            let addition = format!(", {key_json}: {compact}");
+            let mut out = String::with_capacity(source.len() + addition.len());
+            out.push_str(&source[..last_val_end]);
+            out.push_str(&addition);
+            out.push_str(&source[last_val_end..]);
+            Ok(out)
+        };
+    }
+
+    let child_indent = line_indent_at(source, last.range().start);
+    let val_str = format_value_indented(&val_to_insert, child_indent, eol)?;
+    let insert_pos = scan_back_horizontal_ws(source, close_brace);
+    let has_newline_after_last = source[last_val_end..insert_pos].contains('\n');
+    if has_newline_after_last {
+        if trailing_comma.is_some() {
+            let addition = format!("{child_indent}{key_json}: {val_str},{eol}");
+            let mut out = String::with_capacity(source.len() + addition.len());
+            out.push_str(&source[..insert_pos]);
+            out.push_str(&addition);
+            out.push_str(&source[insert_pos..]);
+            Ok(out)
+        } else {
+            let addition = format!("{child_indent}{key_json}: {val_str}{eol}");
+            let mut out = String::with_capacity(source.len() + addition.len() + 1);
+            out.push_str(&source[..last_val_end]);
+            out.push(',');
+            out.push_str(&source[last_val_end..insert_pos]);
+            out.push_str(&addition);
+            out.push_str(&source[insert_pos..]);
+            Ok(out)
+        }
+    } else if let Some(comma) = trailing_comma {
+        let addition = format!("{eol}{child_indent}{key_json}: {val_str},{eol}{obj_indent}");
+        let mut out = String::with_capacity(source.len() + addition.len());
+        out.push_str(&source[..comma.range.end]);
+        out.push_str(&addition);
+        out.push_str(&source[close_brace..]);
+        Ok(out)
+    } else {
+        let addition = format!(",{eol}{child_indent}{key_json}: {val_str}{eol}{obj_indent}");
+        let mut out = String::with_capacity(source.len() + addition.len());
+        out.push_str(&source[..last_val_end]);
+        out.push_str(&addition);
+        out.push_str(&source[close_brace..]);
+        Ok(out)
+    }
+}
+
+fn scan_back_horizontal_ws(text: &str, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos > 0 && matches!(bytes[pos - 1], b' ' | b'\t') {
+        pos -= 1;
+    }
+    pos
+}
+
+/// Update or insert a dotted config path inside a JSONC document while
+/// preserving existing comments, formatting, and trailing commas.
+pub fn patch_jsonc_path(
+    source: &str,
+    dotted_path: &str,
+    value: &serde_json::Value,
+) -> Result<String, FreedasError> {
+    let segments: Vec<&str> = dotted_path.split('.').collect();
+    if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
+        return Err(FreedasError::Config(format!(
+            "invalid config path `{dotted_path}`"
+        )));
+    }
+    let eol = line_ending(source);
+    let parse_opts = jsonc_parser::ParseOptions::default();
+    let collect_opts = jsonc_parser::CollectOptions {
+        tokens: true,
+        comments: jsonc_parser::CommentCollectionStrategy::Off,
+    };
+    let ast = jsonc_parser::parse_to_ast(source, &collect_opts, &parse_opts)
+        .map_err(|e| FreedasError::Config(format!("invalid JSONC: {e}")))?;
+
+    let updated = match &ast.value {
+        None => {
+            let root = build_nested_value(&segments, value);
+            let body = serde_json::to_string_pretty(&root)
+                .map_err(|e| FreedasError::Config(e.to_string()))?;
+            let body = if eol == "\r\n" {
+                body.replace('\n', eol)
+            } else {
+                body
+            };
+            if source.trim().is_empty() && source.is_empty() {
+                format!("{body}{eol}")
+            } else if source.ends_with('\n') {
+                format!("{source}{body}{eol}")
+            } else {
+                format!("{source}{eol}{body}{eol}")
+            }
+        }
+        Some(jsonc_parser::ast::Value::Object(root_obj)) => {
+            let tokens = ast.tokens.as_deref().unwrap_or(&[]);
+            patch_object_at(source, root_obj, tokens, &segments, value, eol)?
+        }
+        Some(_) => {
+            return Err(FreedasError::Config(
+                "config root must be a JSON object".into(),
+            ));
+        }
+    };
+
+    jsonc_parser::parse_to_serde_value::<serde_json::Value>(&updated, &parse_opts)
+        .map_err(|e| FreedasError::Config(format!("patched JSONC invalid: {e}")))?;
+    Ok(updated)
+}
+
+/// Apply a JSON object patch onto a JSONC document while preserving existing
+/// comments and formatting. Nested objects merge key-by-key; scalar, array,
+/// and null leaves replace or insert their target keys.
+pub fn patch_jsonc_object(source: &str, patch: &serde_json::Value) -> Result<String, FreedasError> {
+    let Some(obj) = patch.as_object() else {
+        return Err(FreedasError::Config(
+            "config patch must be a JSON object".into(),
+        ));
+    };
+    let mut current = source.to_string();
+    if obj.is_empty() {
+        if !current.trim().is_empty() {
+            let v: serde_json::Value =
+                jsonc_parser::parse_to_serde_value(&current, &Default::default())
+                    .map_err(|e| FreedasError::Config(format!("invalid JSONC: {e}")))?;
+            if !v.is_null() && !v.is_object() {
+                return Err(FreedasError::Config(
+                    "config root must be a JSON object".into(),
+                ));
+            }
+        }
+        return Ok(current);
+    }
+
+    fn apply_entries(
+        buf: &mut String,
+        prefix: &mut Vec<String>,
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), FreedasError> {
+        for (k, v) in map {
+            if k.contains('.') {
+                return Err(FreedasError::Config(format!(
+                    "config patch key `{k}` cannot contain `.`"
+                )));
+            }
+            prefix.push(k.clone());
+            if let Some(child_map) = v.as_object()
+                && !child_map.is_empty()
+            {
+                apply_entries(buf, prefix, child_map)?;
+            } else {
+                let dotted = prefix.join(".");
+                *buf = patch_jsonc_path(buf, &dotted, v)?;
+            }
+            prefix.pop();
+        }
+        Ok(())
+    }
+
+    let mut prefix = Vec::new();
+    apply_entries(&mut current, &mut prefix, obj)?;
+    Ok(current)
+}
+
+fn read_existing_config_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn ensure_private_parent(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(parent)
+                && meta.permissions().mode() & 0o077 != 0
+            {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Comment-preserving atomic `0600` update of one dotted key in `target`.
+/// Returns the previous file bytes (`None` if the file did not exist).
+pub fn save_config_key_to_file(
+    target: &Path,
+    dotted_path: &str,
+    value: &serde_json::Value,
+) -> std::io::Result<Option<Vec<u8>>> {
+    ensure_private_parent(target)?;
+    let previous = read_existing_config_bytes(target)?;
+    let source = match previous.as_deref() {
+        None => String::new(),
+        Some(bytes) => String::from_utf8(bytes.to_vec()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: invalid UTF-8: {e}", target.display()),
+            )
+        })?,
+    };
+    let updated = patch_jsonc_path(&source, dotted_path, value).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {e}", target.display()),
+        )
+    })?;
+    write_atomic(target, updated.as_bytes())?;
+    Ok(previous)
+}
+
+/// Comment-preserving atomic `0600` update of one dotted key in the active
+/// global config file (`freedas.jsonc` if present, otherwise `freedas.json`).
+pub fn save_config_key(
+    paths: &crate::paths::Paths,
+    dotted_path: &str,
+    value: &serde_json::Value,
+) -> std::io::Result<(PathBuf, Option<Vec<u8>>)> {
+    let target = loaded_global_config(paths);
+    let prev = save_config_key_to_file(&target, dotted_path, value)?;
+    Ok((target, prev))
+}
+
+/// Comment-preserving atomic `0600` merge-patch of a JSON object into `target`.
+/// Returns the previous file bytes (`None` if the file did not exist).
+pub fn save_config_patch_to_file(
+    target: &Path,
+    patch: &serde_json::Value,
+) -> std::io::Result<Option<Vec<u8>>> {
+    ensure_private_parent(target)?;
+    let previous = read_existing_config_bytes(target)?;
+    let source = match previous.as_deref() {
+        None => String::new(),
+        Some(bytes) => String::from_utf8(bytes.to_vec()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: invalid UTF-8: {e}", target.display()),
+            )
+        })?,
+    };
+    let updated = patch_jsonc_object(&source, patch).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {e}", target.display()),
+        )
+    })?;
+    write_atomic(target, updated.as_bytes())?;
+    Ok(previous)
+}
+
+/// Comment-preserving atomic `0600` merge-patch of a JSON object into the
+/// active global config file (`freedas.jsonc` if present, else `freedas.json`).
+pub fn save_config_patch(
+    paths: &crate::paths::Paths,
+    patch: &serde_json::Value,
+) -> std::io::Result<(PathBuf, Option<Vec<u8>>)> {
+    let target = loaded_global_config(paths);
+    let prev = save_config_patch_to_file(&target, patch)?;
+    Ok((target, prev))
+}
+
+fn canonical_project_key(project_dir: &Path) -> String {
+    project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn parse_trust_entry(v: &serde_json::Value) -> Option<bool> {
+    match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "trusted" | "true" => Some(true),
+            "untrusted" | "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn load_trusted_projects_map(
+    file: &Path,
+) -> std::io::Result<std::collections::BTreeMap<String, serde_json::Value>> {
+    match std::fs::symlink_metadata(file) {
+        Ok(_) => {
+            if !org_cache_ok(file) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} is not a private regular file (expected 0600 regular file)",
+                        file.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        Err(e) => return Err(e),
+    }
+    let text = std::fs::read_to_string(file)?;
+    if text.trim().is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    serde_json::from_str(&text).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {e}", file.display()),
+        )
+    })
+}
+
+/// Whether `project_dir` has been explicitly trusted by the user in the
+/// per-project trust store (`<data_dir>/trusted_projects.json`).
+pub fn is_project_trusted(paths: &Paths, project_dir: &Path) -> bool {
+    let file = paths.trusted_projects_file();
+    let Ok(map) = load_trusted_projects_map(&file) else {
+        return false;
+    };
+    let key = canonical_project_key(project_dir);
+    map.get(&key).and_then(parse_trust_entry).unwrap_or(false)
+}
+
+/// Whether the user has recorded an explicit trust decision (trusted OR
+/// untrusted) for `project_dir` in `<data_dir>/trusted_projects.json`.
+pub fn is_project_trust_decided(paths: &Paths, project_dir: &Path) -> bool {
+    let file = paths.trusted_projects_file();
+    let Ok(map) = load_trusted_projects_map(&file) else {
+        return false;
+    };
+    let key = canonical_project_key(project_dir);
+    map.get(&key).and_then(parse_trust_entry).is_some()
+}
+
+/// Persist an explicit trust decision (`"trusted"` or `"untrusted"`) for
+/// `project_dir` into `<data_dir>/trusted_projects.json` atomically (`0600`).
+pub fn set_project_trusted(
+    paths: &Paths,
+    project_dir: &Path,
+    trusted: bool,
+) -> std::io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = paths.trusted_projects_file();
+    ensure_private_parent(&file)?;
+    let mut map = load_trusted_projects_map(&file)?;
+    let key = canonical_project_key(project_dir);
+    map.insert(
+        key,
+        serde_json::Value::String(if trusted { "trusted" } else { "untrusted" }.into()),
+    );
+    let body = serde_json::to_vec_pretty(&map)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    write_atomic(&file, &body)
+}
+
+/// Remove a stored trust decision for `project_dir`, returning whether an
+/// entry existed.
+pub fn remove_project_trust(paths: &Paths, project_dir: &Path) -> std::io::Result<bool> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = paths.trusted_projects_file();
+    if !file.exists() {
+        return Ok(false);
+    }
+    let mut map = load_trusted_projects_map(&file)?;
+    let key = canonical_project_key(project_dir);
+    let removed = map.remove(&key).is_some();
+    if removed {
+        let body = serde_json::to_vec_pretty(&map)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        write_atomic(&file, &body)?;
+    }
+    Ok(removed)
+}
+
 /// Append an "always allow" rule for an action/resource to the global config;
 /// used when a permission prompt is answered `Always`. Glob resources on
 /// read-class actions degrade to allow-once everywhere: a single choke point
@@ -1623,23 +2390,37 @@ pub fn remember_rule(
         ));
     }
     let path = loaded_global_config(paths);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_private_parent(&path)?;
     // Read as JSONC so comment-bearing config files still parse. A parse error
     // is propagated rather than replaced, so a corrupt file is never lost.
-    let mut root: serde_json::Value = if path.exists() {
-        let text = std::fs::read_to_string(&path)?;
-        jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default()).map_err(
-            |e| {
+    let source = if path.exists() {
+        std::fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    let root: serde_json::Value = if source.trim().is_empty() && path.exists() {
+        jsonc_parser::parse_to_serde_value(&source, &jsonc_parser::ParseOptions::default())
+            .map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("{}: {e}", path.display()),
                 )
-            },
-        )?
+            })?
+    } else if !source.is_empty() {
+        jsonc_parser::parse_to_serde_value(&source, &jsonc_parser::ParseOptions::default())
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: {e}", path.display()),
+                )
+            })?
     } else {
         serde_json::json!({})
+    };
+    let root = if root.is_null() {
+        serde_json::json!({})
+    } else {
+        root
     };
     if !root.is_object() {
         return Err(std::io::Error::new(
@@ -1653,20 +2434,27 @@ pub fn remember_rule(
             format!("{}: `permission` must be an object", path.display()),
         ));
     }
-    if !root["permission"]["rules"].is_array() {
-        root["permission"]["rules"] = serde_json::json!([]);
-    }
-    if let Some(arr) = root["permission"]["rules"].as_array_mut() {
-        arr.push(serde_json::json!({
-            "action": action,
-            "resource": resource,
-            "effect": "allow",
-        }));
-    }
-    // The write back is plain JSON, which strips comments (documented tradeoff).
-    let body = serde_json::to_vec_pretty(&root)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-    write_atomic(&path, &body)
+    let mut rules = root["permission"]["rules"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    rules.push(serde_json::json!({
+        "action": action,
+        "resource": resource,
+        "effect": "allow",
+    }));
+    let updated = patch_jsonc_path(
+        &source,
+        "permission.rules",
+        &serde_json::Value::Array(rules),
+    )
+    .map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {e}", path.display()),
+        )
+    })?;
+    write_atomic(&path, updated.as_bytes())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1710,6 +2498,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn temp_paths(root: &Path) -> Paths {
         Paths {
@@ -1791,6 +2581,7 @@ mod tests {
     /// process-global, cannot race with another test in this binary.
     #[test]
     fn load_reads_cwd_config_and_honours_explicit_file() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let paths = temp_paths(dir.path());
         let repo = dir.path().join("repo");
@@ -2010,12 +2801,13 @@ mod tests {
         let path = dir.path().join("freedas.json");
         std::fs::write(&path, r#"{"permission_mode":"yolo"}"#).unwrap();
         let mut merged = serde_json::json!({});
-        load_into(&path, &mut merged, Layer::Global, false).unwrap();
+        load_into(&path, &mut merged, Layer::Global, false, false).unwrap();
         assert!(serde_json::from_value::<Config>(merged).is_err());
     }
 
     #[test]
     fn overrides_and_profiles_apply_with_layer_provenance() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let cfg_dir = dir.path().join("cfg");
         let proj = dir.path().join("proj");
@@ -2066,6 +2858,7 @@ mod tests {
 
     #[test]
     fn untrusted_project_cannot_select_profile_or_disable_hooks() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let cfg_dir = dir.path().join("cfg");
         let proj = dir.path().join("proj");
@@ -2118,5 +2911,238 @@ mod tests {
             "full-access"
         );
         assert!(normalize_sandbox_policy("open").is_err());
+    }
+
+    #[test]
+    fn ux_config_fields_have_backwards_compatible_defaults_and_parse() {
+        let def = Config::default();
+        assert!(!def.tui.no_alt_screen);
+        assert!(def.tui.statusline.is_none());
+        assert!(def.tui.collaboration_mode.is_none());
+        assert_eq!(def.project_doc_max_bytes, 32_768);
+        assert_eq!(
+            def.project_doc_fallback_filenames,
+            vec!["CLAUDE.md", "CONTEXT.md"]
+        );
+        assert_eq!(def.project_root_markers, vec![".git"]);
+
+        let legacy: Config = serde_json::from_str(r#"{"model":"openai/gpt-4o"}"#).unwrap();
+        assert_eq!(legacy.project_doc_max_bytes, 32_768);
+        assert!(!legacy.tui.no_alt_screen);
+
+        let custom: Config = serde_json::from_str(
+            r#"{
+                "tui": {
+                    "no_alt_screen": true,
+                    "statusline": ["model", "git-branch"],
+                    "collaboration_mode": "plan"
+                },
+                "project_doc_max_bytes": 65536,
+                "project_doc_fallback_filenames": ["TEAM.md"],
+                "project_root_markers": [".hg", ".git"]
+            }"#,
+        )
+        .unwrap();
+        assert!(custom.tui.no_alt_screen);
+        assert_eq!(
+            custom.tui.statusline.as_deref(),
+            Some(&["model".to_string(), "git-branch".to_string()][..])
+        );
+        assert_eq!(custom.tui.collaboration_mode.as_deref(), Some("plan"));
+        assert_eq!(custom.project_doc_max_bytes, 65536);
+        assert_eq!(custom.project_doc_fallback_filenames, vec!["TEAM.md"]);
+        assert_eq!(custom.project_root_markers, vec![".hg", ".git"]);
+    }
+
+    #[test]
+    fn strict_config_rejects_unknown_fields_in_layers_and_overrides() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+
+        // Valid config including new UX fields + environment passes strict.
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{
+                "$schema": "https://freedas.dev/schema.json",
+                "tui": { "no_alt_screen": true, "statusline": ["model"] },
+                "project_doc_max_bytes": 16384,
+                "environment": { "FOO": "bar" }
+            }"#,
+        )
+        .unwrap();
+        assert!(load_detailed_strict(&paths, &LoadOptions::default()).is_ok());
+
+        // Unknown nested key in user config fails strict, passes non-strict.
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{"tui": {"no_alt_scren": true}}"#,
+        )
+        .unwrap();
+        assert!(load_detailed(&paths, &LoadOptions::default()).is_ok());
+        let err = load_detailed_strict(&paths, &LoadOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tui.no_alt_scren"), "{err}");
+
+        // Unknown top-level key in project layer fails strict.
+        std::fs::write(paths.config_dir.join("freedas.jsonc"), "{}").unwrap();
+        std::fs::write(
+            paths.project_root.join("freedas.json"),
+            r#"{"modle": "openai/gpt-4o"}"#,
+        )
+        .unwrap();
+        let err = load_detailed_strict(&paths, &LoadOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("modle"), "{err}");
+
+        // Unknown CLI override key fails strict.
+        let opts = LoadOptions {
+            disable_project: true,
+            profile: None,
+            overrides: vec!["sandbox.polcy=read-only".into()],
+        };
+        let err = load_detailed_strict(&paths, &opts).unwrap_err().to_string();
+        assert!(err.contains("sandbox.polcy"), "{err}");
+    }
+
+    #[test]
+    fn jsonc_patcher_preserves_comments_and_writes_0600() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let original = r#"// Top-level header comment
+{
+  // Model comment
+  "model": "openai/gpt-4o", // inline model comment
+  "tui": {
+    /* block comment */
+    "no_alt_screen": false
+  } // after tui
+}
+"#;
+        let step1 =
+            patch_jsonc_path(original, "tui.no_alt_screen", &serde_json::json!(true)).unwrap();
+        assert!(step1.contains("// Top-level header comment"), "{step1}");
+        assert!(step1.contains("// inline model comment"), "{step1}");
+        assert!(step1.contains("/* block comment */"), "{step1}");
+        assert!(step1.contains("// after tui"), "{step1}");
+
+        let step2 = patch_jsonc_object(
+            &step1,
+            &serde_json::json!({
+                "theme": "dark",
+                "tui": { "statusline": ["model", "branch"] }
+            }),
+        )
+        .unwrap();
+        assert!(step2.contains("// Top-level header comment"), "{step2}");
+        assert!(step2.contains("// inline model comment"), "{step2}");
+        assert!(step2.contains("/* block comment */"), "{step2}");
+        assert!(step2.contains("// after tui"), "{step2}");
+        let parsed: Config = serde_json::from_value(
+            jsonc_parser::parse_to_serde_value(&step2, &Default::default()).unwrap(),
+        )
+        .unwrap();
+        assert!(parsed.tui.no_alt_screen);
+        assert_eq!(parsed.theme.as_deref(), Some("dark"));
+        assert_eq!(
+            parsed.tui.statusline.as_deref(),
+            Some(&["model".to_string(), "branch".to_string()][..])
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let jsonc = paths.config_dir.join("freedas.jsonc");
+        std::fs::write(&jsonc, original).unwrap();
+        let (written, prev) =
+            save_config_patch(&paths, &serde_json::json!({"vim_mode": true})).unwrap();
+        assert_eq!(written, jsonc);
+        assert!(prev.is_some());
+        let on_disk = std::fs::read_to_string(&jsonc).unwrap();
+        assert!(on_disk.contains("// Top-level header comment"), "{on_disk}");
+        assert!(on_disk.contains("// after tui"), "{on_disk}");
+        let cfg = load(&paths, true).unwrap();
+        assert!(cfg.vim_mode);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&jsonc).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // remember_rule must also preserve comments in freedas.jsonc.
+        remember_rule(&paths, "bash", "cargo test").unwrap();
+        let after_rule = std::fs::read_to_string(&jsonc).unwrap();
+        assert!(
+            after_rule.contains("// Top-level header comment"),
+            "{after_rule}"
+        );
+    }
+
+    #[test]
+    fn project_trust_persistence_tracks_decisions_and_gates_project_layer() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        let proj_a = dir.path().join("proj-a");
+        let proj_b = dir.path().join("proj-b");
+        std::fs::create_dir_all(proj_a.join(".freedas")).unwrap();
+        std::fs::create_dir_all(proj_b.join(".freedas")).unwrap();
+        std::fs::write(
+            proj_a.join(".freedas/freedas.json"),
+            r#"{"hooks_enabled": false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj_b.join(".freedas/freedas.json"),
+            r#"{"hooks_enabled": false}"#,
+        )
+        .unwrap();
+
+        assert!(!is_project_trust_decided(&paths, &proj_a));
+        assert!(!is_project_trusted(&paths, &proj_a));
+
+        // Explicit untrusted decision records decision=true, trusted=false.
+        set_project_trusted(&paths, &proj_a, false).unwrap();
+        assert!(is_project_trust_decided(&paths, &proj_a));
+        assert!(!is_project_trusted(&paths, &proj_a));
+
+        let mut paths_a = paths.clone();
+        paths_a.project_root = proj_a.clone();
+        let cfg_untrusted = load(&paths_a, false).unwrap();
+        assert!(!cfg_untrusted.trust_project_code);
+        assert!(cfg_untrusted.hooks_enabled);
+
+        // Trusting proj_a leaves proj_b undecided/untrusted.
+        set_project_trusted(&paths, &proj_a, true).unwrap();
+        assert!(is_project_trust_decided(&paths, &proj_a));
+        assert!(is_project_trusted(&paths, &proj_a));
+        assert!(!is_project_trust_decided(&paths, &proj_b));
+        assert!(!is_project_trusted(&paths, &proj_b));
+
+        let cfg_trusted = load(&paths_a, false).unwrap();
+        assert!(cfg_trusted.trust_project_code);
+        assert!(!cfg_trusted.hooks_enabled);
+
+        let mut paths_b = paths.clone();
+        paths_b.project_root = proj_b.clone();
+        let cfg_b = load(&paths_b, false).unwrap();
+        assert!(!cfg_b.trust_project_code);
+        assert!(cfg_b.hooks_enabled);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let trust_file = paths.trusted_projects_file();
+            let mode = std::fs::metadata(&trust_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        assert!(remove_project_trust(&paths, &proj_a).unwrap());
+        assert!(!is_project_trust_decided(&paths, &proj_a));
+        assert!(!is_project_trusted(&paths, &proj_a));
     }
 }

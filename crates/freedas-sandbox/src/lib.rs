@@ -377,6 +377,304 @@ pub fn wrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Opt
     }
 }
 
+/// Format the effective sandbox profile or command wrapper for `--print-profile`.
+pub fn format_profile(policy: &SandboxPolicy) -> String {
+    if which("sandbox-exec").is_some() || cfg!(target_os = "macos") {
+        macos_profile(policy)
+    } else {
+        bwrap_command(policy, "<program>", &["..."]).join(" ")
+    }
+}
+
+/// Extract an actionable hint when Seatbelt (`sandbox-exec`) or `bwrap` blocks
+/// an operation. Returns `None` for normal non-permission failures or exit 0.
+pub fn diagnose_sandbox_denial(stderr: &str, exit_code: impl Into<Option<i32>>) -> Option<String> {
+    let code = exit_code.into();
+    if code == Some(0) {
+        return None;
+    }
+
+    let low = stderr.to_ascii_lowercase();
+    let has_bwrap = low.contains("bwrap:");
+    let has_seatbelt = low.contains("sandbox-exec:") || low.contains("seatbelt");
+    let has_perm_err = low.contains("operation not permitted")
+        || low.contains("permission denied")
+        || low.contains("read-only file system")
+        || low.contains("eperm")
+        || low.contains("eacces")
+        || low.contains("erofs")
+        || low.contains("sandbox deny");
+    let has_net_err = (has_perm_err
+        || low.contains("network is unreachable")
+        || low.contains("could not resolve host")
+        || low.contains("name or service not known"))
+        && (low.contains("network")
+            || low.contains("socket")
+            || low.contains("connect")
+            || low.contains("resolve host")
+            || low.contains("name or service")
+            || low.contains("curl")
+            || low.contains("wget"));
+
+    if has_bwrap
+        && (low.contains("uid map")
+            || low.contains("namespace")
+            || low.contains("apparmor")
+            || low.contains("cap_net_admin"))
+    {
+        return Some(
+            "sandbox hint: bwrap failed to set up namespaces; check unprivileged user namespace / AppArmor permissions or re-run with `--sandbox off`".into(),
+        );
+    }
+
+    let paths = extract_denied_paths(stderr);
+    let touches_git = paths.iter().any(|p| is_dot_git_path(p));
+
+    if !has_perm_err && !has_net_err && !has_bwrap && !has_seatbelt {
+        if code.is_none() && (low.contains("sandbox") || low.contains("abort")) {
+            return Some(
+                "sandbox hint: process terminated inside the OS sandbox; re-run with `--log-denials` or `--sandbox off` to inspect".into(),
+            );
+        }
+        return None;
+    }
+
+    let mut hints = Vec::new();
+    if touches_git {
+        hints.push(
+            "writes inside `.git/` are intentionally blocked by the sandbox; run git mutations outside the sandbox or pass `--sandbox off` if intended".to_string(),
+        );
+    }
+
+    if let Some(dir) = paths
+        .iter()
+        .find(|p| !is_dot_git_path(p))
+        .map(|p| suggest_add_dir(p))
+    {
+        hints.push(format!(
+            "pass `--add-dir {}` if this path needs write access, check permissions, or pass `--sandbox off`",
+            dir.display()
+        ));
+    } else if has_net_err {
+        hints.push(
+            "network access is blocked by the sandbox; pass `--network allow` (or set `sandbox.network = \"allow\"`) or `--sandbox off`".to_string(),
+        );
+    } else if has_seatbelt {
+        hints.push(
+            "blocked by macOS Seatbelt (`sandbox-exec`); pass `--add-dir <path>` for extra write roots, `--network allow` for network, or `--sandbox off`".to_string(),
+        );
+    } else if has_bwrap {
+        hints.push(
+            "blocked by bubblewrap (`bwrap`); pass `--add-dir <path>` for extra write roots, `--network allow` for network, or `--sandbox off`".to_string(),
+        );
+    } else {
+        hints.push(
+            "operation blocked by sandbox or file permissions; pass `--add-dir <path>` if extra write access is needed, check permissions, or pass `--sandbox off`".to_string(),
+        );
+    }
+
+    Some(format!("sandbox hint: {}", hints.join("; ")))
+}
+
+fn is_dot_git_path(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == ".git")
+}
+
+fn suggest_add_dir(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        return path.to_path_buf();
+    }
+    if let Some(parent) = path.parent()
+        && parent != Path::new("/")
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.to_path_buf();
+    }
+    path.to_path_buf()
+}
+
+fn extract_denied_paths(stderr: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in stderr.lines() {
+        let low = line.to_ascii_lowercase();
+        let relevant = low.contains("operation not permitted")
+            || low.contains("permission denied")
+            || low.contains("read-only file system")
+            || low.contains("eperm")
+            || low.contains("eacces")
+            || low.contains("erofs")
+            || low.contains("sandbox-exec:")
+            || low.contains("bwrap:")
+            || low.contains("cannot create")
+            || low.contains("cannot open")
+            || low.contains("can't bind");
+        if !relevant {
+            continue;
+        }
+        for token in line.split_whitespace() {
+            let trimmed = token.trim_matches(|c: char| {
+                matches!(c, '\'' | '"' | ':' | ',' | ';' | '(' | ')' | '[' | ']')
+            });
+            for piece in trimmed.split(':') {
+                let candidate = piece.trim_matches(|c: char| matches!(c, '\'' | '"'));
+                if candidate.starts_with('/') && candidate.len() > 1 {
+                    let p = PathBuf::from(candidate);
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Structured sandbox denial record captured from Seatbelt unified logs or
+/// `bwrap` stderr diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxDenial {
+    pub operation: String,
+    pub target: Option<String>,
+    pub raw: String,
+}
+
+/// Arguments for querying macOS Seatbelt denials via `/usr/bin/log show`.
+pub fn macos_denial_log_command(last_seconds: u64) -> Vec<String> {
+    vec![
+        "/usr/bin/log".to_string(),
+        "show".to_string(),
+        "--style".to_string(),
+        "syslog".to_string(),
+        "--last".to_string(),
+        format!("{}s", last_seconds.max(1)),
+        "--predicate".to_string(),
+        "eventMessage CONTAINS \"Sandbox:\" AND eventMessage CONTAINS \"deny\"".to_string(),
+    ]
+}
+
+/// Parse macOS Seatbelt (`Sandbox: ... deny(...)`) unified log lines,
+/// optionally filtering to events mentioning `pid`.
+pub fn parse_seatbelt_denials(log_output: &str, pid: Option<u32>) -> Vec<SandboxDenial> {
+    let pid_marker = pid.map(|p| format!("({p})"));
+    let mut out = Vec::new();
+    for line in log_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || (!trimmed.contains("Sandbox:") && !trimmed.contains("(Sandbox)")) {
+            continue;
+        }
+        let Some(deny_idx) = trimmed.find("deny") else {
+            continue;
+        };
+        if let Some(marker) = &pid_marker
+            && !trimmed.contains(marker)
+        {
+            continue;
+        }
+        let after_deny = &trimmed[deny_idx..];
+        let op_start = if let Some(close_paren) = after_deny.find(')') {
+            after_deny[close_paren + 1..].trim_start()
+        } else {
+            after_deny
+                .strip_prefix("deny")
+                .unwrap_or(after_deny)
+                .trim_start()
+        };
+        let mut parts = op_start.splitn(2, char::is_whitespace);
+        let operation = parts.next().unwrap_or("deny").trim().to_string();
+        let target = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let entry = SandboxDenial {
+            operation,
+            target,
+            raw: trimmed.to_string(),
+        };
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Execute a command under the platform sandbox and collect any OS-level
+/// denial diagnostics (`Sandbox:` logs on macOS or stderr diagnostics on Linux).
+pub fn run_with_denial_logging(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> std::io::Result<(std::process::Output, Vec<SandboxDenial>)> {
+    let wrapped = wrap_command(policy, program, args).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no sandbox backend available (sandbox-exec / bwrap)",
+        )
+    })?;
+    let (wprog, wargs) = wrapped.split_first().expect("non-empty wrapped command");
+    let mut cmd = std::process::Command::new(wprog);
+    cmd.args(wargs);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let started = std::time::Instant::now();
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let output = child.wait_with_output()?;
+
+    let mut denials = Vec::new();
+    if !output.status.success()
+        && cfg!(target_os = "macos")
+        && is_executable_file(Path::new("/usr/bin/log"))
+    {
+        let secs = started.elapsed().as_secs().saturating_add(3);
+        let log_cmd = macos_denial_log_command(secs);
+        if let Ok(log_out) = std::process::Command::new(&log_cmd[0])
+            .args(&log_cmd[1..])
+            .output()
+            && log_out.status.success()
+        {
+            let text = String::from_utf8_lossy(&log_out.stdout);
+            denials.extend(parse_seatbelt_denials(&text, Some(pid)));
+        }
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(hint) = diagnose_sandbox_denial(&stderr, output.status.code()) {
+        for line in stderr.lines() {
+            let low = line.to_ascii_lowercase();
+            if low.contains("operation not permitted")
+                || low.contains("permission denied")
+                || low.contains("read-only file system")
+                || low.contains("bwrap:")
+                || low.contains("sandbox-exec:")
+            {
+                let entry = SandboxDenial {
+                    operation: "stderr".to_string(),
+                    target: Some(hint.clone()),
+                    raw: line.trim().to_string(),
+                };
+                if !denials.contains(&entry) {
+                    denials.push(entry);
+                }
+            }
+        }
+        if denials.is_empty() {
+            denials.push(SandboxDenial {
+                operation: "denial".to_string(),
+                target: Some(hint),
+                raw: stderr.trim().to_string(),
+            });
+        }
+    }
+
+    Ok((output, denials))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +791,52 @@ mod tests {
         assert!(!st_git.success(), ".git write must be denied by seatbelt");
         assert!(!git_file.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnose_sandbox_denial_extracts_actionable_hints() {
+        assert!(diagnose_sandbox_denial("anything", 0).is_none());
+        assert!(diagnose_sandbox_denial("error[E0308]: mismatched types", 1).is_none());
+
+        let write_hint =
+            diagnose_sandbox_denial("touch: /opt/data/cache.txt: Operation not permitted", 1)
+                .unwrap();
+        assert!(write_hint.contains("--add-dir /opt/data"), "{write_hint}");
+        assert!(write_hint.contains("--sandbox off"), "{write_hint}");
+
+        let git_hint = diagnose_sandbox_denial(
+            "bash: /repo/.git/hooks/pre-commit: Operation not permitted",
+            1,
+        )
+        .unwrap();
+        assert!(git_hint.contains(".git/"), "{git_hint}");
+
+        let net_hint =
+            diagnose_sandbox_denial("curl: (6) Could not resolve host: example.com", 6).unwrap();
+        assert!(net_hint.contains("--network allow"), "{net_hint}");
+
+        let bwrap_hint =
+            diagnose_sandbox_denial("bwrap: setting up uid map: Permission denied", 1).unwrap();
+        assert!(bwrap_hint.contains("namespace"), "{bwrap_hint}");
+        assert!(bwrap_hint.contains("--sandbox off"), "{bwrap_hint}");
+    }
+
+    #[test]
+    fn format_profile_and_parse_seatbelt_denials_work() {
+        let pol = policy("deny");
+        let prof = format_profile(&pol);
+        assert!(!prof.is_empty());
+
+        let log = "\
+2026-11-29 17:00:00.123 Df kernel[0:1] (Sandbox) System Policy: bash(4242) deny(1) file-write-create /etc/hosts
+2026-11-29 17:00:00.124 Df kernel[0:1] (Sandbox) System Policy: other(9999) deny(1) network-outbound 1.1.1.1:443
+";
+        let filtered = parse_seatbelt_denials(log, Some(4242));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].operation, "file-write-create");
+        assert_eq!(filtered[0].target.as_deref(), Some("/etc/hosts"));
+
+        let all = parse_seatbelt_denials(log, None);
+        assert_eq!(all.len(), 2);
     }
 }

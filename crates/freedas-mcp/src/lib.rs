@@ -2,11 +2,23 @@
 
 pub mod oauth;
 
-use rmcp::model::{CallToolRequestParams, ClientConfig, ListToolsResult, ProtocolVersion};
-use rmcp::service::{ClientLifecycleMode, RoleClient, RunningService, serve_client_with_lifecycle};
+use rmcp::handler::client::ClientHandler;
+use rmcp::model::{
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult,
+    Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams,
+};
+use rmcp::service::{
+    ClientLifecycleMode, RequestContext, RoleClient, RunningService, serve_client_with_lifecycle,
+};
 use rmcp::transport::ConfigureCommandExt;
 use rmcp::transport::TokioChildProcess;
 use serde::{Deserialize, Serialize};
+
+pub use rmcp::model::{
+    ListResourceTemplatesResult, ListResourcesResult, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerStatus {
@@ -34,10 +46,16 @@ impl ServerStatus {
 
 /// Live connections, reused across calls so each server is spawned once.
 struct CachedServer {
+    server_name: String,
+    data_dir: std::path::PathBuf,
     config_key: String,
     server: std::sync::Arc<McpServer>,
     tools: Option<usize>,
     prompts: Option<usize>,
+}
+
+fn cache_key(paths: &freedas_core::paths::Paths, name: &str) -> String {
+    format!("{}|{name}", paths.data_dir.display())
 }
 
 fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedServer>> {
@@ -73,11 +91,14 @@ fn mcp_approval_hash(cfg: &freedas_core::config::McpServerConfig) -> String {
         .collect::<String>()
 }
 
-fn mcp_trust_file() -> std::path::PathBuf {
+fn default_paths() -> freedas_core::paths::Paths {
     let cwd = std::env::current_dir().unwrap_or_default();
     freedas_core::paths::Paths::resolve(cwd)
-        .data_dir
-        .join(TRUST_FILE)
+}
+
+/// Trust store file for per-server MCP approval hashes under `paths.data_dir`.
+pub fn mcp_trust_file(paths: &freedas_core::paths::Paths) -> std::path::PathBuf {
+    paths.data_dir.join(TRUST_FILE)
 }
 
 fn mcp_trust_opt_in() -> bool {
@@ -140,52 +161,62 @@ fn ensure_mcp_trusted_in(
     Ok(())
 }
 
-/// Credential stored by `mcp auth` as `mcp-<name>`.
-fn credential_for(name: &str) -> Option<String> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let paths = freedas_core::paths::Paths::resolve(cwd);
+/// Credential stored by `mcp auth` as `mcp-<name>` under `paths.data_dir`.
+pub fn credential_for(paths: &freedas_core::paths::Paths, name: &str) -> Option<String> {
     freedas_provider::credentials::api_key_for(&paths.data_dir, &format!("mcp-{name}"))
 }
 
-async fn cached_connect_with_approval(
+async fn cached_connect_with_approval_in(
+    paths: &freedas_core::paths::Paths,
     name: &str,
     cfg: &freedas_core::config::McpServerConfig,
     allow_project_code: bool,
+    elicitation: Option<ElicitationHandler>,
 ) -> Result<std::sync::Arc<McpServer>, String> {
     let key = config_key(cfg);
+    let ckey = cache_key(paths, name);
     let hit = cache()
         .lock()
         .expect("mcp cache")
-        .get(name)
+        .get(&ckey)
         .filter(|c| c.config_key == key)
         .map(|c| c.server.clone());
     if let Some(server) = hit {
         return Ok(server);
     }
-    let auth = credential_for(name);
-    let server = match connect_configured_with_approval(
+    let auth = credential_for(paths, name);
+    let server = match connect_configured_with_options(
+        paths,
         name,
         cfg,
         auth.as_deref(),
         allow_project_code,
+        elicitation.clone(),
     )
     .await
     {
         Ok(server) => server,
-        Err(e) if is_auth_failure(&e) => match refreshed_credential(name).await {
-            Some(refreshed) => {
-                connect_configured_with_approval(name, cfg, Some(&refreshed), allow_project_code)
-                    .await
-                    .map_err(|retry| format!("{e}; refresh retry: {retry}"))?
-            }
+        Err(e) if is_auth_failure(&e) => match refreshed_credential(paths, name).await {
+            Some(refreshed) => connect_configured_with_options(
+                paths,
+                name,
+                cfg,
+                Some(&refreshed),
+                allow_project_code,
+                elicitation,
+            )
+            .await
+            .map_err(|retry| format!("{e}; refresh retry: {retry}"))?,
             None => return Err(e),
         },
         Err(e) => return Err(e),
     };
     let server = std::sync::Arc::new(server);
     cache().lock().expect("mcp cache").insert(
-        name.to_string(),
+        ckey,
         CachedServer {
+            server_name: name.to_string(),
+            data_dir: paths.data_dir.clone(),
             config_key: key,
             server: server.clone(),
             tools: None,
@@ -199,15 +230,159 @@ fn is_auth_failure(message: &str) -> bool {
     message.contains("401") || message.to_lowercase().contains("unauthorized")
 }
 
-async fn refreshed_credential(name: &str) -> Option<String> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let paths = freedas_core::paths::Paths::resolve(cwd);
+async fn refreshed_credential(paths: &freedas_core::paths::Paths, name: &str) -> Option<String> {
     freedas_provider::credentials::refresh_stored(&paths.data_dir, &format!("mcp-{name}")).await
+}
+
+/// Request sent by an MCP server via `elicitation/create`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum ElicitationRequest {
+    Form {
+        server: String,
+        message: String,
+        requested_schema: serde_json::Value,
+    },
+    Url {
+        server: String,
+        message: String,
+        url: String,
+        elicitation_id: String,
+    },
+}
+
+/// User action for an MCP elicitation prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ElicitationAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+/// Response returned to an MCP server for an elicitation request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElicitationResponse {
+    pub action: ElicitationAction,
+    pub content: Option<serde_json::Value>,
+}
+
+impl ElicitationResponse {
+    pub fn accept(content: Option<serde_json::Value>) -> Self {
+        Self {
+            action: ElicitationAction::Accept,
+            content,
+        }
+    }
+
+    pub fn decline() -> Self {
+        Self {
+            action: ElicitationAction::Decline,
+            content: None,
+        }
+    }
+
+    pub fn cancel() -> Self {
+        Self {
+            action: ElicitationAction::Cancel,
+            content: None,
+        }
+    }
+}
+
+/// Async callback handling server-initiated MCP elicitation requests.
+pub type ElicitationHandler = std::sync::Arc<
+    dyn Fn(
+            ElicitationRequest,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ElicitationResponse> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct FreedasClientHandler {
+    server_name: String,
+    info: ClientConfig,
+    elicitation: Option<ElicitationHandler>,
+}
+
+impl FreedasClientHandler {
+    pub fn new(server_name: impl Into<String>, elicitation: Option<ElicitationHandler>) -> Self {
+        let caps = if elicitation.is_some() {
+            ClientCapabilities::builder().enable_elicitation().build()
+        } else {
+            ClientCapabilities::default()
+        };
+        let info = ClientConfig::new(
+            caps,
+            Implementation::new("freedas", env!("CARGO_PKG_VERSION")),
+        );
+        Self {
+            server_name: server_name.into(),
+            info,
+            elicitation,
+        }
+    }
+}
+
+impl ClientHandler for FreedasClientHandler {
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, rmcp::ErrorData> {
+        let Some(handler) = &self.elicitation else {
+            return Ok(ElicitResult::new(rmcp::model::ElicitationAction::Decline));
+        };
+        let mapped = match request {
+            ElicitRequestParams::FormElicitationParams {
+                message,
+                requested_schema,
+                ..
+            } => ElicitationRequest::Form {
+                server: self.server_name.clone(),
+                message,
+                requested_schema: serde_json::to_value(requested_schema)
+                    .unwrap_or_else(|_| serde_json::json!({})),
+            },
+            ElicitRequestParams::UrlElicitationParams {
+                message,
+                url,
+                elicitation_id,
+                ..
+            } => ElicitationRequest::Url {
+                server: self.server_name.clone(),
+                message,
+                url,
+                elicitation_id,
+            },
+            _ => {
+                return Ok(ElicitResult::new(rmcp::model::ElicitationAction::Decline));
+            }
+        };
+        let resp = handler(mapped).await;
+        let action = match resp.action {
+            ElicitationAction::Accept => rmcp::model::ElicitationAction::Accept,
+            ElicitationAction::Decline => rmcp::model::ElicitationAction::Decline,
+            ElicitationAction::Cancel => rmcp::model::ElicitationAction::Cancel,
+        };
+        let mut out = ElicitResult::new(action);
+        if resp.action == ElicitationAction::Accept
+            && let Some(content) = resp.content
+        {
+            out = out.with_content(content);
+        }
+        Ok(out)
+    }
+
+    fn get_info(&self) -> ClientConfig {
+        self.info.clone()
+    }
 }
 
 pub struct McpServer {
     pub name: String,
-    pub client: RunningService<RoleClient, ClientConfig>,
+    pub client: RunningService<RoleClient, FreedasClientHandler>,
     /// Timeout bound applied to handshakes and calls (`0` = none).
     pub timeout_ms: u64,
 }
@@ -246,6 +421,18 @@ pub async fn connect_stdio_with(
     cwd: Option<&str>,
     environment: &std::collections::BTreeMap<String, String>,
     timeout_ms: u64,
+) -> Result<McpServer, String> {
+    connect_stdio_with_handler(name, command, cwd, environment, timeout_ms, None).await
+}
+
+/// Stdio transport with an optional [`ElicitationHandler`] callback.
+pub async fn connect_stdio_with_handler(
+    name: &str,
+    command: &[String],
+    cwd: Option<&str>,
+    environment: &std::collections::BTreeMap<String, String>,
+    timeout_ms: u64,
+    elicitation: Option<ElicitationHandler>,
 ) -> Result<McpServer, String> {
     if command.is_empty() {
         return Err("no command".into());
@@ -290,14 +477,11 @@ pub async fn connect_stdio_with(
         },
     ))
     .map_err(|e| format!("{name}: spawn: {e}"))?;
+    let handler = FreedasClientHandler::new(name, elicitation);
     with_timeout(
         timeout_ms,
         name,
-        serve_client_with_lifecycle(
-            ClientConfig::default(),
-            transport,
-            ClientLifecycleMode::Initialize,
-        ),
+        serve_client_with_lifecycle(handler, transport, ClientLifecycleMode::Initialize),
     )
     .await
     .map(|client| McpServer {
@@ -347,16 +531,50 @@ pub async fn connect_configured_with_approval(
     auth_header: Option<&str>,
     allow_project_code: bool,
 ) -> Result<McpServer, String> {
-    ensure_mcp_trusted_in(&mcp_trust_file(), name, cfg, allow_project_code)?;
+    let paths = default_paths();
+    connect_configured_with_paths(&paths, name, cfg, auth_header, allow_project_code).await
+}
+
+/// [`connect_configured_with_approval`] scoped to explicit `Paths` (fixing
+/// `-C` and `--worktree` trust & credential scoping).
+pub async fn connect_configured_with_paths(
+    paths: &freedas_core::paths::Paths,
+    name: &str,
+    cfg: &freedas_core::config::McpServerConfig,
+    auth_header: Option<&str>,
+    allow_project_code: bool,
+) -> Result<McpServer, String> {
+    connect_configured_with_options(paths, name, cfg, auth_header, allow_project_code, None).await
+}
+
+/// [`connect_configured_with_paths`] with an optional [`ElicitationHandler`].
+pub async fn connect_configured_with_options(
+    paths: &freedas_core::paths::Paths,
+    name: &str,
+    cfg: &freedas_core::config::McpServerConfig,
+    auth_header: Option<&str>,
+    allow_project_code: bool,
+    elicitation: Option<ElicitationHandler>,
+) -> Result<McpServer, String> {
+    ensure_mcp_trusted_in(&mcp_trust_file(paths), name, cfg, allow_project_code)?;
     if let Some(url) = &cfg.url {
-        connect_http_with_timeout(name, url, &cfg.headers, auth_header, cfg.timeout_ms).await
+        connect_http_with_handler(
+            name,
+            url,
+            &cfg.headers,
+            auth_header,
+            cfg.timeout_ms,
+            elicitation,
+        )
+        .await
     } else if let Some(cmd) = &cfg.command {
-        connect_stdio_with(
+        connect_stdio_with_handler(
             name,
             cmd,
             cfg.cwd.as_deref(),
             &cfg.environment,
             cfg.timeout_ms,
+            elicitation,
         )
         .await
     } else {
@@ -379,18 +597,31 @@ pub async fn discover_slash_commands_with_approval(
     configs: &std::collections::BTreeMap<String, freedas_core::config::McpServerConfig>,
     allow_project_code: bool,
 ) -> Vec<SlashPrompt> {
+    let paths = default_paths();
+    discover_slash_commands_with_paths(&paths, configs, allow_project_code).await
+}
+
+/// [`discover_slash_commands_with_approval`] scoped to explicit `Paths`.
+pub async fn discover_slash_commands_with_paths(
+    paths: &freedas_core::paths::Paths,
+    configs: &std::collections::BTreeMap<String, freedas_core::config::McpServerConfig>,
+    allow_project_code: bool,
+) -> Vec<SlashPrompt> {
     let mut out = Vec::new();
     for (name, cfg) in configs {
         if cfg.disabled {
             continue;
         }
-        let server = match cached_connect_with_approval(name, cfg, allow_project_code).await {
-            Ok(server) => server,
-            Err(e) => {
-                eprintln!("mcp {name}: {e}");
-                continue;
-            }
-        };
+        let server =
+            match cached_connect_with_approval_in(paths, name, cfg, allow_project_code, None).await
+            {
+                Ok(server) => server,
+                Err(e) => {
+                    eprintln!("mcp {name}: {e}");
+                    continue;
+                }
+            };
+        let ckey = cache_key(paths, name);
         let prompts = guarded_call(
             server.as_ref(),
             "prompts/list",
@@ -407,7 +638,7 @@ pub async fn discover_slash_commands_with_approval(
                 .await
                 .ok()
                 .map(|t| t.tools.len());
-                if let Some(entry) = cache().lock().expect("mcp cache").get_mut(name) {
+                if let Some(entry) = cache().lock().expect("mcp cache").get_mut(&ckey) {
                     entry.prompts = Some(result.prompts.len());
                     entry.tools = tools;
                 }
@@ -430,7 +661,7 @@ pub async fn discover_slash_commands_with_approval(
             }
             Err(e) => {
                 // The cached connection may be dead; the next call reconnects.
-                cache().lock().expect("mcp cache").remove(name);
+                cache().lock().expect("mcp cache").remove(&ckey);
                 eprintln!("mcp {name}: prompts: {e}");
             }
         }
@@ -462,6 +693,18 @@ pub async fn connect_http_with_timeout(
     auth_header: Option<&str>,
     timeout_ms: u64,
 ) -> Result<McpServer, String> {
+    connect_http_with_handler(name, url, headers, auth_header, timeout_ms, None).await
+}
+
+/// HTTP transport with an optional [`ElicitationHandler`] callback.
+pub async fn connect_http_with_handler(
+    name: &str,
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    auth_header: Option<&str>,
+    timeout_ms: u64,
+    elicitation: Option<ElicitationHandler>,
+) -> Result<McpServer, String> {
     // Never send credentials over cleartext: https, or http loopback only.
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("{name}: invalid mcp url: {e}"))?;
     let loopback = matches!(
@@ -489,14 +732,11 @@ pub async fn connect_http_with_timeout(
         config.custom_headers.insert(name, value);
     }
     let transport = StreamableHttpClientTransport::from_config(config);
+    let handler = FreedasClientHandler::new(name, elicitation);
     with_timeout(
         timeout_ms,
         name,
-        serve_client_with_lifecycle(
-            ClientConfig::default(),
-            transport,
-            ClientLifecycleMode::Initialize,
-        ),
+        serve_client_with_lifecycle(handler, transport, ClientLifecycleMode::Initialize),
     )
     .await
     .map(|client| McpServer {
@@ -541,6 +781,63 @@ pub async fn list_prompts(server: &McpServer) -> Result<Vec<String>, String> {
         .into_iter()
         .map(|p| p.name.to_string())
         .collect())
+}
+
+/// List resources exposed by an MCP server.
+pub async fn list_resources(server: &McpServer) -> Result<ListResourcesResult, String> {
+    list_resources_with_cursor(server, None).await
+}
+
+/// List resources exposed by an MCP server starting at `cursor`.
+pub async fn list_resources_with_cursor(
+    server: &McpServer,
+    cursor: Option<String>,
+) -> Result<ListResourcesResult, String> {
+    let params = cursor.map(|c| PaginatedRequestParams::default().with_cursor(Some(c)));
+    guarded_call(
+        server,
+        "resources/list",
+        server.client.list_resources(params),
+    )
+    .await
+}
+
+/// List URI resource templates advertised by an MCP server.
+pub async fn list_resource_templates(
+    server: &McpServer,
+) -> Result<ListResourceTemplatesResult, String> {
+    list_resource_templates_with_cursor(server, None).await
+}
+
+/// List URI resource templates advertised by an MCP server starting at `cursor`.
+pub async fn list_resource_templates_with_cursor(
+    server: &McpServer,
+    cursor: Option<String>,
+) -> Result<ListResourceTemplatesResult, String> {
+    let params = cursor.map(|c| PaginatedRequestParams::default().with_cursor(Some(c)));
+    guarded_call(
+        server,
+        "resources/templates/list",
+        server.client.list_resource_templates(params),
+    )
+    .await
+}
+
+/// Read an MCP resource by URI.
+pub async fn read_resource(server: &McpServer, uri: &str) -> Result<ReadResourceResult, String> {
+    if uri.trim().is_empty() {
+        return Err(format!(
+            "{}: resources/read: empty resource URI",
+            server.name
+        ));
+    }
+    let params = ReadResourceRequestParams::new(uri.to_string());
+    guarded_call(
+        server,
+        "resources/read",
+        server.client.read_resource(params),
+    )
+    .await
 }
 
 /// Run one tool call. The caller must have authorized
@@ -592,7 +889,41 @@ pub fn status_from_config(config: &freedas_core::config::Config) -> Vec<ServerSt
         .mcp
         .iter()
         .map(|(name, cfg)| {
-            let cached = cache.get(name).filter(|c| c.config_key == config_key(cfg));
+            let key = config_key(cfg);
+            let cached = cache
+                .values()
+                .find(|c| c.server_name == *name && c.config_key == key);
+            ServerStatus {
+                name: name.clone(),
+                state: if cfg.disabled {
+                    "disabled".into()
+                } else if cached.is_some() {
+                    "connected".into()
+                } else {
+                    "unknown".into()
+                },
+                tools: cached.and_then(|c| c.tools),
+                prompts: cached.and_then(|c| c.prompts),
+                error: None,
+            }
+        })
+        .collect()
+}
+
+pub fn status_from_config_with_paths(
+    paths: &freedas_core::paths::Paths,
+    config: &freedas_core::config::Config,
+) -> Vec<ServerStatus> {
+    let cache = cache().lock().expect("mcp cache");
+    config
+        .mcp
+        .iter()
+        .map(|(name, cfg)| {
+            let ckey = cache_key(paths, name);
+            let key = config_key(cfg);
+            let cached = cache
+                .get(&ckey)
+                .filter(|c| c.data_dir == paths.data_dir && c.config_key == key);
             ServerStatus {
                 name: name.clone(),
                 state: if cfg.disabled {
@@ -837,6 +1168,164 @@ for line in sys.stdin:
         changed.command = Some(vec!["other".into()]);
         let err = ensure_mcp_trusted_in(&store, "mock", &changed, false).unwrap_err();
         assert!(err.contains("is not trusted"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_trust_file_and_credential_for_respect_explicit_paths() {
+        let dir = unique_dir("paths-scope");
+        let custom_paths = freedas_core::paths::Paths {
+            home: dir.join("home"),
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("custom-data"),
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            bin_dir: dir.join("bin"),
+            project_root: dir.join("worktree-a"),
+        };
+        assert_eq!(
+            mcp_trust_file(&custom_paths),
+            custom_paths.data_dir.join(TRUST_FILE)
+        );
+        freedas_provider::credentials::store(&custom_paths.data_dir, "mcp-srv", "secret-tok")
+            .unwrap();
+        assert_eq!(
+            credential_for(&custom_paths, "srv").as_deref(),
+            Some("secret-tok")
+        );
+        let other_paths = freedas_core::paths::Paths {
+            data_dir: dir.join("other-data"),
+            ..custom_paths.clone()
+        };
+        assert_eq!(credential_for(&other_paths, "srv"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resources_templates_and_elicitation_roundtrip() {
+        if !have_python() {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let server_script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"resources": {}, "tools": {}},
+            "serverInfo": {"name": "res-mock", "version": "1.0"},
+        }
+    elif method == "resources/list":
+        result = {
+            "resources": [{
+                "uri": "file:///readme.md",
+                "name": "readme",
+                "description": "Project readme",
+                "mimeType": "text/markdown",
+            }]
+        }
+    elif method == "resources/templates/list":
+        result = {
+            "resourceTemplates": [{
+                "uriTemplate": "file:///docs/{name}",
+                "name": "doc-template",
+                "description": "Doc template",
+            }]
+        }
+    elif method == "resources/read":
+        uri = msg["params"]["uri"]
+        result = {
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/plain",
+                "text": "hello from " + uri,
+            }]
+        }
+    elif method == "tools/call":
+        elicit_req = {
+            "jsonrpc": "2.0",
+            "id": 999,
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": "Enter token",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"],
+                },
+            },
+        }
+        print(json.dumps(elicit_req), flush=True)
+        resp_line = sys.stdin.readline()
+        resp = json.loads(resp_line)
+        ans = resp["result"]["content"]["answer"]
+        result = {"content": [{"type": "text", "text": "elicited:" + ans}], "isError": False}
+    else:
+        if ident is None:
+            continue
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+"#;
+        let dir = unique_dir("res-elicit");
+        let paths = freedas_core::paths::Paths {
+            home: dir.join("home"),
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            bin_dir: dir.join("bin"),
+            project_root: dir.clone(),
+        };
+        let cfg = McpServerConfig {
+            command: Some(vec![
+                "python3".into(),
+                "-c".into(),
+                server_script.trim().into(),
+            ]),
+            timeout_ms: 10_000,
+            ..McpServerConfig::default()
+        };
+        let handler: ElicitationHandler = std::sync::Arc::new(|req| {
+            Box::pin(async move {
+                match req {
+                    ElicitationRequest::Form { message, .. } => {
+                        assert_eq!(message, "Enter token");
+                        ElicitationResponse::accept(Some(serde_json::json!({"answer": "ok-42"})))
+                    }
+                    ElicitationRequest::Url { .. } => ElicitationResponse::decline(),
+                }
+            })
+        });
+        let srv = connect_configured_with_options(&paths, "res", &cfg, None, true, Some(handler))
+            .await
+            .unwrap();
+
+        let resources = list_resources(&srv).await.unwrap();
+        assert_eq!(resources.resources.len(), 1);
+        assert_eq!(resources.resources[0].uri, "file:///readme.md");
+
+        let templates = list_resource_templates(&srv).await.unwrap();
+        assert_eq!(templates.resource_templates.len(), 1);
+        assert_eq!(
+            templates.resource_templates[0].uri_template,
+            "file:///docs/{name}"
+        );
+
+        let content = read_resource(&srv, "file:///readme.md").await.unwrap();
+        assert_eq!(content.contents.len(), 1);
+
+        let tool_res = call_tool(&srv, "ask", serde_json::json!({})).await.unwrap();
+        assert_eq!(
+            tool_res["content"][0]["text"].as_str(),
+            Some("elicited:ok-42")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
