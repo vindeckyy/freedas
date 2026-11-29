@@ -74,6 +74,7 @@ impl PasteBurst {
     }
 
     /// Whether a paste burst is currently active.
+    #[cfg(test)]
     pub(crate) fn is_active(&self) -> bool {
         self.active
     }
@@ -269,6 +270,7 @@ impl LargePasteStore {
 
     /// If `char_idx` falls within a stored placeholder in `draft`, return its
     /// `(start_char, end_char)` range so callers can support atomic edits.
+    #[cfg(test)]
     pub(crate) fn placeholder_span_at(
         &self,
         draft: &str,
@@ -335,18 +337,15 @@ impl LargePasteStore {
     }
 
     /// Number of tracked large pastes.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Whether the store has no tracked large pastes.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    /// Read-only slice of tracked paste entries.
-    pub(crate) fn entries(&self) -> &[PendingPaste] {
-        &self.entries
     }
 }
 

@@ -132,19 +132,17 @@ fn tool_lines(tool: &Tool, width: usize) -> Vec<Line<'static>> {
         out.push(Line::styled("╭─ diff", style::dim()));
         let lines: Vec<&str> = diff.lines().collect();
         let body_width = width.saturating_sub(2).max(1);
-        for line in lines.iter().take(DIFF_LINES) {
-            let row_style = if line.starts_with("@@") {
-                style::dim()
-            } else if line.starts_with('+') {
-                style::success()
-            } else if line.starts_with('-') {
-                style::error()
-            } else {
-                ratatui::style::Style::default()
-            };
-            for row in wrap(line, body_width) {
-                out.push(Line::styled(format!("│ {row}"), row_style));
-            }
+        let preview_raw: Vec<String> = lines
+            .iter()
+            .take(DIFF_LINES)
+            .map(|l| (*l).to_string())
+            .collect();
+        let rendered = crate::diff_render::render_diff(&preview_raw, body_width);
+        for line in rendered {
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::styled("│ ", style::dim()));
+            spans.extend(line.spans);
+            out.push(Line::from(spans));
         }
         if lines.len() > DIFF_LINES {
             out.push(Line::styled(
@@ -192,9 +190,9 @@ mod tests {
         assert_eq!(rows[0], "✔ read");
         assert!(rows.contains(&"abcd".to_string()), "{rows:?}");
         assert!(rows.contains(&"efgh".to_string()), "{rows:?}");
-        // The diff body is prefixed with `│ ` and wrapped to the remaining 2.
+        // The diff body is prefixed with `│ ` and continuation lines wrap with `↳`.
         assert!(rows.iter().any(|r| r == "│ +0"), "{rows:?}");
-        assert!(rows.iter().any(|r| r == "│ 12"), "{rows:?}");
+        assert!(rows.iter().any(|r| r == "│ ↳1"), "{rows:?}");
         assert!(rows.iter().all(|r| r != "│ +0123456789"));
     }
 

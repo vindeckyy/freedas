@@ -5,27 +5,20 @@
 //! `freedas_session::Runner`, and permission prompts are resolved
 //! interactively when a TTY is present.
 
+mod approval;
 mod cell;
+mod clipboard;
 mod composer;
 mod config_panel;
+mod diff_render;
 mod markdown;
+mod onboarding;
+mod paste;
 mod popup;
+mod sessions_picker;
+mod shortcuts;
 mod style;
 mod view;
-#[allow(dead_code)]
-mod approval;
-#[allow(dead_code)]
-mod clipboard;
-#[allow(dead_code)]
-mod diff_render;
-#[allow(dead_code)]
-mod onboarding;
-#[allow(dead_code)]
-mod paste;
-#[allow(dead_code)]
-mod sessions_picker;
-#[allow(dead_code)]
-mod shortcuts;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,12 +40,36 @@ use freedas_db::Db;
 use ratatui::prelude::*;
 use view::FooterState;
 
+struct CachedLines {
+    rev: u64,
+    width: usize,
+    theme: &'static str,
+    timestamps: bool,
+    lines: Vec<Line<'static>>,
+}
+
+struct TranscriptEntry {
+    ts: i64,
+    rev: u64,
+    cell: Cell,
+    cache: Option<CachedLines>,
+}
+
 /// Transcript cells with their timestamps; rendered according to the
-/// `/timestamps` toggle.
+/// `/timestamps` toggle, with per-cell `(rev, width, theme, timestamps)`
+/// rendered line caching so idle redraws avoid re-parsing markdown/wrapping.
 #[derive(Default)]
 struct Transcript {
-    cells: Vec<(i64, Cell)>,
+    entries: Vec<TranscriptEntry>,
     timestamps: bool,
+    next_rev: u64,
+    live_cache_source: String,
+    live_cache_width: usize,
+    live_cache_theme: &'static str,
+    live_cache_lines: Vec<Line<'static>>,
+    /// Cache of flattened display lines when `live` is empty and no cell rev changed.
+    flat_cache_key: Option<(u64, usize, &'static str, bool, usize)>,
+    flat_cache_lines: Vec<Line<'static>>,
 }
 
 fn stamp(ts: i64) -> String {
@@ -154,33 +171,43 @@ impl Transcript {
         Self::default()
     }
 
+    fn alloc_rev(&mut self) -> u64 {
+        self.next_rev = self.next_rev.wrapping_add(1);
+        self.flat_cache_key = None;
+        self.next_rev
+    }
+
+    fn push_entry(&mut self, ts: i64, cell: Cell) {
+        let rev = self.alloc_rev();
+        self.entries.push(TranscriptEntry {
+            ts,
+            rev,
+            cell,
+            cache: None,
+        });
+    }
+
     fn push(&mut self, text: String) {
         let text = sanitize_terminal(&text);
-        self.cells
-            .push((freedas_core::paths::now_ms(), Cell::Notice(text)));
+        self.push_entry(freedas_core::paths::now_ms(), Cell::Notice(text));
     }
     fn push_user(&mut self, text: String) {
-        self.cells
-            .push((freedas_core::paths::now_ms(), Cell::User(text)));
+        self.push_entry(freedas_core::paths::now_ms(), Cell::User(text));
     }
     fn push_assistant(&mut self, text: String) {
         let text = sanitize_terminal(&text);
-        self.cells
-            .push((freedas_core::paths::now_ms(), Cell::Assistant(text)));
+        self.push_entry(freedas_core::paths::now_ms(), Cell::Assistant(text));
     }
     fn push_error(&mut self, text: String) {
         let text = sanitize_terminal(&text);
-        self.cells
-            .push((freedas_core::paths::now_ms(), Cell::Error(text)));
+        self.push_entry(freedas_core::paths::now_ms(), Cell::Error(text));
     }
     fn push_reasoning(&mut self, text: String) {
         let text = sanitize_terminal(&text);
-        self.cells
-            .push((freedas_core::paths::now_ms(), Cell::Reasoning(text)));
+        self.push_entry(freedas_core::paths::now_ms(), Cell::Reasoning(text));
     }
     fn push_tool(&mut self, tool: cell::Tool) {
-        self.cells
-            .push((freedas_core::paths::now_ms(), Cell::Tool(tool)));
+        self.push_entry(freedas_core::paths::now_ms(), Cell::Tool(tool));
     }
 
     /// Apply a `\u{2}` result event to the newest running cell for `name`.
@@ -188,13 +215,16 @@ impl Transcript {
         let name = sanitize_terminal(name);
         let output = sanitize_terminal(output);
         let diff = diff.map(|d| sanitize_terminal(&d));
-        for (_, cell) in self.cells.iter_mut().rev() {
-            if let Cell::Tool(tool) = cell
+        let next_rev = self.alloc_rev();
+        for entry in self.entries.iter_mut().rev() {
+            if let Cell::Tool(tool) = &mut entry.cell
                 && tool.name == name
             {
                 tool.ok = Some(ok);
                 tool.output = output;
                 tool.diff = diff;
+                entry.rev = next_rev;
+                entry.cache = None;
                 return;
             }
         }
@@ -207,36 +237,46 @@ impl Transcript {
     }
 
     fn clear(&mut self) {
-        self.cells.clear();
+        self.entries.clear();
+        self.flat_cache_key = None;
+        self.flat_cache_lines.clear();
     }
     /// Drop the newest user message and everything after it; returns whether a
     /// user message was found.
     fn truncate_user_tail(&mut self) -> bool {
         match self
-            .cells
+            .entries
             .iter()
-            .rposition(|(_, c)| matches!(c, Cell::User(_)))
+            .rposition(|e| matches!(e.cell, Cell::User(_)))
         {
             Some(at) => {
-                self.cells.truncate(at);
+                self.entries.truncate(at);
+                self.flat_cache_key = None;
                 true
             }
             None => false,
         }
     }
     fn len(&self) -> usize {
-        self.cells.len()
+        self.entries.len()
     }
     fn extend(&mut self, other: Vec<(i64, Cell)>) {
-        self.cells.extend(other);
+        for (ts, cell) in other {
+            self.push_entry(ts, cell);
+        }
     }
     fn split_off(&mut self, at: usize) -> Vec<(i64, Cell)> {
-        self.cells.split_off(at)
+        self.flat_cache_key = None;
+        self.entries
+            .split_off(at)
+            .into_iter()
+            .map(|e| (e.ts, e.cell))
+            .collect()
     }
     fn text(&self) -> String {
-        self.cells
+        self.entries
             .iter()
-            .map(|(_, c)| c.plain())
+            .map(|e| e.cell.plain())
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -244,27 +284,28 @@ impl Transcript {
         if !self.timestamps {
             return self.text();
         }
-        self.cells
+        self.entries
             .iter()
-            .map(|(ts, c)| format!("[{}] {}", stamp(*ts), c.plain()))
+            .map(|e| format!("[{}] {}", stamp(e.ts), e.cell.plain()))
             .collect::<Vec<_>>()
             .join("\n")
     }
 
     fn last_assistant(&self) -> Option<&str> {
-        self.cells.iter().rev().find_map(|(_, c)| match c {
+        self.entries.iter().rev().find_map(|e| match &e.cell {
             Cell::Assistant(text) if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         })
     }
 
     fn last_code_block(&self) -> Option<String> {
-        self.cells.iter().rev().find_map(|(_, c)| match c {
+        self.entries.iter().rev().find_map(|e| match &e.cell {
             Cell::Assistant(text) => extract_last_code_block(text),
             _ => None,
         })
     }
 
+    #[cfg(test)]
     fn find_lines(&self, query: &str) -> Vec<String> {
         let needle = query.trim().to_lowercase();
         let rendered = self.render();
@@ -282,51 +323,161 @@ impl Transcript {
             .collect()
     }
 
-    /// Lines as actually painted: stamped when toggled, with the in-flight
-    /// stream text appended as a provisional assistant block.
-    fn display_lines(&self, live: &str, width: usize) -> Vec<Line<'static>> {
-        let mut out = Vec::with_capacity(self.cells.len() + 4);
-        for (ts, cell) in &self.cells {
-            let mut lines = cell.lines(width);
-            if self.timestamps
-                && let Some(first) = lines.first_mut()
-            {
-                first
-                    .spans
-                    .insert(0, Span::styled(format!("[{}] ", stamp(*ts)), style::dim()));
+    /// Find matching rendered display line indices (bottom-up) for transcript search
+    /// so `Ctrl+F` can scroll directly to the selected match.
+    fn find_display_hits(&mut self, query: &str, width: usize) -> Vec<(usize, String)> {
+        let needle = query.trim().to_lowercase();
+        let rendered = self.display_lines("", width);
+        let mut hits = Vec::new();
+        for (idx, line) in rendered.iter().enumerate().rev() {
+            let flat: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if flat.trim().is_empty() {
+                continue;
             }
-            out.extend(lines);
+            if needle.is_empty() || flat.to_lowercase().contains(&needle) {
+                hits.push((idx, format!("L{}: {}", idx + 1, one_line(&flat, 100))));
+                if hits.len() >= 100 {
+                    break;
+                }
+            }
         }
+        hits
+    }
+
+    /// Lines as actually painted: cached per `(cell_rev, width, theme, timestamps)`,
+    /// with the in-flight stream text appended as a cached provisional assistant block.
+    fn display_lines(&mut self, live: &str, width: usize) -> Vec<Line<'static>> {
+        let theme = style::current_theme();
+        let timestamps = self.timestamps;
+        let flat_key = (self.next_rev, width, theme, timestamps, self.entries.len());
+
+        if live.is_empty() && self.flat_cache_key == Some(flat_key) {
+            return self.flat_cache_lines.clone();
+        }
+
+        let mut base_lines = if self.flat_cache_key == Some(flat_key) {
+            self.flat_cache_lines.clone()
+        } else {
+            let mut out = Vec::with_capacity(self.entries.len() * 2 + 4);
+            for entry in &mut self.entries {
+                let hit = entry.cache.as_ref().is_some_and(|c| {
+                    c.rev == entry.rev
+                        && c.width == width
+                        && c.theme == theme
+                        && c.timestamps == timestamps
+                });
+                if !hit {
+                    let mut lines = entry.cell.lines(width);
+                    if timestamps && let Some(first) = lines.first_mut() {
+                        first.spans.insert(
+                            0,
+                            Span::styled(format!("[{}] ", stamp(entry.ts)), style::dim()),
+                        );
+                    }
+                    entry.cache = Some(CachedLines {
+                        rev: entry.rev,
+                        width,
+                        theme,
+                        timestamps,
+                        lines,
+                    });
+                }
+                if let Some(c) = &entry.cache {
+                    out.extend(c.lines.iter().cloned());
+                }
+            }
+            self.flat_cache_key = Some(flat_key);
+            self.flat_cache_lines = out.clone();
+            out
+        };
+
         if !live.is_empty() {
-            out.extend(markdown::render(live, width));
+            if self.live_cache_source != live
+                || self.live_cache_width != width
+                || self.live_cache_theme != theme
+            {
+                self.live_cache_lines = markdown::render(live, width);
+                self.live_cache_source.clear();
+                self.live_cache_source.push_str(live);
+                self.live_cache_width = width;
+                self.live_cache_theme = theme;
+            }
+            base_lines.extend(self.live_cache_lines.iter().cloned());
         }
-        out
+        base_lines
     }
 }
 
-fn init_terminal() -> Terminal<CrosstermBackend<std::io::Stdout>> {
-    let terminal = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
-    // The kitty keyboard protocol tells the terminal to report the modifier
-    // of a key, so Shift+Enter is a newline and Enter sends. Only the
-    // disambiguation mode is asked for: reporting event types would also
-    // deliver key releases, which the loop does not act on. Terminals that do
-    // not know the protocol ignore the sequence and keep working.
-    let _ = execute!(
-        std::io::stdout(),
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    );
-    terminal
+struct TerminalGuard {
+    mouse_captured: bool,
+    raw_mode_view: bool,
 }
 
-fn restore_terminal() {
+impl TerminalGuard {
+    fn set_mouse_capture(&mut self, enable: bool) {
+        if enable == self.mouse_captured {
+            return;
+        }
+        if enable {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        } else {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        }
+        self.mouse_captured = enable;
+    }
+
+    fn toggle_raw(&mut self) -> bool {
+        self.raw_mode_view = !self.raw_mode_view;
+        self.set_mouse_capture(!self.raw_mode_view);
+        self.raw_mode_view
+    }
+}
+
+fn init_terminal_with(
+    alt_screen: bool,
+    mouse_capture: bool,
+) -> Terminal<CrosstermBackend<std::io::Stdout>> {
+    if alt_screen {
+        let terminal = ratatui::init();
+        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+        if mouse_capture {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        }
+        let _ = execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        terminal
+    } else {
+        let _ = crossterm::terminal::enable_raw_mode();
+        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+        if mouse_capture {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        }
+        let _ = execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        let backend = CrosstermBackend::new(std::io::stdout());
+        let viewport = ratatui::Viewport::Inline(14);
+        Terminal::with_options(backend, ratatui::TerminalOptions { viewport })
+            .unwrap_or_else(|_| ratatui::init())
+    }
+}
+
+fn restore_terminal_with(alt_screen: bool) {
     let _ = execute!(
         std::io::stdout(),
         PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
         DisableMouseCapture
     );
-    ratatui::restore();
+    if alt_screen {
+        ratatui::restore();
+    } else {
+        let _ = crossterm::terminal::disable_raw_mode();
+        println!();
+    }
 }
 
 fn branch_of(root: &std::path::Path) -> Option<String> {
@@ -386,8 +537,8 @@ fn context_used_pct(db: &Db, session: Option<&str>) -> Option<u8> {
         let row = db.session_full(session).ok().flatten()?;
         (row.model_provider?, row.model_id?)
     };
-    let context = freedas_catalog::builtin_catalog()
-        .into_iter()
+    let context = freedas_catalog::builtin()
+        .iter()
         .find(|m| m.provider == provider && m.id == id)
         .map(|m| m.context)?;
     let input = db
@@ -434,34 +585,7 @@ fn history_step(len: usize, pos: Option<usize>, up: bool) -> Option<usize> {
 }
 
 fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let candidates: &[(&str, &[&str])] = &[
-        ("pbcopy", &[]),
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-        ("clip.exe", &[]),
-    ];
-    for (cmd, args) in candidates {
-        let Ok(mut child) = std::process::Command::new(cmd)
-            .args(*args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        if child.wait().map(|s| s.success()).unwrap_or(false) {
-            return Ok(());
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "no clipboard command (pbcopy, wl-copy, xclip, xsel, clip.exe)",
-    ))
+    clipboard::copy_to_clipboard(text)
 }
 
 #[derive(Debug, Clone)]
@@ -475,6 +599,17 @@ pub struct TuiOptions {
     pub session_id: Option<String>,
     pub profile: Option<String>,
     pub config_overrides: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TuiExtraOptions {
+    pub initial_prompt: Option<String>,
+    pub open_resume_picker: bool,
+    pub fork_on_pick: bool,
+    pub resume_all_scopes: bool,
+    pub resume_include_archived: bool,
+    pub no_alt_screen: bool,
+    pub image_paths: Vec<std::path::PathBuf>,
 }
 
 impl Default for TuiOptions {
@@ -718,22 +853,52 @@ pub fn run_with_ready(
     project_id: String,
     opts: TuiOptions,
 ) -> std::io::Result<()> {
+    run_with_ready_extra(
+        db,
+        paths,
+        cfg,
+        layers,
+        project_id,
+        opts,
+        TuiExtraOptions::default(),
+    )
+}
+
+/// Launch the TUI with extra startup behavior (`initial_prompt`, resume picker,
+/// `--no-alt-screen`, and initial image attachments).
+pub fn run_with_ready_extra(
+    db: Arc<Db>,
+    paths: Paths,
+    cfg: Config,
+    layers: Vec<freedas_core::config::ConfigLayerInfo>,
+    project_id: String,
+    opts: TuiOptions,
+    extra: TuiExtraOptions,
+) -> std::io::Result<()> {
     let timing = std::env::var_os("FREEDAS_TUI_TIMING").is_some();
     let t0 = Instant::now();
     if let Some(theme) = cfg.theme.as_deref() {
         let _ = style::set_theme(theme);
     }
-    let mut terminal = init_terminal();
+    let alt_screen = !(extra.no_alt_screen || cfg.tui.no_alt_screen);
+    let mut terminal = init_terminal_with(alt_screen, true);
     if timing {
         eprintln!("terminal: {:?}", t0.elapsed());
     }
-    let result = event_loop(&mut terminal, db, paths, cfg, layers, project_id, opts);
-    restore_terminal();
+    let result = event_loop(
+        &mut terminal,
+        alt_screen,
+        db,
+        paths,
+        cfg,
+        layers,
+        project_id,
+        opts,
+        extra,
+    );
+    restore_terminal_with(alt_screen);
     result
 }
-
-/// How many sessions the picker shows and `/sessions` searches.
-const SESSION_LIST_LIMIT: usize = 200;
 
 /// One slash command, resolved from built-ins, `.freedas/commands/*.md`,
 /// skills, and MCP prompts.
@@ -819,20 +984,20 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-/// `/help` text, shared with the Ctrl+P and Ctrl+H keybindings.
+/// `/help` text, shared with the Ctrl+P keybinding.
 fn help_lines(commands: &[SlashCommand]) -> Vec<String> {
     let mut out = vec![
-        "session: /new /sessions /rename /fork /archive /delete /compact /recap /btw /goal /undo /redo /diff /search /editor /move /cd /pwd /worktree /export /copy /timestamps /thinking /status /debug /debug-config /changelog /help /exit".to_string(),
-        "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /sandbox /variants /mcps /hooks /ps /stop /login /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
+        "session: /new /sessions /rename /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /search /editor /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /status /debug /debug-config /changelog /help /exit".to_string(),
+        "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /sandbox /variants /mcps /hooks /ps /stop /login /logout /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
         "review: /review /standards-review /standards-audit /ui-review /ui-audit /quick-plan /deep-plan".to_string(),
-        "keys: Enter submit (or steer while running) · !<cmd> shell · Shift+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down history · PgUp/PgDn scroll · Tab/Shift+Tab agent · ? shortcuts".to_string(),
-        "keys: Ctrl+R history search · Ctrl+F transcript search · Ctrl+T transcript · Ctrl+E editor · Ctrl+Y copy · /vim modal keys".to_string(),
-        "completion: / commands · @ files (fuzzy) · Up/Down move · Tab/Enter complete · Esc dismiss".to_string(),
-        "permission prompt: a allow once · A allow always · d deny".to_string(),
+        "keys: Enter submit (or steer while running) · !<cmd> shell · Shift+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down multiline or history · PgUp/PgDn scroll · Tab agent/queue · Shift+Tab Default/Plan mode · ? shortcuts".to_string(),
+        "keys: Ctrl+R/Ctrl+S history search · Ctrl+F transcript search · Ctrl+T transcript · Ctrl+G editor · Ctrl+Y copy · Alt+R raw view · Ctrl+V/Alt+V paste image · /vim modal keys".to_string(),
+        "completion: / commands and args · @ files (fuzzy) · Up/Down move · Tab/Enter complete · Esc dismiss".to_string(),
+        "permission prompt: a/1 allow once · A/2 always · p/3 allow prefix · d/4/Esc deny".to_string(),
         "commands:".to_string(),
     ];
     for c in commands {
-        out.push(format!("/{} — {}", c.name, one_line(&c.description, 88)));
+        out.push(format!("/{} - {}", c.name, one_line(&c.description, 88)));
     }
     out
 }
@@ -849,6 +1014,7 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("rename", "rename the current session"),
         ("fork", "fork the current session"),
         ("archive", "archive the current session"),
+        ("unarchive", "unarchive a session"),
         ("delete", "delete the current or specified session"),
         ("compact", "summarize older messages (alias: summarize)"),
         (
@@ -875,6 +1041,7 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
             "copy",
             "copy transcript, last answer (/copy last), or code (/copy code)",
         ),
+        ("raw", "toggle raw selectable view (disables mouse capture)"),
         ("timestamps", "toggle message timestamps"),
         ("thinking", "show or hide reasoning"),
         (
@@ -911,6 +1078,7 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("variants", "switch the model variant"),
         ("mcps", "toggle MCP servers"),
         ("login", "sign in to a provider"),
+        ("logout", "remove stored credentials for a provider"),
         ("credits", "show the workspace balance"),
         ("usage", "tokens and cost by model"),
         ("workspace", "choose the billing workspace (alias: billing)"),
@@ -941,7 +1109,7 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
 fn slash_rows(commands: &[SlashCommand]) -> Vec<popup::Row> {
     let mut rows: Vec<popup::Row> = builtin_commands()
         .iter()
-        .map(|(name, description)| popup::row(*name, format!("/{name} — {description}"), *name))
+        .map(|(name, description)| popup::row(*name, format!("/{name} - {description}"), *name))
         .collect();
     for command in commands {
         if rows.iter().any(|r| r.value == command.name) {
@@ -949,7 +1117,7 @@ fn slash_rows(commands: &[SlashCommand]) -> Vec<popup::Row> {
         }
         rows.push(popup::row(
             command.name.clone(),
-            format!("/{} — {}", command.name, one_line(&command.description, 64)),
+            format!("/{} - {}", command.name, one_line(&command.description, 64)),
             command.name.clone(),
         ));
     }
@@ -1036,41 +1204,18 @@ fn load_session(
 
 fn open_picker(
     kind: popup::Kind,
-    db: &Db,
-    project_id: &str,
+    paths: &Paths,
     root: &std::path::Path,
     cfg: &Config,
     disabled: &[String],
 ) -> popup::Picker {
     match kind {
-        popup::Kind::Sessions => popup::Picker::new(
-            kind,
-            "Sessions",
-            db.list_sessions(project_id, SESSION_LIST_LIMIT)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| {
-                    // One row per session: titles cannot carry newlines or
-                    // escapes into the picker.
-                    let title: String = sanitize_terminal(&s.title)
-                        .replace('\n', " ")
-                        .chars()
-                        .take(80)
-                        .collect();
-                    let child = s.parent_id.is_some();
-                    popup::row(
-                        format!("{}{} {title}", if child { "↳ " } else { "" }, s.id),
-                        format!("{title} — {}", s.id),
-                        s.id,
-                    )
-                })
-                .collect(),
-        ),
         popup::Kind::Models => {
-            let models: Vec<_> = freedas_catalog::builtin_catalog()
-                .into_iter()
-                .filter(|m| cfg.provider_enabled(&m.provider))
-                .collect();
+            let models = freedas_provider::configured_catalog_with_home(
+                &paths.data_dir,
+                Some(&paths.home),
+                Some(cfg),
+            );
             let mut picker = popup::Picker::new(
                 kind,
                 "Models",
@@ -1115,7 +1260,7 @@ fn open_picker(
                         freedas_core::config::PermissionMode::parse(value)
                             .map(|m| m.label())
                             .unwrap_or(value),
-                        format!("— {detail}"),
+                        format!("- {detail}"),
                         value,
                     )
                 })
@@ -1195,32 +1340,115 @@ fn editor_temp(contents: &str) -> std::io::Result<std::path::PathBuf> {
     ))
 }
 
+/// Split an `$VISUAL` / `$EDITOR` command line into `(program, args)` supporting
+/// single quotes, double quotes, and backslash escapes.
+fn split_shell_command(cmd: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\'
+                    && let Some(&next) = chars.peek()
+                {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(next);
+                        chars.next();
+                    } else {
+                        cur.push(c);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    in_token = true;
+                } else if c == '\\' {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    in_token = true;
+                    cur.push(c);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    let mut it = tokens.into_iter();
+    let prog = it.next()?;
+    Some((prog, it.collect()))
+}
+
 fn edit_in_editor(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    alt_screen: bool,
+    mouse_capture: bool,
     composer: &mut Composer,
-) -> std::io::Result<()> {
+    transcript: &mut Transcript,
+) {
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());
-    let mut text = composer.text().to_string();
-    let path = match editor_temp(&text) {
+    let Some((prog, args)) = split_shell_command(&editor) else {
+        transcript.push_error(format!("invalid $EDITOR command: {editor}"));
+        return;
+    };
+    let path = match editor_temp(composer.text()) {
         Ok(path) => path,
         Err(e) => {
-            composer.set(format!("editor unavailable: {e}"));
-            return Ok(());
+            transcript.push_error(format!("editor unavailable: {e}"));
+            return;
         }
     };
     // Hand the terminal to the editor, then build a fresh Terminal so every
-    // cell is repainted.
-    restore_terminal();
-    let status = std::process::Command::new(&editor).arg(&path).status();
-    *terminal = init_terminal();
-    if status.map(|s| s.success()).unwrap_or(false) {
-        text = std::fs::read_to_string(&path).unwrap_or_default();
+    // cell is repainted. Keep the user's draft untouched if launch fails.
+    restore_terminal_with(alt_screen);
+    let status = std::process::Command::new(&prog)
+        .args(&args)
+        .arg(&path)
+        .status();
+    *terminal = init_terminal_with(alt_screen, mouse_capture);
+    match status {
+        Ok(s) if s.success() => {
+            if let Ok(updated) = std::fs::read_to_string(&path) {
+                composer.set(updated);
+            }
+        }
+        Ok(s) => {
+            transcript.push_error(format!("editor `{editor}` exited with {s}"));
+        }
+        Err(e) => {
+            transcript.push_error(format!("failed to launch `{editor}`: {e}"));
+        }
     }
-    composer.set(text);
     let _ = std::fs::remove_file(&path);
-    Ok(())
 }
 
 /// Build the `/init` section from the project type.
@@ -1374,11 +1602,10 @@ fn reload_into(
 ) {
     *cfg = next;
     *layers = next_layers;
-    *runner = Arc::new(freedas_session::Runner::new(
+    *runner = Arc::new(freedas_session::Runner::with_builtin_catalog(
         db.clone(),
         paths.clone(),
         cfg.clone(),
-        freedas_catalog::builtin_catalog(),
     ));
 }
 
@@ -1411,15 +1638,191 @@ fn apply_setting(
     }
 }
 
+/// Expand `[Pasted Content ...]` placeholders and strip image chips `[Image #N]`
+/// when submitting, returning `(prompt_text, attached_image_paths)`.
+fn finalize_submission(
+    raw_draft: &str,
+    large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut Vec<std::path::PathBuf>,
+) -> (String, Vec<std::path::PathBuf>) {
+    let mut expanded = large_pastes.expand_and_clear(raw_draft);
+    let mut imgs = std::mem::take(attached_images);
+    if !imgs.is_empty() {
+        let mut kept = Vec::new();
+        for (idx, path) in imgs.drain(..).enumerate() {
+            let chip = format!("[Image #{}]", idx + 1);
+            if expanded.contains(&chip) {
+                expanded = expanded.replace(&chip, "");
+                kept.push(path);
+            } else if raw_draft == expanded && !raw_draft.contains("[Image #") {
+                kept.push(path);
+            }
+        }
+        imgs = kept;
+    }
+    let cleaned = expanded.trim().to_string();
+    (cleaned, imgs)
+}
+
+fn attach_images_to_composer(
+    composer: &mut Composer,
+    attached_images: &mut Vec<std::path::PathBuf>,
+    paths: Vec<std::path::PathBuf>,
+) -> usize {
+    let mut added = 0usize;
+    for path in paths {
+        if attached_images.len() >= freedas_provider::MAX_IMAGE_COUNT {
+            break;
+        }
+        attached_images.push(path);
+        let n = attached_images.len();
+        let needs_space =
+            !composer.text().is_empty() && !composer.text().ends_with(char::is_whitespace);
+        if needs_space {
+            composer.insert_str(&format!(" [Image #{n}] "));
+        } else {
+            composer.insert_str(&format!("[Image #{n}] "));
+        }
+        added += 1;
+    }
+    added
+}
+
+/// Insert pasted text into `composer`, extracting local image paths as `[Image #N]`
+/// chips and collapsing >=1000-char pastes into `[Pasted Content N chars]` placeholders.
+fn apply_pasted_text(
+    raw: &str,
+    composer: &mut Composer,
+    large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut Vec<std::path::PathBuf>,
+    transcript: &mut Transcript,
+) {
+    let normalized = paste::normalize_pasted_text(raw);
+    let (images, remaining) = paste::extract_pasted_image_paths(&normalized);
+    if !images.is_empty() {
+        let count = attach_images_to_composer(composer, attached_images, images);
+        if count > 0 {
+            transcript.push(format!("attached {count} image(s)"));
+        }
+    }
+    if remaining.is_empty() {
+        return;
+    }
+    let inserted = large_pastes.collapse_if_large(&remaining, composer.text());
+    composer.insert_str(&inserted);
+}
+
+/// Lazily populate `history` (oldest-first) from `freedas_db::prompt_history`.
+fn ensure_prompt_history_loaded(
+    db: &Db,
+    project_id: &str,
+    history: &mut Vec<String>,
+    loaded: &mut bool,
+) {
+    if *loaded {
+        return;
+    }
+    *loaded = true;
+    let rows = match db.list_prompt_history(200, Some(project_id)) {
+        Ok(r) if !r.is_empty() => r,
+        _ => db.list_prompt_history(200, None).unwrap_or_default(),
+    };
+    let mut loaded_items: Vec<String> = Vec::with_capacity(rows.len());
+    for row in rows.into_iter().rev() {
+        let trimmed = row.prompt_text.trim().to_string();
+        if !trimmed.is_empty() && loaded_items.last() != Some(&trimmed) {
+            loaded_items.push(trimmed);
+        }
+    }
+    for existing in history.drain(..) {
+        if !existing.is_empty() && loaded_items.last() != Some(&existing) {
+            loaded_items.push(existing);
+        }
+    }
+    *history = loaded_items;
+}
+
+/// Candidate completion rows for `/<cmd> <arg>`.
+fn slash_arg_rows(
+    cmd: &str,
+    paths: &Paths,
+    root: &std::path::Path,
+    cfg: &Config,
+    db: &Db,
+    project_id: &str,
+) -> Vec<popup::Row> {
+    match cmd {
+        "model" => freedas_provider::configured_catalog_with_home(
+            &paths.data_dir,
+            Some(&paths.home),
+            Some(cfg),
+        )
+        .into_iter()
+        .map(|m| {
+            popup::detailed_row(
+                m.full_id(),
+                m.full_id(),
+                format!("{} · {} · {}K", m.name, m.tier, m.context / 1000),
+                m.full_id(),
+            )
+        })
+        .collect(),
+        "theme" => ["dark", "light", "high-contrast", "mono"]
+            .into_iter()
+            .map(|t| popup::row(t, t, t))
+            .collect(),
+        "sandbox" => [
+            "on",
+            "off",
+            "auto",
+            "read-only",
+            "workspace-write",
+            "danger-full-access",
+        ]
+        .into_iter()
+        .map(|s| popup::row(s, s, s))
+        .collect(),
+        "sessions" | "resume" | "fork" | "archive" | "unarchive" | "delete" => db
+            .list_sessions(project_id, 40)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| popup::detailed_row(s.id.clone(), s.id.clone(), s.title.clone(), s.id))
+            .collect(),
+        "mcp" | "mcps" => freedas_mcp::status_from_config(cfg)
+            .into_iter()
+            .map(|s| popup::detailed_row(s.name.clone(), s.name.clone(), s.state, s.name))
+            .collect(),
+        "agent" | "agents" => freedas_agent::merged_agents(root, cfg.trust_project_code)
+            .into_iter()
+            .map(|a| {
+                popup::detailed_row(
+                    a.id.clone(),
+                    a.id.clone(),
+                    one_line(&a.description, 48),
+                    a.id,
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    alt_screen: bool,
     db: Arc<Db>,
     mut paths: Paths,
     mut cfg: Config,
     mut layers: Vec<freedas_core::config::ConfigLayerInfo>,
     project_id: String,
     opts: TuiOptions,
+    extra: TuiExtraOptions,
 ) -> std::io::Result<()> {
+    let mut term_guard = TerminalGuard {
+        mouse_captured: true,
+        raw_mode_view: false,
+    };
     let mut project_root = opts.project_root.clone();
     let disable_project = std::env::var("FREEDAS_DISABLE_PROJECT_CONFIG")
         .map(|v| v == "1")
@@ -1429,97 +1832,82 @@ fn event_loop(
         profile: opts.profile.clone(),
         overrides: opts.config_overrides.clone(),
     };
-    let mut runner = Arc::new(freedas_session::Runner::new(
+    let mut runner = Arc::new(freedas_session::Runner::with_builtin_catalog(
         db.clone(),
         paths.clone(),
         cfg.clone(),
-        freedas_catalog::builtin_catalog(),
     ));
-    // Permission prompts from the runner worker thread reach the input loop
-    // over this pair; `ask` blocks the worker until a keypress replies. The
-    // receiver is optional so exit can drop it and unblock the approver.
-    let (perm_tx, perm_rx) = mpsc::channel::<(
-        String,
-        String,
-        Option<String>,
-        std::sync::mpsc::Sender<freedas_tools::PermissionReply>,
-    )>();
-    let mut perm_rx = Some(perm_rx);
-    #[derive(Debug)]
-    struct TuiApprover {
-        tx: mpsc::Sender<(
-            String,
-            String,
-            Option<String>,
-            std::sync::mpsc::Sender<freedas_tools::PermissionReply>,
-        )>,
-        paths: freedas_core::paths::Paths,
-    }
-    impl TuiApprover {
-        fn ask_with(
-            &self,
-            action: &str,
-            resource: &str,
-            preview: Option<&str>,
-        ) -> freedas_tools::PermissionReply {
-            let (rtx, rrx) = std::sync::mpsc::channel();
-            if self
-                .tx
-                .send((
-                    action.to_string(),
-                    resource.to_string(),
-                    preview.map(str::to_string),
-                    rtx,
-                ))
-                .is_err()
-            {
-                return freedas_tools::PermissionReply::Reject;
-            }
-            rrx.recv().unwrap_or(freedas_tools::PermissionReply::Reject)
-        }
-    }
-    impl freedas_tools::PermissionApprover for TuiApprover {
-        fn ask(&self, action: &str, resource: &str) -> freedas_tools::PermissionReply {
-            self.ask_with(action, resource, None)
-        }
-        fn ask_preview(
-            &self,
-            action: &str,
-            resource: &str,
-            preview: Option<&str>,
-        ) -> freedas_tools::PermissionReply {
-            self.ask_with(action, resource, preview)
-        }
-        fn remember(&self, action: &str, resource: &str) {
-            let _ = append_remembered_rule(&self.paths, action, resource);
-        }
-    }
-    let approver: std::sync::Arc<dyn freedas_tools::PermissionApprover> =
-        std::sync::Arc::new(TuiApprover {
-            tx: perm_tx,
-            paths: paths.clone(),
-        });
+    // Rich interactive approvals (permission w/ suggested_prefix & danger_reason,
+    // structured QuestionTool, MCP Elicitation) via ChannelApprover.
+    let (interactive_approver, approval_rx) = freedas_session::interactive::channel_approver();
+    let mut approval_rx = Some(approval_rx);
+    let mut approval_modal = approval::ApprovalModal::new();
     let session_rules: std::sync::Arc<std::sync::Mutex<Vec<freedas_core::config::PermissionRule>>> =
         Default::default();
     let mut composer = Composer::default();
+    let mut paste_burst = paste::PasteBurst::new();
+    let mut large_pastes = paste::LargePasteStore::default();
+    let mut attached_images: Vec<std::path::PathBuf> = extra.image_paths.clone();
+    if let Some(init) = extra.initial_prompt.as_deref()
+        && !init.is_empty()
+    {
+        composer.set(init);
+    }
+    let mut shell_mode = false;
+    let mut collab_mode = cfg
+        .tui
+        .collaboration_mode
+        .as_deref()
+        .and_then(freedas_session::interactive::CollaborationMode::parse)
+        .unwrap_or(freedas_session::interactive::CollaborationMode::Default);
     let mut current_session: Option<String> = opts.session_id.clone();
     let mut last_message: Option<String> = None;
     let mut last_prompt: Option<String> = None;
-    let mut pending_permission: Option<(
-        String,
-        String,
-        Option<String>,
-        std::sync::mpsc::Sender<freedas_tools::PermissionReply>,
-    )> = None;
-    let mut pending_queue: VecDeque<(
-        String,
-        String,
-        Option<String>,
-        std::sync::mpsc::Sender<freedas_tools::PermissionReply>,
-    )> = VecDeque::new();
-    // When the permission modal appeared; a/A/d within ~300ms are ignored so a
-    // keypress meant for the running session cannot answer the fresh prompt.
-    let mut permission_shown_at: Option<Instant> = None;
+    let mut last_error: Option<String> = None;
+    let mut trust_prompt: Option<onboarding::TrustPromptState> =
+        if onboarding::should_prompt_trust(&paths, &cfg) {
+            Some(onboarding::TrustPromptState::new(&paths, &cfg))
+        } else {
+            None
+        };
+    enum PendingCwdResolution {
+        Resume(freedas_db::SessionSummary),
+        Fork(freedas_db::SessionSummary),
+    }
+    struct BacktrackState {
+        prompt: String,
+        can_undo: bool,
+        selected: usize,
+    }
+    let mut cwd_mismatch: Option<(onboarding::CwdMismatchState, PendingCwdResolution)> = None;
+    let mut backtrack: Option<BacktrackState> = None;
+    let mut login_picker: Option<onboarding::LoginPickerState> = None;
+    let mut sessions_picker: Option<sessions_picker::SessionsPicker> = if extra.open_resume_picker {
+        let scope = if extra.resume_all_scopes {
+            sessions_picker::PickerScope::All
+        } else {
+            sessions_picker::PickerScope::Cwd
+        };
+        let archived = if extra.resume_include_archived {
+            sessions_picker::ArchivedView::All
+        } else {
+            sessions_picker::ArchivedView::Active
+        };
+        Some(sessions_picker::SessionsPicker::open(
+            &db,
+            &project_id,
+            project_root.clone(),
+            sessions_picker::SessionsPickerOptions {
+                scope,
+                archived,
+                fork_on_pick: extra.fork_on_pick,
+                current_session_id: current_session.clone(),
+                ..Default::default()
+            },
+        ))
+    } else {
+        None
+    };
     let mut pending_login: Option<String> = None;
     enum LoginEvent {
         Progress {
@@ -1589,6 +1977,7 @@ fn event_loop(
     let mut usage = usage_of(&db, &project_id);
     let mut context_pct: Option<u8> = None;
     let mut history: Vec<String> = Vec::new();
+    let mut history_loaded = false;
     let mut history_pos: Option<usize> = None;
     let mut scroll: u16 = 0;
     let mut tail_mark = 0usize;
@@ -1601,6 +1990,7 @@ fn event_loop(
     let mut quit_armed: Option<Instant> = None;
     let mut esc_armed: Option<Instant> = None;
     let mut shortcuts_open = false;
+    let mut shortcuts_scroll: u16 = 0;
     let mut help_open = false;
     let mut help_scroll: u16 = 0;
     let mut diff_view: Option<(Vec<String>, u16)> = None;
@@ -1634,14 +2024,8 @@ fn event_loop(
     let mut relay_on = relay_state(&paths)["running"].as_bool().unwrap_or(false);
     let mut relay_checked = Instant::now();
     const ARMED: Duration = Duration::from_secs(3);
-    // One-line nudge when no provider has a credential; never blocks startup.
-    // Any stored provider credential counts, including providers that are not
-    // in the bundled catalog (opencode-go, opencode-zen, a self-hosted gateway).
-    let stored_provider = freedas_provider::credentials::load(&paths.data_dir)
-        .unwrap_or_default()
-        .into_iter()
-        .any(|(provider, key)| provider != "control_url" && !key.is_empty());
-    let signed_in = std::env::var("FREEDAS_TEST_PROVIDER").is_ok() || stored_provider;
+    // Check all auth sources (credentials.json, oauth.json, env vars, local endpoints).
+    let mut signed_in = freedas_provider::active_auth_status(&paths.data_dir, Some(&cfg)).signed_in;
     let at_home = project_root == paths.home;
 
     // `--continue`/`--session`: show the stored transcript, not an empty pane.
@@ -1693,25 +2077,58 @@ fn event_loop(
         },
         Worktree(Result<std::path::PathBuf, String>),
     }
-    let mut bg_pending: Option<mpsc::Receiver<BgDone>> = None;
-    let mut bg_worker: Option<std::thread::JoinHandle<()>> = None;
+    struct BgJob {
+        tag: &'static str,
+        rx: mpsc::Receiver<BgDone>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+    let mut bg_jobs: Vec<BgJob> = Vec::new();
+    let mut next_run_images: Vec<std::path::PathBuf> = Vec::new();
+
+    macro_rules! spawn_bg {
+        ($tag:expr, $rx:expr, $handle:expr) => {{
+            bg_jobs.push(BgJob {
+                tag: $tag,
+                rx: $rx,
+                worker: Some($handle),
+            });
+        }};
+    }
 
     macro_rules! run_prompt {
         ($prompt:expr, $auto:expr) => {{
             let __prompt: String = $prompt.to_string();
+            let __images = std::mem::take(&mut next_run_images);
             // Create the session up front so a run that fails before its first
             // model call still leaves a session the next prompt continues.
             if current_session.is_none() {
                 let title: String = __prompt.chars().take(80).collect();
-                match db.create_session(&project_id, &agent, &title, cfg.workspace.as_deref()) {
+                let cwd_str = project_root.to_string_lossy().to_string();
+                match db.create_session_with(
+                    &project_id,
+                    &agent,
+                    &title,
+                    cfg.workspace.as_deref(),
+                    Some(&cwd_str),
+                    true,
+                ) {
                     Ok(id) => {
                         current_session = Some(id);
                         last_message = None;
                     }
-                    Err(e) => transcript.push_error(format!("cannot start session: {e}")),
+                    Err(e) => {
+                        let msg = format!("cannot start session: {e}");
+                        last_error = Some(msg.clone());
+                        transcript.push_error(msg);
+                    }
                 }
             }
             if let Some(__session) = current_session.clone() {
+                let _ = db.record_prompt_history(
+                    Some(&project_id),
+                    &project_root.to_string_lossy(),
+                    &__prompt,
+                );
                 let opts = freedas_session::RunOpts {
                     project_root: project_root.clone(),
                     agent: agent.clone(),
@@ -1728,7 +2145,10 @@ fn event_loop(
                     review_mode: false,
                     headless: false,
                     mcp_disabled: disabled_mcps.clone(),
-                    approver: Some(approver.clone()),
+                    approver: None,
+                    interactive: Some(interactive_approver.clone()),
+                    collaboration_mode: collab_mode,
+                    image_paths: __images,
                     session_rules: session_rules.clone(),
                     steer_queue: Some(steer_queue.clone()),
                     goal: session_goal.clone(),
@@ -1930,7 +2350,21 @@ fn event_loop(
         }};
     }
 
+    let mut last_frame_width: usize = 80;
+    let mut last_pane_height: usize = 20;
+    let mut config_max_scroll: u16 = 0;
+
     loop {
+        if let Some(flushed) = paste_burst.tick(Instant::now()) {
+            apply_pasted_text(
+                &flushed,
+                &mut composer,
+                &mut large_pastes,
+                &mut attached_images,
+                &mut transcript,
+            );
+            shell_mode = composer.text().starts_with('!');
+        }
         if relay_checked.elapsed() > Duration::from_secs(2) {
             relay_on = relay_state(&paths)["running"].as_bool().unwrap_or(false);
             relay_checked = Instant::now();
@@ -1943,11 +2377,13 @@ fn event_loop(
         terminal.draw(|f| {
             let area = f.area();
             let content_width = area.width.max(1) as usize;
-            // Mask secret login input (API keys, tokens) so shoulder-surfing
-            // the TUI never reveals it; the composer keeps the real text.
+            last_frame_width = content_width;
+            // Mask secret login input (API keys, tokens) both for structured
+            // OAuth prompts AND legacy paste fallback (`pending_login` without worker).
             let composer_secret = pending_login_prompt
                 .as_ref()
-                .is_some_and(|(prompt, _)| prompt.secret);
+                .is_some_and(|(prompt, _)| prompt.secret)
+                || (pending_login.is_some() && login_rx.is_none());
             let composer_display = if composer_secret {
                 "•".repeat(composer.text().chars().count())
             } else {
@@ -1974,6 +2410,7 @@ fn event_loop(
                 Constraint::Length(1),
             ])
             .split(area);
+            last_pane_height = chunks[1].height as usize;
 
             view::draw_header(
                 f,
@@ -1999,7 +2436,7 @@ fn event_loop(
             let welcome = transcript.len() == 0
                 && live.is_empty()
                 && run_started.is_none()
-                && pending_permission.is_none();
+                && !approval_modal.is_open();
             if welcome {
                 view::draw_welcome(
                     f,
@@ -2013,10 +2450,15 @@ fn event_loop(
                 view::draw_pane(f, chunks[1], &lines, scroll);
             }
             if let Some(started) = run_started {
+                let mut act_label = activity.clone();
+                if !bg_jobs.is_empty() {
+                    let tags: Vec<&str> = bg_jobs.iter().map(|j| j.tag).collect();
+                    act_label.push_str(&format!(" · bg:{}", tags.join(",")));
+                }
                 view::draw_running(
                     f,
                     Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
-                    &view::running_line(&activity, started.elapsed(), queue.len()),
+                    &view::running_line(&act_label, started.elapsed(), queue.len()),
                 );
                 if !thinking_lines.is_empty() {
                     view::draw_thinking(
@@ -2036,12 +2478,22 @@ fn event_loop(
                 cursor_row_col(&composer_display, composer.cursor(), content_width);
             let composer_scroll =
                 (cursor_row as u16).saturating_sub(composer_rows.saturating_sub(1));
-            let inner = view::draw_composer(
+            let placeholder = if shell_mode {
+                "Enter shell command (Esc/Backspace to exit)"
+            } else if collab_mode.is_plan() {
+                "Plan mode active: ask to design a plan (/ for commands)"
+            } else {
+                "Ask anything, / for commands, ! for shell"
+            };
+            let inner = view::draw_composer_with_mode(
                 f,
                 chunks[3],
                 &composer_display,
-                "Ask anything, / for commands",
+                placeholder,
                 composer_scroll,
+                shell_mode,
+                attached_images.len(),
+                collab_mode.is_plan(),
             );
 
             // Composer completion lists, filtered from what is typed so far.
@@ -2051,7 +2503,27 @@ fn event_loop(
                 slash_selected = 0;
                 file_selected = 0;
             }
-            let completions = pending_login.is_none() && pending_sync.is_none();
+            let completions = pending_login.is_none()
+                && pending_sync.is_none()
+                && trust_prompt.is_none()
+                && cwd_mismatch.is_none()
+                && login_picker.is_none()
+                && sessions_picker.is_none();
+            let slash_arg_items = popup::slash_arg_query(draft)
+                .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
+                .and_then(|(cmd, arg, _, _)| {
+                    let rows = slash_arg_rows(cmd, &paths, &project_root, &cfg, &db, &project_id);
+                    if rows.is_empty() {
+                        None
+                    } else {
+                        let picks = popup::rank(arg, &rows, popup::MENU_ROWS);
+                        if picks.is_empty() {
+                            None
+                        } else {
+                            Some((rows, picks))
+                        }
+                    }
+                });
             let slash_picks = popup::slash_query(draft)
                 .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
                 .map(|query| popup::rank(query, &slash_items, popup::MENU_ROWS))
@@ -2062,15 +2534,22 @@ fn event_loop(
                 .filter(|picks| !picks.is_empty());
             // The key handler and the renderer must agree on whether the
             // list exists: an invisible list must not swallow Enter.
-            completion_visible = match (&slash_picks, &file_picks) {
-                (Some(picks), _) => popup::completion_visible(chunks[3], area.height, picks.len()),
-                (None, Some(picks)) => {
+            completion_visible = match (&slash_picks, &slash_arg_items, &file_picks) {
+                (Some(picks), _, _) => {
+                    popup::completion_visible(chunks[3], area.height, picks.len())
+                }
+                (None, Some((_, picks)), _) => {
+                    popup::completion_visible(chunks[3], area.height, picks.len())
+                }
+                (None, None, Some(picks)) => {
                     popup::completion_visible(chunks[3], area.height, picks.len())
                 }
                 _ => false,
             };
             if let Some(picks) = &slash_picks {
                 popup::draw_completion(f, chunks[3], &slash_items, picks, slash_selected);
+            } else if let Some((rows, picks)) = &slash_arg_items {
+                popup::draw_completion(f, chunks[3], rows, picks, slash_selected);
             } else if let Some(picks) = &file_picks {
                 popup::draw_completion(f, chunks[3], &file_items, picks, file_selected);
             }
@@ -2079,7 +2558,13 @@ fn event_loop(
             }
 
             let state = FooterState {
-                permission: pending_permission.is_some(),
+                permission: approval_modal.is_open(),
+                permission_hint: approval_modal.footer_hint(),
+                trust_prompt: trust_prompt.is_some(),
+                cwd_mismatch: cwd_mismatch.is_some(),
+                login_picker: login_picker.is_some(),
+                sessions_picker: sessions_picker.is_some(),
+                backtrack: backtrack.is_some(),
                 shortcuts: shortcuts_open,
                 help: help_open,
                 diff_view: diff_view.is_some(),
@@ -2088,9 +2573,11 @@ fn event_loop(
                 transcript: transcript_open,
                 login: pending_login.is_some(),
                 sync: pending_sync.is_some(),
+                shell_mode,
                 running: run_started.is_some(),
+                queued: queue.len(),
                 picker: picker.is_some(),
-                slash: slash_picks.is_some(),
+                slash: slash_picks.is_some() || slash_arg_items.is_some(),
                 file: file_picks.is_some(),
                 quit_armed: quit_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
                 esc_armed: esc_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
@@ -2103,18 +2590,24 @@ fn event_loop(
                 f,
                 chunks[4],
                 &view::footer_hint(&state),
-                &view::status_right(
+                &view::status_right_with_mode(
                     current_session.as_deref(),
+                    collab_mode.is_plan(),
                     auto,
                     manual,
-                    cfg.sandbox.mode == "on",
+                    cfg.sandbox.mode == "on" || cfg.sandbox.mode == "auto",
                     relay_on,
                     context_pct,
                     area.width,
                 ),
             );
 
-            let overlay = pending_permission.is_some()
+            let overlay = approval_modal.is_open()
+                || trust_prompt.is_some()
+                || cwd_mismatch.is_some()
+                || login_picker.is_some()
+                || sessions_picker.is_some()
+                || backtrack.is_some()
                 || shortcuts_open
                 || help_open
                 || diff_view.is_some()
@@ -2132,20 +2625,27 @@ fn event_loop(
                             .min(inner.height.saturating_sub(1)),
                 ));
             }
-            if let Some((action, resource, preview, _)) = &pending_permission {
-                let safe_action = sanitize_terminal(action);
-                let safe_resource = sanitize_terminal(resource);
-                let safe_preview = preview.as_deref().map(sanitize_terminal);
-                view::draw_permission(
-                    f,
-                    area,
-                    &safe_action,
-                    &safe_resource,
-                    safe_preview.as_deref(),
-                );
+            if let Some(tp) = &trust_prompt {
+                tp.draw(f, area);
+            }
+            if let Some((cm, _)) = &cwd_mismatch {
+                cm.draw(f, area);
+            }
+            if let Some(lp) = &login_picker {
+                lp.draw(f, area);
+            }
+            if let Some(sp) = &sessions_picker {
+                sp.draw(f, area);
+            }
+            if approval_modal.is_open() {
+                approval_modal.draw(f, area);
+            }
+            if let Some(bt) = &backtrack {
+                view::draw_backtrack(f, area, bt.can_undo, &bt.prompt, bt.selected);
             }
             if shortcuts_open {
-                view::draw_shortcuts(f, area);
+                let max = shortcuts::draw_shortcuts(f, area, shortcuts_scroll, vim_mode);
+                shortcuts_scroll = shortcuts_scroll.min(max);
             }
             if help_open {
                 let max = view::draw_help(f, area, &help_text, help_scroll);
@@ -2156,13 +2656,14 @@ fn event_loop(
                 *dscroll = (*dscroll).min(max);
             }
             if let Some((query, selected)) = &transcript_find {
-                let found = transcript.find_lines(query);
+                let hits = transcript.find_display_hits(query, content_width);
+                let labels: Vec<String> = hits.into_iter().map(|(_, label)| label).collect();
                 view::draw_transcript_find(
                     f,
                     area,
                     query,
-                    &found,
-                    (*selected).min(found.len().saturating_sub(1)),
+                    &labels,
+                    (*selected).min(labels.len().saturating_sub(1)),
                 );
             }
             if let Some((query, selected)) = &search {
@@ -2189,7 +2690,7 @@ fn event_loop(
                 view::draw_transcript_overlay(f, area, &overlay, transcript_scroll);
             }
             if let Some(panel) = &settings {
-                view::draw_config(f, area, panel);
+                config_max_scroll = view::draw_config(f, area, panel);
             }
         })?;
 
@@ -2210,17 +2711,10 @@ fn event_loop(
             }
         }
 
-        // A permission request from the worker thread shows the modal.
-        // Parallel-safe tools can ask twice before the next poll; queue
-        // instead of collapsing to the last request.
-        if let Some(rx) = &perm_rx {
-            while let Ok((a, r, p, reply)) = rx.try_recv() {
-                if pending_permission.is_none() {
-                    pending_permission = Some((a, r, p, reply));
-                    permission_shown_at = Some(Instant::now());
-                } else {
-                    pending_queue.push_back((a, r, p, reply));
-                }
+        // Interactive requests from `ChannelApprover` (permissions, QuestionTool, MCP Elicitation).
+        if let Some(rx) = &approval_rx {
+            while let Ok(req) = rx.try_recv() {
+                approval_modal.enqueue(req);
             }
         }
         // Login worker events update the transcript or park a synchronous
@@ -2307,8 +2801,18 @@ fn event_loop(
                             let _ = handle.join();
                         }
                         match result {
-                            Ok(()) => transcript.push(format!("stored credential for {provider}")),
-                            Err(e) => transcript.push_error(format!("login failed: {e}")),
+                            Ok(()) => {
+                                signed_in = freedas_provider::active_auth_status(
+                                    &paths.data_dir,
+                                    Some(&cfg),
+                                )
+                                .signed_in;
+                                transcript.push(format!("stored credential for {provider}"));
+                            }
+                            Err(e) => {
+                                last_error = Some(format!("login failed: {e}"));
+                                transcript.push_error(format!("login failed: {e}"));
+                            }
                         }
                     }
                     LoginEvent::Done { generation, .. }
@@ -2412,7 +2916,7 @@ fn event_loop(
                                 std::fs::create_dir_all(marker.parent().unwrap_or(&project_root));
                             let _ = std::fs::write(&marker, "1");
                             transcript.push(format!(
-                                "import setup from other agents? {} sources — Enter imports, Esc cancels",
+                                "import setup from other agents? {} sources - Enter imports, Esc cancels",
                                 entries.len()
                             ));
                             pending_sync = Some((project_root.clone(), entries));
@@ -2425,8 +2929,14 @@ fn event_loop(
                     transcript.push("run needs permission (re-run with --auto or --manual)".into());
                 }
                 Some(Outcome::Failed(e)) if e == "cancelled" => {}
-                Some(Outcome::Failed(e)) => transcript.push_error(format!("error: {e}")),
-                None => transcript.push("run ended without a result".to_string()),
+                Some(Outcome::Failed(e)) => {
+                    last_error = Some(e.clone());
+                    transcript.push_error(format!("error: {e}"));
+                }
+                None => {
+                    last_error = Some("run ended without a result".to_string());
+                    transcript.push("run ended without a result".to_string());
+                }
             }
             if interrupted {
                 transcript.push("· interrupted".to_string());
@@ -2446,141 +2956,399 @@ fn event_loop(
                 run_prompt!(next, auto);
             }
         }
-        // Background tasks keep rename/compact/undo/redo/credits/orgs/review
-        // off the event loop so the TUI stays responsive. Workers do the
-        // blocking work on their own runtime; the UI applies the result.
-        if let Some(rx) = bg_pending.as_ref() {
-            match rx.try_recv() {
-                Ok(done) => {
-                    bg_pending = None;
-                    if let Some(handle) = bg_worker.take() {
-                        let _ = handle.join();
+        // Concurrent tagged background jobs keep !cmd, /btw, /review, /compact,
+        // /undo, /redo, /rename, /credits, /org, /update, /worktree from blocking each other.
+        {
+            let mut idx = 0usize;
+            while idx < bg_jobs.len() {
+                match bg_jobs[idx].rx.try_recv() {
+                    Ok(done) => {
+                        let mut job = bg_jobs.swap_remove(idx);
+                        if let Some(handle) = job.worker.take() {
+                            let _ = handle.join();
+                        }
+                        match done {
+                            BgDone::RenameTitle { sid, result } => match result {
+                                Ok(title) => transcript.push(format!("renamed {sid} -> {title}")),
+                                Err(e) => {
+                                    last_error = Some(format!("rename failed: {e}"));
+                                    transcript.push(format!("rename failed: {e}"));
+                                }
+                            },
+                            BgDone::Compact(result) => match result {
+                                Ok(summary) => {
+                                    let kept =
+                                        transcript.split_off(transcript.len().saturating_sub(20));
+                                    let mut fresh = Transcript::new();
+                                    fresh.push(
+                                        "[context compacted - older turns summarized]".to_string(),
+                                    );
+                                    fresh.extend(kept);
+                                    transcript = fresh;
+                                    transcript.push(summary);
+                                }
+                                Err(e) => {
+                                    last_error = Some(format!("compact failed: {e}"));
+                                    transcript.push(format!("compact failed: {e}"));
+                                }
+                            },
+                            BgDone::Undo(result) => match result {
+                                Ok(sha) => {
+                                    transcript.truncate_user_tail();
+                                    last_message = None;
+                                    context_pct = context_used_pct(&db, current_session.as_deref());
+                                    tail_mark = transcript.len();
+                                    transcript.push(format!(
+                                        "undone: restored {sha} (files created after the snapshot were removed; redo restores them until the next message)"
+                                    ));
+                                }
+                                Err(e) => {
+                                    last_error = Some(format!("undo failed: {e}"));
+                                    transcript.push(format!("undo failed: {e}"));
+                                }
+                            },
+                            BgDone::Redo(result) => match result {
+                                Ok(sha) => transcript.push(format!("redo: restored {sha}")),
+                                Err(e) => {
+                                    last_error = Some(format!("redo failed: {e}"));
+                                    transcript.push(format!("redo failed: {e}"));
+                                }
+                            },
+                            BgDone::Credits(result) => match result {
+                                Ok(v) => transcript.push(format!(
+                                    "balance ${:.2} ({})",
+                                    v["balanceUsd"].as_f64().unwrap_or(0.0),
+                                    v["workspaceId"].as_str().unwrap_or("")
+                                )),
+                                Err(e) => {
+                                    last_error = Some(format!("credits: {e}"));
+                                    transcript.push(format!("credits: {e}"));
+                                }
+                            },
+                            BgDone::Orgs(result) => match result {
+                                Ok(v) => {
+                                    let selected =
+                                        cfg.workspace.clone().unwrap_or_else(|| "personal".into());
+                                    let _ = freedas_provider::credentials::cache_org_settings(
+                                        &paths, &v, &selected,
+                                    );
+                                    let orgs = v
+                                        .as_array()
+                                        .cloned()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter(|w| w["kind"].as_str() == Some("organization"))
+                                        .collect::<Vec<_>>();
+                                    if orgs.is_empty() {
+                                        transcript.push("no organizations".into());
+                                    }
+                                    for w in orgs {
+                                        transcript.push(format!(
+                                            "· {} {}",
+                                            w["slug"].as_str().unwrap_or(""),
+                                            w["name"].as_str().unwrap_or("")
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    last_error = Some(format!("org: {e}"));
+                                    transcript.push(format!("org: {e}"));
+                                }
+                            },
+                            BgDone::Update(result) => match result {
+                                Ok(text) => {
+                                    for line in text.lines() {
+                                        transcript.push(line.to_string());
+                                    }
+                                }
+                                Err(e) => {
+                                    last_error = Some(format!("upgrade failed: {e}"));
+                                    transcript.push(format!("upgrade failed: {e}"));
+                                }
+                            },
+                            BgDone::Review(result) => match result {
+                                Ok(review) => {
+                                    transcript.push(format!(
+                                        "review: {} findings",
+                                        review.findings.len()
+                                    ));
+                                    for f in review.findings {
+                                        transcript.push(format!(
+                                            "  {}:{} {} {} - {}",
+                                            f.file, f.line, f.severity, f.title, f.body
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    last_error = Some(format!("review failed: {e}"));
+                                    transcript.push(format!("review failed: {e}"));
+                                }
+                            },
+                            BgDone::Side(result) => match result {
+                                Ok(answer) => {
+                                    let text = if answer.is_empty() {
+                                        "(no answer)".to_string()
+                                    } else {
+                                        answer
+                                    };
+                                    transcript.push(format!("[side] {text}"));
+                                }
+                                Err(e) => {
+                                    last_error = Some(format!("side question failed: {e}"));
+                                    transcript.push_error(format!("side question failed: {e}"));
+                                }
+                            },
+                            BgDone::Recap(result) => match result {
+                                Ok(summary) => {
+                                    transcript.push(format!("[recap]\n{summary}"));
+                                }
+                                Err(e) => {
+                                    last_error = Some(format!("recap failed: {e}"));
+                                    transcript.push_error(format!("recap failed: {e}"));
+                                }
+                            },
+                            BgDone::Shell { cmd, result } => match result {
+                                Ok(output) => {
+                                    let trimmed = output.trim_end();
+                                    if trimmed.is_empty() {
+                                        transcript.push(format!("! {cmd} (no output)"));
+                                    } else {
+                                        transcript.push(format!("! {cmd}\n{trimmed}"));
+                                    }
+                                }
+                                Err(e) => {
+                                    last_error = Some(format!("! {cmd} failed: {e}"));
+                                    transcript.push_error(format!("! {cmd} failed: {e}"));
+                                }
+                            },
+                            BgDone::Worktree(result) => match result {
+                                Ok(path) => match db.ensure_project(&path) {
+                                    Ok(pid) => {
+                                        project_root = path.clone();
+                                        paths = Paths::resolve(project_root.clone());
+                                        project_id = pid;
+                                        if let Ok((next_cfg, next_layers)) =
+                                            freedas_core::config::load_detailed(&paths, &load_opts)
+                                        {
+                                            reload_into(
+                                                &mut cfg,
+                                                &mut layers,
+                                                &mut runner,
+                                                &paths,
+                                                &db,
+                                                next_cfg,
+                                                next_layers,
+                                            );
+                                            if let Some(theme) = cfg.theme.as_deref() {
+                                                let _ = style::set_theme(theme);
+                                            }
+                                            vim_mode = cfg.vim_mode;
+                                        } else {
+                                            runner = Arc::new(
+                                                freedas_session::Runner::with_builtin_catalog(
+                                                    db.clone(),
+                                                    paths.clone(),
+                                                    cfg.clone(),
+                                                ),
+                                            );
+                                        }
+                                        branch = branch_of(&project_root)
+                                            .unwrap_or_else(|| "no git".into());
+                                        freedas_skill::invalidate_discovery_cache();
+                                        commands = discover_commands(
+                                            &project_root,
+                                            &paths,
+                                            &cfg.skills,
+                                            cfg.trust_project_code,
+                                        );
+                                        slash_items = slash_rows(&commands);
+                                        help_text = help_lines(&commands);
+                                        file_index_rx =
+                                            Some(spawn_file_index(project_root.clone()));
+                                        transcript.push(format!(
+                                            "worktree created and active: {} ({branch})",
+                                            path.display()
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "worktree created at {} but failed to register: {e}",
+                                            path.display()
+                                        );
+                                        last_error = Some(msg.clone());
+                                        transcript.push_error(msg);
+                                    }
+                                },
+                                Err(e) => {
+                                    last_error = Some(format!("worktree failed: {e}"));
+                                    transcript.push_error(format!("worktree failed: {e}"));
+                                }
+                            },
+                        }
+                        usage = usage_of(&db, &project_id);
                     }
-                    match done {
-                        BgDone::RenameTitle { sid, result } => match result {
-                            Ok(title) => transcript.push(format!("renamed {sid} → {title}")),
-                            Err(e) => transcript.push(format!("rename failed: {e}")),
-                        },
-                        BgDone::Compact(result) => match result {
-                            Ok(summary) => {
-                                let kept =
-                                    transcript.split_off(transcript.len().saturating_sub(20));
-                                let mut fresh = Transcript::new();
-                                fresh.push(
-                                    "[context compacted — older turns summarized]".to_string(),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        idx += 1;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let mut job = bg_jobs.swap_remove(idx);
+                        let tag = job.tag;
+                        if let Some(handle) = job.worker.take() {
+                            let _ = handle.join();
+                        }
+                        let msg = format!("background task ({tag}) ended without a result");
+                        last_error = Some(msg.clone());
+                        transcript.push_error(msg);
+                    }
+                }
+            }
+        }
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Paste(text) => {
+                    if !approval_modal.is_open()
+                        && trust_prompt.is_none()
+                        && cwd_mismatch.is_none()
+                        && login_picker.is_none()
+                        && sessions_picker.is_none()
+                        && !shortcuts_open
+                        && !help_open
+                        && diff_view.is_none()
+                        && transcript_find.is_none()
+                        && search.is_none()
+                        && !transcript_open
+                        && picker.is_none()
+                        && settings.is_none()
+                    {
+                        paste_burst.reset();
+                        apply_pasted_text(
+                            &text,
+                            &mut composer,
+                            &mut large_pastes,
+                            &mut attached_images,
+                            &mut transcript,
+                        );
+                        shell_mode = composer.text().starts_with('!');
+                    }
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp
+                        if !approval_modal.is_open()
+                            && trust_prompt.is_none()
+                            && cwd_mismatch.is_none()
+                            && login_picker.is_none()
+                            && sessions_picker.is_none()
+                            && backtrack.is_none()
+                            && transcript_find.is_none()
+                            && search.is_none() =>
+                    {
+                        if let Some(panel) = settings.as_mut() {
+                            panel.move_by(-3);
+                        } else if shortcuts_open {
+                            shortcuts_scroll = shortcuts_scroll.saturating_sub(3);
+                        } else if help_open {
+                            help_scroll = help_scroll.saturating_sub(3);
+                        } else if let Some(active) = picker.as_mut() {
+                            active.selected = active.selected.saturating_sub(1);
+                            active.follow(variant.as_deref());
+                        } else if let Some((_, dscroll)) = diff_view.as_mut() {
+                            *dscroll = dscroll.saturating_sub(3);
+                        } else if transcript_open {
+                            transcript_scroll = transcript_scroll.saturating_add(3);
+                        } else {
+                            scroll = scroll.saturating_add(3);
+                        }
+                    }
+                    MouseEventKind::ScrollDown
+                        if !approval_modal.is_open()
+                            && trust_prompt.is_none()
+                            && cwd_mismatch.is_none()
+                            && login_picker.is_none()
+                            && sessions_picker.is_none()
+                            && backtrack.is_none()
+                            && transcript_find.is_none()
+                            && search.is_none() =>
+                    {
+                        if let Some(panel) = settings.as_mut() {
+                            let _ = config_max_scroll;
+                            panel.move_by(3);
+                        } else if shortcuts_open {
+                            shortcuts_scroll = shortcuts_scroll.saturating_add(3);
+                        } else if help_open {
+                            help_scroll = help_scroll.saturating_add(3);
+                        } else if let Some(active) = picker.as_mut() {
+                            active.selected =
+                                (active.selected + 1).min(active.picks().len().saturating_sub(1));
+                            active.follow(variant.as_deref());
+                        } else if let Some((_, dscroll)) = diff_view.as_mut() {
+                            *dscroll = dscroll.saturating_add(3);
+                        } else if transcript_open {
+                            transcript_scroll = transcript_scroll.saturating_sub(3);
+                        } else {
+                            scroll = scroll.saturating_sub(3);
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Key(key) => {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    let alt = key.modifiers.contains(KeyModifiers::ALT);
+                    let running = run_started.is_some();
+                    if key.code != KeyCode::Esc && !(ctrl && key.code == KeyCode::Char('c')) {
+                        quit_armed = None;
+                        esc_armed = None;
+                    }
+
+                    // Ctrl+D exits only when composer is empty and no modal owns it;
+                    // otherwise it deletes forward when in composer.
+                    if ctrl && key.code == KeyCode::Char('d') {
+                        let any_modal = approval_modal.is_open()
+                            || trust_prompt.is_some()
+                            || cwd_mismatch.is_some()
+                            || login_picker.is_some()
+                            || sessions_picker.is_some()
+                            || backtrack.is_some()
+                            || settings.is_some()
+                            || help_open
+                            || shortcuts_open
+                            || diff_view.is_some()
+                            || transcript_find.is_some()
+                            || search.is_some()
+                            || transcript_open
+                            || picker.is_some();
+                        if !any_modal {
+                            if let Some(flushed) = paste_burst.flush() {
+                                apply_pasted_text(
+                                    &flushed,
+                                    &mut composer,
+                                    &mut large_pastes,
+                                    &mut attached_images,
+                                    &mut transcript,
                                 );
-                                fresh.extend(kept);
-                                transcript = fresh;
-                                transcript.push(summary);
                             }
-                            Err(e) => transcript.push(format!("compact failed: {e}")),
-                        },
-                        BgDone::Undo(result) => match result {
-                            Ok(sha) => {
-                                transcript.truncate_user_tail();
-                                last_message = None;
-                                context_pct = context_used_pct(&db, current_session.as_deref());
-                                tail_mark = transcript.len();
-                                transcript.push(format!(
-                                    "undone: restored {sha} (files created after the snapshot were removed; redo restores them until the next message)"
-                                ));
+                            if composer.is_empty() {
+                                break;
                             }
-                            Err(e) => transcript.push(format!("undo failed: {e}")),
-                        },
-                        BgDone::Redo(result) => match result {
-                            Ok(sha) => transcript.push(format!("redo: restored {sha}")),
-                            Err(e) => transcript.push(format!("redo failed: {e}")),
-                        },
-                        BgDone::Credits(result) => match result {
-                            Ok(v) => transcript.push(format!(
-                                "balance ${:.2} ({})",
-                                v["balanceUsd"].as_f64().unwrap_or(0.0),
-                                v["workspaceId"].as_str().unwrap_or("")
-                            )),
-                            Err(e) => transcript.push(format!("credits: {e}")),
-                        },
-                        BgDone::Orgs(result) => match result {
-                            Ok(v) => {
-                                let selected =
-                                    cfg.workspace.clone().unwrap_or_else(|| "personal".into());
-                                let _ = freedas_provider::credentials::cache_org_settings(
-                                    &paths, &v, &selected,
-                                );
-                                let orgs = v
-                                    .as_array()
-                                    .cloned()
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .filter(|w| w["kind"].as_str() == Some("organization"))
-                                    .collect::<Vec<_>>();
-                                if orgs.is_empty() {
-                                    transcript.push("no organizations".into());
-                                }
-                                for w in orgs {
-                                    transcript.push(format!(
-                                        "· {} {}",
-                                        w["slug"].as_str().unwrap_or(""),
-                                        w["name"].as_str().unwrap_or("")
-                                    ));
-                                }
-                            }
-                            Err(e) => transcript.push(format!("org: {e}")),
-                        },
-                        BgDone::Update(result) => match result {
-                            Ok(text) => {
-                                for line in text.lines() {
-                                    transcript.push(line.to_string());
-                                }
-                            }
-                            Err(e) => transcript.push(format!("upgrade failed: {e}")),
-                        },
-                        BgDone::Review(result) => match result {
-                            Ok(review) => {
-                                transcript
-                                    .push(format!("review: {} findings", review.findings.len()));
-                                for f in review.findings {
-                                    transcript.push(format!(
-                                        "  {}:{} {} {} — {}",
-                                        f.file, f.line, f.severity, f.title, f.body
-                                    ));
-                                }
-                            }
-                            Err(e) => transcript.push(format!("review failed: {e}")),
-                        },
-                        BgDone::Side(result) => match result {
-                            Ok(answer) => {
-                                let text = if answer.is_empty() {
-                                    "(no answer)".to_string()
-                                } else {
-                                    answer
-                                };
-                                transcript.push(format!("[side] {text}"));
-                            }
-                            Err(e) => transcript.push_error(format!("side question failed: {e}")),
-                        },
-                        BgDone::Recap(result) => match result {
-                            Ok(summary) => {
-                                transcript.push(format!("[recap]\n{summary}"));
-                            }
-                            Err(e) => transcript.push_error(format!("recap failed: {e}")),
-                        },
-                        BgDone::Shell { cmd, result } => match result {
-                            Ok(output) => {
-                                let trimmed = output.trim_end();
-                                if trimmed.is_empty() {
-                                    transcript.push(format!("! {cmd} (no output)"));
-                                } else {
-                                    transcript.push(format!("! {cmd}\n{trimmed}"));
-                                }
-                            }
-                            Err(e) => transcript.push_error(format!("! {cmd} failed: {e}")),
-                        },
-                        BgDone::Worktree(result) => match result {
-                            Ok(path) => match db.ensure_project(&path) {
-                                Ok(pid) => {
-                                    project_root = path.clone();
-                                    paths = Paths::resolve(project_root.clone());
-                                    project_id = pid;
+                            composer.delete();
+                            large_pastes.prune_missing(composer.text());
+                            shell_mode = composer.text().starts_with('!');
+                            continue;
+                        }
+                    }
+
+                    if let Some(tp) = trust_prompt.as_mut() {
+                        if ctrl && key.code == KeyCode::Char('c') {
+                            trust_prompt = None;
+                            continue;
+                        }
+                        if let Some(outcome) = tp.handle_key(key, &paths) {
+                            let target = tp.trust_target.clone();
+                            trust_prompt = None;
+                            match outcome {
+                                onboarding::TrustOutcome::Trusted => {
                                     if let Ok((next_cfg, next_layers)) =
                                         freedas_core::config::load_detailed(&paths, &load_opts)
                                     {
@@ -2593,20 +3361,8 @@ fn event_loop(
                                             next_cfg,
                                             next_layers,
                                         );
-                                        if let Some(theme) = cfg.theme.as_deref() {
-                                            let _ = style::set_theme(theme);
-                                        }
-                                        vim_mode = cfg.vim_mode;
-                                    } else {
-                                        runner = Arc::new(freedas_session::Runner::new(
-                                            db.clone(),
-                                            paths.clone(),
-                                            cfg.clone(),
-                                            freedas_catalog::builtin_catalog(),
-                                        ));
                                     }
-                                    branch =
-                                        branch_of(&project_root).unwrap_or_else(|| "no git".into());
+                                    freedas_skill::invalidate_discovery_cache();
                                     commands = discover_commands(
                                         &project_root,
                                         &paths,
@@ -2615,173 +3371,420 @@ fn event_loop(
                                     );
                                     slash_items = slash_rows(&commands);
                                     help_text = help_lines(&commands);
-                                    file_index_rx = Some(spawn_file_index(project_root.clone()));
+                                    transcript
+                                        .push(format!("trusted directory: {}", target.display()));
+                                }
+                                onboarding::TrustOutcome::Untrusted => {
                                     transcript.push(format!(
-                                        "worktree created and active: {} ({branch})",
-                                        path.display()
+                                        "read-only (untrusted) mode saved for {}",
+                                        target.display()
                                     ));
                                 }
-                                Err(e) => transcript.push_error(format!(
-                                    "worktree created at {} but failed to register: {e}",
-                                    path.display()
-                                )),
-                            },
-                            Err(e) => transcript.push_error(format!("worktree failed: {e}")),
-                        },
-                    }
-                    usage = usage_of(&db, &project_id);
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    bg_pending = None;
-                    if let Some(handle) = bg_worker.take() {
-                        let _ = handle.join();
-                    }
-                    transcript.push_error("background task ended without a result".into());
-                }
-            }
-        }
-        if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Paste(text) => {
-                    if pending_permission.is_none()
-                        && !shortcuts_open
-                        && !help_open
-                        && diff_view.is_none()
-                        && transcript_find.is_none()
-                        && search.is_none()
-                        && !transcript_open
-                        && picker.is_none()
-                        && settings.is_none()
-                    {
-                        composer.insert_str(&text);
-                    }
-                }
-                Event::Mouse(mouse) => match mouse.kind {
-                    MouseEventKind::ScrollUp
-                        if pending_permission.is_none()
-                            && !shortcuts_open
-                            && !help_open
-                            && transcript_find.is_none()
-                            && search.is_none()
-                            && picker.is_none()
-                            && settings.is_none() =>
-                    {
-                        if let Some((_, dscroll)) = diff_view.as_mut() {
-                            *dscroll = dscroll.saturating_sub(3);
-                        } else if transcript_open {
-                            transcript_scroll = transcript_scroll.saturating_add(3);
-                        } else {
-                            scroll = scroll.saturating_add(3);
+                                onboarding::TrustOutcome::UntrustedSessionOnly => {
+                                    transcript
+                                        .push("read-only (untrusted) mode for this session".into());
+                                }
+                            }
                         }
-                    }
-                    MouseEventKind::ScrollDown
-                        if pending_permission.is_none()
-                            && !shortcuts_open
-                            && !help_open
-                            && transcript_find.is_none()
-                            && search.is_none()
-                            && picker.is_none()
-                            && settings.is_none() =>
-                    {
-                        if let Some((_, dscroll)) = diff_view.as_mut() {
-                            *dscroll = dscroll.saturating_add(3);
-                        } else if transcript_open {
-                            transcript_scroll = transcript_scroll.saturating_sub(3);
-                        } else {
-                            scroll = scroll.saturating_sub(3);
-                        }
-                    }
-                    _ => {}
-                },
-                Event::Key(key) => {
-                    // A terminal that reports key releases must not make the
-                    // loop act twice for one press.
-                    if key.kind == KeyEventKind::Release {
                         continue;
                     }
-                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                    let running = run_started.is_some();
-                    // One modal owns the keyboard; precedence, top first:
-                    // permission, config panel, help, shortcuts, search,
-                    // transcript, picker. Each branch consumes its key, so a
-                    // second overlay can only open from the composer.
-                    // Unrelated activity disarms the Ctrl+C quit and Esc recall
-                    // timers; only a repeat of the same key counts.
-                    if key.code != KeyCode::Esc && !(ctrl && key.code == KeyCode::Char('c')) {
-                        quit_armed = None;
-                        esc_armed = None;
-                    }
 
-                    if ctrl && key.code == KeyCode::Char('d') {
-                        break;
-                    }
-
-                    if let Some((action, resource, preview, reply)) = pending_permission.take() {
-                        // Ctrl+C cancels the run and fails the ask closed, so a
-                        // later allow cannot execute after the cancel.
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            let _ = reply.send(freedas_tools::PermissionReply::Reject);
-                            for (_, _, _, queued) in pending_queue.drain(..) {
-                                let _ = queued.send(freedas_tools::PermissionReply::Reject);
-                            }
-                            permission_shown_at = None;
-                            if let Some(token) = &cancel {
-                                token.cancel();
-                            }
-                            activity = "interrupting".to_string();
-                            transcript.push(format!("cancelled: {action} {resource}"));
-                            continue;
-                        }
-                        // Ignore a/A/d (and 1/2/3 aliases) within ~300ms of the
-                        // modal appearing; the keypress likely predates it.
-                        let fresh = permission_shown_at
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-                        let is_decision = matches!(
-                            key.code,
-                            KeyCode::Char('a')
-                                | KeyCode::Char('A')
-                                | KeyCode::Char('d')
-                                | KeyCode::Char('1')
-                                | KeyCode::Char('2')
-                                | KeyCode::Char('3')
-                        );
-                        if fresh && is_decision && !ctrl {
-                            pending_permission = Some((action, resource, preview, reply));
-                            continue;
-                        }
-                        let answer = match key.code {
-                            KeyCode::Char('a') | KeyCode::Char('1') => {
-                                Some(freedas_tools::PermissionReply::Once)
-                            }
-                            KeyCode::Char('A') | KeyCode::Char('2') => {
-                                Some(freedas_tools::PermissionReply::Always)
-                            }
-                            KeyCode::Char('d') | KeyCode::Char('3') => {
-                                Some(freedas_tools::PermissionReply::Reject)
-                            }
-                            KeyCode::Esc => Some(freedas_tools::PermissionReply::Reject),
-                            _ => None,
-                        };
-                        match answer {
-                            Some(freedas_tools::PermissionReply::Reject) => {
-                                let _ = reply.send(freedas_tools::PermissionReply::Reject);
-                                for (_, _, _, queued) in pending_queue.drain(..) {
-                                    let _ = queued.send(freedas_tools::PermissionReply::Reject);
+                    if let Some((mut cm, pending_res)) = cwd_mismatch.take() {
+                        if let Some(action) = cm.handle_key(key) {
+                            let target_session = match &pending_res {
+                                PendingCwdResolution::Resume(s) | PendingCwdResolution::Fork(s) => {
+                                    s.clone()
                                 }
-                                permission_shown_at = None;
-                                transcript.push(format!("denied: {action} {resource}"));
+                            };
+                            let is_fork = matches!(pending_res, PendingCwdResolution::Fork(_));
+                            match action {
+                                onboarding::CwdMismatchAction::Cancel => {}
+                                onboarding::CwdMismatchAction::UseSessionCwd => {
+                                    let sess_dir = std::path::PathBuf::from(&target_session.cwd);
+                                    if sess_dir.is_dir() {
+                                        if let Ok(pid) = db.ensure_project(&sess_dir) {
+                                            project_root = sess_dir;
+                                            paths = Paths::resolve(project_root.clone());
+                                            project_id = pid;
+                                            if let Ok((next_cfg, next_layers)) =
+                                                freedas_core::config::load_detailed(
+                                                    &paths, &load_opts,
+                                                )
+                                            {
+                                                reload_into(
+                                                    &mut cfg,
+                                                    &mut layers,
+                                                    &mut runner,
+                                                    &paths,
+                                                    &db,
+                                                    next_cfg,
+                                                    next_layers,
+                                                );
+                                            }
+                                            branch = branch_of(&project_root)
+                                                .unwrap_or_else(|| "no git".into());
+                                            freedas_skill::invalidate_discovery_cache();
+                                            commands = discover_commands(
+                                                &project_root,
+                                                &paths,
+                                                &cfg.skills,
+                                                cfg.trust_project_code,
+                                            );
+                                            slash_items = slash_rows(&commands);
+                                            help_text = help_lines(&commands);
+                                            file_index_rx =
+                                                Some(spawn_file_index(project_root.clone()));
+                                        }
+                                    } else {
+                                        transcript.push_error(format!(
+                                            "session directory no longer exists: {}",
+                                            sess_dir.display()
+                                        ));
+                                    }
+                                    let next_id = if is_fork {
+                                        db.fork_session(&project_id, &target_session.id, None).ok()
+                                    } else {
+                                        Some(target_session.id.clone())
+                                    };
+                                    if let Some(id) = next_id {
+                                        current_session = Some(id.clone());
+                                        last_message =
+                                            load_session(&db, &mut transcript, &id, show_thinking);
+                                        context_pct = context_used_pct(&db, Some(id.as_str()));
+                                        scroll = 0;
+                                        tail_mark = transcript.len();
+                                        history_pos = None;
+                                        let _ = drop_queued_for_session(&mut queue, Some(&id));
+                                        transcript.push(if is_fork {
+                                            format!("forked -> {id}")
+                                        } else {
+                                            format!("session -> {id}")
+                                        });
+                                    }
+                                }
+                                onboarding::CwdMismatchAction::UpdateToCurrentCwd => {
+                                    let cur_str = project_root.to_string_lossy().to_string();
+                                    let next_id = if is_fork {
+                                        match db.fork_session(&project_id, &target_session.id, None)
+                                        {
+                                            Ok(fid) => {
+                                                let _ = db.set_session_cwd(&fid, &cur_str);
+                                                Some(fid)
+                                            }
+                                            Err(e) => {
+                                                last_error = Some(format!("fork failed: {e}"));
+                                                transcript.push_error(format!("fork failed: {e}"));
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        let _ = db.set_session_cwd(&target_session.id, &cur_str);
+                                        Some(target_session.id.clone())
+                                    };
+                                    if let Some(id) = next_id {
+                                        current_session = Some(id.clone());
+                                        last_message =
+                                            load_session(&db, &mut transcript, &id, show_thinking);
+                                        context_pct = context_used_pct(&db, Some(id.as_str()));
+                                        scroll = 0;
+                                        tail_mark = transcript.len();
+                                        history_pos = None;
+                                        let _ = drop_queued_for_session(&mut queue, Some(&id));
+                                        transcript.push(if is_fork {
+                                            format!("forked -> {id} (cwd updated)")
+                                        } else {
+                                            format!("session -> {id} (cwd updated)")
+                                        });
+                                    }
+                                }
                             }
-                            Some(answer) => {
-                                let _ = reply.send(answer);
-                                if let Some(next) = pending_queue.pop_front() {
-                                    pending_permission = Some(next);
-                                    permission_shown_at = Some(Instant::now());
+                        } else {
+                            cwd_mismatch = Some((cm, pending_res));
+                        }
+                        continue;
+                    }
+
+                    if approval_modal.is_open() {
+                        let res = approval_modal.handle_key(key);
+                        if let Some(outcome) = res.outcome {
+                            if let Some((action, resource)) = outcome.remember {
+                                let _ = append_remembered_rule(&paths, &action, &resource);
+                            }
+                            if outcome.cancel_run {
+                                if let Some(token) = &cancel {
+                                    token.cancel();
+                                }
+                                activity = "interrupting".to_string();
+                            }
+                            transcript.push(outcome.summary);
+                        }
+                        continue;
+                    }
+
+                    if let Some(lp) = login_picker.as_mut() {
+                        if let Some(action) = lp.handle_key(key) {
+                            login_picker = None;
+                            if let onboarding::LoginPickerAction::Selected { provider, method } =
+                                action
+                            {
+                                match method.kind {
+                                    freedas_provider::LoginMethodKind::LocalNoAuth => {
+                                        signed_in = freedas_provider::active_auth_status(
+                                            &paths.data_dir,
+                                            Some(&cfg),
+                                        )
+                                        .signed_in;
+                                        transcript.push(format!(
+                                            "{provider} uses local endpoint ({}) - no API key needed",
+                                            method.label
+                                        ));
+                                    }
+                                    freedas_provider::LoginMethodKind::ApiKey => {
+                                        let mut stored_from_env = false;
+                                        for env in &method.env_vars {
+                                            if let Ok(key_val) = std::env::var(env)
+                                                && !key_val.trim().is_empty()
+                                            {
+                                                let stored_id =
+                                                    freedas_provider::oauth::credential_provider(
+                                                        &method.login_id,
+                                                    );
+                                                match freedas_provider::credentials::store(
+                                                    &paths.data_dir,
+                                                    stored_id,
+                                                    key_val.trim(),
+                                                ) {
+                                                    Ok(()) => {
+                                                        signed_in =
+                                                            freedas_provider::active_auth_status(
+                                                                &paths.data_dir,
+                                                                Some(&cfg),
+                                                            )
+                                                            .signed_in;
+                                                        transcript.push(format!(
+                                                            "stored credential for {provider} from {env}"
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        last_error =
+                                                            Some(format!("login failed: {e}"));
+                                                        transcript.push_error(format!(
+                                                            "login failed: {e}"
+                                                        ));
+                                                    }
+                                                }
+                                                stored_from_env = true;
+                                                break;
+                                            }
+                                        }
+                                        if !stored_from_env {
+                                            if freedas_provider::oauth::find_provider(
+                                                &method.login_id,
+                                            )
+                                            .is_some()
+                                            {
+                                                start_login!(method.login_id.clone());
+                                            } else {
+                                                pending_login = Some(provider.clone());
+                                                transcript.push(format!(
+                                                    "paste the {provider} API key and press Enter (Esc cancels)"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    freedas_provider::LoginMethodKind::OAuthBrowser
+                                    | freedas_provider::LoginMethodKind::OAuthDevice => {
+                                        start_login!(method.login_id.clone());
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if let Some(bt) = backtrack.as_mut() {
+                        enum BtChoice {
+                            None,
+                            Cancel,
+                            Recall,
+                            UndoAndRecall,
+                        }
+                        let choice = match key.code {
+                            KeyCode::Esc => BtChoice::Cancel,
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                bt.selected = bt.selected.saturating_sub(1);
+                                BtChoice::None
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                let max = usize::from(bt.can_undo);
+                                bt.selected = (bt.selected + 1).min(max);
+                                BtChoice::None
+                            }
+                            KeyCode::Char('r') | KeyCode::Char('1') => BtChoice::Recall,
+                            KeyCode::Char('u') | KeyCode::Char('2') if bt.can_undo => {
+                                BtChoice::UndoAndRecall
+                            }
+                            KeyCode::Enter => {
+                                if bt.can_undo && bt.selected == 1 {
+                                    BtChoice::UndoAndRecall
                                 } else {
-                                    permission_shown_at = None;
+                                    BtChoice::Recall
                                 }
                             }
-                            None => pending_permission = Some((action, resource, preview, reply)),
+                            _ => BtChoice::None,
+                        };
+                        match choice {
+                            BtChoice::None => {}
+                            BtChoice::Cancel => backtrack = None,
+                            BtChoice::Recall | BtChoice::UndoAndRecall => {
+                                let prompt = bt.prompt.clone();
+                                backtrack = None;
+                                history_pos = None;
+                                composer.set(prompt);
+                                shell_mode = composer.text().starts_with('!');
+                                if matches!(choice, BtChoice::UndoAndRecall)
+                                    && let (Some(sid), Some(mid)) =
+                                        (&current_session, &last_message)
+                                {
+                                    let sid2 = sid.clone();
+                                    let mid2 = mid.clone();
+                                    let root2 = project_root.clone();
+                                    let runner2 = runner.clone();
+                                    let (tx, rx) = mpsc::channel();
+                                    let handle = std::thread::spawn(move || {
+                                        let rt2 =
+                                            match tokio::runtime::Builder::new_current_thread()
+                                                .enable_all()
+                                                .build()
+                                            {
+                                                Ok(rt2) => rt2,
+                                                Err(e) => {
+                                                    let _ = tx.send(BgDone::Undo(Err(format!(
+                                                        "cannot start runtime: {e}"
+                                                    ))));
+                                                    return;
+                                                }
+                                            };
+                                        let result = rt2
+                                            .block_on(runner2.undo(&root2, &sid2, &mid2))
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx.send(BgDone::Undo(result));
+                                    });
+                                    spawn_bg!("undo", rx, handle);
+                                    transcript.push("undoing last turn...".into());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if let Some(sp) = sessions_picker.as_mut() {
+                        match sp.handle_key(key, &db) {
+                            sessions_picker::SessionsPickerOutcome::Pending => {}
+                            sessions_picker::SessionsPickerOutcome::Close => {
+                                sessions_picker = None;
+                            }
+                            sessions_picker::SessionsPickerOutcome::Deleted(id) => {
+                                if current_session.as_deref() == Some(id.as_str()) {
+                                    current_session = None;
+                                    transcript.clear();
+                                    last_message = None;
+                                    context_pct = None;
+                                    let _ = drop_queued_for_session(&mut queue, None);
+                                }
+                                transcript.push(format!("deleted {id}"));
+                            }
+                            sessions_picker::SessionsPickerOutcome::Renamed { id, title } => {
+                                transcript.push(format!("renamed {id} -> {title}"));
+                            }
+                            sessions_picker::SessionsPickerOutcome::Archived { id, archived } => {
+                                if archived && current_session.as_deref() == Some(id.as_str()) {
+                                    current_session = None;
+                                    transcript.clear();
+                                    last_message = None;
+                                    context_pct = None;
+                                    let _ = drop_queued_for_session(&mut queue, None);
+                                }
+                                transcript.push(format!(
+                                    "{} {id}",
+                                    if archived { "archived" } else { "unarchived" }
+                                ));
+                            }
+                            sessions_picker::SessionsPickerOutcome::Resume(sess) => {
+                                sessions_picker = None;
+                                let sess_cwd = std::path::PathBuf::from(&sess.cwd);
+                                if onboarding::cwds_differ(&sess_cwd, &project_root) {
+                                    cwd_mismatch = Some((
+                                        onboarding::CwdMismatchState::new(
+                                            &sess.id,
+                                            &sess.title,
+                                            sess_cwd,
+                                            project_root.clone(),
+                                            false,
+                                        ),
+                                        PendingCwdResolution::Resume(sess),
+                                    ));
+                                } else {
+                                    let id = sess.id.clone();
+                                    current_session = Some(id.clone());
+                                    last_message =
+                                        load_session(&db, &mut transcript, &id, show_thinking);
+                                    context_pct = context_used_pct(&db, Some(id.as_str()));
+                                    scroll = 0;
+                                    tail_mark = transcript.len();
+                                    history_pos = None;
+                                    let dropped =
+                                        drop_queued_for_session(&mut queue, Some(id.as_str()));
+                                    if dropped > 0 {
+                                        transcript.push(format!(
+                                            "· dropped {dropped} queued prompt(s) for previous session"
+                                        ));
+                                    }
+                                    transcript.push(format!("session -> {id}"));
+                                }
+                            }
+                            sessions_picker::SessionsPickerOutcome::Fork(sess) => {
+                                sessions_picker = None;
+                                let sess_cwd = std::path::PathBuf::from(&sess.cwd);
+                                if onboarding::cwds_differ(&sess_cwd, &project_root) {
+                                    cwd_mismatch = Some((
+                                        onboarding::CwdMismatchState::new(
+                                            &sess.id,
+                                            &sess.title,
+                                            sess_cwd,
+                                            project_root.clone(),
+                                            true,
+                                        ),
+                                        PendingCwdResolution::Fork(sess),
+                                    ));
+                                } else {
+                                    match db.fork_session(&project_id, &sess.id, None) {
+                                        Ok(new_id) => {
+                                            current_session = Some(new_id.clone());
+                                            last_message = load_session(
+                                                &db,
+                                                &mut transcript,
+                                                &new_id,
+                                                show_thinking,
+                                            );
+                                            context_pct =
+                                                context_used_pct(&db, Some(new_id.as_str()));
+                                            scroll = 0;
+                                            tail_mark = transcript.len();
+                                            history_pos = None;
+                                            let _ = drop_queued_for_session(
+                                                &mut queue,
+                                                Some(new_id.as_str()),
+                                            );
+                                            transcript.push(format!("forked -> {new_id}"));
+                                        }
+                                        Err(e) => {
+                                            last_error = Some(format!("fork failed: {e}"));
+                                            transcript.push_error(format!("fork failed: {e}"));
+                                        }
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -2815,48 +3818,38 @@ fn event_loop(
                             continue;
                         }
                         let panel = settings.as_mut().expect("checked above");
-                        if let Some((path, mut buffer)) = panel.editing.clone() {
+                        if let Some((path, buffer)) = panel.editing.clone() {
                             match key.code {
-                                KeyCode::Esc => panel.editing = None,
+                                KeyCode::Esc => panel.cancel_edit(),
+                                KeyCode::Left if alt => panel.edit_word_left(),
+                                KeyCode::Right if alt => panel.edit_word_right(),
+                                KeyCode::Char('b') if alt => panel.edit_word_left(),
+                                KeyCode::Char('f') if alt => panel.edit_word_right(),
+                                KeyCode::Left => panel.edit_left(),
+                                KeyCode::Right => panel.edit_right(),
+                                KeyCode::Home => panel.edit_home(),
+                                KeyCode::Char('a') if ctrl => panel.edit_home(),
+                                KeyCode::End => panel.edit_end(),
+                                KeyCode::Char('e') if ctrl => panel.edit_end(),
+                                KeyCode::Backspace if alt => panel.edit_delete_word(),
+                                KeyCode::Char('w') if ctrl => panel.edit_delete_word(),
+                                KeyCode::Char('u') if ctrl => panel.edit_clear_to_start(),
+                                KeyCode::Char('k') if ctrl => panel.edit_kill_to_end(),
+                                KeyCode::Backspace => panel.edit_backspace(),
+                                KeyCode::Delete => panel.edit_delete(),
                                 KeyCode::Enter => {
                                     let row = panel.rows.iter().find(|r| r.path == path).cloned();
                                     let Some(row) = row else {
-                                        panel.editing = None;
+                                        panel.cancel_edit();
                                         continue;
                                     };
-                                    let text = buffer.trim().to_string();
-                                    let value = match row.kind {
-                                        config_panel::Kind::Number
-                                            if row.value.is_i64() || row.value.is_u64() =>
-                                        {
-                                            match text.parse::<i64>() {
-                                                Ok(n) => serde_json::json!(n),
-                                                Err(_) => {
-                                                    panel.notice = Some((
-                                                        format!("not a number: {text}"),
-                                                        Instant::now(),
-                                                    ));
-                                                    continue;
-                                                }
-                                            }
+                                    let value = match config_panel::parse_edit_value(&row, &buffer)
+                                    {
+                                        Ok(v) => v,
+                                        Err(msg) => {
+                                            panel.notice = Some((msg, Instant::now()));
+                                            continue;
                                         }
-                                        config_panel::Kind::Number => match text.parse::<f64>() {
-                                            Ok(n) => serde_json::json!(n),
-                                            Err(_) => {
-                                                panel.notice = Some((
-                                                    format!("not a number: {text}"),
-                                                    Instant::now(),
-                                                ));
-                                                continue;
-                                            }
-                                        },
-                                        config_panel::Kind::List => serde_json::json!(
-                                            text.split(',')
-                                                .map(str::trim)
-                                                .filter(|item| !item.is_empty())
-                                                .collect::<Vec<_>>()
-                                        ),
-                                        _ => serde_json::json!(text),
                                     };
                                     if apply_setting(
                                         &mut cfg,
@@ -2877,6 +3870,7 @@ fn event_loop(
                                             vim_normal = false;
                                             vim_pending_d = false;
                                         }
+                                        freedas_skill::invalidate_discovery_cache();
                                         commands = discover_commands(
                                             &project_root,
                                             &paths,
@@ -2889,14 +3883,7 @@ fn event_loop(
                                             Some(spawn_file_index(project_root.clone()));
                                     }
                                 }
-                                KeyCode::Backspace => {
-                                    buffer.pop();
-                                    panel.editing = Some((path, buffer));
-                                }
-                                KeyCode::Char(c) if !ctrl => {
-                                    buffer.push(c);
-                                    panel.editing = Some((path, buffer));
-                                }
+                                KeyCode::Char(c) if !ctrl => panel.edit_insert(c),
                                 _ => {}
                             }
                             continue;
@@ -2965,6 +3952,7 @@ fn event_loop(
                                                 vim_normal = false;
                                                 vim_pending_d = false;
                                             }
+                                            freedas_skill::invalidate_discovery_cache();
                                             commands = discover_commands(
                                                 &project_root,
                                                 &paths,
@@ -2978,8 +3966,7 @@ fn event_loop(
                                         }
                                     }
                                     _ => {
-                                        panel.editing =
-                                            Some((row.path.clone(), config_panel::edit_text(&row)));
+                                        panel.begin_edit();
                                     }
                                 }
                             }
@@ -3028,20 +4015,72 @@ fn event_loop(
                         let mut query = query;
                         let mut selected = selected;
                         let mut keep = true;
+                        let hits = transcript.find_display_hits(&query, last_frame_width);
+                        let jump_scroll = |total_lines: usize,
+                                           sel: usize,
+                                           h: &[(usize, String)]|
+                         -> Option<u16> {
+                            let (line_idx, _) = h.get(sel)?;
+                            let bottom_dist = total_lines.saturating_sub(*line_idx + 1);
+                            let centered = bottom_dist.saturating_sub(last_pane_height / 2);
+                            Some(centered.min(u16::MAX as usize) as u16)
+                        };
                         match key.code {
-                            KeyCode::Esc | KeyCode::Enter => keep = false,
-                            KeyCode::Up => selected = selected.saturating_sub(1),
+                            KeyCode::Esc => keep = false,
+                            KeyCode::Enter => {
+                                let total = transcript.display_lines("", last_frame_width).len();
+                                if let Some(s) = jump_scroll(total, selected, &hits) {
+                                    scroll = s;
+                                }
+                                keep = false;
+                            }
+                            KeyCode::Up => {
+                                selected = selected.saturating_sub(1);
+                                let total = transcript.display_lines("", last_frame_width).len();
+                                if let Some(s) = jump_scroll(total, selected, &hits) {
+                                    scroll = s;
+                                }
+                            }
                             KeyCode::Down => {
-                                let count = transcript.find_lines(&query).len();
-                                selected = (selected + 1).min(count.saturating_sub(1));
+                                selected = (selected + 1).min(hits.len().saturating_sub(1));
+                                let total = transcript.display_lines("", last_frame_width).len();
+                                if let Some(s) = jump_scroll(total, selected, &hits) {
+                                    scroll = s;
+                                }
+                            }
+                            KeyCode::Char('n') if ctrl || alt => {
+                                selected = (selected + 1).min(hits.len().saturating_sub(1));
+                                let total = transcript.display_lines("", last_frame_width).len();
+                                if let Some(s) = jump_scroll(total, selected, &hits) {
+                                    scroll = s;
+                                }
+                            }
+                            KeyCode::Char('p') if ctrl || alt => {
+                                selected = selected.saturating_sub(1);
+                                let total = transcript.display_lines("", last_frame_width).len();
+                                if let Some(s) = jump_scroll(total, selected, &hits) {
+                                    scroll = s;
+                                }
                             }
                             KeyCode::Backspace => {
                                 query.pop();
                                 selected = 0;
+                                let next_hits =
+                                    transcript.find_display_hits(&query, last_frame_width);
+                                let total = transcript.display_lines("", last_frame_width).len();
+                                if let Some(s) = jump_scroll(total, 0, &next_hits) {
+                                    scroll = s;
+                                }
                             }
                             KeyCode::Char(c) if !ctrl => {
                                 query.push(c);
                                 selected = 0;
+                                let next_hits =
+                                    transcript.find_display_hits(&query, last_frame_width);
+                                let total = transcript.display_lines("", last_frame_width).len();
+                                if let Some(s) = jump_scroll(total, 0, &next_hits) {
+                                    scroll = s;
+                                }
                             }
                             _ => {}
                         }
@@ -3054,8 +4093,19 @@ fn event_loop(
                     }
 
                     if shortcuts_open {
-                        if key.code == KeyCode::Esc || key.code == KeyCode::Char('?') {
-                            shortcuts_open = false;
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                                shortcuts_open = false;
+                            }
+                            KeyCode::PageUp | KeyCode::Up => {
+                                shortcuts_scroll = shortcuts_scroll.saturating_sub(3);
+                            }
+                            KeyCode::PageDown | KeyCode::Down => {
+                                shortcuts_scroll = shortcuts_scroll.saturating_add(3);
+                            }
+                            KeyCode::Home => shortcuts_scroll = 0,
+                            KeyCode::End => shortcuts_scroll = u16::MAX,
+                            _ => {}
                         }
                         continue;
                     }
@@ -3069,13 +4119,21 @@ fn event_loop(
                             KeyCode::Enter => {
                                 if let Some(m) = search_matches(&history, &query).get(selected) {
                                     composer.set(m.clone());
+                                    shell_mode = composer.text().starts_with('!');
                                 }
                                 keep = false;
                             }
                             KeyCode::Up => selected = selected.saturating_sub(1),
+                            KeyCode::Char('r') if ctrl => {
+                                selected = (selected + 1)
+                                    .min(search_matches(&history, &query).len().saturating_sub(1));
+                            }
                             KeyCode::Down => {
                                 selected = (selected + 1)
                                     .min(search_matches(&history, &query).len().saturating_sub(1));
+                            }
+                            KeyCode::Char('s') if ctrl => {
+                                selected = selected.saturating_sub(1);
                             }
                             KeyCode::Backspace => {
                                 query.pop();
@@ -3089,6 +4147,8 @@ fn event_loop(
                         }
                         if keep {
                             search = Some((query, selected));
+                        } else {
+                            search = None;
                         }
                         continue;
                     }
@@ -3113,7 +4173,7 @@ fn event_loop(
                         continue;
                     }
 
-                    // Ctrl+K/L/O/M pickers: type to filter, Enter selects.
+                    // Ctrl+L/O/M pickers: type to filter, Enter selects.
                     if let Some(active) = picker.as_mut() {
                         let mut close = false;
                         match key.code {
@@ -3134,23 +4194,6 @@ fn event_loop(
                                     )
                                 });
                                 match chosen {
-                                    Some((popup::Kind::Sessions, id, _)) => {
-                                        current_session = Some(id.clone());
-                                        last_message =
-                                            load_session(&db, &mut transcript, &id, show_thinking);
-                                        context_pct = context_used_pct(&db, Some(id.as_str()));
-                                        scroll = 0;
-                                        tail_mark = transcript.len();
-                                        history_pos = None;
-                                        let dropped =
-                                            drop_queued_for_session(&mut queue, Some(id.as_str()));
-                                        if dropped > 0 {
-                                            transcript.push(format!(
-                                                "· dropped {dropped} queued prompt(s) for previous session"
-                                            ));
-                                        }
-                                        transcript.push(format!("session → {id}"));
-                                    }
                                     Some((popup::Kind::Models, id, picked_variant)) => {
                                         let mut failed = false;
                                         match save_setting_with(
@@ -3204,9 +4247,6 @@ fn event_loop(
                                                     }
                                                 }
                                             } else {
-                                                // The model has no variant: the
-                                                // old one must not come back
-                                                // on the next start.
                                                 match save_setting_with(
                                                     &paths,
                                                     &load_opts,
@@ -3234,12 +4274,12 @@ fn event_loop(
                                             let suffix = picked_variant
                                                 .map(|v| format!(" ({v})"))
                                                 .unwrap_or_default();
-                                            transcript.push(format!("model → {id}{suffix}"));
+                                            transcript.push(format!("model -> {id}{suffix}"));
                                         }
                                     }
                                     Some((popup::Kind::Agents, id, _)) => {
                                         agent = id.clone();
-                                        transcript.push(format!("agent → {id}"));
+                                        transcript.push(format!("agent -> {id}"));
                                     }
                                     Some((popup::Kind::Mcp, name, _)) => {
                                         toggle_mcp(&mut disabled_mcps, &name);
@@ -3274,7 +4314,7 @@ fn event_loop(
                                                     auto = a;
                                                     manual = m;
                                                     transcript.push(format!(
-                                                        "permissions → {}",
+                                                        "permissions -> {}",
                                                         next_mode.as_str()
                                                     ));
                                                 }
@@ -3319,7 +4359,15 @@ fn event_loop(
                         transcript_scroll = 0;
                         continue;
                     }
-                    if ctrl && key.code == KeyCode::Char('r') {
+                    if (ctrl && key.code == KeyCode::Char('r'))
+                        || (ctrl && key.code == KeyCode::Char('s'))
+                    {
+                        ensure_prompt_history_loaded(
+                            &db,
+                            &project_id,
+                            &mut history,
+                            &mut history_loaded,
+                        );
                         search = Some((String::new(), 0));
                         continue;
                     }
@@ -3327,8 +4375,18 @@ fn event_loop(
                         transcript_find = Some((String::new(), 0));
                         continue;
                     }
-                    if key.code == KeyCode::Char('?') && composer.is_empty() && !ctrl {
+                    if key.code == KeyCode::Char('?') && composer.is_empty() && !ctrl && !alt {
                         shortcuts_open = true;
+                        shortcuts_scroll = 0;
+                        continue;
+                    }
+                    if key.code == KeyCode::Char('r') && alt {
+                        let raw = term_guard.toggle_raw();
+                        transcript.push(if raw {
+                            "raw mode on (mouse capture off - select text with terminal; Alt+R to restore)"
+                        } else {
+                            "raw mode off (mouse capture restored)"
+                        }.to_string());
                         continue;
                     }
 
@@ -3345,11 +4403,35 @@ fn event_loop(
                             .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
                             .map(|query| popup::rank(query, &slash_items, popup::MENU_ROWS))
                             .filter(|picks| !picks.is_empty());
+                        let slash_arg = popup::slash_arg_query(&draft)
+                            .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
+                            .and_then(|(cmd, arg, start, end)| {
+                                let rows = slash_arg_rows(
+                                    cmd,
+                                    &paths,
+                                    &project_root,
+                                    &cfg,
+                                    &db,
+                                    &project_id,
+                                );
+                                if rows.is_empty() {
+                                    None
+                                } else {
+                                    let picks = popup::rank(arg, &rows, popup::MENU_ROWS);
+                                    if picks.is_empty() {
+                                        None
+                                    } else {
+                                        Some((rows, picks, start, end))
+                                    }
+                                }
+                            });
                         let file = popup::at_token(&draft, composer.cursor())
                             .filter(|_| file_dismissed.as_deref() != Some(draft.as_str()))
                             .map(|(_, _, query)| popup::rank(&query, &file_items, popup::MENU_ROWS))
                             .filter(|picks| !picks.is_empty());
-                        if (slash.is_some() || file.is_some()) && completion_visible {
+                        if (slash.is_some() || slash_arg.is_some() || file.is_some())
+                            && completion_visible
+                        {
                             match key.code {
                                 KeyCode::Esc => {
                                     slash_dismissed = Some(draft);
@@ -3357,7 +4439,7 @@ fn event_loop(
                                     continue;
                                 }
                                 KeyCode::Up => {
-                                    if slash.is_some() {
+                                    if slash.is_some() || slash_arg.is_some() {
                                         slash_selected = slash_selected.saturating_sub(1);
                                     } else {
                                         file_selected = file_selected.saturating_sub(1);
@@ -3366,6 +4448,9 @@ fn event_loop(
                                 }
                                 KeyCode::Down => {
                                     if let Some(picks) = &slash {
+                                        slash_selected =
+                                            (slash_selected + 1).min(picks.len().saturating_sub(1));
+                                    } else if let Some((_, picks, _, _)) = &slash_arg {
                                         slash_selected =
                                             (slash_selected + 1).min(picks.len().saturating_sub(1));
                                     } else if let Some(picks) = &file {
@@ -3378,6 +4463,9 @@ fn event_loop(
                                     if let Some(picks) = slash {
                                         let pick = picks[popup::clamp(&picks, slash_selected)];
                                         composer.set(format!("/{} ", slash_items[pick].value));
+                                    } else if let Some((rows, picks, start, end)) = slash_arg {
+                                        let pick = picks[popup::clamp(&picks, slash_selected)];
+                                        composer.replace_range(start, end, &rows[pick].value);
                                     } else if let Some(picks) = file {
                                         let pick = picks[popup::clamp(&picks, file_selected)];
                                         if let Some((start, end, _)) =
@@ -3502,9 +4590,16 @@ fn event_loop(
                                 continue;
                             }
                             KeyCode::Char('k') if composer.is_empty() => {
+                                ensure_prompt_history_loaded(
+                                    &db,
+                                    &project_id,
+                                    &mut history,
+                                    &mut history_loaded,
+                                );
                                 if let Some(pos) = history_step(history.len(), history_pos, true) {
                                     history_pos = Some(pos);
                                     composer.set(history[pos].clone());
+                                    shell_mode = composer.text().starts_with('!');
                                 }
                                 vim_pending_d = false;
                                 continue;
@@ -3516,6 +4611,7 @@ fn event_loop(
                                         Some(pos) => composer.set(history[pos].clone()),
                                         None => composer.clear(),
                                     }
+                                    shell_mode = composer.text().starts_with('!');
                                 }
                                 vim_pending_d = false;
                                 continue;
@@ -3533,10 +4629,29 @@ fn event_loop(
                         }
                     }
 
+                    if (!matches!(key.code, KeyCode::Char(_) | KeyCode::Enter) || ctrl || alt)
+                        && let Some(flushed) = paste_burst.flush()
+                    {
+                        apply_pasted_text(
+                            &flushed,
+                            &mut composer,
+                            &mut large_pastes,
+                            &mut attached_images,
+                            &mut transcript,
+                        );
+                        shell_mode = composer.text().starts_with('!');
+                    }
+
                     match key.code {
                         KeyCode::Enter => {
                             if key.modifiers.contains(KeyModifiers::SHIFT) {
                                 composer.newline();
+                                continue;
+                            }
+                            if pending_login.is_none()
+                                && pending_sync.is_none()
+                                && paste_burst.on_enter(Instant::now())
+                            {
                                 continue;
                             }
                             if let Some((root, entries)) = pending_sync.take() {
@@ -3544,7 +4659,10 @@ fn event_loop(
                                     Ok((applied, skipped)) => transcript.push(format!(
                                         "sync: {applied} imported, {skipped} unchanged"
                                     )),
-                                    Err(e) => transcript.push(format!("sync failed: {e}")),
+                                    Err(e) => {
+                                        last_error = Some(format!("sync failed: {e}"));
+                                        transcript.push(format!("sync failed: {e}"));
+                                    }
                                 }
                                 continue;
                             }
@@ -3579,9 +4697,20 @@ fn event_loop(
                                             &provider,
                                             &key,
                                         ) {
-                                            Ok(()) => transcript
-                                                .push(format!("stored credential for {provider}")),
-                                            Err(e) => transcript.push(format!("login failed: {e}")),
+                                            Ok(()) => {
+                                                signed_in = freedas_provider::active_auth_status(
+                                                    &paths.data_dir,
+                                                    Some(&cfg),
+                                                )
+                                                .signed_in;
+                                                transcript.push(format!(
+                                                    "stored credential for {provider}"
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                last_error = Some(format!("login failed: {e}"));
+                                                transcript.push(format!("login failed: {e}"));
+                                            }
                                         }
                                     }
                                     pending_login = None;
@@ -3589,6 +4718,15 @@ fn event_loop(
                                     transcript.push("login in progress…".into());
                                 }
                                 continue;
+                            }
+                            if let Some(flushed) = paste_burst.flush() {
+                                apply_pasted_text(
+                                    &flushed,
+                                    &mut composer,
+                                    &mut large_pastes,
+                                    &mut attached_images,
+                                    &mut transcript,
+                                );
                             }
                             if running {
                                 let draft = composer.text().trim().to_string();
@@ -3611,6 +4749,7 @@ fn event_loop(
                                                 | "debug"
                                                 | "debug-config"
                                                 | "copy"
+                                                | "raw"
                                                 | "theme"
                                                 | "vim"
                                                 | "goal"
@@ -3622,7 +4761,8 @@ fn event_loop(
                                                 | "side"
                                         )
                                     });
-                                if !safe_slash {
+                                let is_shell = draft.starts_with('!');
+                                if !safe_slash && !is_shell {
                                     if draft.starts_with('/') {
                                         transcript.push(format!(
                                             "· {draft} waits for the current run: press Enter after completion"
@@ -3630,7 +4770,12 @@ fn event_loop(
                                         continue;
                                     }
                                     // Live mid-turn steering: injected at the next step boundary.
-                                    let steered = composer.take_trimmed();
+                                    let raw = composer.take_trimmed();
+                                    let (steered, _) = finalize_submission(
+                                        &raw,
+                                        &mut large_pastes,
+                                        &mut attached_images,
+                                    );
                                     steer_queue.lock().unwrap().push_back(steered.clone());
                                     transcript.push(format!(
                                         "· steer queued (applied next step): {steered}"
@@ -3638,10 +4783,17 @@ fn event_loop(
                                     continue;
                                 }
                             }
-                            let prompt = composer.take_trimmed();
-                            if prompt.is_empty() {
+                            let raw_prompt = composer.take_trimmed();
+                            shell_mode = false;
+                            let (prompt, submitted_images) = finalize_submission(
+                                &raw_prompt,
+                                &mut large_pastes,
+                                &mut attached_images,
+                            );
+                            if prompt.is_empty() && submitted_images.is_empty() {
                                 continue;
                             }
+                            next_run_images = submitted_images;
                             quit_armed = None;
                             esc_armed = None;
                             if history.last() != Some(&prompt) {
@@ -3652,6 +4804,7 @@ fn event_loop(
                             tail_mark = transcript.len();
                             last_prompt = Some(prompt.clone());
                             if let Some(cmd) = prompt.strip_prefix('/') {
+                                next_run_images.clear();
                                 let (name, args) = cmd
                                     .split_once(' ')
                                     .map(|(n, a)| (n, a.trim()))
@@ -3664,6 +4817,14 @@ fn event_loop(
                                     "config" => {
                                         settings = Some(config_panel::Panel::new(&cfg));
                                     }
+                                    "raw" => {
+                                        let raw = term_guard.toggle_raw();
+                                        transcript.push(if raw {
+                                            "raw mode on (mouse capture off - select text with terminal; /raw or Alt+R to restore)"
+                                        } else {
+                                            "raw mode off (mouse capture restored)"
+                                        }.to_string());
+                                    }
                                     "new" | "clear" => {
                                         current_session = None;
                                         last_message = None;
@@ -3672,95 +4833,141 @@ fn event_loop(
                                         scroll = 0;
                                         tail_mark = 0;
                                         history_pos = None;
+                                        session_rules.lock().unwrap().clear();
+                                        session_goal = None;
+                                        disabled_mcps.clear();
+                                        show_thinking = false;
+                                        thinking_flag.store(false, Ordering::Relaxed);
+                                        queue.clear();
                                         steer_queue.lock().unwrap().clear();
-                                        let dropped = drop_queued_for_session(&mut queue, None);
-                                        if dropped > 0 {
-                                            transcript.push(format!(
-                                                "· dropped {dropped} queued prompt(s) for previous session"
-                                            ));
-                                        }
+                                        large_pastes.clear();
+                                        attached_images.clear();
+                                        next_run_images.clear();
+                                        last_error = None;
                                         transcript.push("new session".into());
                                     }
                                     "sessions" | "resume" | "continue" => {
-                                        // The same window the session picker
-                                        // shows: a session outside it exists
-                                        // but could not be reached.
-                                        let sessions = db
-                                            .list_sessions(&project_id, SESSION_LIST_LIMIT)
-                                            .unwrap_or_default();
                                         let mut it = args.split_whitespace();
                                         let verb = it.next().unwrap_or("");
                                         let target = it.next().unwrap_or("");
                                         if args.is_empty() {
-                                            for s in sessions {
-                                                let mark = if s.parent_id.is_some() {
-                                                    "↳"
-                                                } else {
-                                                    "·"
-                                                };
-                                                transcript.push(format!(
-                                                    "{mark} {} [{}] {}",
-                                                    s.id, s.agent, s.title
-                                                ));
+                                            if running {
+                                                transcript.push(
+                                                    "session switching waits for the current run"
+                                                        .into(),
+                                                );
+                                            } else {
+                                                sessions_picker =
+                                                    Some(sessions_picker::SessionsPicker::open(
+                                                        &db,
+                                                        &project_id,
+                                                        project_root.clone(),
+                                                        sessions_picker::SessionsPickerOptions {
+                                                            scope:
+                                                                sessions_picker::PickerScope::Repo,
+                                                            fork_on_pick: false,
+                                                            current_session_id: current_session
+                                                                .clone(),
+                                                            ..Default::default()
+                                                        },
+                                                    ));
                                             }
-                                            transcript.push(
-                                        "tip: /sessions <id> resumes · /sessions fork|delete|export <id>"
-                                            .into(),
-                                    );
-                                        } else if sessions.iter().any(|s| s.id == args) {
-                                            current_session = Some(args.to_string());
-                                            last_message = load_session(
-                                                &db,
-                                                &mut transcript,
-                                                args,
-                                                show_thinking,
-                                            );
-                                            context_pct = context_used_pct(&db, Some(args));
-                                            scroll = 0;
-                                            tail_mark = transcript.len();
-                                            history_pos = None;
-                                            let dropped =
-                                                drop_queued_for_session(&mut queue, Some(args));
-                                            if dropped > 0 {
-                                                transcript.push(format!(
-                                                    "· dropped {dropped} queued prompt(s) for previous session"
+                                        } else if let Some(sess) =
+                                            db.get_session_any_project(args).ok().flatten()
+                                        {
+                                            let sess_cwd = std::path::PathBuf::from(&sess.cwd);
+                                            if onboarding::cwds_differ(&sess_cwd, &project_root) {
+                                                cwd_mismatch = Some((
+                                                    onboarding::CwdMismatchState::new(
+                                                        &sess.id,
+                                                        &sess.title,
+                                                        sess_cwd,
+                                                        project_root.clone(),
+                                                        false,
+                                                    ),
+                                                    PendingCwdResolution::Resume(sess),
                                                 ));
+                                            } else {
+                                                current_session = Some(args.to_string());
+                                                last_message = load_session(
+                                                    &db,
+                                                    &mut transcript,
+                                                    args,
+                                                    show_thinking,
+                                                );
+                                                context_pct = context_used_pct(&db, Some(args));
+                                                scroll = 0;
+                                                tail_mark = transcript.len();
+                                                history_pos = None;
+                                                let dropped =
+                                                    drop_queued_for_session(&mut queue, Some(args));
+                                                if dropped > 0 {
+                                                    transcript.push(format!(
+                                                        "· dropped {dropped} queued prompt(s) for previous session"
+                                                    ));
+                                                }
+                                                transcript.push(format!("session -> {args}"));
                                             }
-                                            transcript.push(format!("session → {args}"));
-                                        } else if sessions.iter().any(|s| s.id == target) {
+                                        } else if !target.is_empty()
+                                            && let Some(sess) =
+                                                db.get_session_any_project(target).ok().flatten()
+                                        {
                                             match verb {
                                                 "fork" => {
-                                                    match db.fork_session(&project_id, target, None)
-                                                    {
-                                                        Ok(new) => {
-                                                            last_message = load_session(
-                                                                &db,
-                                                                &mut transcript,
-                                                                &new,
-                                                                show_thinking,
-                                                            );
-                                                            context_pct = context_used_pct(
-                                                                &db,
-                                                                Some(new.as_str()),
-                                                            );
-                                                            scroll = 0;
-                                                            tail_mark = transcript.len();
-                                                            history_pos = None;
-                                                            current_session = Some(new.clone());
-                                                            let dropped = drop_queued_for_session(
-                                                                &mut queue,
-                                                                Some(new.as_str()),
-                                                            );
-                                                            if dropped > 0 {
+                                                    let sess_cwd =
+                                                        std::path::PathBuf::from(&sess.cwd);
+                                                    if onboarding::cwds_differ(
+                                                        &sess_cwd,
+                                                        &project_root,
+                                                    ) {
+                                                        cwd_mismatch = Some((
+                                                            onboarding::CwdMismatchState::new(
+                                                                &sess.id,
+                                                                &sess.title,
+                                                                sess_cwd,
+                                                                project_root.clone(),
+                                                                true,
+                                                            ),
+                                                            PendingCwdResolution::Fork(sess),
+                                                        ));
+                                                    } else {
+                                                        match db.fork_session(
+                                                            &project_id,
+                                                            target,
+                                                            None,
+                                                        ) {
+                                                            Ok(new) => {
+                                                                last_message = load_session(
+                                                                    &db,
+                                                                    &mut transcript,
+                                                                    &new,
+                                                                    show_thinking,
+                                                                );
+                                                                context_pct = context_used_pct(
+                                                                    &db,
+                                                                    Some(new.as_str()),
+                                                                );
+                                                                scroll = 0;
+                                                                tail_mark = transcript.len();
+                                                                history_pos = None;
+                                                                current_session = Some(new.clone());
+                                                                let dropped =
+                                                                    drop_queued_for_session(
+                                                                        &mut queue,
+                                                                        Some(new.as_str()),
+                                                                    );
+                                                                if dropped > 0 {
+                                                                    transcript.push(format!(
+                                                                        "· dropped {dropped} queued prompt(s) for previous session"
+                                                                    ));
+                                                                }
                                                                 transcript.push(format!(
-                                                                    "· dropped {dropped} queued prompt(s) for previous session"
+                                                                    "forked -> {new}"
                                                                 ));
                                                             }
-                                                            transcript
-                                                                .push(format!("forked → {new}"));
+                                                            Err(e) => transcript
+                                                                .push(format!("fork failed: {e}")),
                                                         }
-                                                        Err(e) => transcript
-                                                            .push(format!("fork failed: {e}")),
                                                     }
                                                 }
                                                 "delete" => match db.delete_session(target) {
@@ -3769,10 +4976,6 @@ fn event_loop(
                                                             == Some(target)
                                                         {
                                                             current_session = None;
-                                                            // The deleted session must
-                                                            // not stay on screen: the
-                                                            // view would splice the
-                                                            // next run into it.
                                                             transcript.clear();
                                                             last_message = None;
                                                             context_pct = None;
@@ -3797,12 +5000,15 @@ fn event_loop(
                                                         &paths,
                                                         &project_root,
                                                         Some(target),
-                                                        false,
+                                                        true,
                                                         "json",
                                                     ) {
                                                         Ok(json) => {
-                                                            let path = project_root
-                                                                .join(format!("{target}.json"));
+                                                            let dir =
+                                                                paths.data_dir.join("exports");
+                                                            let _ = std::fs::create_dir_all(&dir);
+                                                            let path =
+                                                                dir.join(format!("{target}.json"));
                                                             match std::fs::write(&path, json) {
                                                                 Ok(()) => transcript.push(format!(
                                                                     "exported {}",
@@ -3828,49 +5034,39 @@ fn event_loop(
                                     "rename" => {
                                         if let Some(sid) = &current_session {
                                             if args.trim().is_empty() {
-                                                if bg_pending.is_some() {
-                                                    transcript.push(
-                                                        "busy — background task running".into(),
-                                                    );
-                                                } else {
-                                                    let sid2 = sid.clone();
-                                                    let runner2 = runner.clone();
-                                                    let (tx, rx) = mpsc::channel();
-                                                    bg_pending = Some(rx);
-                                                    bg_worker = Some(std::thread::spawn(
-                                                        move || {
-                                                            let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                            .enable_all()
-                                                            .build()
-                                                        {
-                                                            Ok(rt2) => rt2,
-                                                            Err(e) => {
-                                                                let _ = tx.send(BgDone::RenameTitle {
-                                                                    sid: sid2,
-                                                                    result: Err(format!(
-                                                                        "cannot start runtime: {e}"
-                                                                    )),
-                                                                });
-                                                                return;
-                                                            }
-                                                        };
-                                                            let result = rt2
-                                                                .block_on(
-                                                                    runner2.generate_title(&sid2),
-                                                                )
-                                                                .map_err(|e| e.to_string());
+                                                let sid2 = sid.clone();
+                                                let runner2 = runner.clone();
+                                                let (tx, rx) = mpsc::channel();
+                                                let handle = std::thread::spawn(move || {
+                                                    let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                                        .enable_all()
+                                                        .build()
+                                                    {
+                                                        Ok(rt2) => rt2,
+                                                        Err(e) => {
                                                             let _ = tx.send(BgDone::RenameTitle {
                                                                 sid: sid2,
-                                                                result,
+                                                                result: Err(format!(
+                                                                    "cannot start runtime: {e}"
+                                                                )),
                                                             });
-                                                        },
-                                                    ));
-                                                    transcript.push("renaming…".into());
-                                                }
+                                                            return;
+                                                        }
+                                                    };
+                                                    let result = rt2
+                                                        .block_on(runner2.generate_title(&sid2))
+                                                        .map_err(|e| e.to_string());
+                                                    let _ = tx.send(BgDone::RenameTitle {
+                                                        sid: sid2,
+                                                        result,
+                                                    });
+                                                });
+                                                spawn_bg!("rename", rx, handle);
+                                                transcript.push("renaming…".into());
                                             } else {
                                                 match db.rename_session(sid, args) {
                                                     Ok(()) => transcript
-                                                        .push(format!("renamed {sid} → {args}")),
+                                                        .push(format!("renamed {sid} -> {args}")),
                                                     Err(e) => transcript
                                                         .push(format!("rename failed: {e}")),
                                                 }
@@ -3894,7 +5090,8 @@ fn event_loop(
                                                     scroll = 0;
                                                     tail_mark = transcript.len();
                                                     history_pos = None;
-                                                    transcript.push(format!("forked {sid} → {id}"));
+                                                    transcript
+                                                        .push(format!("forked {sid} -> {id}"));
                                                     current_session = Some(id.clone());
                                                     let dropped = drop_queued_for_session(
                                                         &mut queue,
@@ -3910,40 +5107,51 @@ fn event_loop(
                                                     transcript.push(format!("fork failed: {e}"))
                                                 }
                                             }
+                                        } else if running {
+                                            transcript.push(
+                                                "session switching waits for the current run"
+                                                    .into(),
+                                            );
                                         } else {
-                                            transcript.push("no session".into());
+                                            sessions_picker =
+                                                Some(sessions_picker::SessionsPicker::open(
+                                                    &db,
+                                                    &project_id,
+                                                    project_root.clone(),
+                                                    sessions_picker::SessionsPickerOptions {
+                                                        scope: sessions_picker::PickerScope::Repo,
+                                                        fork_on_pick: true,
+                                                        current_session_id: current_session.clone(),
+                                                        ..Default::default()
+                                                    },
+                                                ));
                                         }
                                     }
                                     "compact" | "summarize" => {
                                         if let Some(sid) = &current_session {
-                                            if bg_pending.is_some() {
-                                                transcript
-                                                    .push("busy — background task running".into());
-                                            } else {
-                                                let sid2 = sid.clone();
-                                                let runner2 = runner.clone();
-                                                let (tx, rx) = mpsc::channel();
-                                                bg_pending = Some(rx);
-                                                bg_worker = Some(std::thread::spawn(move || {
-                                                    let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                        .enable_all()
-                                                        .build()
-                                                    {
-                                                        Ok(rt2) => rt2,
-                                                        Err(e) => {
-                                                            let _ = tx.send(BgDone::Compact(Err(format!(
-                                                                "cannot start runtime: {e}"
-                                                            ))));
-                                                            return;
-                                                        }
-                                                    };
-                                                    let result = rt2
-                                                        .block_on(runner2.compact(&sid2))
-                                                        .map_err(|e| e.to_string());
-                                                    let _ = tx.send(BgDone::Compact(result));
-                                                }));
-                                                transcript.push("compacting…".into());
-                                            }
+                                            let sid2 = sid.clone();
+                                            let runner2 = runner.clone();
+                                            let (tx, rx) = mpsc::channel();
+                                            let handle = std::thread::spawn(move || {
+                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                                    .enable_all()
+                                                    .build()
+                                                {
+                                                    Ok(rt2) => rt2,
+                                                    Err(e) => {
+                                                        let _ = tx.send(BgDone::Compact(Err(format!(
+                                                            "cannot start runtime: {e}"
+                                                        ))));
+                                                        return;
+                                                    }
+                                                };
+                                                let result = rt2
+                                                    .block_on(runner2.compact(&sid2))
+                                                    .map_err(|e| e.to_string());
+                                                let _ = tx.send(BgDone::Compact(result));
+                                            });
+                                            spawn_bg!("compact", rx, handle);
+                                            transcript.push("compacting…".into());
                                         } else {
                                             transcript.push("no session".into());
                                         }
@@ -3952,73 +5160,61 @@ fn event_loop(
                                         if let (Some(sid), Some(mid)) =
                                             (&current_session, &last_message)
                                         {
-                                            if bg_pending.is_some() {
-                                                transcript
-                                                    .push("busy — background task running".into());
-                                            } else {
-                                                let sid2 = sid.clone();
-                                                let mid2 = mid.clone();
-                                                let root2 = project_root.clone();
-                                                let runner2 = runner.clone();
-                                                let (tx, rx) = mpsc::channel();
-                                                bg_pending = Some(rx);
-                                                bg_worker = Some(std::thread::spawn(move || {
-                                                    let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                        .enable_all()
-                                                        .build()
-                                                    {
-                                                        Ok(rt2) => rt2,
-                                                        Err(e) => {
-                                                            let _ = tx.send(BgDone::Undo(Err(format!(
-                                                                "cannot start runtime: {e}"
-                                                            ))));
-                                                            return;
-                                                        }
-                                                    };
-                                                    let result = rt2
-                                                        .block_on(
-                                                            runner2.undo(&root2, &sid2, &mid2),
-                                                        )
-                                                        .map_err(|e| e.to_string());
-                                                    let _ = tx.send(BgDone::Undo(result));
-                                                }));
-                                                transcript.push("undoing…".into());
-                                            }
+                                            let sid2 = sid.clone();
+                                            let mid2 = mid.clone();
+                                            let root2 = project_root.clone();
+                                            let runner2 = runner.clone();
+                                            let (tx, rx) = mpsc::channel();
+                                            let handle = std::thread::spawn(move || {
+                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                                    .enable_all()
+                                                    .build()
+                                                {
+                                                    Ok(rt2) => rt2,
+                                                    Err(e) => {
+                                                        let _ = tx.send(BgDone::Undo(Err(format!(
+                                                            "cannot start runtime: {e}"
+                                                        ))));
+                                                        return;
+                                                    }
+                                                };
+                                                let result = rt2
+                                                    .block_on(runner2.undo(&root2, &sid2, &mid2))
+                                                    .map_err(|e| e.to_string());
+                                                let _ = tx.send(BgDone::Undo(result));
+                                            });
+                                            spawn_bg!("undo", rx, handle);
+                                            transcript.push("undoing…".into());
                                         } else {
                                             transcript.push("nothing to undo".to_string());
                                         }
                                     }
                                     "redo" => {
                                         if let Some(sid) = &current_session {
-                                            if bg_pending.is_some() {
-                                                transcript
-                                                    .push("busy — background task running".into());
-                                            } else {
-                                                let sid2 = sid.clone();
-                                                let root2 = project_root.clone();
-                                                let runner2 = runner.clone();
-                                                let (tx, rx) = mpsc::channel();
-                                                bg_pending = Some(rx);
-                                                bg_worker = Some(std::thread::spawn(move || {
-                                                    let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                        .enable_all()
-                                                        .build()
-                                                    {
-                                                        Ok(rt2) => rt2,
-                                                        Err(e) => {
-                                                            let _ = tx.send(BgDone::Redo(Err(format!(
-                                                                "cannot start runtime: {e}"
-                                                            ))));
-                                                            return;
-                                                        }
-                                                    };
-                                                    let result = rt2
-                                                        .block_on(runner2.redo(&root2, &sid2))
-                                                        .map_err(|e| e.to_string());
-                                                    let _ = tx.send(BgDone::Redo(result));
-                                                }));
-                                                transcript.push("redoing…".into());
-                                            }
+                                            let sid2 = sid.clone();
+                                            let root2 = project_root.clone();
+                                            let runner2 = runner.clone();
+                                            let (tx, rx) = mpsc::channel();
+                                            let handle = std::thread::spawn(move || {
+                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                                    .enable_all()
+                                                    .build()
+                                                {
+                                                    Ok(rt2) => rt2,
+                                                    Err(e) => {
+                                                        let _ = tx.send(BgDone::Redo(Err(format!(
+                                                            "cannot start runtime: {e}"
+                                                        ))));
+                                                        return;
+                                                    }
+                                                };
+                                                let result = rt2
+                                                    .block_on(runner2.redo(&root2, &sid2))
+                                                    .map_err(|e| e.to_string());
+                                                let _ = tx.send(BgDone::Redo(result));
+                                            });
+                                            spawn_bg!("redo", rx, handle);
+                                            transcript.push("redoing…".into());
                                         } else {
                                             transcript.push("nothing to redo".to_string());
                                         }
@@ -4133,23 +5329,64 @@ fn event_loop(
                                                 cost += t.cost;
                                             }
                                         }
-                                        transcript.push(format!(
-                                    "agent={agent} model={} session={} auto={auto} manual={manual}",
-                                    model.clone().unwrap_or_else(|| "auto".into()),
-                                    current_session.clone().unwrap_or_else(|| "new".into())
-                                ));
-                                        transcript.push(format!(
-                                            "tokens in={input} out={output} cost=${cost:.4}"
-                                        ));
+                                        let auth = freedas_provider::active_auth_status(
+                                            &paths.data_dir,
+                                            Some(&cfg),
+                                        );
+                                        let active_provs: Vec<String> = auth
+                                            .providers
+                                            .iter()
+                                            .filter(|p| p.enabled && !p.expired)
+                                            .map(|p| format!("{}({})", p.provider, p.detail))
+                                            .collect();
                                         let relay = relay_state(&paths);
+                                        transcript.push("── Status ──".into());
                                         transcript.push(format!(
-                                            "relay={} snapshots={}",
+                                            "  project : {} ({branch})",
+                                            project_root.display()
+                                        ));
+                                        transcript.push(format!(
+                                            "  session : {} | agent={agent} | mode={} | model={}",
+                                            current_session.as_deref().unwrap_or("new"),
+                                            collab_mode.label(),
+                                            view::model_label(model.as_deref(), variant.as_deref())
+                                        ));
+                                        transcript.push(format!(
+                                            "  policy  : permissions={permission_mode_str} | sandbox={}/{} | trust={}",
+                                            cfg.sandbox.mode,
+                                            cfg.sandbox.policy,
+                                            if cfg.trust_project_code { "trusted" } else { "untrusted" },
+                                            permission_mode_str = if auto {
+                                                "bypass"
+                                            } else if manual {
+                                                "ask"
+                                            } else {
+                                                "auto"
+                                            }
+                                        ));
+                                        transcript.push(format!(
+                                            "  usage   : in={input} out={output} cost=${cost:.4}{}",
+                                            context_pct
+                                                .map(|p| format!(" | ctx={p}%"))
+                                                .unwrap_or_default()
+                                        ));
+                                        transcript.push(format!(
+                                            "  auth    : {}",
+                                            if active_provs.is_empty() {
+                                                "none (run /login)".to_string()
+                                            } else {
+                                                active_provs.join(", ")
+                                            }
+                                        ));
+                                        transcript.push(format!(
+                                            "  runtime : relay={} | snapshots={} | bg_jobs={}",
                                             if relay["running"].as_bool().unwrap_or(false) {
                                                 "on"
                                             } else {
                                                 "off"
                                             },
-                                            if cfg.snapshots { "on" } else { "off" }
+                                            if cfg.snapshots { "on" } else { "off" },
+                                            bg_jobs.len()
                                         ));
                                     }
                                     "init" => {
@@ -4208,7 +5445,7 @@ fn event_loop(
                                                     ));
                                                 }
                                                 transcript.push(format!(
-                                                    "sync: {} sources — Enter imports, Esc cancels",
+                                                    "sync: {} sources - Enter imports, Esc cancels",
                                                     entries.len()
                                                 ));
                                                 pending_sync = Some((root.clone(), entries));
@@ -4221,15 +5458,16 @@ fn event_loop(
                                             cfg.trust_project_code,
                                         );
                                         if args.is_empty() {
-                                            for a in &agents {
-                                                transcript.push(format!(
-                                                    "· {} [{}] {}",
-                                                    a.id, a.mode, a.description
-                                                ));
-                                            }
+                                            picker = Some(open_picker(
+                                                popup::Kind::Agents,
+                                                &paths,
+                                                &project_root,
+                                                &cfg,
+                                                &disabled_mcps,
+                                            ));
                                         } else if agents.iter().any(|a| a.id == args) {
                                             agent = args.to_string();
-                                            transcript.push(format!("agent → {agent}"));
+                                            transcript.push(format!("agent -> {agent}"));
                                         } else {
                                             transcript.push(format!("unknown agent: {args}"));
                                         }
@@ -4238,8 +5476,7 @@ fn event_loop(
                                         if args.is_empty() {
                                             let mut next = open_picker(
                                                 popup::Kind::Models,
-                                                &db,
-                                                &project_id,
+                                                &paths,
                                                 &project_root,
                                                 &cfg,
                                                 &disabled_mcps,
@@ -4341,8 +5578,7 @@ fn event_loop(
                                     "permissions" => {
                                         picker = Some(open_picker(
                                             popup::Kind::Permissions,
-                                            &db,
-                                            &project_id,
+                                            &paths,
                                             &project_root,
                                             &cfg,
                                             &disabled_mcps,
@@ -4356,23 +5592,18 @@ fn event_loop(
                                             ));
                                         } else {
                                             variant = Some(args.to_string());
-                                            transcript.push(format!("variant → {args}"));
+                                            transcript.push(format!("variant -> {args}"));
                                         }
                                     }
                                     "mcps" => {
                                         if args.is_empty() {
-                                            for s in freedas_mcp::status_from_config(&cfg) {
-                                                let off =
-                                                    disabled_mcps.iter().any(|d| d == &s.name);
-                                                transcript.push(format!(
-                                                    "· {} {} tools={} prompts={}{}",
-                                                    s.name,
-                                                    s.state,
-                                                    s.tools_label(),
-                                                    s.prompts_label(),
-                                                    if off { " (off)" } else { "" }
-                                                ));
-                                            }
+                                            picker = Some(open_picker(
+                                                popup::Kind::Mcp,
+                                                &paths,
+                                                &project_root,
+                                                &cfg,
+                                                &disabled_mcps,
+                                            ));
                                         } else if cfg.mcp.contains_key(args) {
                                             if let Some(pos) =
                                                 disabled_mcps.iter().position(|d| d == args)
@@ -4445,10 +5676,10 @@ fn event_loop(
                                                 );
                                                 match copy_to_clipboard(&url) {
                                                     Ok(()) => transcript.push(format!(
-                                                        "remote control on — link copied ({url})"
+                                                        "remote control on - link copied ({url})"
                                                     )),
                                                     Err(_) => transcript.push(format!(
-                                                        "remote control on — {sid} shared at {url}"
+                                                        "remote control on - {sid} shared at {url}"
                                                     )),
                                                 }
                                             }
@@ -4462,146 +5693,128 @@ fn event_loop(
                                         }
                                     }
                                     "update" => {
-                                        // The upgrade downloads and installs:
-                                        // it runs in the background so the
-                                        // terminal stays responsive.
-                                        if bg_pending.is_some() {
-                                            transcript
-                                                .push("busy — background task running".into());
-                                        } else {
-                                            let (tx, rx) = mpsc::channel();
-                                            bg_pending = Some(rx);
-                                            bg_worker = Some(std::thread::spawn(move || {
-                                                let exe =
-                                                    std::env::current_exe().unwrap_or_default();
-                                                let result = std::process::Command::new(&exe)
-                                                    .arg("upgrade")
-                                                    .output()
-                                                    .map(|o| {
-                                                        let mut lines =
-                                                            String::from_utf8_lossy(&o.stdout)
-                                                                .to_string();
-                                                        if !o.status.success() {
-                                                            lines.push_str(&format!(
-                                                                "upgrade failed: {}",
-                                                                String::from_utf8_lossy(&o.stderr)
-                                                                    .trim()
-                                                            ));
-                                                        }
-                                                        lines
-                                                    })
-                                                    .map_err(|e| e.to_string());
-                                                let _ = tx.send(BgDone::Update(result));
-                                            }));
-                                            transcript.push("upgrading…".into());
-                                        }
+                                        let (tx, rx) = mpsc::channel();
+                                        let handle = std::thread::spawn(move || {
+                                            let exe = std::env::current_exe().unwrap_or_default();
+                                            let result = std::process::Command::new(&exe)
+                                                .arg("upgrade")
+                                                .output()
+                                                .map(|o| {
+                                                    let mut lines =
+                                                        String::from_utf8_lossy(&o.stdout)
+                                                            .to_string();
+                                                    if !o.status.success() {
+                                                        lines.push_str(&format!(
+                                                            "upgrade failed: {}",
+                                                            String::from_utf8_lossy(&o.stderr)
+                                                                .trim()
+                                                        ));
+                                                    }
+                                                    lines
+                                                })
+                                                .map_err(|e| e.to_string());
+                                            let _ = tx.send(BgDone::Update(result));
+                                        });
+                                        spawn_bg!("update", rx, handle);
+                                        transcript.push("upgrading…".into());
                                     }
                                     "review" => {
-                                        if bg_pending.is_some() {
-                                            transcript
-                                                .push("busy — background task running".into());
+                                        let label = if args.is_empty() {
+                                            "uncommitted changes".to_string()
                                         } else {
-                                            let label = if args.is_empty() {
-                                                "uncommitted changes".to_string()
-                                            } else {
-                                                args.to_string()
-                                            };
-                                            transcript.push(format!("reviewing {label}"));
-                                            // `run_local_review` takes a sync model_fn; run the
-                                            // agent on its own runtime in a worker thread so the
-                                            // event loop stays responsive and never nests `block_on`.
-                                            let db2 = db.clone();
-                                            let paths2 = paths.clone();
-                                            let cfg2 = cfg.clone();
-                                            let root2 = project_root.clone();
-                                            let agent2 = agent.clone();
-                                            let model2 = model.clone();
-                                            let variant2 = variant.clone();
-                                            let model_fn = move |prompt: &str| -> String {
-                                                let db2 = db2.clone();
-                                                let paths2 = paths2.clone();
-                                                let cfg2 = cfg2.clone();
-                                                let root2 = root2.clone();
-                                                let agent2 = agent2.clone();
-                                                let model2 = model2.clone();
-                                                let variant2 = variant2.clone();
-                                                let prompt = prompt.to_string();
-                                                std::thread::spawn(move || {
-                                                    let rt = match tokio::runtime::Builder::new_current_thread()
-                                                        .enable_all()
-                                                        .build()
-                                                    {
-                                                        Ok(rt) => rt,
-                                                        Err(_) => return String::new(),
-                                                    };
-                                                    let runner = freedas_session::Runner::new(
-                                                        db2,
-                                                        paths2,
-                                                        cfg2.clone(),
-                                                        freedas_catalog::builtin_catalog(),
-                                                    );
-                                                    rt.block_on(runner.run_task_opts(
-                                                        freedas_session::RunOpts {
-                                                            project_root: root2,
-                                                            agent: agent2,
-                                                            model: model2,
-                                                            prompt,
-                                                            auto: true,
-                                                            manual: false,
-                                                            workspace: cfg2.workspace.clone(),
-                                                            session_id: None,
-                                                            title: Some("review".into()),
-                                                            variant: variant2,
-                                                            depth: 0,
-                                                            parent_id: None,
-                                                            // The review flow classifies as `Review`.
-                                                            review_mode: true,
-                                                            progress: None,
-                                                            headless: false,
-                                                            mcp_disabled: Vec::new(),
-                                                            approver: None,
-                                                            session_rules: Default::default(),
-                                                            ..Default::default()
-                                                        },
-                                                        tokio_util::sync::CancellationToken::new(),
-                                                    ))
-                                                    .map(|x| x.text)
-                                                    .unwrap_or_default()
-                                                })
-                                                .join()
+                                            args.to_string()
+                                        };
+                                        transcript.push(format!("reviewing {label}"));
+                                        let db2 = db.clone();
+                                        let paths2 = paths.clone();
+                                        let cfg2 = cfg.clone();
+                                        let root2 = project_root.clone();
+                                        let agent2 = agent.clone();
+                                        let model2 = model.clone();
+                                        let variant2 = variant.clone();
+                                        let model_fn = move |prompt: &str| -> String {
+                                            let db2 = db2.clone();
+                                            let paths2 = paths2.clone();
+                                            let cfg2 = cfg2.clone();
+                                            let root2 = root2.clone();
+                                            let agent2 = agent2.clone();
+                                            let model2 = model2.clone();
+                                            let variant2 = variant2.clone();
+                                            let prompt = prompt.to_string();
+                                            std::thread::spawn(move || {
+                                                let rt = match tokio::runtime::Builder::new_current_thread()
+                                                    .enable_all()
+                                                    .build()
+                                                {
+                                                    Ok(rt) => rt,
+                                                    Err(_) => return String::new(),
+                                                };
+                                                let runner = freedas_session::Runner::with_builtin_catalog(
+                                                    db2,
+                                                    paths2,
+                                                    cfg2.clone(),
+                                                );
+                                                rt.block_on(runner.run_task_opts(
+                                                    freedas_session::RunOpts {
+                                                        project_root: root2,
+                                                        agent: agent2,
+                                                        model: model2,
+                                                        prompt,
+                                                        auto: true,
+                                                        manual: false,
+                                                        workspace: cfg2.workspace.clone(),
+                                                        session_id: None,
+                                                        title: Some("review".into()),
+                                                        variant: variant2,
+                                                        depth: 0,
+                                                        parent_id: None,
+                                                        review_mode: true,
+                                                        progress: None,
+                                                        headless: false,
+                                                        mcp_disabled: Vec::new(),
+                                                        approver: None,
+                                                        session_rules: Default::default(),
+                                                        ..Default::default()
+                                                    },
+                                                    tokio_util::sync::CancellationToken::new(),
+                                                ))
+                                                .map(|x| x.text)
                                                 .unwrap_or_default()
-                                            };
-                                            let target_owned = if args.trim().is_empty() {
-                                                None
-                                            } else {
-                                                Some(args.trim().to_string())
-                                            };
-                                            let root3 = project_root.clone();
-                                            let (tx, rx) = mpsc::channel();
-                                            bg_pending = Some(rx);
-                                            bg_worker = Some(std::thread::spawn(move || {
-                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                            })
+                                            .join()
+                                            .unwrap_or_default()
+                                        };
+                                        let target_owned = if args.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(args.trim().to_string())
+                                        };
+                                        let root3 = project_root.clone();
+                                        let (tx, rx) = mpsc::channel();
+                                        let handle = std::thread::spawn(move || {
+                                            let rt2 =
+                                                match tokio::runtime::Builder::new_current_thread()
                                                     .enable_all()
                                                     .build()
                                                 {
                                                     Ok(rt2) => rt2,
                                                     Err(e) => {
-                                                        let _ = tx.send(BgDone::Review(Err(format!(
-                                                            "cannot start runtime: {e}"
-                                                        ))));
+                                                        let _ = tx.send(BgDone::Review(Err(
+                                                            format!("cannot start runtime: {e}"),
+                                                        )));
                                                         return;
                                                     }
                                                 };
-                                                let result = rt2.block_on(
-                                                    freedas_review::run_local_review_target(
-                                                        &root3,
-                                                        target_owned.as_deref(),
-                                                        model_fn,
-                                                    ),
-                                                );
-                                                let _ = tx.send(BgDone::Review(Ok(result)));
-                                            }));
-                                        }
+                                            let result = rt2.block_on(
+                                                freedas_review::run_local_review_target(
+                                                    &root3,
+                                                    target_owned.as_deref(),
+                                                    model_fn,
+                                                ),
+                                            );
+                                            let _ = tx.send(BgDone::Review(Ok(result)));
+                                        });
+                                        spawn_bg!("review", rx, handle);
                                     }
                                     "standards-review" | "standards-audit" | "ui-review"
                                     | "ui-audit" => {
@@ -4666,105 +5879,249 @@ fn event_loop(
                                 );
                                     }
                                     "login" => {
-                                        let provider = if args.is_empty() {
-                                            "freedas".to_string()
-                                        } else {
-                                            args.to_string()
-                                        };
-                                        let definition = freedas_provider::oauth::providers()
-                                            .iter()
-                                            .find(|candidate| candidate.id == provider);
-                                        if provider != "freedas"
-                                            && let Some(definition) = definition
-                                        {
-                                            let mut handled = false;
-                                            if matches!(
-                                                definition.login,
-                                                freedas_provider::oauth::LoginKind::ApiKey(_)
-                                            ) {
-                                                for env in definition.env {
-                                                    if let Ok(key) = std::env::var(env)
-                                                        && !key.trim().is_empty()
-                                                    {
-                                                        let stored =
-                                                            freedas_provider::oauth::credential_provider(
-                                                                &provider,
-                                                            );
-                                                        match freedas_provider::credentials::store(
-                                                            &paths.data_dir,
-                                                            stored,
-                                                            key.trim(),
-                                                        ) {
-                                                            Ok(()) => transcript.push(format!(
-                                                                "stored credential for {provider} from {env}"
-                                                            )),
-                                                            Err(e) => transcript
-                                                                .push(format!("login failed: {e}")),
-                                                        }
-                                                        handled = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if !handled {
-                                                start_login!(provider);
-                                            }
-                                        } else {
-                                            let env_key =
-                                                format!("{}_API_KEY", provider.to_uppercase());
-                                            match std::env::var(&env_key) {
-                                                Ok(key) => match freedas_provider::credentials::store(
+                                        if args.is_empty() {
+                                            login_picker =
+                                                Some(onboarding::LoginPickerState::load(
                                                     &paths.data_dir,
-                                                    &provider,
-                                                    &key,
-                                                ) {
-                                                    Ok(()) => transcript.push(format!(
-                                                        "stored credential for {provider} from {env_key}"
-                                                    )),
-                                                    Err(e) => transcript
-                                                        .push(format!("login failed: {e}")),
-                                                },
-                                                Err(_) => {
-                                                    pending_login = Some(provider.clone());
-                                                    transcript.push(format!(
-                                                        "paste the {provider} credential and press Enter (Esc cancels)"
-                                                    ));
+                                                    Some(&cfg),
+                                                ));
+                                        } else {
+                                            let provider = args.to_string();
+                                            let canonical =
+                                                freedas_provider::normalize_provider_id(&provider);
+                                            let methods =
+                                                freedas_provider::provider_login_methods(canonical);
+                                            if let Some(m) = methods.iter().find(|m| {
+                                                m.kind
+                                                    == freedas_provider::LoginMethodKind::LocalNoAuth
+                                            }) && methods.len() == 1
+                                            {
+                                                signed_in = freedas_provider::active_auth_status(
+                                                    &paths.data_dir,
+                                                    Some(&cfg),
+                                                )
+                                                .signed_in;
+                                                transcript.push(format!(
+                                                    "{canonical} uses local endpoint ({}) - no API key needed",
+                                                    m.label
+                                                ));
+                                            } else {
+                                                let definition =
+                                                    freedas_provider::oauth::find_provider(&provider);
+                                                if let Some(definition) = definition {
+                                                    let mut handled = false;
+                                                    if matches!(
+                                                        definition.login,
+                                                        freedas_provider::oauth::LoginKind::ApiKey(_)
+                                                    ) {
+                                                        for env in definition.env {
+                                                            if let Ok(key) = std::env::var(env)
+                                                                && !key.trim().is_empty()
+                                                            {
+                                                                let stored =
+                                                                    freedas_provider::oauth::credential_provider(
+                                                                        &provider,
+                                                                    );
+                                                                match freedas_provider::credentials::store(
+                                                                    &paths.data_dir,
+                                                                    stored,
+                                                                    key.trim(),
+                                                                ) {
+                                                                    Ok(()) => {
+                                                                        signed_in =
+                                                                            freedas_provider::active_auth_status(
+                                                                                &paths.data_dir,
+                                                                                Some(&cfg),
+                                                                            )
+                                                                            .signed_in;
+                                                                        transcript.push(format!(
+                                                                            "stored credential for {provider} from {env}"
+                                                                        ));
+                                                                    }
+                                                                    Err(e) => {
+                                                                        last_error = Some(format!(
+                                                                            "login failed: {e}"
+                                                                        ));
+                                                                        transcript.push(format!(
+                                                                            "login failed: {e}"
+                                                                        ));
+                                                                    }
+                                                                }
+                                                                handled = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    if !handled {
+                                                        start_login!(provider);
+                                                    }
+                                                } else {
+                                                    let env_key = format!(
+                                                        "{}_API_KEY",
+                                                        canonical.to_uppercase()
+                                                    );
+                                                    match std::env::var(&env_key) {
+                                                        Ok(key) if !key.trim().is_empty() => {
+                                                            match freedas_provider::credentials::store(
+                                                                &paths.data_dir,
+                                                                canonical,
+                                                                key.trim(),
+                                                            ) {
+                                                                Ok(()) => {
+                                                                    signed_in =
+                                                                        freedas_provider::active_auth_status(
+                                                                            &paths.data_dir,
+                                                                            Some(&cfg),
+                                                                        )
+                                                                        .signed_in;
+                                                                    transcript.push(format!(
+                                                                        "stored credential for {canonical} from {env_key}"
+                                                                    ));
+                                                                }
+                                                                Err(e) => {
+                                                                    last_error = Some(format!(
+                                                                        "login failed: {e}"
+                                                                    ));
+                                                                    transcript.push(format!(
+                                                                        "login failed: {e}"
+                                                                    ));
+                                                                }
+                                                            }
+                                                        }
+                                                        _ => {
+                                                            pending_login =
+                                                                Some(canonical.to_string());
+                                                            transcript.push(format!(
+                                                                "paste the {canonical} credential and press Enter (Esc cancels)"
+                                                            ));
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                    "credits" => {
-                                        if bg_pending.is_some() {
-                                            transcript
-                                                .push("busy — background task running".into());
+                                    "logout" => {
+                                        if args.is_empty() {
+                                            let active = freedas_provider::active_auth_status(
+                                                &paths.data_dir,
+                                                Some(&cfg),
+                                            );
+                                            let removable: Vec<String> = active
+                                                .providers
+                                                .iter()
+                                                .filter(|p| {
+                                                    p.sources.iter().any(|s| {
+                                                        matches!(
+                                                            s,
+                                                            freedas_provider::AuthSource::CredentialsFile
+                                                                | freedas_provider::AuthSource::OAuthFile
+                                                        )
+                                                    })
+                                                })
+                                                .map(|p| p.provider.clone())
+                                                .collect();
+                                            if removable.is_empty() {
+                                                transcript.push(
+                                                    "no stored credentials or OAuth tokens found (usage: /logout <provider>|all)"
+                                                        .into(),
+                                                );
+                                            } else {
+                                                transcript.push(format!(
+                                                    "stored providers: {} (run `/logout <provider>` or `/logout all`)",
+                                                    removable.join(", ")
+                                                ));
+                                            }
+                                        } else if args.eq_ignore_ascii_case("all") {
+                                            let creds = freedas_provider::credentials::load(
+                                                &paths.data_dir,
+                                            )
+                                            .unwrap_or_default();
+                                            for k in creds.keys() {
+                                                let _ = freedas_provider::credentials::remove(
+                                                    &paths.data_dir,
+                                                    k,
+                                                );
+                                            }
+                                            let oauths = freedas_provider::oauth::load_oauth(
+                                                &paths.data_dir,
+                                            )
+                                            .unwrap_or_default();
+                                            for k in oauths.keys() {
+                                                let _ = freedas_provider::oauth::remove_oauth(
+                                                    &paths.data_dir,
+                                                    k,
+                                                );
+                                            }
+                                            signed_in = freedas_provider::active_auth_status(
+                                                &paths.data_dir,
+                                                Some(&cfg),
+                                            )
+                                            .signed_in;
+                                            transcript.push(
+                                                "removed all stored provider credentials and OAuth tokens"
+                                                    .into(),
+                                            );
                                         } else {
-                                            let paths2 = paths.clone();
-                                            let (tx, rx) = mpsc::channel();
-                                            bg_pending = Some(rx);
-                                            bg_worker = Some(std::thread::spawn(move || {
-                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                            let target =
+                                                freedas_provider::normalize_provider_id(args);
+                                            let cred_id =
+                                                freedas_provider::oauth::credential_provider(args);
+                                            let _ = freedas_provider::credentials::remove(
+                                                &paths.data_dir,
+                                                target,
+                                            );
+                                            if cred_id != target {
+                                                let _ = freedas_provider::credentials::remove(
+                                                    &paths.data_dir,
+                                                    cred_id,
+                                                );
+                                            }
+                                            let _ = freedas_provider::oauth::remove_oauth(
+                                                &paths.data_dir,
+                                                target,
+                                            );
+                                            if cred_id != target {
+                                                let _ = freedas_provider::oauth::remove_oauth(
+                                                    &paths.data_dir,
+                                                    cred_id,
+                                                );
+                                            }
+                                            signed_in = freedas_provider::active_auth_status(
+                                                &paths.data_dir,
+                                                Some(&cfg),
+                                            )
+                                            .signed_in;
+                                            transcript.push(format!("signed out of {target}"));
+                                        }
+                                    }
+                                    "credits" => {
+                                        let paths2 = paths.clone();
+                                        let (tx, rx) = mpsc::channel();
+                                        let handle = std::thread::spawn(move || {
+                                            let rt2 =
+                                                match tokio::runtime::Builder::new_current_thread()
                                                     .enable_all()
                                                     .build()
                                                 {
                                                     Ok(rt2) => rt2,
                                                     Err(e) => {
-                                                        let _ = tx.send(BgDone::Credits(Err(format!(
-                                                            "cannot start runtime: {e}"
-                                                        ))));
+                                                        let _ = tx.send(BgDone::Credits(Err(
+                                                            format!("cannot start runtime: {e}"),
+                                                        )));
                                                         return;
                                                     }
                                                 };
-                                                let result = rt2
-                                                    .block_on(
-                                                        freedas_provider::credentials::control_get(
-                                                            &paths2, "/wallet",
-                                                        ),
-                                                    )
-                                                    .map_err(|e| e.to_string());
-                                                let _ = tx.send(BgDone::Credits(result));
-                                            }));
-                                            transcript.push("checking balance…".into());
-                                        }
+                                            let result = rt2
+                                                .block_on(
+                                                    freedas_provider::credentials::control_get(
+                                                        &paths2, "/wallet",
+                                                    ),
+                                                )
+                                                .map_err(|e| e.to_string());
+                                            let _ = tx.send(BgDone::Credits(result));
+                                        });
+                                        spawn_bg!("credits", rx, handle);
+                                        transcript.push("checking balance…".into());
                                     }
                                     "usage" => {
                                         match db.usage_totals(None, Some(&project_id), None) {
@@ -4804,20 +6161,16 @@ fn event_loop(
                                                         next_layers,
                                                     );
                                                     transcript
-                                                        .push(format!("organization → {args}"));
+                                                        .push(format!("organization -> {args}"));
                                                 }
                                                 Err(e) => {
                                                     transcript.push(format!("org failed: {e}"))
                                                 }
                                             }
-                                        } else if bg_pending.is_some() {
-                                            transcript
-                                                .push("busy — background task running".into());
                                         } else {
                                             let paths2 = paths.clone();
                                             let (tx, rx) = mpsc::channel();
-                                            bg_pending = Some(rx);
-                                            bg_worker = Some(std::thread::spawn(move || {
+                                            let handle = std::thread::spawn(move || {
                                                 let rt2 = match tokio::runtime::Builder::new_current_thread()
                                                     .enable_all()
                                                     .build()
@@ -4839,8 +6192,9 @@ fn event_loop(
                                                     )
                                                     .map_err(|e| e.to_string());
                                                 let _ = tx.send(BgDone::Orgs(result));
-                                            }));
-                                            transcript.push("listing organizations…".into());
+                                            });
+                                            spawn_bg!("org", rx, handle);
+                                            transcript.push("listing organizations...".into());
                                         }
                                     }
                                     "debug" => {
@@ -4859,6 +6213,10 @@ fn event_loop(
                                             model.clone().unwrap_or_else(|| "auto".into()),
                                             current_session.clone().unwrap_or_else(|| "new".into())
                                         ));
+                                        transcript.push(format!(
+                                            "last_error={}",
+                                            last_error.as_deref().unwrap_or("none")
+                                        ));
                                         for s in freedas_mcp::status_from_config(&cfg) {
                                             transcript.push(format!(
                                                 "mcp {} {} tools={} prompts={}",
@@ -4872,7 +6230,14 @@ fn event_loop(
                                     "changelog" => transcript
                                         .push(include_str!("../../../CHANGELOG.md").into()),
                                     "editor" => {
-                                        edit_in_editor(terminal, &mut composer)?;
+                                        edit_in_editor(
+                                            terminal,
+                                            alt_screen,
+                                            term_guard.mouse_captured,
+                                            &mut composer,
+                                            &mut transcript,
+                                        );
+                                        shell_mode = composer.text().starts_with('!');
                                     }
                                     "move" => {
                                         if args.is_empty() {
@@ -4911,14 +6276,14 @@ fn event_loop(
                                                             );
                                                         } else {
                                                             runner = Arc::new(
-                                                                freedas_session::Runner::new(
+                                                                freedas_session::Runner::with_builtin_catalog(
                                                                     db.clone(),
                                                                     paths.clone(),
                                                                     cfg.clone(),
-                                                                    freedas_catalog::builtin_catalog(),
                                                                 ),
                                                             );
                                                         }
+                                                        freedas_skill::invalidate_discovery_cache();
                                                         branch = branch_of(&project_root)
                                                             .unwrap_or_else(|| {
                                                                 "no git".to_string()
@@ -4989,8 +6354,6 @@ fn event_loop(
                                     "btw" | "side" => {
                                         if args.is_empty() {
                                             transcript.push("usage: /btw <question>".into());
-                                        } else if bg_pending.is_some() {
-                                            transcript.push("busy: background task running".into());
                                         } else {
                                             let runner2 = runner.clone();
                                             let sid2 = current_session.clone();
@@ -4999,8 +6362,7 @@ fn event_loop(
                                             let variant2 = variant.clone();
                                             let q = args.to_string();
                                             let (tx, rx) = mpsc::channel();
-                                            bg_pending = Some(rx);
-                                            bg_worker = Some(std::thread::spawn(move || {
+                                            let handle = std::thread::spawn(move || {
                                                 let rt2 = match tokio::runtime::Builder::new_current_thread()
                                                     .enable_all()
                                                     .build()
@@ -5024,44 +6386,40 @@ fn event_loop(
                                                     ))
                                                     .map_err(|e| e.to_string());
                                                 let _ = tx.send(BgDone::Side(result));
-                                            }));
+                                            });
+                                            spawn_bg!("btw", rx, handle);
                                             transcript.push(format!("[side?] {args}"));
                                         }
                                     }
                                     "recap" => {
                                         if let Some(sid) = current_session.clone() {
-                                            if bg_pending.is_some() {
-                                                transcript
-                                                    .push("busy: background task running".into());
-                                            } else {
-                                                let runner2 = runner.clone();
-                                                let model2 = model.clone();
-                                                let (tx, rx) = mpsc::channel();
-                                                bg_pending = Some(rx);
-                                                bg_worker = Some(std::thread::spawn(move || {
-                                                    let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                        .enable_all()
-                                                        .build()
-                                                    {
-                                                        Ok(rt2) => rt2,
-                                                        Err(e) => {
-                                                            let _ = tx.send(BgDone::Recap(Err(format!(
-                                                                "cannot start runtime: {e}"
-                                                            ))));
-                                                            return;
-                                                        }
-                                                    };
-                                                    let result = rt2
-                                                        .block_on(runner2.recap(
-                                                            &sid,
-                                                            model2.as_deref(),
-                                                            tokio_util::sync::CancellationToken::new(),
-                                                        ))
-                                                        .map_err(|e| e.to_string());
-                                                    let _ = tx.send(BgDone::Recap(result));
-                                                }));
-                                                transcript.push("summarizing session...".into());
-                                            }
+                                            let runner2 = runner.clone();
+                                            let model2 = model.clone();
+                                            let (tx, rx) = mpsc::channel();
+                                            let handle = std::thread::spawn(move || {
+                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
+                                                    .enable_all()
+                                                    .build()
+                                                {
+                                                    Ok(rt2) => rt2,
+                                                    Err(e) => {
+                                                        let _ = tx.send(BgDone::Recap(Err(format!(
+                                                            "cannot start runtime: {e}"
+                                                        ))));
+                                                        return;
+                                                    }
+                                                };
+                                                let result = rt2
+                                                    .block_on(runner2.recap(
+                                                        &sid,
+                                                        model2.as_deref(),
+                                                        tokio_util::sync::CancellationToken::new(),
+                                                    ))
+                                                    .map_err(|e| e.to_string());
+                                                let _ = tx.send(BgDone::Recap(result));
+                                            });
+                                            spawn_bg!("recap", rx, handle);
+                                            transcript.push("summarizing session...".into());
                                         } else {
                                             transcript.push("no active session to recap".into());
                                         }
@@ -5181,14 +6539,14 @@ fn event_loop(
                                                                 vim_mode = cfg.vim_mode;
                                                             } else {
                                                                 runner = Arc::new(
-                                                                    freedas_session::Runner::new(
+                                                                    freedas_session::Runner::with_builtin_catalog(
                                                                         db.clone(),
                                                                         paths.clone(),
                                                                         cfg.clone(),
-                                                                        freedas_catalog::builtin_catalog(),
                                                                     ),
                                                                 );
                                                             }
+                                                            freedas_skill::invalidate_discovery_cache();
                                                             branch = branch_of(&project_root)
                                                                 .unwrap_or_else(|| "no git".into());
                                                             usage = usage_of(&db, &project_id);
@@ -5249,6 +6607,27 @@ fn event_loop(
                                             transcript.push("no active session to archive".into());
                                         }
                                     }
+                                    "unarchive" => {
+                                        let target = if args.is_empty() {
+                                            current_session.clone()
+                                        } else {
+                                            Some(args.to_string())
+                                        };
+                                        if let Some(sid) = target {
+                                            match db.unarchive_session(&sid) {
+                                                Ok(true) => {
+                                                    transcript.push(format!("unarchived {sid}"))
+                                                }
+                                                Ok(false) => transcript
+                                                    .push(format!("session not found: {sid}")),
+                                                Err(e) => transcript
+                                                    .push_error(format!("unarchive failed: {e}")),
+                                            }
+                                        } else {
+                                            transcript
+                                                .push("usage: /unarchive <session-id>".into());
+                                        }
+                                    }
                                     "delete" => {
                                         let target = if args.is_empty() {
                                             current_session.clone()
@@ -5280,30 +6659,23 @@ fn event_loop(
                                         }
                                     }
                                     "worktree" => {
-                                        if bg_pending.is_some() {
-                                            transcript.push("busy: background task running".into());
+                                        let wt_name = if args.is_empty() {
+                                            format!("wt-{}", freedas_core::paths::now_ms() / 1000)
                                         } else {
-                                            let wt_name = if args.is_empty() {
-                                                format!(
-                                                    "wt-{}",
-                                                    freedas_core::paths::now_ms() / 1000
-                                                )
-                                            } else {
-                                                args.to_string()
-                                            };
-                                            let data_dir = paths.data_dir.clone();
-                                            let pid = project_id.clone();
-                                            let cwd = project_root.clone();
-                                            let (tx, rx) = mpsc::channel();
-                                            bg_pending = Some(rx);
-                                            bg_worker = Some(std::thread::spawn(move || {
-                                                let result = create_worktree_sync(
-                                                    &data_dir, &pid, &wt_name, &cwd,
-                                                );
-                                                let _ = tx.send(BgDone::Worktree(result));
-                                            }));
-                                            transcript.push("creating git worktree...".into());
-                                        }
+                                            args.to_string()
+                                        };
+                                        let data_dir = paths.data_dir.clone();
+                                        let pid = project_id.clone();
+                                        let cwd = project_root.clone();
+                                        let (tx, rx) = mpsc::channel();
+                                        let handle = std::thread::spawn(move || {
+                                            let result = create_worktree_sync(
+                                                &data_dir, &pid, &wt_name, &cwd,
+                                            );
+                                            let _ = tx.send(BgDone::Worktree(result));
+                                        });
+                                        spawn_bg!("worktree", rx, handle);
+                                        transcript.push("creating git worktree...".into());
                                     }
                                     "theme" => {
                                         if args.is_empty() {
@@ -5499,9 +6871,39 @@ fn event_loop(
                                 if cmd.is_empty() {
                                     continue;
                                 }
-                                if bg_pending.is_some() {
-                                    transcript.push("busy: background task running".into());
-                                    continue;
+                                #[derive(Debug)]
+                                struct InteractiveToolApprover(
+                                    Arc<dyn freedas_session::interactive::InteractiveApprover>,
+                                );
+                                impl freedas_tools::PermissionApprover for InteractiveToolApprover {
+                                    fn ask(
+                                        &self,
+                                        action: &str,
+                                        resource: &str,
+                                    ) -> freedas_tools::PermissionReply
+                                    {
+                                        self.ask_preview(action, resource, None)
+                                    }
+                                    fn ask_preview(
+                                        &self,
+                                        action: &str,
+                                        resource: &str,
+                                        preview: Option<&str>,
+                                    ) -> freedas_tools::PermissionReply
+                                    {
+                                        let req =
+                                            freedas_session::interactive::PermissionRequest::new(
+                                                action, resource, preview,
+                                            );
+                                        self.0.ask_permission(&req).as_reply()
+                                    }
+                                    fn ask_question(
+                                        &self,
+                                        prompt: &freedas_tools::QuestionPrompt,
+                                    ) -> freedas_tools::QuestionReply
+                                    {
+                                        self.0.ask_question(prompt)
+                                    }
                                 }
                                 let tool_ctx = freedas_tools::ToolContext {
                                     session_id: current_session
@@ -5514,19 +6916,20 @@ fn event_loop(
                                     auto,
                                     manual,
                                     read_hashes: Default::default(),
-                                    sandbox: cfg.sandbox.mode == "on",
+                                    sandbox: cfg.sandbox.mode == "on" || cfg.sandbox.mode == "auto",
                                     session_rules: session_rules.clone(),
                                     bypass: false,
                                     plans_dir: Some(paths.plans_dir()),
-                                    approver: Some(approver.clone()),
+                                    approver: Some(Arc::new(InteractiveToolApprover(
+                                        interactive_approver.clone(),
+                                    ))),
                                     db: Some(db.clone()),
                                     project_id: Some(project_id.clone()),
                                     prefetch: None,
                                 };
                                 let cmd_for_worker = cmd.clone();
                                 let (tx, rx) = mpsc::channel();
-                                bg_pending = Some(rx);
-                                bg_worker = Some(std::thread::spawn(move || {
+                                let handle = std::thread::spawn(move || {
                                     let rt2 = match tokio::runtime::Builder::new_current_thread()
                                         .enable_all()
                                         .build()
@@ -5552,15 +6955,37 @@ fn event_loop(
                                         cmd: cmd_for_worker,
                                         result: res,
                                     });
-                                }));
+                                });
+                                spawn_bg!("shell", rx, handle);
                                 transcript.push(format!("running ! {cmd}"));
                                 continue;
                             }
                             transcript.push_user(prompt.clone());
                             run_prompt!(prompt, auto);
                         }
-                        KeyCode::Backspace => composer.backspace(),
-                        KeyCode::Delete => composer.delete(),
+                        KeyCode::Backspace => {
+                            if alt {
+                                composer.delete_word();
+                            } else if shell_mode && composer.cursor() == 0 {
+                                if composer.text().starts_with('!') {
+                                    let rest = composer.text().trim_start_matches('!').to_string();
+                                    composer.set(rest);
+                                    composer.home();
+                                }
+                                shell_mode = composer.text().starts_with('!');
+                            } else {
+                                composer.backspace();
+                                shell_mode = composer.text().starts_with('!');
+                            }
+                            large_pastes.prune_missing(composer.text());
+                        }
+                        KeyCode::Delete => {
+                            composer.delete();
+                            large_pastes.prune_missing(composer.text());
+                            shell_mode = composer.text().starts_with('!');
+                        }
+                        KeyCode::Left if alt => composer.word_backward(),
+                        KeyCode::Right if alt => composer.word_forward(),
                         KeyCode::Left => composer.left(),
                         KeyCode::Right => composer.right(),
                         KeyCode::Home => {
@@ -5581,7 +7006,7 @@ fn event_loop(
                         }
                         KeyCode::Esc => {
                             // Pending offers win, then the live run, then the draft,
-                            // then the two-press recall of the last prompt.
+                            // then the two-press backtrack / recall menu.
                             let armed = esc_armed.take().is_some_and(|t| t.elapsed() < ARMED);
                             if pending_sync.take().is_some() {
                                 transcript.push("import cancelled".into());
@@ -5604,40 +7029,79 @@ fn event_loop(
                             } else if vim_mode && !vim_normal {
                                 vim_normal = true;
                                 vim_pending_d = false;
-                            } else if !composer.is_empty() {
+                            } else if !composer.is_empty() || shell_mode {
                                 composer.clear();
+                                large_pastes.clear();
+                                attached_images.clear();
+                                shell_mode = false;
                             } else if armed {
                                 if let Some(prompt) = last_prompt.clone() {
-                                    history_pos = None;
-                                    composer.set(prompt);
+                                    let can_undo =
+                                        current_session.is_some() && last_message.is_some();
+                                    backtrack = Some(BacktrackState {
+                                        prompt,
+                                        can_undo,
+                                        selected: 0,
+                                    });
                                 }
                             } else if last_prompt.is_some() {
                                 esc_armed = Some(Instant::now());
                             }
                         }
+                        KeyCode::Up if alt => {
+                            if let Some((_, queued)) = queue.pop_back() {
+                                composer.set(queued);
+                                shell_mode = composer.text().starts_with('!');
+                            }
+                        }
                         KeyCode::Up => {
-                            if let Some(pos) = history_step(history.len(), history_pos, true) {
-                                history_pos = Some(pos);
-                                composer.set(history[pos].clone());
+                            if composer.is_multiline() && composer.move_line_up() {
+                                // Multiline cursor stays within draft before cycling history.
+                            } else {
+                                ensure_prompt_history_loaded(
+                                    &db,
+                                    &project_id,
+                                    &mut history,
+                                    &mut history_loaded,
+                                );
+                                if let Some(pos) = history_step(history.len(), history_pos, true) {
+                                    history_pos = Some(pos);
+                                    composer.set(history[pos].clone());
+                                    shell_mode = composer.text().starts_with('!');
+                                }
                             }
                         }
                         KeyCode::Down => {
-                            if history_pos.is_some() {
+                            if composer.is_multiline() && composer.move_line_down() {
+                                // Multiline cursor stays within draft before cycling history.
+                            } else if history_pos.is_some() {
                                 history_pos = history_step(history.len(), history_pos, false);
                                 match history_pos {
                                     Some(pos) => composer.set(history[pos].clone()),
                                     None => composer.clear(),
                                 }
+                                shell_mode = composer.text().starts_with('!');
                             }
                         }
                         KeyCode::PageUp => scroll = scroll.saturating_add(5),
                         KeyCode::PageDown => scroll = scroll.saturating_sub(5),
-                        KeyCode::Tab | KeyCode::BackTab => {
-                            let back = key.code == KeyCode::BackTab;
-                            if running && !back {
+                        KeyCode::BackTab => {
+                            collab_mode = match collab_mode {
+                                freedas_session::interactive::CollaborationMode::Default => {
+                                    freedas_session::interactive::CollaborationMode::Plan
+                                }
+                                freedas_session::interactive::CollaborationMode::Plan => {
+                                    freedas_session::interactive::CollaborationMode::Default
+                                }
+                            };
+                            transcript.push(format!("mode -> {}", collab_mode.label()));
+                        }
+                        KeyCode::Tab => {
+                            if running {
                                 let draft = composer.text().trim().to_string();
                                 if !draft.is_empty() && !draft.starts_with('/') {
                                     let queued = composer.take_trimmed();
+                                    shell_mode = false;
                                     transcript
                                         .push(format!("· queued ({}) {queued}", queue.len() + 1));
                                     queue.push_back((current_session.clone(), queued));
@@ -5651,54 +7115,77 @@ fn event_loop(
                                     .map(|a| a.id)
                                     .collect();
                             if !agents.is_empty() {
-                                let next = match (agents.iter().position(|a| a == &agent), back) {
-                                    (Some(i), false) => (i + 1) % agents.len(),
-                                    (Some(i), true) => (i + agents.len() - 1) % agents.len(),
-                                    (None, false) => 0,
-                                    (None, true) => agents.len() - 1,
+                                let next = match agents.iter().position(|a| a == &agent) {
+                                    Some(i) => (i + 1) % agents.len(),
+                                    None => 0,
                                 };
                                 agent = agents[next].clone();
-                                transcript.push(format!("agent → {agent}"));
+                                transcript.push(format!("agent -> {agent}"));
                             }
                         }
                         KeyCode::F(1) => {
                             shortcuts_open = true;
+                            shortcuts_scroll = 0;
                         }
                         KeyCode::Char('p') if ctrl => {
                             help_open = true;
                             help_scroll = 0;
                         }
                         KeyCode::Char('h') if ctrl => {
-                            help_open = true;
-                            help_scroll = 0;
+                            if shell_mode && composer.cursor() == 0 {
+                                if composer.text().starts_with('!') {
+                                    let rest = composer.text().trim_start_matches('!').to_string();
+                                    composer.set(rest);
+                                    composer.home();
+                                }
+                                shell_mode = composer.text().starts_with('!');
+                            } else {
+                                composer.backspace();
+                                shell_mode = composer.text().starts_with('!');
+                            }
+                            large_pastes.prune_missing(composer.text());
+                        }
+                        KeyCode::Char('a') if ctrl => composer.home(),
+                        KeyCode::Char('e') if ctrl => composer.end(),
+                        KeyCode::Char('b') if alt => composer.word_backward(),
+                        KeyCode::Char('f') if alt => composer.word_forward(),
+                        KeyCode::Char('g') if ctrl => {
+                            edit_in_editor(
+                                terminal,
+                                alt_screen,
+                                term_guard.mouse_captured,
+                                &mut composer,
+                                &mut transcript,
+                            );
+                            shell_mode = composer.text().starts_with('!');
                         }
                         KeyCode::Char('k') if ctrl => {
                             if composer.is_empty() {
                                 if running {
-                                    // Switching sessions mid-run would splice
-                                    // the running answer into the transcript of
-                                    // the session that is opened next.
                                     transcript
                                         .push("session switching waits for the current run".into());
                                 } else {
-                                    picker = Some(open_picker(
-                                        popup::Kind::Sessions,
+                                    sessions_picker = Some(sessions_picker::SessionsPicker::open(
                                         &db,
                                         &project_id,
-                                        &project_root,
-                                        &cfg,
-                                        &disabled_mcps,
+                                        project_root.clone(),
+                                        sessions_picker::SessionsPickerOptions {
+                                            scope: sessions_picker::PickerScope::Repo,
+                                            fork_on_pick: false,
+                                            current_session_id: current_session.clone(),
+                                            ..Default::default()
+                                        },
                                     ));
                                 }
                             } else {
                                 composer.kill_to_end();
+                                large_pastes.prune_missing(composer.text());
                             }
                         }
                         KeyCode::Char('l') if ctrl => {
                             let mut next = open_picker(
                                 popup::Kind::Models,
-                                &db,
-                                &project_id,
+                                &paths,
                                 &project_root,
                                 &cfg,
                                 &disabled_mcps,
@@ -5709,25 +7196,47 @@ fn event_loop(
                         KeyCode::Char('o') if ctrl => {
                             picker = Some(open_picker(
                                 popup::Kind::Agents,
-                                &db,
-                                &project_id,
+                                &paths,
                                 &project_root,
                                 &cfg,
                                 &disabled_mcps,
                             ));
                         }
-                        KeyCode::Char('m') if key.modifiers.contains(KeyModifiers::ALT) => {
+                        KeyCode::Char('m') if alt => {
                             picker = Some(open_picker(
                                 popup::Kind::Mcp,
-                                &db,
-                                &project_id,
+                                &paths,
                                 &project_root,
                                 &cfg,
                                 &disabled_mcps,
                             ));
                         }
-                        KeyCode::Char('e') if ctrl => {
-                            edit_in_editor(terminal, &mut composer)?;
+                        KeyCode::Char('v') if ctrl || alt => {
+                            let clip_dir = paths.cache_dir.join("clipboard-images");
+                            match clipboard::paste_image_from_clipboard(&clip_dir) {
+                                Ok(Some(img_path)) => {
+                                    let added = attach_images_to_composer(
+                                        &mut composer,
+                                        &mut attached_images,
+                                        vec![img_path],
+                                    );
+                                    if added > 0 {
+                                        transcript.push("attached clipboard image".into());
+                                    } else {
+                                        transcript.push(format!(
+                                            "image limit reached (max {})",
+                                            freedas_provider::MAX_IMAGE_COUNT
+                                        ));
+                                    }
+                                }
+                                Ok(None) => {
+                                    transcript.push(
+                                        "clipboard has no image (use terminal paste for text)"
+                                            .into(),
+                                    );
+                                }
+                                Err(e) => transcript.push_error(e),
+                            }
                         }
                         KeyCode::Char('y') if ctrl => match copy_to_clipboard(
                             &freedas_core::redact::redact(&transcript.render()),
@@ -5735,10 +7244,50 @@ fn event_loop(
                             Ok(()) => transcript.push("transcript copied to clipboard".into()),
                             Err(e) => transcript.push(format!("copy failed: {e}")),
                         },
-                        KeyCode::Char('w') if ctrl => composer.delete_word(),
-                        KeyCode::Char('u') if ctrl => composer.clear_line(),
+                        KeyCode::Char('z') if alt => {
+                            composer.redo_edit();
+                            shell_mode = composer.text().starts_with('!');
+                        }
+                        KeyCode::Char('z') if ctrl => {
+                            composer.undo_edit();
+                            large_pastes.prune_missing(composer.text());
+                            shell_mode = composer.text().starts_with('!');
+                        }
+                        KeyCode::Char('w') if ctrl => {
+                            composer.delete_word();
+                            large_pastes.prune_missing(composer.text());
+                            shell_mode = composer.text().starts_with('!');
+                        }
+                        KeyCode::Char('u') if ctrl => {
+                            composer.clear_line();
+                            large_pastes.prune_missing(composer.text());
+                            shell_mode = composer.text().starts_with('!');
+                        }
                         KeyCode::Char('j') if ctrl => composer.newline(),
-                        KeyCode::Char(c) if !ctrl => composer.insert_char(c),
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            match paste_burst.on_char(c, Instant::now()) {
+                                paste::BurstAction::EmitChar(ch) => {
+                                    composer.insert_char(ch);
+                                    if composer.text().starts_with('!') {
+                                        shell_mode = true;
+                                    }
+                                }
+                                paste::BurstAction::Buffered => {}
+                                paste::BurstAction::FlushAndEmit { flushed, ch } => {
+                                    apply_pasted_text(
+                                        &flushed,
+                                        &mut composer,
+                                        &mut large_pastes,
+                                        &mut attached_images,
+                                        &mut transcript,
+                                    );
+                                    composer.insert_char(ch);
+                                    if composer.text().starts_with('!') {
+                                        shell_mode = true;
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -5750,15 +7299,11 @@ fn event_loop(
             tail_mark = transcript.len();
         }
     }
-    // Stop the worker before the terminal is restored. Dropping a pending
-    // permission's reply sender fails the approver closed (reject), then the
-    // token ends the run so no tool process group outlives the TUI.
-    drop(pending_permission.take());
-    for (_, _, _, queued) in pending_queue.drain(..) {
-        let _ = queued.send(freedas_tools::PermissionReply::Reject);
-    }
-    // Closing the channel makes any further ask fail closed immediately.
-    drop(perm_rx.take());
+    // Stop the worker before the terminal is restored. Cancelling any pending
+    // approvals fails the approver closed cleanly, then the token ends the run
+    // so no tool process group outlives the TUI.
+    let _ = approval_modal.cancel_all();
+    drop(approval_rx.take());
     if let Some(token) = &cancel {
         token.cancel();
     }
@@ -5778,11 +7323,13 @@ fn event_loop(
     {
         let _ = handle.join();
     }
-    drop(bg_pending.take());
-    if let Some(handle) = bg_worker.take()
-        && handle.is_finished()
-    {
-        let _ = handle.join();
+    for mut job in bg_jobs.drain(..) {
+        drop(job.rx);
+        if let Some(handle) = job.worker.take()
+            && handle.is_finished()
+        {
+            let _ = handle.join();
+        }
     }
     let _ = freedas_tools::bg::stop_all_blocking(current_session.as_deref());
     Ok(())
@@ -5881,10 +7428,11 @@ mod keymap_tests {
         .unwrap();
         let cfg = save_setting(&paths, "workspace", serde_json::json!("team")).unwrap();
         assert_eq!(cfg.workspace.as_deref(), Some("team"));
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(paths.global_config()).unwrap()).unwrap();
-        assert_eq!(saved["model"], serde_json::json!("freedas/auto"));
-        assert_eq!(saved["workspace"], serde_json::json!("team"));
+        let raw = std::fs::read_to_string(paths.global_config()).unwrap();
+        assert!(raw.contains("// comment"), "{raw}");
+        let reloaded = freedas_core::config::load(&paths, false).unwrap();
+        assert_eq!(reloaded.model.as_deref(), Some("freedas/auto"));
+        assert_eq!(reloaded.workspace.as_deref(), Some("team"));
         std::fs::remove_dir_all(&paths.project_root).ok();
     }
 
@@ -6034,5 +7582,96 @@ mod keymap_tests {
         assert_eq!(cfg.sandbox.policy, "read-only");
         assert!(layers.iter().any(|l| l.layer == "override"));
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn transcript_render_cache_hits_and_invalidates() {
+        let mut t = Transcript::new();
+        t.push_assistant("**hello** world".into());
+        let first = t.display_lines("", 40);
+        assert!(!first.is_empty());
+        assert_eq!(t.display_lines("", 40), first);
+        // Changing width invalidates cached layout.
+        let narrow = t.display_lines("", 12);
+        assert!(narrow.len() >= first.len());
+        // Mutating transcript bumps revision and invalidates cache.
+        t.push_assistant("more text".into());
+        assert!(t.display_lines("", 40).len() > first.len());
+    }
+
+    #[test]
+    fn split_shell_command_handles_quotes_and_flags() {
+        assert_eq!(
+            split_shell_command("code --wait"),
+            Some(("code".to_string(), vec!["--wait".to_string()]))
+        );
+        assert_eq!(
+            split_shell_command("\"/Applications/My Editor\" -f"),
+            Some((
+                "/Applications/My Editor".to_string(),
+                vec!["-f".to_string()]
+            ))
+        );
+        assert_eq!(split_shell_command("   "), None);
+    }
+
+    #[test]
+    fn finalize_submission_expands_pastes_and_filters_removed_images() {
+        let mut store = paste::LargePasteStore::default();
+        let big = "a".repeat(1200);
+        let placeholder = store.collapse_if_large(&big, "");
+        let draft = format!("{placeholder} [Image #1] [Image #2]");
+        let mut images = vec![
+            std::path::PathBuf::from("/tmp/a.png"),
+            std::path::PathBuf::from("/tmp/b.png"),
+        ];
+        // Simulate removing chip #1 from the draft before submission.
+        let edited = draft.replace("[Image #1]", "");
+        let (prompt, kept) = finalize_submission(&edited, &mut store, &mut images);
+        assert_eq!(prompt, big);
+        assert_eq!(kept, vec![std::path::PathBuf::from("/tmp/b.png")]);
+        assert!(images.is_empty());
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn lazy_prompt_history_loads_oldest_first_from_db() {
+        let paths = temp_paths("history");
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let cwd = paths.project_root.to_string_lossy().to_string();
+        db.record_prompt_history(Some(&pid), &cwd, "first").unwrap();
+        db.record_prompt_history(Some(&pid), &cwd, "second")
+            .unwrap();
+        let mut history = Vec::new();
+        let mut loaded = false;
+        ensure_prompt_history_loaded(&db, &pid, &mut history, &mut loaded);
+        assert!(loaded);
+        assert_eq!(history, vec!["first".to_string(), "second".to_string()]);
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn slash_arg_rows_populates_known_commands() {
+        let paths = temp_paths("slash-args");
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let cfg = Config::default();
+        let theme_rows = slash_arg_rows("theme", &paths, &paths.project_root, &cfg, &db, &pid);
+        assert!(theme_rows.iter().any(|r| r.value == "dark"));
+        let sandbox_rows = slash_arg_rows("sandbox", &paths, &paths.project_root, &cfg, &db, &pid);
+        assert!(sandbox_rows.iter().any(|r| r.value == "workspace-write"));
+        let agent_rows = slash_arg_rows("agent", &paths, &paths.project_root, &cfg, &db, &pid);
+        assert!(!agent_rows.is_empty());
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn tui_extra_options_defaults_cleanly() {
+        let extra = TuiExtraOptions::default();
+        assert!(extra.initial_prompt.is_none());
+        assert!(!extra.open_resume_picker);
+        assert!(!extra.no_alt_screen);
+        assert!(extra.image_paths.is_empty());
     }
 }

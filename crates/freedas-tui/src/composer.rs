@@ -7,6 +7,7 @@ pub(crate) struct Composer {
     text: String,
     cursor: usize,
     undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
 }
 
 impl Composer {
@@ -15,11 +16,42 @@ impl Composer {
             self.undo.remove(0);
         }
         self.undo.push((self.text.clone(), self.cursor));
+        self.redo.clear();
+    }
+
+    /// Push a snapshot only if the draft differs from the top of the undo stack.
+    pub(crate) fn checkpoint(&mut self) {
+        if self
+            .undo
+            .last()
+            .is_some_and(|(t, _)| t.as_str() == self.text.as_str())
+        {
+            return;
+        }
+        self.snapshot();
     }
 
     pub(crate) fn undo_edit(&mut self) -> bool {
         if let Some((prev, cur)) = self.undo.pop() {
+            if self.redo.len() >= 64 {
+                self.redo.remove(0);
+            }
+            self.redo.push((self.text.clone(), self.cursor));
             self.text = prev;
+            self.cursor = cur.min(self.text.chars().count());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn redo_edit(&mut self) -> bool {
+        if let Some((next, cur)) = self.redo.pop() {
+            if self.undo.len() >= 64 {
+                self.undo.remove(0);
+            }
+            self.undo.push((self.text.clone(), self.cursor));
+            self.text = next;
             self.cursor = cur.min(self.text.chars().count());
             true
         } else {
@@ -110,7 +142,56 @@ impl Composer {
         out
     }
 
+    /// Move cursor one logical line up, preserving column offset when possible.
+    /// Returns `false` if already on the first logical line.
+    pub(crate) fn move_line_up(&mut self) -> bool {
+        let start = self.line_start();
+        if start == 0 {
+            return false;
+        }
+        let col = self.cursor.saturating_sub(start);
+        let prev_end = start - 1;
+        let prev_byte_end = self.byte_idx(prev_end);
+        let prev_start = match self.text[..prev_byte_end].rfind('\n') {
+            Some(i) => self.text[..=i].chars().count(),
+            None => 0,
+        };
+        let prev_len = prev_end.saturating_sub(prev_start);
+        self.cursor = prev_start + col.min(prev_len);
+        true
+    }
+
+    /// Move cursor one logical line down, preserving column offset when possible.
+    /// Returns `false` if already on the last logical line.
+    pub(crate) fn move_line_down(&mut self) -> bool {
+        let end = self.line_end();
+        let total = self.char_count();
+        if end >= total {
+            return false;
+        }
+        let start = self.line_start();
+        let col = self.cursor.saturating_sub(start);
+        let next_start = end + 1;
+        let next_byte_start = self.byte_idx(next_start);
+        let next_end = match self.text[next_byte_start..].find('\n') {
+            Some(i) => self.text[..next_byte_start + i].chars().count(),
+            None => total,
+        };
+        let next_len = next_end.saturating_sub(next_start);
+        self.cursor = next_start + col.min(next_len);
+        true
+    }
+
+    pub(crate) fn is_multiline(&self) -> bool {
+        self.text.contains('\n')
+    }
+
     pub(crate) fn insert_char(&mut self, c: char) {
+        if c == '\n' || c.is_whitespace() {
+            self.checkpoint();
+        } else if self.undo.is_empty() {
+            self.snapshot();
+        }
         let at = self.byte_idx(self.cursor);
         self.text.insert(at, c);
         self.cursor += 1;
@@ -124,6 +205,7 @@ impl Composer {
         if room == 0 {
             return;
         }
+        self.snapshot();
         let s: String = s.chars().take(room).collect();
         let at = self.byte_idx(self.cursor);
         self.text.insert_str(at, &s);
@@ -138,6 +220,7 @@ impl Composer {
         if self.cursor == 0 {
             return;
         }
+        self.checkpoint();
         let (from, to) = (self.byte_idx(self.cursor - 1), self.byte_idx(self.cursor));
         self.text.replace_range(from..to, "");
         self.cursor -= 1;
@@ -147,6 +230,7 @@ impl Composer {
         if self.cursor >= self.char_count() {
             return;
         }
+        self.checkpoint();
         let (from, to) = (self.byte_idx(self.cursor), self.byte_idx(self.cursor + 1));
         self.text.replace_range(from..to, "");
     }
@@ -181,6 +265,7 @@ impl Composer {
         if start == self.cursor {
             return;
         }
+        self.snapshot();
         let (from, to) = (self.byte_idx(start), self.byte_idx(self.cursor));
         self.text.replace_range(from..to, "");
         self.cursor = start;
@@ -189,10 +274,12 @@ impl Composer {
     pub(crate) fn clear_line(&mut self) {
         let start = self.line_start();
         if start < self.cursor {
+            self.snapshot();
             let (from, to) = (self.byte_idx(start), self.byte_idx(self.cursor));
             self.text.replace_range(from..to, "");
             self.cursor = start;
         } else if self.cursor > 0 {
+            self.snapshot();
             let (from, to) = (self.byte_idx(self.cursor - 1), self.byte_idx(self.cursor));
             self.text.replace_range(from..to, "");
             self.cursor -= 1;
@@ -204,6 +291,7 @@ impl Composer {
     pub(crate) fn kill_to_end(&mut self) {
         let end = self.line_end();
         if end > self.cursor {
+            self.snapshot();
             let (from, to) = (self.byte_idx(self.cursor), self.byte_idx(end));
             self.text.replace_range(from..to, "");
         }

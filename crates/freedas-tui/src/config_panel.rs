@@ -199,7 +199,7 @@ pub(crate) fn value_text(row: &Row) -> String {
     }
     let text = edit_text(row);
     if text.is_empty() {
-        "—".to_string()
+        "-".to_string()
     } else {
         text
     }
@@ -740,7 +740,7 @@ mod tests {
         assert_eq!(recall.kind, Kind::Number);
         assert_eq!(value_text(recall), "8");
         let theme = rows.iter().find(|r| r.path == "theme").unwrap();
-        assert_eq!(value_text(theme), "—");
+        assert_eq!(value_text(theme), "-");
         let snapshots = rows.iter().find(|r| r.path == "snapshots").unwrap();
         assert_eq!(snapshots.kind, Kind::Bool);
         assert_eq!(value_text(snapshots), "on");

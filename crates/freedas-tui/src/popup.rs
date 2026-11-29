@@ -120,6 +120,33 @@ pub(crate) fn slash_query(draft: &str) -> Option<&str> {
     Some(&token[1..])
 }
 
+/// Inline `/command arg` completion query: returns `(cmd_name, arg_prefix, arg_start_char, arg_end_char)`
+/// when the draft starts with `/<cmd> <arg>` and there is no second space yet.
+pub(crate) fn slash_arg_query(draft: &str) -> Option<(&str, &str, usize, usize)> {
+    let leading_chars = draft.len() - draft.trim_start().len();
+    let trimmed = draft.trim_start();
+    let rest = trimmed.strip_prefix('/')?;
+    let space_byte = rest.find(char::is_whitespace)?;
+    let cmd = &rest[..space_byte];
+    if cmd.is_empty() {
+        return None;
+    }
+    let after_cmd = &rest[space_byte..];
+    let arg_offset_bytes = after_cmd.len() - after_cmd.trim_start().len();
+    if arg_offset_bytes == 0 {
+        return None;
+    }
+    let arg = &after_cmd[arg_offset_bytes..];
+    // Stop completing once the user moves past the first argument token.
+    if arg.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let start_byte = leading_chars + 1 + space_byte + arg_offset_bytes;
+    let start_char = draft[..start_byte].chars().count();
+    let end_char = draft.chars().count();
+    Some((cmd, arg, start_char, end_char))
+}
+
 /// The `@path` token around the cursor: `(start, end, query)` in chars.
 pub(crate) fn at_token(text: &str, cursor: usize) -> Option<(usize, usize, String)> {
     let chars: Vec<char> = text.chars().collect();
@@ -138,7 +165,6 @@ pub(crate) fn at_token(text: &str, cursor: usize) -> Option<(usize, usize, Strin
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    Sessions,
     Models,
     Agents,
     Mcp,
@@ -325,7 +351,7 @@ fn footer_height(kind: Kind) -> u16 {
     match kind {
         Kind::Models => 2,
         Kind::Permissions => 1,
-        _ => 0,
+        Kind::Agents | Kind::Mcp => 1,
     }
 }
 
@@ -334,7 +360,7 @@ fn reasoning_line(picker: &Picker) -> Line<'static> {
     let list = picker.chosen_variants();
     let mut spans = vec![Span::styled("Reasoning: ", style::dim())];
     if list.is_empty() {
-        spans.push(Span::styled("—", style::dim()));
+        spans.push(Span::styled("none", style::dim()));
         return Line::from(spans);
     }
     for (i, variant) in list.iter().enumerate() {
@@ -417,13 +443,12 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
                 hint_area,
             );
         }
-        Kind::Permissions => {
+        Kind::Permissions | Kind::Agents | Kind::Mcp => {
             f.render_widget(
                 Paragraph::new("Up/Down move · Enter apply · Esc cancel").style(style::dim()),
                 footer_area,
             );
         }
-        _ => {}
     }
 }
 
@@ -433,10 +458,10 @@ mod tests {
 
     fn rows() -> Vec<Row> {
         vec![
-            row("new", "/new — start a session", "new"),
-            row("sessions", "/sessions — resume", "sessions"),
-            row("news", "/news — fake", "news"),
-            row("review", "/review — review the diff", "review"),
+            row("new", "/new - start a session", "new"),
+            row("sessions", "/sessions - resume", "sessions"),
+            row("news", "/news - fake", "news"),
+            row("review", "/review - review the diff", "review"),
         ]
     }
 
@@ -557,11 +582,11 @@ mod tests {
             text.contains("Tab reasoning · Enter apply · Esc cancel"),
             "{text}"
         );
-        // A model without variants still shows the footer as an em dash.
+        // A model without variants still shows the footer cleanly.
         picker.selected = 2;
         picker.follow(Some("max"));
         let text = render(&picker);
-        assert!(text.contains("Reasoning: —"), "{text}");
+        assert!(text.contains("Reasoning: none"), "{text}");
     }
 
     #[test]

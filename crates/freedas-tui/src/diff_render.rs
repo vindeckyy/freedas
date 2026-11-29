@@ -13,6 +13,7 @@ pub(crate) fn render_diff(lines: &[String], width: usize) -> Vec<Line<'static>> 
     render_diff_lines(lines.iter().map(String::as_str), width)
 }
 
+#[cfg(test)]
 pub(crate) fn render_unified(diff: &str, width: usize) -> Vec<Line<'static>> {
     render_diff_lines(diff.lines(), width)
 }

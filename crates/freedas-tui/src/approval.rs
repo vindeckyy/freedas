@@ -909,16 +909,9 @@ impl ApprovalModal {
         self.current.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn queue_len(&self) -> usize {
         self.queue.len()
-    }
-
-    pub(crate) fn active_request(&self) -> Option<&ApprovalRequest> {
-        self.current.as_ref().map(|(pending, _)| &pending.request)
-    }
-
-    pub(crate) fn active_state(&self) -> Option<&ApprovalState> {
-        self.current.as_ref().map(|(_, state)| state)
     }
 
     pub(crate) fn enqueue(&mut self, pending: PendingApproval) {

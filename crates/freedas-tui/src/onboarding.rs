@@ -792,6 +792,7 @@ impl LoginPickerState {
         prefix
     }
 
+    #[cfg(test)]
     pub(crate) fn selected_provider(&self) -> Option<&LoginProviderEntry> {
         match self.step {
             LoginStep::SelectProvider => {

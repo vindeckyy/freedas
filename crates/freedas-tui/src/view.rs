@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
@@ -93,6 +93,12 @@ pub(crate) fn running_line(activity: &str, elapsed: Duration, queued: usize) -> 
 #[derive(Default)]
 pub(crate) struct FooterState {
     pub permission: bool,
+    pub permission_hint: Option<&'static str>,
+    pub trust_prompt: bool,
+    pub cwd_mismatch: bool,
+    pub login_picker: bool,
+    pub sessions_picker: bool,
+    pub backtrack: bool,
     pub shortcuts: bool,
     pub help: bool,
     pub diff_view: bool,
@@ -101,7 +107,9 @@ pub(crate) struct FooterState {
     pub transcript: bool,
     pub login: bool,
     pub sync: bool,
+    pub shell_mode: bool,
     pub running: bool,
+    pub queued: usize,
     pub picker: bool,
     pub slash: bool,
     pub file: bool,
@@ -115,38 +123,58 @@ pub(crate) struct FooterState {
 
 pub(crate) fn footer_hint(s: &FooterState) -> String {
     let mut hint = if s.permission {
-        PERMISSION_KEYS
+        s.permission_hint.unwrap_or(PERMISSION_KEYS).to_string()
+    } else if s.trust_prompt {
+        "Up/Down select · Enter confirm · Esc read-only".to_string()
+    } else if s.cwd_mismatch {
+        "Up/Down move · Enter confirm · Esc cancel".to_string()
+    } else if s.login_picker {
+        "Type to filter · Up/Down move · Enter select · Esc cancel".to_string()
+    } else if s.sessions_picker {
+        "Enter resume · Tab scope · Ctrl+O archived · Ctrl+T preview · Esc close".to_string()
+    } else if s.backtrack {
+        "Up/Down select · Enter confirm · Esc cancel".to_string()
     } else if s.help || s.diff_view {
-        "Esc close · PgUp/PgDn scroll · Home/End jump"
+        "Esc close · PgUp/PgDn scroll · Home/End jump".to_string()
     } else if s.shortcuts {
-        "Esc close"
+        "Esc close · PgUp/PgDn scroll".to_string()
     } else if s.picker {
-        "Up/Down move · type to filter · Enter select · Esc close"
+        "Up/Down move · type to filter · Enter select · Esc close".to_string()
     } else if s.slash || s.file {
-        "Up/Down move · Tab/Enter complete · Esc dismiss"
+        "Up/Down move · Tab/Enter complete · Esc dismiss".to_string()
     } else if s.transcript_find {
-        "Type to search transcript · Up/Down move · Esc close"
+        "Enter/n/N jump match · Up/Down move · Esc close".to_string()
     } else if s.search {
-        "Type to filter · Enter insert · Esc cancel"
+        "Type to filter · Ctrl+R/S step · Enter insert · Esc cancel".to_string()
     } else if s.transcript {
-        "Esc close · PgUp/PgDn scroll · Home/End jump"
+        "Esc close · PgUp/PgDn scroll · Home/End jump".to_string()
     } else if s.login {
-        "Paste credential · Enter save · Esc cancel"
+        "Paste credential · Enter save · Esc cancel".to_string()
     } else if s.sync {
-        "Enter import · Esc cancel"
+        "Enter import · Esc cancel".to_string()
     } else if s.running {
-        "Enter steer · Tab queue · Esc interrupt · Ctrl+C cancel"
+        if s.queued > 0 {
+            "Enter steer · Tab queue · Alt+Up edit queued · Esc interrupt".to_string()
+        } else {
+            "Enter steer · Tab queue · Esc interrupt · Ctrl+C cancel".to_string()
+        }
     } else if s.quit_armed {
-        "Press Ctrl+C again to quit"
+        "Press Ctrl+C again to quit".to_string()
     } else if s.esc_armed {
-        "Esc again to edit the previous message"
+        "Esc again to edit the previous message".to_string()
+    } else if s.shell_mode {
+        "SHELL MODE: Enter run local command · Esc/Backspace exit".to_string()
     } else if s.draft {
-        "Enter send · Ctrl+J newline · Esc clear"
+        "Enter send · Ctrl+J newline · Esc clear".to_string()
     } else {
-        "Enter send · ? shortcuts · Ctrl+C quit"
-    }
-    .to_string();
+        "Enter send · ? shortcuts · Shift+Tab mode · Ctrl+C quit".to_string()
+    };
     let modal = s.permission
+        || s.trust_prompt
+        || s.cwd_mismatch
+        || s.login_picker
+        || s.sessions_picker
+        || s.backtrack
         || s.help
         || s.diff_view
         || s.shortcuts
@@ -182,9 +210,11 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-/// Right-aligned footer status: session, permission mode, sandbox, relay.
-pub(crate) fn status_right(
+/// Right-aligned footer status: session, collaboration mode, permission mode, sandbox, relay.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn status_right_with_mode(
     session: Option<&str>,
+    collab_plan: bool,
     auto: bool,
     manual: bool,
     sandbox: bool,
@@ -200,16 +230,39 @@ pub(crate) fn status_right(
     } else {
         "ask"
     };
+    let collab = if collab_plan { "plan · " } else { "" };
     let ctx = context_pct
         .map(|pct| format!(" · ctx {pct}%"))
         .unwrap_or_default();
     truncate(
         &format!(
-            "{id} · {mode} · sandbox {} · relay {}{ctx}",
+            "{id} · {collab}{mode} · sandbox {} · relay {}{ctx}",
             on_off(sandbox),
             on_off(relay)
         ),
         width as usize,
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn status_right(
+    session: Option<&str>,
+    auto: bool,
+    manual: bool,
+    sandbox: bool,
+    relay: bool,
+    context_pct: Option<u8>,
+    width: u16,
+) -> String {
+    status_right_with_mode(
+        session,
+        false,
+        auto,
+        manual,
+        sandbox,
+        relay,
+        context_pct,
+        width,
     )
 }
 
@@ -274,16 +327,50 @@ pub(crate) fn draw_thinking(f: &mut Frame, area: Rect, lines: Vec<Line<'static>>
     f.render_widget(Paragraph::new(lines), area);
 }
 
-pub(crate) fn draw_composer(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_composer_with_mode(
     f: &mut Frame,
     area: Rect,
     text: &str,
     placeholder: &str,
     scroll: u16,
+    shell_mode: bool,
+    image_count: usize,
+    collab_plan: bool,
 ) -> Rect {
-    let block = Block::new()
+    let border_style = if shell_mode {
+        style::warning()
+    } else if collab_plan {
+        style::accent()
+    } else {
+        style::dim()
+    };
+    let mut block = Block::new()
         .borders(Borders::TOP)
-        .border_style(style::dim());
+        .border_style(border_style);
+    if shell_mode || collab_plan || image_count > 0 {
+        let mut title_spans = Vec::new();
+        if shell_mode {
+            title_spans.push(Span::styled(
+                " Shell mode (!cmd · Esc/Backspace exits) ",
+                style::warning().add_modifier(Modifier::BOLD),
+            ));
+        } else if collab_plan {
+            title_spans.push(Span::styled(
+                " Plan mode ",
+                style::accent().add_modifier(Modifier::BOLD),
+            ));
+        }
+        if image_count > 0 {
+            let label = if image_count == 1 {
+                " [1 image attached] ".to_string()
+            } else {
+                format!(" [{image_count} images attached] ")
+            };
+            title_spans.push(Span::styled(label, style::accent()));
+        }
+        block = block.title(Line::from(title_spans));
+    }
     let inner = block.inner(area);
     let body = if text.is_empty() {
         Paragraph::new(placeholder).style(style::muted())
@@ -298,6 +385,17 @@ pub(crate) fn draw_composer(
     };
     f.render_widget(body.block(block), area);
     inner
+}
+
+#[allow(dead_code)]
+pub(crate) fn draw_composer(
+    f: &mut Frame,
+    area: Rect,
+    text: &str,
+    placeholder: &str,
+    scroll: u16,
+) -> Rect {
+    draw_composer_with_mode(f, area, text, placeholder, scroll, false, 0, false)
 }
 
 /// First-run screen: wordmark, where you are, and four tips.
@@ -329,7 +427,7 @@ pub(crate) fn draw_welcome(
     }
     if !signed_in {
         lines.push(Line::styled(
-            "Not signed in — run /login or `freedas providers login`",
+            "Not signed in - run /login or `freedas providers login`",
             style::dim(),
         ));
     }
@@ -412,35 +510,7 @@ pub(crate) fn centered(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
-/// Selectable list body, kept centered on `selected`.
-fn draw_rows(f: &mut Frame, area: Rect, lines: &[String], selected: usize) {
-    let height = area.height as usize;
-    if height == 0 || lines.is_empty() {
-        return;
-    }
-    let selected = selected.min(lines.len() - 1);
-    let offset = if lines.len() <= height {
-        0
-    } else {
-        selected
-            .saturating_sub(height / 2)
-            .min(lines.len() - height)
-    };
-    let rows: Vec<Line> = lines[offset..]
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            if offset + i == selected {
-                Line::styled(l.as_str(), style::selected())
-            } else {
-                Line::from(l.as_str())
-            }
-        })
-        .collect();
-    f.render_widget(Paragraph::new(rows), area);
-}
-
-/// Ctrl+R history search: the query line sits above the matching prompts.
+/// Ctrl+R / Ctrl+S history search: the query line sits above matching prompts and preview.
 pub(crate) fn draw_search(
     f: &mut Frame,
     area: Rect,
@@ -448,15 +518,20 @@ pub(crate) fn draw_search(
     lines: &[String],
     selected: usize,
 ) {
-    let block = overlay_block("History search");
+    let block = overlay_block("History search (Ctrl+R/Ctrl+S)");
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
     if inner.height == 0 {
         return;
     }
-    let [input_area, list_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let preview_h: u16 = if inner.height >= 8 { 4 } else { 0 };
+    let [input_area, list_area, preview_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(preview_h),
+    ])
+    .areas(inner);
     let keep = input_area.width.saturating_sub(4).max(1) as usize;
     let shown: String = query
         .chars()
@@ -472,7 +547,99 @@ pub(crate) fn draw_search(
         Span::styled("▏", style::dim()),
     ]);
     f.render_widget(Paragraph::new(input), input_area);
-    draw_rows(f, list_area, lines, selected);
+    draw_rows_highlighted(f, list_area, lines, selected, query);
+    if preview_h > 0 {
+        let pblock = Block::new()
+            .borders(Borders::TOP)
+            .title(" Preview ")
+            .border_style(style::dim());
+        let pinner = pblock.inner(preview_area);
+        f.render_widget(pblock, preview_area);
+        if let Some(entry) = lines.get(selected) {
+            let mut plines = Vec::new();
+            for row in wrap(entry, pinner.width.max(1) as usize) {
+                plines.push(highlight_query_line(&row, query, Style::default()));
+            }
+            f.render_widget(Paragraph::new(plines), pinner);
+        } else {
+            f.render_widget(
+                Paragraph::new("No matching prompts").style(style::dim()),
+                pinner,
+            );
+        }
+    }
+}
+
+fn highlight_query_line(line: &str, query: &str, base: Style) -> Line<'static> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Line::styled(line.to_string(), base);
+    }
+    let lower_line = line.to_lowercase();
+    let lower_q = q.to_lowercase();
+    if lower_q.is_empty() {
+        return Line::styled(line.to_string(), base);
+    }
+    let hl = style::warning().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    let mut spans = Vec::new();
+    let mut idx = 0usize;
+    while idx < line.len() {
+        if let Some(rel) = lower_line[idx..].find(&lower_q) {
+            // Byte offsets can differ on case-folding; slice carefully.
+            let byte_pos = idx + rel;
+            if line.is_char_boundary(byte_pos) && line.is_char_boundary(byte_pos + q.len()) {
+                if byte_pos > idx {
+                    spans.push(Span::styled(line[idx..byte_pos].to_string(), base));
+                }
+                spans.push(Span::styled(
+                    line[byte_pos..byte_pos + q.len()].to_string(),
+                    hl,
+                ));
+                idx = byte_pos + q.len();
+                continue;
+            }
+        }
+        spans.push(Span::styled(line[idx..].to_string(), base));
+        break;
+    }
+    Line::from(spans)
+}
+
+fn draw_rows_highlighted(
+    f: &mut Frame,
+    area: Rect,
+    lines: &[String],
+    selected: usize,
+    query: &str,
+) {
+    let height = area.height as usize;
+    if height == 0 || lines.is_empty() {
+        if lines.is_empty() && height > 0 {
+            f.render_widget(Paragraph::new("No matches").style(style::dim()), area);
+        }
+        return;
+    }
+    let selected = selected.min(lines.len() - 1);
+    let offset = if lines.len() <= height {
+        0
+    } else {
+        selected
+            .saturating_sub(height / 2)
+            .min(lines.len() - height)
+    };
+    let rows: Vec<Line> = lines[offset..]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let row_text = l.lines().next().unwrap_or("");
+            if offset + i == selected {
+                highlight_query_line(row_text, query, style::selected())
+            } else {
+                highlight_query_line(row_text, query, Style::default())
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(rows), area);
 }
 
 pub(crate) fn draw_transcript_overlay(
@@ -488,34 +655,15 @@ pub(crate) fn draw_transcript_overlay(
     draw_pane(f, inner, lines, scroll);
 }
 
-/// Scrollable colored diff viewer for `/diff`. Returns the max scroll offset.
+/// Scrollable colored diff viewer for `/diff`. Wraps long lines and adds syntax emphasis.
+/// Returns the max scroll offset.
 pub(crate) fn draw_diff_overlay(f: &mut Frame, area: Rect, lines: &[String], scroll: u16) -> u16 {
     let block = overlay_block("Git diff");
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
-    let styled: Vec<Line<'static>> = lines
-        .iter()
-        .map(|row| {
-            let s = if row.starts_with("diff --git")
-                || row.starts_with("+++ ")
-                || row.starts_with("--- ")
-            {
-                style::accent().add_modifier(Modifier::BOLD)
-            } else if row.starts_with("@@") {
-                style::dim()
-            } else if row.starts_with('+') {
-                style::success()
-            } else if row.starts_with('-') {
-                style::error()
-            } else if row.starts_with("?? ") || row.starts_with("Untracked") {
-                style::warning()
-            } else {
-                Style::default()
-            };
-            Line::styled(row.clone(), s)
-        })
-        .collect();
+    let width = inner.width.max(1) as usize;
+    let styled = crate::diff_render::render_diff(lines, width);
     let max = (styled.len().min(u16::MAX as usize) as u16).saturating_sub(inner.height);
     f.render_widget(Paragraph::new(styled).scroll((scroll.min(max), 0)), inner);
     max
@@ -547,15 +695,26 @@ pub(crate) fn draw_transcript_find(
         .into_iter()
         .rev()
         .collect();
+    let count_hint = if lines.is_empty() {
+        " (0 matches)".to_string()
+    } else {
+        format!(
+            " ({}/{})",
+            selected.min(lines.len().saturating_sub(1)) + 1,
+            lines.len()
+        )
+    };
     let input = Line::from(vec![
         Span::styled("/ ", style::accent()),
         Span::raw(shown),
         Span::styled("▏", style::dim()),
+        Span::styled(count_hint, style::dim()),
     ]);
     f.render_widget(Paragraph::new(input), input_area);
-    draw_rows(f, list_area, lines, selected);
+    draw_rows_highlighted(f, list_area, lines, selected, query);
 }
 
+#[cfg(test)]
 pub(crate) fn draw_permission(
     f: &mut Frame,
     area: Rect,
@@ -566,7 +725,7 @@ pub(crate) fn draw_permission(
     let width = if preview.is_some() { 80 } else { 60 }.min(area.width);
     let content_width = width.saturating_sub(2).max(1) as usize;
 
-    let mut lines = wrap(&format!("{action} — {resource}"), content_width)
+    let mut lines = wrap(&format!("{action} - {resource}"), content_width)
         .into_iter()
         .map(Line::from)
         .collect::<Vec<_>>();
@@ -606,7 +765,7 @@ pub(crate) fn draw_permission(
                 lines.push(Line::styled(
                     format!(
                         "… {hidden} hidden line(s){} …",
-                        if warn { " — includes deletions" } else { "" }
+                        if warn { " - includes deletions" } else { "" }
                     ),
                     style::warning(),
                 ));
@@ -618,7 +777,7 @@ pub(crate) fn draw_permission(
         None if action == "bash" => {
             lines.push(Line::raw(""));
             lines.push(Line::styled(
-                "⚠ bash commands run on your machine — review the command first",
+                "! bash commands run on your machine - review the command first",
                 style::warning(),
             ));
         }
@@ -662,6 +821,8 @@ pub(crate) fn draw_permission(
         height: consent_h,
         ..inner
     };
+    f.render_widget(Clear, rect);
+    f.render_widget(block, rect);
     let content_len = lines.len();
     let content_area_rows = content_area.height as usize;
     let skip = content_len.saturating_sub(content_area_rows);
@@ -681,8 +842,6 @@ pub(crate) fn draw_permission(
     } else {
         f.render_widget(Paragraph::new(visible), content_area);
     }
-    f.render_widget(Clear, rect);
-    f.render_widget(block, rect);
     f.render_widget(Paragraph::new(consent), consent_area);
 }
 
@@ -706,54 +865,20 @@ pub(crate) fn draw_help(f: &mut Frame, area: Rect, lines: &[String], scroll: u16
     max
 }
 
+#[allow(dead_code)]
 pub(crate) fn draw_shortcuts(f: &mut Frame, area: Rect) {
-    let groups = [
-        (
-            "Composer",
-            "Enter send (or steer while running) · !<cmd> run local shell · Shift+Enter or Ctrl+J newline · Ctrl+W delete word · Ctrl+U clear line · Ctrl+K kill to end · /vim toggles Vim keys · Bracketed paste keeps text",
-        ),
-        (
-            "Session",
-            "Ctrl+R history search · Ctrl+F search transcript · Ctrl+E editor · Ctrl+Y copy · Esc interrupt run / clear draft / recall last message · Ctrl+C cancel, twice to quit · Ctrl+D quit",
-        ),
-        (
-            "Panels",
-            "? shortcuts · Ctrl+T transcript · PgUp/PgDn scroll · Mouse wheel scroll · Home/End jump to top/tail (Ctrl, or empty composer while scrolled) · Tab agent (queues while running) · Shift+Tab previous agent · Ctrl+K sessions (empty composer) · Ctrl+L models · Ctrl+O agents · Alt+M MCP · Ctrl+P or Ctrl+H help",
-        ),
-        (
-            "Completion",
-            "/ lists commands, @ lists files · Up/Down move · Tab/Enter complete · Esc dismiss · pickers filter as you type and Enter selects",
-        ),
-        (
-            "Permissions",
-            "a/1 allow once · A/2 always · d/3 deny · Esc deny",
-        ),
-    ];
-
-    let mut lines = Vec::with_capacity(groups.len() * 2);
-    for (label, text) in groups {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{label}: "), style::accent()),
-            Span::raw(text),
-        ]));
-        lines.push(Line::raw(""));
-    }
-
-    let block = overlay_block("Shortcuts");
-    let inner = block.inner(area);
-    f.render_widget(Clear, area);
-    f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let _ = crate::shortcuts::draw_shortcuts(f, area, 0, false);
 }
 
 /// Full-screen `/config` browser: search line, grouped rows, footer hints.
-pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel) {
+/// Returns the max scroll offset (in rows) so callers can handle mouse/page scrolling.
+pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel) -> u16 {
     let block = overlay_block("Config");
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
     if inner.height < 3 || inner.width == 0 {
-        return;
+        return 0;
     }
 
     let rows = panel.matches();
@@ -830,7 +955,7 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
             edit_cursor = Some(
                 body.x
                     .saturating_add(2 + key_width as u16 + 2)
-                    .saturating_add(UnicodeWidthStr::width(value.as_str()) as u16)
+                    .saturating_add(panel.edit_cursor_col() as u16)
                     .min(body.x + body.width.saturating_sub(1)),
             );
         }
@@ -845,9 +970,10 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
     }
 
     let height = body.height as usize;
+    let max_offset = lines.len().saturating_sub(height);
     let offset = selected_line
         .saturating_sub(height.saturating_sub(1))
-        .min(lines.len().saturating_sub(height));
+        .min(max_offset);
     if lines.is_empty() {
         f.render_widget(
             Paragraph::new("no matching settings").style(style::dim()),
@@ -878,7 +1004,14 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
     let hint = if let Some(message) = notice {
         message.to_string()
     } else if panel.editing.is_some() {
-        "Enter save · Esc cancel".to_string()
+        let allowed = rows
+            .get(selected)
+            .and_then(|r| config_panel::allowed_values(&r.path));
+        if let Some(vals) = allowed {
+            format!("Values: {} · Enter save · Esc cancel", vals.join("|"))
+        } else {
+            "Left/Right/Home/End move · Enter save · Esc cancel".to_string()
+        }
     } else if panel.searching {
         "Type to filter · Esc back".to_string()
     } else if rows
@@ -890,6 +1023,69 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
         "Enter edit/toggle · / search · Esc close".to_string()
     };
     f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
+    max_offset.min(u16::MAX as usize) as u16
+}
+
+/// Centered Esc-Esc backtrack modal letting the user recall the last prompt
+/// or undo the previous turn and edit it.
+pub(crate) fn draw_backtrack(
+    f: &mut Frame,
+    area: Rect,
+    can_undo: bool,
+    preview: &str,
+    selected: usize,
+) {
+    let width = 64u16.min(area.width);
+    let height = if can_undo { 10u16 } else { 9u16 }.min(area.height);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(style::accent())
+        .title(" Backtrack (Esc Esc) ");
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let snippet = wrap(preview, inner.width.max(1) as usize)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let mut lines = vec![
+        Line::styled(format!("Last prompt: {snippet}"), style::dim()),
+        Line::raw(""),
+    ];
+    let opts = if can_undo {
+        vec![
+            ("r", "Recall last prompt into composer"),
+            ("u", "Undo last turn and recall prompt"),
+        ]
+    } else {
+        vec![("r", "Recall last prompt into composer")]
+    };
+    for (idx, (key, desc)) in opts.iter().enumerate() {
+        let marker = if idx == selected.min(opts.len().saturating_sub(1)) {
+            ">"
+        } else {
+            " "
+        };
+        let row_style = if idx == selected.min(opts.len().saturating_sub(1)) {
+            style::selected()
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(format!("{marker} [{key}] {desc}"), row_style));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "Enter confirm · r recall · u undo+recall · Esc cancel",
+        style::dim(),
+    ));
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 #[cfg(test)]
@@ -903,15 +1099,24 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
         let panel = config_panel::Panel::new(&freedas_core::config::Config::default());
-        terminal.draw(|f| draw_config(f, f.area(), &panel)).unwrap();
+        terminal
+            .draw(|f| {
+                draw_config(f, f.area(), &panel);
+            })
+            .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
         assert!(text.contains("recall.limit"), "{text}");
         assert!(text.contains("Enter edit/toggle"), "{text}");
-        assert!(text.contains("1/40"), "{text}");
+        assert!(
+            text.contains(&format!("1/{}", panel.matches().len())),
+            "{text}"
+        );
         // Tiny terminals degrade instead of panicking.
         terminal
-            .draw(|f| draw_config(f, Rect::new(0, 0, 4, 2), &panel))
+            .draw(|f| {
+                draw_config(f, Rect::new(0, 0, 4, 2), &panel);
+            })
             .unwrap();
     }
 
@@ -1012,7 +1217,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("Git diff"), "{text}");
-        assert!(text.contains("+new line"), "{text}");
+        assert!(text.contains("new line"), "{text}");
     }
 
     #[test]
@@ -1028,5 +1233,32 @@ mod tests {
             ..Default::default()
         };
         assert!(footer_hint(&r).contains("Enter steer"));
+    }
+
+    #[test]
+    fn draw_permission_renders_clear_before_content_so_preview_survives() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        terminal
+            .draw(|f| {
+                draw_permission(
+                    f,
+                    f.area(),
+                    "write",
+                    "src/main.rs",
+                    Some("+let unique_preview_marker = 42;"),
+                );
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("unique_preview_marker"), "{text}");
     }
 }

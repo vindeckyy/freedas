@@ -196,10 +196,12 @@ impl SessionsPicker {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn preview_entries(&self) -> &[PreviewEntry] {
         &self.preview_entries
     }
 
+    #[cfg(test)]
     pub(crate) fn preview_session_id(&self) -> Option<&str> {
         self.preview_for_id.as_deref()
     }
