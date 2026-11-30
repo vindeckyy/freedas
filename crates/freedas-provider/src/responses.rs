@@ -6,8 +6,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     BoxStream, ChatEvent, ChatRequest, ModelRef, Provider, ProviderError, SseHandler,
-    estimate_input_tokens, http_client, is_loopback_url, missing_auth_message, normalize_v1_base,
-    send_with_retry_for, sse_stream, truncate_body, usage_cost,
+    estimate_input_tokens, has_header_ignore_ascii_case, http_client, is_context_overflow_message,
+    is_loopback_url, missing_auth_message, normalize_openai_compat_base, send_with_retry_for,
+    sse_stream, truncate_body, usage_cost,
 };
 
 pub struct OpenAiResponses {
@@ -22,7 +23,7 @@ pub struct OpenAiResponses {
 impl OpenAiResponses {
     pub fn new(base_url: &str, api_key: Option<String>) -> Self {
         Self {
-            base_url: normalize_v1_base(base_url),
+            base_url: normalize_openai_compat_base(base_url),
             api_key,
             client: http_client(),
             headers: Vec::new(),
@@ -99,7 +100,11 @@ impl OpenAiResponses {
     }
 
     fn with_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(k) = &self.api_key {
+        let has_auth = has_header_ignore_ascii_case(
+            self.headers.iter().map(|(k, _)| k.as_str()),
+            "authorization",
+        );
+        if !has_auth && let Some(k) = &self.api_key {
             req = req.bearer_auth(k);
         }
         for (name, value) in &self.headers {
@@ -389,14 +394,14 @@ impl SseHandler for ResponsesHandler {
                     .get("message")
                     .and_then(|s| s.as_str())
                     .unwrap_or("responses stream failed");
-                let kind_out = if code.contains("context_length") || msg.contains("context length")
-                {
-                    "context_overflow"
-                } else if code.contains("rate_limit") {
-                    "rate_limit"
-                } else {
-                    code
-                };
+                let kind_out =
+                    if code.contains("context_length") || is_context_overflow_message(msg) {
+                        "context_overflow"
+                    } else if code.contains("rate_limit") {
+                        "rate_limit"
+                    } else {
+                        code
+                    };
                 let retryable = matches!(kind_out, "rate_limit" | "server_error");
                 out.push(Ok(ChatEvent::Error(ProviderError {
                     kind: kind_out.into(),

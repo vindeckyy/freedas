@@ -240,19 +240,25 @@ fn gateway_base() -> String {
     freedas_provider::normalize_v1_base(&base)
 }
 
-/// Provider id that is not built in. Every call fails with a clear message.
-struct MissingProvider(String);
+struct MissingProvider {
+    id: String,
+    reason: Option<String>,
+}
 
 #[async_trait::async_trait]
 impl Provider for MissingProvider {
     fn id(&self) -> &str {
-        &self.0
+        &self.id
     }
     async fn models(&self) -> std::result::Result<Vec<String>, ProviderError> {
+        let message = self
+            .reason
+            .clone()
+            .unwrap_or_else(|| format!("unknown provider `{}`", self.id));
         Err(ProviderError {
             kind: "unknown_provider".into(),
             status: None,
-            message: format!("unknown provider `{}`", self.0),
+            message,
             retryable: false,
         })
     }
@@ -264,15 +270,36 @@ impl Provider for MissingProvider {
         futures::stream::BoxStream<'static, std::result::Result<ChatEvent, ProviderError>>,
         ProviderError,
     > {
+        let message = self.reason.clone().unwrap_or_else(|| {
+            format!(
+                "unknown provider `{}`: configure a provider/model in freedas.json",
+                self.id
+            )
+        });
         Err(ProviderError {
             kind: "unknown_provider".into(),
             status: None,
-            message: format!(
-                "unknown provider `{}`: configure a provider/model in freedas.json",
-                self.0
-            ),
+            message,
             retryable: false,
         })
+    }
+}
+
+fn invalid_env_base_reason(provider_id: &str) -> Option<String> {
+    let var = match freedas_provider::credentials::normalize_provider_id(provider_id) {
+        "anthropic" => "ANTHROPIC_BASE_URL",
+        "openai" | "openai-responses" => "OPENAI_BASE_URL",
+        "openai-codex" => "OPENAI_CODEX_BASE_URL",
+        _ => return None,
+    };
+    let val = std::env::var(var).ok()?;
+    let trimmed = val.trim();
+    if !trimmed.is_empty() && !freedas_provider::endpoint_url_ok(trimmed) {
+        Some(format!(
+            "invalid {var} `{trimmed}` for `{provider_id}`: expected https:// or http:// loopback"
+        ))
+    } else {
+        None
     }
 }
 
@@ -378,12 +405,15 @@ impl Runner {
         freedas_provider::AuthSnapshot::load(&self.paths.data_dir)
             .provider_for_auth(provider_id, Some(model_id), &gateway_base(), custom)
             .unwrap_or_else(|| {
-                let msg = if custom.is_some() {
-                    format!("{provider_id} (invalid custom provider base_url)")
+                let reason = if custom.is_some() {
+                    Some(format!("{provider_id} (invalid custom provider base_url)"))
                 } else {
-                    provider_id.to_string()
+                    invalid_env_base_reason(provider_id)
                 };
-                Arc::new(MissingProvider(msg))
+                Arc::new(MissingProvider {
+                    id: provider_id.to_string(),
+                    reason,
+                })
             })
     }
 
@@ -792,14 +822,45 @@ impl Runner {
     ) -> Result<String> {
         let clean_focus = focus.map(str::trim).filter(|s| !s.is_empty());
         let msgs = self.db.list_messages(session_id)?;
-        // Tool results carry most of the context, so include them under a
-        // shared character budget instead of dropping them.
-        let mut budget = 100_000usize;
-        let mut chat = Vec::new();
         let parts_by_msg = self.db.list_parts_for_session(session_id)?;
-        for m in &msgs {
+        let compaction_idx = msgs
+            .iter()
+            .rposition(|m| m.role == "system" && parse_compaction_metadata(&m.metadata).is_some());
+        let prior_summary = compaction_idx.and_then(|idx| {
+            parts_by_msg
+                .get(&msgs[idx].id)
+                .into_iter()
+                .flatten()
+                .find(|p| p.kind == "compaction")
+                .and_then(|p| serde_json::from_str::<serde_json::Value>(&p.data).ok())
+                .and_then(|v| v["summary"].as_str().map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+        });
+        let start = match compaction_idx {
+            Some(idx) => parse_compaction_metadata(&msgs[idx].metadata)
+                .flatten()
+                .and_then(|keep_id| msgs.iter().position(|m| m.id == keep_id))
+                .unwrap_or(idx + 1),
+            None => 0,
+        };
+        // Tool results carry most of the context, so include them under a
+        // shared character budget, folding any prior summary first and
+        // scanning newest-first from the latest compaction boundary so the most
+        // recent turns are never dropped under the 100_000-char cap.
+        let mut budget = 100_000usize;
+        let prior_msg = prior_summary.map(|prev| {
+            let labeled = format!("[compaction summary]\n{prev}");
+            let bounded = clamp_chars(&labeled, budget.min(20_000));
+            budget = budget.saturating_sub(bounded.len());
+            ChatMessage::new("user", bounded)
+        });
+        let mut tail_rev = Vec::new();
+        for m in msgs[start..].iter().rev() {
             if budget == 0 {
                 break;
+            }
+            if m.role == "system" && parse_compaction_metadata(&m.metadata).is_some() {
+                continue;
             }
             let mut text = String::new();
             for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
@@ -825,8 +886,14 @@ impl Runner {
             }
             let text = clamp_chars(&text, budget.min(20_000));
             budget = budget.saturating_sub(text.len());
-            chat.push(ChatMessage::new(m.role.clone(), text));
+            tail_rev.push(ChatMessage::new(m.role.clone(), text));
         }
+        tail_rev.reverse();
+        let mut chat = Vec::with_capacity(tail_rev.len() + usize::from(prior_msg.is_some()));
+        if let Some(prior) = prior_msg {
+            chat.push(prior);
+        }
+        chat.extend(tail_rev);
         if chat.is_empty() {
             return Err(FreedasError::Other("nothing to compact".into()));
         }
@@ -884,12 +951,13 @@ impl Runner {
                 "compaction",
             )?;
         }
+        let replaced_count = msgs.len().saturating_sub(start);
         let mid = self.db.add_message(
             session_id,
             "system",
             &serde_json::json!({"compaction": true}),
         )?;
-        let mut part_payload = serde_json::json!({"summary": summary, "replaced": msgs.len()});
+        let mut part_payload = serde_json::json!({"summary": summary, "replaced": replaced_count});
         if let Some(f) = clean_focus {
             part_payload["focus"] = serde_json::json!(f);
         }
@@ -897,7 +965,7 @@ impl Runner {
             .add_part(session_id, &mid, 0, "compaction", &part_payload)?;
         let mut post_payload = serde_json::json!({
             "trigger": "manual",
-            "replaced": msgs.len(),
+            "replaced": replaced_count,
         });
         if let Some(f) = clean_focus {
             post_payload["focus"] = serde_json::json!(f);
@@ -1494,6 +1562,9 @@ impl Runner {
         let history_budget = history_budget_chars(initial_context_limit);
         let (history_system, history) =
             load_history_tracked(&self.db, &session_id, &user_msg, history_budget);
+        let history_has_compaction = history.first().is_some_and(|(id, m)| {
+            id.is_none() && m.role == "user" && m.content.starts_with("[compaction summary]\n")
+        });
         system.extend(history_system);
         let mut messages = Transcript::from_loaded(history);
         let mut run_image_count = images.len();
@@ -1520,8 +1591,11 @@ impl Runner {
         let mut failure_count: u32 = 0;
         let mut last_error: Option<String> = None;
         let mut run_error: Option<FreedasError> = None;
-        let mut compaction_note: Option<String> =
-            compaction.map(|(_, summary)| format!("[compaction summary]\n{summary}"));
+        let mut compaction_note: Option<String> = if history_has_compaction {
+            None
+        } else {
+            compaction.map(|(_, summary)| format!("[compaction summary]\n{summary}"))
+        };
         // Set by the overflow handler: the next step compacts even when the
         // local estimate still fits, then retries the step once per run.
         let mut force_compact = false;
@@ -4204,23 +4278,29 @@ fn build_advertised_tools_for_agent(
         .collect()
 }
 
+fn estimate_image_tokens(img: &freedas_provider::ImageInput) -> usize {
+    1_024 + (img.data_base64.len() / 1_024).min(3_072)
+}
+
 fn estimate_tokens(system: &[String], tools: &[ToolSchema], messages: &[ChatMessage]) -> u64 {
     let system_chars: usize = system.iter().map(|s| s.len()).sum();
     let tool_chars: usize = tools
         .iter()
         .map(|t| t.name.len() + t.description.len() + t.schema.to_string().len())
         .sum();
-    let message_chars: usize = messages
-        .iter()
-        .map(|m| {
-            m.content.len()
-                + m.tool_calls
-                    .iter()
-                    .map(|c| c.arguments.len())
-                    .sum::<usize>()
-        })
-        .sum();
-    ((system_chars + tool_chars + message_chars) / 4) as u64
+    let mut message_chars: usize = 0;
+    let mut image_tokens: usize = 0;
+    for m in messages {
+        message_chars += m.content.len()
+            + m.tool_calls
+                .iter()
+                .map(|c| c.arguments.len())
+                .sum::<usize>();
+        if !m.images.is_empty() {
+            image_tokens += m.images.iter().map(estimate_image_tokens).sum::<usize>();
+        }
+    }
+    ((system_chars + tool_chars + message_chars) / 4 + image_tokens) as u64
 }
 
 fn remaining_budget_usd(
@@ -4315,10 +4395,7 @@ fn step_succeeded(invalid_call: bool, had_error: bool) -> bool {
     !invalid_call && !had_error
 }
 
-/// Index in `messages` where auto-compaction starts keeping: the last
-/// `keep_recent` messages, extended back over tool results and moved back to a
-/// user turn so no tool result loses its assistant parent.
-fn compaction_split(messages: &[ChatMessage], keep_recent: usize, keep_tools: usize) -> usize {
+fn compaction_split_raw(messages: &[ChatMessage], keep_recent: usize, keep_tools: usize) -> usize {
     let mut keep = messages.len().saturating_sub(keep_recent);
     let tool_indices: Vec<usize> = messages
         .iter()
@@ -4329,7 +4406,38 @@ fn compaction_split(messages: &[ChatMessage], keep_recent: usize, keep_tools: us
     if let Some(&first_kept_tool) = tool_indices.iter().rev().take(keep_tools).next_back() {
         keep = keep.min(first_kept_tool);
     }
-    while keep > 0 && messages[keep].role != "user" {
+    keep
+}
+
+/// Index in `messages` where auto-compaction starts keeping: the last
+/// `keep_recent` messages, extended back over tool results and moved back to a
+/// user turn (or an assistant turn in single-turn tool loops) so no tool
+/// result loses its assistant parent.
+fn compaction_split(messages: &[ChatMessage], keep_recent: usize, keep_tools: usize) -> usize {
+    let keep = compaction_split_raw(messages, keep_recent, keep_tools);
+    if keep == 0 {
+        return 0;
+    }
+    let mut user_keep = keep;
+    while user_keep > 0 && messages[user_keep].role != "user" {
+        user_keep -= 1;
+    }
+    if user_keep > 0 {
+        return user_keep;
+    }
+    compaction_split_assistant(messages, keep_recent, keep_tools)
+}
+
+fn compaction_split_assistant(
+    messages: &[ChatMessage],
+    keep_recent: usize,
+    keep_tools: usize,
+) -> usize {
+    let mut keep = compaction_split_raw(messages, keep_recent, keep_tools);
+    if keep == 0 {
+        return 0;
+    }
+    while keep > 0 && messages[keep].role != "assistant" {
         keep -= 1;
     }
     keep
@@ -4420,6 +4528,11 @@ impl Transcript {
         self.messages.push(msg);
     }
 
+    fn prepend(&mut self, id: Option<String>, msg: ChatMessage) {
+        self.ids.insert(0, id);
+        self.messages.insert(0, msg);
+    }
+
     fn drain_prefix(&mut self, count: usize) {
         self.messages.drain(..count);
         self.ids.drain(..count);
@@ -4502,10 +4615,14 @@ fn pair_tool_results(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         .collect()
 }
 
-/// Keep the newest turns under `budget` characters and start at a user turn.
-fn trim_history_tracked(
+/// Keep the newest turns under `budget` characters. When `allow_assistant_start`
+/// is true (after single-turn compaction), stops stripping once an assistant or
+/// user turn is reached so a synthetic `[compaction summary]` user row can
+/// precede the kept assistant turn; otherwise drops leading non-user turns.
+fn trim_history_tracked_inner(
     mut messages: Vec<(Option<String>, ChatMessage)>,
     budget: usize,
+    allow_assistant_start: bool,
 ) -> Vec<(Option<String>, ChatMessage)> {
     let mut total = 0usize;
     let mut start = messages.len();
@@ -4523,10 +4640,24 @@ fn trim_history_tracked(
         start = i;
     }
     messages.drain(..start);
-    while messages.first().is_some_and(|(_, m)| m.role != "user") {
-        messages.remove(0);
+    if allow_assistant_start {
+        while messages.first().is_some_and(|(_, m)| m.role == "tool") {
+            messages.remove(0);
+        }
+    } else {
+        while messages.first().is_some_and(|(_, m)| m.role != "user") {
+            messages.remove(0);
+        }
     }
     messages
+}
+
+#[cfg(test)]
+fn trim_history_tracked(
+    messages: Vec<(Option<String>, ChatMessage)>,
+    budget: usize,
+) -> Vec<(Option<String>, ChatMessage)> {
+    trim_history_tracked_inner(messages, budget, false)
 }
 
 #[cfg(test)]
@@ -4628,6 +4759,16 @@ fn load_history_tracked(
     let compaction_idx = rows
         .iter()
         .rposition(|m| m.role == "system" && parse_compaction_metadata(&m.metadata).is_some());
+    let compaction_summary = compaction_idx.and_then(|idx| {
+        parts_by_msg
+            .get(&rows[idx].id)
+            .into_iter()
+            .flatten()
+            .find(|p| p.kind == "compaction")
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p.data).ok())
+            .and_then(|v| v["summary"].as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+    });
     let start = match compaction_idx {
         Some(idx) => parse_compaction_metadata(&rows[idx].metadata)
             .flatten()
@@ -4654,10 +4795,23 @@ fn load_history_tracked(
             None => {}
         }
     }
-    (
-        system,
-        trim_history_tracked(pair_tool_results_tracked(messages), budget_chars),
-    )
+    let mut trimmed = trim_history_tracked_inner(
+        pair_tool_results_tracked(messages),
+        budget_chars,
+        compaction_summary.is_some(),
+    );
+    if let Some(summary) = compaction_summary
+        && trimmed.first().is_some_and(|(_, m)| m.role != "user")
+    {
+        trimmed.insert(
+            0,
+            (
+                None,
+                ChatMessage::new("user", format!("[compaction summary]\n{summary}")),
+            ),
+        );
+    }
+    (system, trimmed)
 }
 
 fn load_history(
@@ -4948,6 +5102,35 @@ impl Runner {
             .await
     }
 
+    fn format_summary_line(m: &ChatMessage, budget: &mut usize) -> String {
+        if *budget == 0 {
+            return String::new();
+        }
+        let body = m.content.trim();
+        let body = if body.is_empty() {
+            if !m.tool_calls.is_empty() {
+                m.tool_calls
+                    .iter()
+                    .map(|c| format!("{}({})", c.name, c.arguments))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            } else if !m.images.is_empty() {
+                format!("[{} attached image(s)]", m.images.len())
+            } else {
+                String::new()
+            }
+        } else {
+            clamp_chars(body, 4_000)
+        };
+        if body.is_empty() {
+            return String::new();
+        }
+        let line = format!("{}: {body}", m.role);
+        let line = clamp_chars(&line, (*budget).min(8_000));
+        *budget = budget.saturating_sub(line.len());
+        line
+    }
+
     async fn summarize_messages_with_focus(
         &self,
         messages: &[ChatMessage],
@@ -4955,29 +5138,35 @@ impl Runner {
         focus: Option<&str>,
     ) -> (String, UsageTotals) {
         let clean_focus = focus.map(str::trim).filter(|s| !s.is_empty());
-        // Include tool results under a shared budget: they carry most of the
-        // context a summary must preserve.
-        let mut budget = 80_000usize;
-        let transcript: String = messages
-            .iter()
-            .map(|m| {
-                let body = m.content.trim();
-                let body = if body.is_empty() {
-                    m.tool_calls
-                        .iter()
-                        .map(|c| format!("{}({})", c.name, c.arguments))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                } else {
-                    clamp_chars(body, 4_000)
-                };
-                let line = format!("{}: {body}", m.role);
-                let line = clamp_chars(&line, budget.min(8_000));
-                budget = budget.saturating_sub(line.len());
-                line
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        // Include tool results under a shared budget, keeping any folded prior
+        // `[compaction summary]` first and then scanning newest-first so the
+        // most recent turns are never dropped.
+        let mut budget = 100_000usize;
+        let mut lines: Vec<String> = Vec::with_capacity(messages.len());
+        let mut tail_start = 0usize;
+        if let Some(first) = messages.first()
+            && first.content.starts_with("[compaction summary]")
+        {
+            let line = Self::format_summary_line(first, &mut budget);
+            if !line.is_empty() {
+                lines.push(line);
+            }
+            tail_start = 1;
+        }
+        let mut tail_rev: Vec<String> =
+            Vec::with_capacity(messages.len().saturating_sub(tail_start));
+        for m in messages[tail_start..].iter().rev() {
+            if budget == 0 {
+                break;
+            }
+            let line = Self::format_summary_line(m, &mut budget);
+            if !line.is_empty() {
+                tail_rev.push(line);
+            }
+        }
+        tail_rev.reverse();
+        lines.extend(tail_rev);
+        let transcript = lines.join("\n");
         // Best-effort secret scrub of the summary input: tool outputs may hold
         // raw .env/key contents, which must never reach small_model.
         let transcript = freedas_core::redact::redact(&transcript);
@@ -5138,6 +5327,17 @@ impl Runner {
                     }
                 }
             }
+            if keep == 0 || !fits_budget(keep) {
+                for (recent, tools_keep) in [(2, 1), (1, 1), (1, 0)] {
+                    let candidate = compaction_split_assistant(msgs, recent, tools_keep);
+                    if candidate > 0 {
+                        keep = candidate;
+                        if fits_budget(candidate) {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if keep == 0 {
             return false;
@@ -5159,7 +5359,11 @@ impl Runner {
             head.insert(0, ChatMessage::new("user", prev.to_string()));
         }
         // An empty head is not worth a model call.
-        if pre_compact.blocked || !head.iter().any(|m| !m.content.trim().is_empty()) {
+        if pre_compact.blocked
+            || !head.iter().any(|m| {
+                !m.content.trim().is_empty() || !m.tool_calls.is_empty() || !m.images.is_empty()
+            })
+        {
             return false;
         }
         let (summary, usage) = self.summarize_messages(&head, fallback_model).await;
@@ -5207,7 +5411,20 @@ impl Runner {
                 serde_json::json!({"replaced": keep}),
             )
             .await;
-        *compaction_note = Some(format!("[compaction summary]\n{summary}"));
+        let summary_note = format!("[compaction summary]\n{summary}");
+        // If the kept tail starts with an assistant turn (single-turn tool
+        // loop compaction), place the synthetic user summary row ahead of it so
+        // strict providers and `trim_history_tracked` preserve valid roles.
+        if transcript
+            .messages()
+            .first()
+            .is_some_and(|m| m.role != "user")
+        {
+            transcript.prepend(None, ChatMessage::new("user", summary_note));
+            *compaction_note = None;
+        } else {
+            *compaction_note = Some(summary_note);
+        }
         true
     }
 }
@@ -10228,6 +10445,382 @@ for line in sys.stdin:
                 "tool error: path required",
                 "tool error: content required",
             ]
+        );
+    }
+
+    #[test]
+    fn compaction_split_splits_single_turn_tool_loop_at_assistant_boundary() {
+        let mut messages = vec![ChatMessage::new("user", "u0")];
+        for i in 0..6 {
+            messages.push(ChatMessage {
+                tool_calls: vec![ToolCallRef {
+                    id: format!("c{i}"),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }],
+                ..ChatMessage::new("assistant", format!("a{i}"))
+            });
+            messages.push(ChatMessage {
+                tool_call_id: Some(format!("c{i}")),
+                ..ChatMessage::new("tool", format!("r{i}"))
+            });
+        }
+        // Only one user message at index 0: keep_recent=4, keep_tools=2 -> split at a4 (index 9).
+        let split = compaction_split(&messages, 4, 2);
+        assert_eq!(split, 9, "expected assistant boundary before kept tool r4");
+        assert_eq!(messages[split].role, "assistant");
+        assert_eq!(messages[split + 1].role, "tool");
+
+        // Aggressive (2, 1) on a 3-message loop [u0, a0, t0] splits at a0 (index 1).
+        assert_eq!(compaction_split(&messages[..3], 2, 1), 1);
+    }
+
+    #[tokio::test]
+    async fn single_turn_multi_tool_proactive_compaction_and_resume_preserve_tail() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let big_body = "STEP_BODY ".repeat(500);
+        for i in 0..5 {
+            std::fs::write(
+                root.join(format!("f{i}.txt")),
+                format!("FILE_{i}_MARKER {big_body}"),
+            )
+            .unwrap();
+        }
+
+        let step_srv = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_ref = step_srv.clone();
+        let (base, log) = start_mock_http(move |_req| {
+            let n = step_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < 5 {
+                let args_json = format!(r#"{{"path":"f{n}.txt"}}"#).replace('"', "\\\"");
+                (
+                    200,
+                    "text/event-stream",
+                    format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{n}\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{args_json}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                    ),
+                )
+            } else {
+                let text = if n == 5 { "SINGLE_TURN_DONE" } else { "RESUME_OK" };
+                (
+                    200,
+                    "text/event-stream",
+                    format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                    ),
+                )
+            }
+        })
+        .await;
+
+        let mut cfg = Config {
+            small_model: Some("fake/fake-1".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                model_context_window: Some(8_000),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-single-proactive")
+            .unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(db.clone(), paths, cfg, freedas_catalog::builtin_catalog());
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-8k".into()),
+                    prompt: "INITIAL_SINGLE_PROMPT read all files".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "SINGLE_TURN_DONE");
+
+        let rows = db.list_messages(&res.session_id).unwrap();
+        let comp_row = rows
+            .iter()
+            .rfind(|m| m.role == "system" && parse_compaction_metadata(&m.metadata).is_some())
+            .expect("single-turn auto-compaction persisted");
+        let meta: serde_json::Value = serde_json::from_str(&comp_row.metadata).unwrap();
+        let keep_from = meta["keep_from_message_id"]
+            .as_str()
+            .expect("keep_from_message_id set");
+        let kept_msg = rows.iter().find(|m| m.id == keep_from).unwrap();
+        assert_eq!(
+            kept_msg.role, "assistant",
+            "single-turn split should retain from an assistant turn boundary"
+        );
+
+        // On resume, `load_history` must prepend the synthetic user `[compaction summary]`
+        // ahead of the kept assistant+tool tail without `trim_history_tracked` stripping it.
+        let (_, loaded) = load_history(&db, &res.session_id, "", DEFAULT_HISTORY_BUDGET);
+        assert!(
+            loaded.len() >= 3,
+            "expected synthetic user summary + kept assistant/tool tail, got {}",
+            loaded.len()
+        );
+        assert_eq!(loaded[0].role, "user");
+        assert!(loaded[0].content.starts_with("[compaction summary]\n"));
+        assert_eq!(loaded[1].role, "assistant");
+
+        let res2 = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-8k".into()),
+                    prompt: "FOLLOWUP_AFTER_SINGLE_TURN".into(),
+                    session_id: Some(res.session_id.clone()),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.text, "RESUME_OK");
+
+        let reqs = log.lock().unwrap();
+        let last_body: serde_json::Value =
+            serde_json::from_str(&reqs.last().unwrap().body).unwrap();
+        let sent_msgs: Vec<&serde_json::Value> = last_body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] != "system")
+            .collect();
+        assert_eq!(sent_msgs[0]["role"], "user");
+        assert!(
+            sent_msgs[0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[compaction summary]"),
+            "{sent_msgs:?}"
+        );
+        assert_eq!(sent_msgs[1]["role"], "assistant");
+    }
+
+    #[tokio::test]
+    async fn single_turn_multi_tool_context_overflow_retry_compacts_and_recovers() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..3 {
+            std::fs::write(
+                root.join(format!("item{i}.txt")),
+                format!("ITEM_{i} content\n"),
+            )
+            .unwrap();
+        }
+
+        let step_srv = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_ref = step_srv.clone();
+        let (base, log) = start_mock_http(move |_req| {
+            let n = step_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match n {
+                0..=2 => {
+                    let args_json = format!(r#"{{"path":"item{n}.txt"}}"#).replace('"', "\\\"");
+                    (
+                        200,
+                        "text/event-stream",
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"ov_{n}\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{args_json}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                        ),
+                    )
+                }
+                3 => (
+                    400,
+                    "application/json",
+                    r#"{"error":{"message":"prompt is too long: overflow","type":"invalid_request_error"}}"#
+                        .to_string(),
+                ),
+                _ => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"OVERFLOW_RECOVERED\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                ),
+            }
+        })
+        .await;
+
+        let mut cfg = Config {
+            small_model: Some("fake/fake-1".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-single-ov").unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(db.clone(), paths, cfg, freedas_catalog::builtin_catalog());
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-1".into()),
+                    prompt: "inspect items".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+        assert_eq!(res.text, "OVERFLOW_RECOVERED");
+        assert!(db.latest_compaction(&res.session_id).unwrap().is_some());
+
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        let retry_body: serde_json::Value = serde_json::from_str(&reqs[4].body).unwrap();
+        let retry_msgs: Vec<&serde_json::Value> = retry_body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] != "system")
+            .collect();
+        assert_eq!(retry_msgs[0]["role"], "user");
+        assert!(
+            retry_msgs[0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[compaction summary]"),
+            "{retry_msgs:?}"
+        );
+        assert!(
+            retry_msgs.iter().any(|m| m["role"] == "tool"
+                && m["content"].as_str().is_some_and(|c| c.contains("ITEM_2"))),
+            "kept tool tail dropped on overflow retry: {retry_msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_with_focus_multi_compaction_starts_from_boundary_and_keeps_newest_turns() {
+        let (_dir, root, runner) = temp_runner(Config::default());
+        let pid = runner.db.ensure_project(&root).unwrap();
+        let sid = runner
+            .db
+            .create_session(&pid, "build", "multi-compact", None)
+            .unwrap();
+
+        let u1 = runner
+            .db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        runner
+            .db
+            .add_part(
+                &sid,
+                &u1,
+                0,
+                "text",
+                &serde_json::json!({"text": "PRE_C1_RAW_DETAIL alpha"}),
+            )
+            .unwrap();
+
+        let s1 = runner
+            .compact_with_focus(&sid, Some("alpha"))
+            .await
+            .unwrap();
+        assert!(s1.contains("PRE_C1_RAW_DETAIL"), "{s1}");
+
+        // Seed >100_000 chars after C1: earliest post-C1 message must be dropped
+        // under the 100k cap, while the newest message + prior summary survive.
+        for i in 0..6 {
+            let mid = runner
+                .db
+                .add_message(&sid, "user", &serde_json::json!({}))
+                .unwrap();
+            let marker = if i == 0 {
+                "POST_C1_OLD_DROPPED"
+            } else if i == 5 {
+                "NEWEST_CRITICAL_FACT"
+            } else {
+                "POST_C1_MID"
+            };
+            runner
+                .db
+                .add_part(
+                    &sid,
+                    &mid,
+                    0,
+                    "text",
+                    &serde_json::json!({"text": format!("{marker} {}", "y".repeat(19_500))}),
+                )
+                .unwrap();
+        }
+
+        let s2 = runner
+            .compact_with_focus(&sid, Some("NEWEST_CRITICAL_FACT"))
+            .await
+            .unwrap();
+        assert!(
+            s2.contains("NEWEST_CRITICAL_FACT"),
+            "second /compact dropped newest turn under 100k cap: {s2}"
+        );
+        assert!(
+            !s2.contains("POST_C1_OLD_DROPPED"),
+            "expected oldest post-C1 turn beyond 100k cap to be shed first: {s2}"
+        );
+    }
+
+    #[test]
+    fn estimate_tokens_accounts_for_images_without_changing_text_only() {
+        let sys = vec!["sys prompt".to_string()];
+        let tools = vec![];
+        let text_msg = ChatMessage::new("user", "hello world");
+        let base_tokens = estimate_tokens(&sys, &tools, std::slice::from_ref(&text_msg));
+        assert_eq!(base_tokens, ((10 + 11) / 4) as u64);
+
+        let img_msg = text_msg.with_images(vec![freedas_provider::ImageInput {
+            media_type: "image/png".into(),
+            data_base64: "A".repeat(4096),
+        }]);
+        let with_img_tokens = estimate_tokens(&sys, &tools, &[img_msg]);
+        assert!(
+            with_img_tokens >= base_tokens + 1_024,
+            "expected non-zero realistic image tokens, got base={base_tokens}, with_img={with_img_tokens}"
         );
     }
 }

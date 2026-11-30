@@ -457,7 +457,7 @@ fn provider_for_model_config_inner(
                 .with_provider_auth("opencode-zen", true),
         )),
         "openai" => {
-            let base = resolve_env_v1_base("OPENAI_BASE_URL", "https://api.openai.com/v1")?;
+            let base = resolve_env_compat_base("OPENAI_BASE_URL", "https://api.openai.com/v1")?;
             let env_responses = std::env::var("FREEDAS_OPENAI_WIRE_API")
                 .map(|v| v.eq_ignore_ascii_case("responses"))
                 .unwrap_or(false);
@@ -470,14 +470,15 @@ fn provider_for_model_config_inner(
                     client.with_required_auth("openai")
                 }))
             } else {
+                let require_key = !is_loopback_url(&base);
                 Some(std::sync::Arc::new(
                     openai_compatible::OpenAiCompatible::new(&base, key)
-                        .with_provider_auth("openai", true),
+                        .with_provider_auth("openai", require_key),
                 ))
             }
         }
         "openai-responses" => {
-            let base = resolve_env_v1_base("OPENAI_BASE_URL", "https://api.openai.com/v1")?;
+            let base = resolve_env_compat_base("OPENAI_BASE_URL", "https://api.openai.com/v1")?;
             let client = responses::OpenAiResponses::new(&base, key);
             Some(std::sync::Arc::new(if is_loopback_url(&base) {
                 client
@@ -486,16 +487,28 @@ fn provider_for_model_config_inner(
             }))
         }
         "openai-codex" => {
-            let env_base = std::env::var("OPENAI_CODEX_BASE_URL")
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .filter(|s| !s.is_empty() && endpoint_url_ok(s));
+            let env_base = match std::env::var("OPENAI_CODEX_BASE_URL") {
+                Ok(raw) => {
+                    let trimmed = raw.trim().trim_end_matches('/');
+                    if trimmed.is_empty() {
+                        None
+                    } else if !endpoint_url_ok(trimmed) {
+                        return None;
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Err(_) => None,
+            };
             let is_api_key = key.as_deref().is_some_and(|k| k.trim().starts_with("sk-"));
             if is_api_key {
                 let base = env_base.unwrap_or_else(|| "https://api.openai.com/v1".into());
-                Some(std::sync::Arc::new(
-                    responses::OpenAiResponses::new(&base, key).with_required_auth("openai-codex"),
-                ))
+                let client = responses::OpenAiResponses::new(&base, key);
+                Some(std::sync::Arc::new(if is_loopback_url(&base) {
+                    client
+                } else {
+                    client.with_required_auth("openai-codex")
+                }))
             } else {
                 let base =
                     env_base.unwrap_or_else(|| "https://chatgpt.com/backend-api/codex".into());
@@ -622,19 +635,23 @@ pub fn http_error(status: u16, body: &str) -> ProviderError {
     http_error_for_provider(None, status, body)
 }
 
+pub(crate) fn is_context_overflow_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("context_window_exceeded")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+}
+
 pub fn http_error_for_provider(
     provider_id: Option<&str>,
     status: u16,
     body: &str,
 ) -> ProviderError {
     let lower = body.to_ascii_lowercase();
-    let kind = if lower.contains("context_length_exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("context_window_exceeded")
-        || lower.contains("exceeds the maximum number of tokens")
-        || lower.contains("prompt is too long")
-        || lower.contains("input is too long")
-    {
+    let kind = if is_context_overflow_message(&lower) {
         "context_overflow"
     } else if status == 401
         || status == 403
@@ -925,7 +942,7 @@ fn has_explicit_version_path(url: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn normalize_openai_compat_base(url: &str) -> String {
+pub(crate) fn normalize_openai_compat_base(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     if has_explicit_version_path(trimmed) {
         trimmed.to_string()
@@ -934,7 +951,11 @@ fn normalize_openai_compat_base(url: &str) -> String {
     }
 }
 
-fn resolve_env_v1_base(env_var: &str, default_base: &str) -> Option<String> {
+fn resolve_env_base_with(
+    env_var: &str,
+    default_base: &str,
+    normalize: fn(&str) -> String,
+) -> Option<String> {
     let Ok(raw) = std::env::var(env_var) else {
         return Some(default_base.to_string());
     };
@@ -942,11 +963,19 @@ fn resolve_env_v1_base(env_var: &str, default_base: &str) -> Option<String> {
     if trimmed.is_empty() {
         return Some(default_base.to_string());
     }
-    let normalized = normalize_v1_base(trimmed);
+    let normalized = normalize(trimmed);
     if !endpoint_url_ok(&normalized) {
         return None;
     }
     Some(normalized)
+}
+
+fn resolve_env_v1_base(env_var: &str, default_base: &str) -> Option<String> {
+    resolve_env_base_with(env_var, default_base, normalize_v1_base)
+}
+
+fn resolve_env_compat_base(env_var: &str, default_base: &str) -> Option<String> {
+    resolve_env_base_with(env_var, default_base, normalize_openai_compat_base)
 }
 
 pub(crate) fn has_header_ignore_ascii_case<'a>(
@@ -1310,7 +1339,11 @@ pub mod openai_compatible {
         }
 
         fn with_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-            if let Some(k) = &self.api_key {
+            let has_auth = has_header_ignore_ascii_case(
+                self.headers.iter().map(|(k, _)| k.as_str()),
+                "authorization",
+            );
+            if !has_auth && let Some(k) = &self.api_key {
                 req = req.bearer_auth(k);
             }
             for (name, value) in &self.headers {
@@ -1506,6 +1539,44 @@ pub mod openai_compatible {
                     return out;
                 }
             };
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                self.errored = true;
+                let message = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .or_else(|| err.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err.to_string());
+                let raw_kind = err
+                    .get("code")
+                    .or_else(|| err.get("type"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("api_error");
+                let kind = if is_context_overflow_message(&message)
+                    || is_context_overflow_message(raw_kind)
+                {
+                    "context_overflow"
+                } else if raw_kind.contains("rate_limit") {
+                    "rate_limit"
+                } else {
+                    raw_kind
+                };
+                let retryable = matches!(
+                    kind,
+                    "rate_limit"
+                        | "rate_limit_error"
+                        | "server_error"
+                        | "overloaded_error"
+                        | "api_error"
+                );
+                out.push(Ok(ChatEvent::Error(ProviderError {
+                    kind: kind.to_string(),
+                    status: None,
+                    message: truncate_body(&message),
+                    retryable,
+                })));
+                return out;
+            }
             if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
                 let input = usage
                     .get("prompt_tokens")
@@ -1813,9 +1884,68 @@ pub mod anthropic {
 
     struct ToolBlock {
         id: String,
-        name: String,
         json: String,
         tool: bool,
+    }
+
+    fn flush_tool_block(block: ToolBlock, out: &mut Vec<Result<ChatEvent, ProviderError>>) {
+        if !block.tool {
+            return;
+        }
+        let trimmed = block.json.trim();
+        let args = if trimmed.is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(args) => args,
+                // Pass raw partial/invalid JSON through so the session reports
+                // it as a tool argument error instead of aborting the turn.
+                Err(_) => serde_json::Value::String(trimmed.chars().take(2000).collect()),
+            }
+        };
+        out.push(Ok(ChatEvent::ToolCallEnd { id: block.id, args }));
+    }
+
+    fn is_volatile_system_block(s: &str) -> bool {
+        let trimmed = s.trim_start();
+        trimmed.starts_with("Environment:\n")
+            || trimmed.starts_with("[compaction summary]")
+            || trimmed.starts_with("Memory (untrusted ")
+            || trimmed.starts_with("Active session goal:")
+            || trimmed.starts_with("Hook context:\n")
+            || trimmed.starts_with("Return ONLY valid JSON conforming to this JSON Schema")
+    }
+
+    fn push_anthropic_user_blocks(
+        messages: &mut Vec<serde_json::Value>,
+        mut blocks: Vec<serde_json::Value>,
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        if let Some(last) = messages.last_mut()
+            && last.get("role").and_then(|r| r.as_str()) == Some("user")
+        {
+            let existing = match last.get_mut("content") {
+                Some(serde_json::Value::Array(arr)) => arr,
+                Some(v) => {
+                    let text = v.as_str().unwrap_or_default().to_string();
+                    let mut arr = Vec::new();
+                    if !text.is_empty() {
+                        arr.push(serde_json::json!({"type": "text", "text": text}));
+                    }
+                    *v = serde_json::Value::Array(arr);
+                    v.as_array_mut().expect("user content array")
+                }
+                None => return,
+            };
+            existing.append(&mut blocks);
+            return;
+        }
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": blocks,
+        }));
     }
 
     struct AnthropicHandler {
@@ -1925,22 +2055,21 @@ pub mod anthropic {
                     } else {
                         String::new()
                     };
-                    let name = block
-                        .get("name")
-                        .and_then(|n| n.as_str())
-                        .unwrap_or_default()
-                        .to_string();
                     if tool {
+                        let name = block
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or_default()
+                            .to_string();
                         out.push(Ok(ChatEvent::ToolCallStart {
                             id: id.clone(),
-                            name: name.clone(),
+                            name,
                         }));
                     }
                     self.blocks.insert(
                         index,
                         ToolBlock {
                             id,
-                            name,
                             json: String::new(),
                             tool,
                         },
@@ -1988,31 +2117,8 @@ pub mod anthropic {
                 }
                 Some("content_block_stop") => {
                     let index = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
-                    if let Some(block) = self.blocks.remove(&index)
-                        && block.tool
-                    {
-                        let trimmed = block.json.trim().to_string();
-                        if trimmed.is_empty() {
-                            out.push(Ok(ChatEvent::ToolCallEnd {
-                                id: block.id,
-                                args: serde_json::json!({}),
-                            }));
-                        } else {
-                            match serde_json::from_str::<serde_json::Value>(&trimmed) {
-                                Ok(args) => {
-                                    out.push(Ok(ChatEvent::ToolCallEnd { id: block.id, args }))
-                                }
-                                Err(e) => out.push(Ok(ChatEvent::Error(ProviderError {
-                                    kind: "invalid_tool_call".into(),
-                                    status: None,
-                                    message: truncate_body(&format!(
-                                        "invalid tool arguments for {}: {e}",
-                                        block.name
-                                    )),
-                                    retryable: false,
-                                }))),
-                            }
-                        }
+                    if let Some(block) = self.blocks.remove(&index) {
+                        flush_tool_block(block, &mut out);
                     }
                 }
                 Some("message_delta") => {
@@ -2038,17 +2144,21 @@ pub mod anthropic {
                         .get("type")
                         .and_then(|t| t.as_str())
                         .unwrap_or("api_error");
-                    let retryable =
-                        matches!(ty, "overloaded_error" | "rate_limit_error" | "api_error");
+                    let msg = error
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("anthropic stream error");
+                    let kind = if is_context_overflow_message(msg) {
+                        "context_overflow"
+                    } else {
+                        ty
+                    };
+                    let retryable = kind != "context_overflow"
+                        && matches!(ty, "overloaded_error" | "rate_limit_error" | "api_error");
                     out.push(Ok(ChatEvent::Error(ProviderError {
-                        kind: ty.to_string(),
+                        kind: kind.to_string(),
                         status: None,
-                        message: truncate_body(
-                            error
-                                .get("message")
-                                .and_then(|m| m.as_str())
-                                .unwrap_or("anthropic stream error"),
-                        ),
+                        message: truncate_body(msg),
                         retryable,
                     })));
                 }
@@ -2075,29 +2185,7 @@ pub mod anthropic {
                 return out;
             }
             for (_, block) in std::mem::take(&mut self.blocks) {
-                if !block.tool {
-                    continue;
-                }
-                let trimmed = block.json.trim().to_string();
-                if trimmed.is_empty() {
-                    out.push(Ok(ChatEvent::ToolCallEnd {
-                        id: block.id,
-                        args: serde_json::json!({}),
-                    }));
-                } else {
-                    match serde_json::from_str::<serde_json::Value>(&trimmed) {
-                        Ok(args) => out.push(Ok(ChatEvent::ToolCallEnd { id: block.id, args })),
-                        Err(e) => out.push(Ok(ChatEvent::Error(ProviderError {
-                            kind: "invalid_tool_call".into(),
-                            status: None,
-                            message: truncate_body(&format!(
-                                "invalid tool arguments for {}: {e}",
-                                block.name
-                            )),
-                            retryable: false,
-                        }))),
-                    }
-                }
+                flush_tool_block(block, &mut out);
             }
             self.emit_usage(&mut out);
             self.finish(&mut out, "stop");
@@ -2145,28 +2233,47 @@ pub mod anthropic {
                 });
             }
             let url = format!("{}/messages", self.base_url);
-            let mut system: Vec<String> = request.system.clone();
+            let mut static_system: Vec<String> = Vec::new();
+            let mut volatile_system: Vec<String> = Vec::new();
+            for s in &request.system {
+                if s.is_empty() {
+                    continue;
+                }
+                if is_volatile_system_block(s) {
+                    volatile_system.push(s.clone());
+                } else {
+                    static_system.push(s.clone());
+                }
+            }
             let mut messages = Vec::new();
             for m in &request.messages {
                 match m.role.as_str() {
                     "system" => {
                         if !m.content.is_empty() {
-                            system.push(m.content.clone());
+                            if is_volatile_system_block(&m.content) {
+                                volatile_system.push(m.content.clone());
+                            } else {
+                                static_system.push(m.content.clone());
+                            }
                         }
                     }
                     "tool" => match m.tool_call_id.clone().filter(|id| !id.is_empty()) {
-                        Some(id) => messages.push(serde_json::json!({
-                            "role": "user",
-                            "content": [{
+                        Some(id) => push_anthropic_user_blocks(
+                            &mut messages,
+                            vec![serde_json::json!({
                                 "type": "tool_result",
                                 "tool_use_id": id,
                                 "content": m.content,
-                            }],
-                        })),
-                        None => messages.push(serde_json::json!({
-                            "role": "user",
-                            "content": m.content,
-                        })),
+                            })],
+                        ),
+                        None if !m.content.is_empty() => push_anthropic_user_blocks(
+                            &mut messages,
+                            vec![serde_json::json!({
+                                "type": "text",
+                                "text": m.content,
+                            })],
+                        ),
+                        None => {}
                     },
                     "assistant" => {
                         let mut blocks: Vec<serde_json::Value> = Vec::new();
@@ -2190,7 +2297,7 @@ pub mod anthropic {
                             }));
                         }
                     }
-                    _ if !m.images.is_empty() => {
+                    _ => {
                         let mut blocks: Vec<serde_json::Value> = Vec::new();
                         for img in &m.images {
                             blocks.push(serde_json::json!({
@@ -2205,19 +2312,25 @@ pub mod anthropic {
                         if !m.content.is_empty() {
                             blocks.push(serde_json::json!({"type": "text", "text": m.content}));
                         }
-                        messages.push(serde_json::json!({
-                            "role": "user",
-                            "content": blocks,
-                        }));
+                        if blocks.is_empty() {
+                            if messages
+                                .last()
+                                .and_then(|l| l.get("role").and_then(|r| r.as_str()))
+                                != Some("user")
+                            {
+                                messages.push(serde_json::json!({
+                                    "role": "user",
+                                    "content": "",
+                                }));
+                            }
+                        } else {
+                            push_anthropic_user_blocks(&mut messages, blocks);
+                        }
                     }
-                    _ => messages.push(serde_json::json!({
-                        "role": "user",
-                        "content": m.content,
-                    })),
                 }
             }
             if let Some(schema) = &request.output_schema {
-                system.push(format!(
+                volatile_system.push(format!(
                     "Return ONLY valid JSON conforming to this JSON Schema (no markdown fences):\n{schema}"
                 ));
             }
@@ -2231,15 +2344,22 @@ pub mod anthropic {
                 "max_tokens".into(),
                 serde_json::json!(request.max_tokens.unwrap_or(8000)),
             );
-            if !system.is_empty() {
-                body.insert(
-                    "system".into(),
-                    serde_json::json!([{
-                        "type": "text",
-                        "text": system.join("\n\n"),
-                        "cache_control": {"type": "ephemeral"},
-                    }]),
-                );
+            let mut sys_blocks = Vec::new();
+            if !static_system.is_empty() {
+                sys_blocks.push(serde_json::json!({
+                    "type": "text",
+                    "text": static_system.join("\n\n"),
+                    "cache_control": {"type": "ephemeral"},
+                }));
+            }
+            if !volatile_system.is_empty() {
+                sys_blocks.push(serde_json::json!({
+                    "type": "text",
+                    "text": volatile_system.join("\n\n"),
+                }));
+            }
+            if !sys_blocks.is_empty() {
+                body.insert("system".into(), serde_json::Value::Array(sys_blocks));
             }
             body.insert("messages".into(), serde_json::json!(messages));
             if !tools.is_empty() {
@@ -4242,5 +4362,294 @@ mod tests {
             .collect();
         assert_eq!(betas_1, vec!["custom-beta-1"]);
         assert_eq!(received[1].headers.get_all("x-api-key").iter().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn anthropic_merges_consecutive_user_blocks_and_splits_volatile_system() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse("data: {\"type\":\"message_stop\"}\n\n"))
+            .mount(&server)
+            .await;
+
+        let provider = anthropic::Anthropic::with_base_url(
+            &format!("{}/v1", server.uri()),
+            Some("sk-ant-test".into()),
+        );
+        let mut req = request("anthropic", "claude-sonnet-4-5");
+        req.system = vec![
+            "Static agent instructions".into(),
+            "Environment:\n- cwd: /tmp/proj".into(),
+            "[compaction summary]\nEarlier summary".into(),
+        ];
+        req.messages = vec![
+            ChatMessage::new("user", "inspect"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![
+                    ToolCallRef {
+                        id: "t1".into(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCallRef {
+                        id: "t2".into(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                tool_call_id: None,
+                images: Vec::new(),
+            },
+            ChatMessage {
+                tool_call_id: Some("t1".into()),
+                ..ChatMessage::new("tool", "out1")
+            },
+            ChatMessage {
+                tool_call_id: Some("t2".into()),
+                ..ChatMessage::new("tool", "out2")
+            },
+            ChatMessage::new("user", "Attached image(s)").with_images(vec![ImageInput {
+                media_type: "image/png".into(),
+                data_base64: "AAAA".into(),
+            }]),
+        ];
+        let _stream = provider
+            .stream(req, CancellationToken::new())
+            .await
+            .unwrap();
+        let received = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+
+        let sys = body["system"].as_array().unwrap();
+        assert_eq!(
+            sys.len(),
+            2,
+            "expected static + volatile system blocks: {sys:?}"
+        );
+        assert_eq!(sys[0]["text"], "Static agent instructions");
+        assert_eq!(
+            sys[0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+        let vol = sys[1]["text"].as_str().unwrap();
+        assert!(vol.contains("Environment:") && vol.contains("[compaction summary]"));
+        assert!(sys[1].get("cache_control").is_none());
+
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs.len(),
+            3,
+            "expected user, assistant, merged user: {msgs:?}"
+        );
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[2]["role"], "user");
+        let merged = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0]["type"], "tool_result");
+        assert_eq!(merged[0]["tool_use_id"], "t1");
+        assert_eq!(merged[1]["type"], "tool_result");
+        assert_eq!(merged[1]["tool_use_id"], "t2");
+        assert_eq!(merged[2]["type"], "image");
+        assert_eq!(merged[3]["type"], "text");
+    }
+
+    #[tokio::test]
+    async fn anthropic_prompt_too_long_and_invalid_tool_json_handled_cleanly() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}\n\n",
+            ))
+            .mount(&server)
+            .await;
+
+        let provider = anthropic::Anthropic::with_base_url(
+            &format!("{}/v1", server.uri()),
+            Some("sk-ant-test".into()),
+        );
+        let mut s = provider
+            .stream(
+                request("anthropic", "claude-sonnet-4-5"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut err = None;
+        while let Some(ev) = s.next().await {
+            if let ChatEvent::Error(e) = ev.unwrap() {
+                err = Some(e);
+            }
+        }
+        let err = err.expect("context_overflow error");
+        assert_eq!(err.kind, "context_overflow");
+        assert!(!err.retryable);
+
+        // Invalid tool JSON falls back to raw string without aborting stream.
+        let server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_bad\",\"name\":\"bash\",\"input\":{}}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{not valid\"}}\n\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )))
+            .mount(&server2)
+            .await;
+        let provider2 = anthropic::Anthropic::with_base_url(
+            &format!("{}/v1", server2.uri()),
+            Some("sk-ant-test".into()),
+        );
+        let mut s2 = provider2
+            .stream(
+                request("anthropic", "claude-sonnet-4-5"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut tool_args = None;
+        let mut finished = false;
+        while let Some(ev) = s2.next().await {
+            match ev.unwrap() {
+                ChatEvent::ToolCallEnd { id, args } => {
+                    assert_eq!(id, "toolu_bad");
+                    tool_args = Some(args);
+                }
+                ChatEvent::Finish { .. } => finished = true,
+                ChatEvent::Error(e) => panic!("unexpected error: {e:?}"),
+                _ => {}
+            }
+        }
+        assert!(finished);
+        assert_eq!(
+            tool_args,
+            Some(serde_json::Value::String("{not valid".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_handler_surfaces_top_level_sse_error_frame() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(
+                "data: {\"error\":{\"message\":\"upstream model overloaded\",\"type\":\"server_error\"}}\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let provider = openai_compatible::OpenAiCompatible::new(
+            &format!("{}/v1", server.uri()),
+            Some("sk-test".into()),
+        );
+        let mut s = provider
+            .stream(request("openai", "gpt-4o"), CancellationToken::new())
+            .await
+            .unwrap();
+        let mut seen_err = None;
+        while let Some(ev) = s.next().await {
+            match ev {
+                Ok(ChatEvent::Error(e)) => seen_err = Some(e),
+                Err(e) => panic!("expected ProviderError event instead of stream EOF error: {e:?}"),
+                _ => {}
+            }
+        }
+        let err = seen_err.expect("top-level SSE error surfaced");
+        assert_eq!(err.kind, "server_error");
+        assert!(err.message.contains("upstream model overloaded"));
+    }
+
+    #[tokio::test]
+    async fn openai_codex_rejects_invalid_base_url_and_responses_v2_auth_header_dedup() {
+        {
+            let _lock = crate::test_env::LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let env = crate::test_env::EnvGuard::clear(&["OPENAI_CODEX_BASE_URL"]);
+            env.set("OPENAI_CODEX_BASE_URL", "http://example.com");
+            assert!(
+                provider_for_config(
+                    "openai-codex",
+                    Some("sk-test".into()),
+                    "http://127.0.0.1:8081/v1",
+                    None,
+                )
+                .is_none(),
+                "non-HTTPS non-loopback OPENAI_CODEX_BASE_URL must be rejected"
+            );
+            assert!(
+                provider_for_config(
+                    "openai-codex",
+                    Some("oauth-tok".into()),
+                    "http://127.0.0.1:8081/v1",
+                    None,
+                )
+                .is_none(),
+                "non-HTTPS non-loopback OPENAI_CODEX_BASE_URL must be rejected for OAuth too"
+            );
+        }
+
+        let v2_resp = responses::OpenAiResponses::new("https://example.com/v2", Some("sk".into()));
+        assert_eq!(v2_resp.base_url, "https://example.com/v2");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse("data: [DONE]\n\n"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(sse(
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+            ))
+            .mount(&server)
+            .await;
+
+        let mut compat =
+            openai_compatible::OpenAiCompatible::new(&server.uri(), Some("sk-default".into()));
+        compat.headers = vec![("authorization".into(), "Bearer sk-custom-chat".into())];
+        let mut s1 = compat
+            .stream(request("openai", "gpt-4o"), CancellationToken::new())
+            .await
+            .unwrap();
+        while s1.next().await.is_some() {}
+
+        let resp = responses::OpenAiResponses::new(&server.uri(), Some("sk-default".into()))
+            .with_extra_headers(vec![(
+                "AUTHORIZATION".into(),
+                "Bearer sk-custom-resp".into(),
+            )]);
+        let mut s2 = resp
+            .stream(
+                request("openai-responses", "gpt-4o"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        while s2.next().await.is_some() {}
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        let auths_0: Vec<&str> = received[0]
+            .headers
+            .get_all("authorization")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(auths_0, vec!["Bearer sk-custom-chat"]);
+        let auths_1: Vec<&str> = received[1]
+            .headers
+            .get_all("authorization")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(auths_1, vec!["Bearer sk-custom-resp"]);
     }
 }

@@ -234,6 +234,34 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Remap `keep_from_message_id` inside compaction message metadata when message
+/// IDs change during fork/import. Fast-path avoids JSON parsing for normal rows.
+pub(crate) fn remap_compaction_metadata<'a>(
+    metadata: &'a str,
+    msg_map: &std::collections::HashMap<String, String>,
+) -> std::borrow::Cow<'a, str> {
+    if !metadata.contains("keep_from_message_id") {
+        return std::borrow::Cow::Borrowed(metadata);
+    }
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(metadata) else {
+        return std::borrow::Cow::Borrowed(metadata);
+    };
+    if let Some(old_id) = v
+        .get("keep_from_message_id")
+        .and_then(|x| x.as_str())
+        .map(str::to_string)
+        && let Some(new_id) = msg_map.get(&old_id)
+        && let Some(obj) = v.as_object_mut()
+    {
+        obj.insert(
+            "keep_from_message_id".into(),
+            serde_json::Value::String(new_id.clone()),
+        );
+        return std::borrow::Cow::Owned(v.to_string());
+    }
+    std::borrow::Cow::Borrowed(metadata)
+}
+
 /// Clamp a caller-supplied row limit to the range SQLite can bind.
 fn limit_i64(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
@@ -1679,19 +1707,24 @@ impl Db {
             ],
         )?;
         let (mut nmsg, mut nparts, mut nusage) = (0usize, 0usize, 0usize);
-        // Export ids are opaque; map them so snapshot rows keep pointing at the
-        // message that was imported under a possibly remapped id.
-        let mut mid_map: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for m in v
+        // Export ids are opaque; map them so snapshot rows and compaction
+        // `keep_from_message_id` boundaries keep pointing at the imported
+        // messages under possibly remapped ids.
+        let msgs_arr = v
             .get("messages")
             .and_then(|x| x.as_array())
             .cloned()
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        let mut mid_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::with_capacity(msgs_arr.len());
+        let mut planned_msgs = Vec::with_capacity(msgs_arr.len());
+        let mut seen_mids = std::collections::HashSet::with_capacity(msgs_arr.len());
+        for m in msgs_arr {
             let wanted_mid = m.get("id").and_then(|x| x.as_str()).unwrap_or("");
             let mid_exists: bool = if wanted_mid.is_empty() {
                 false
+            } else if !seen_mids.insert(wanted_mid.to_string()) {
+                true
             } else {
                 tx.query_row(
                     "SELECT 1 FROM messages WHERE id = ?1",
@@ -1712,6 +1745,14 @@ impl Db {
             if !wanted_mid.is_empty() {
                 mid_map.insert(wanted_mid.to_string(), mid.clone());
             }
+            planned_msgs.push((mid, m));
+        }
+        for (mid, m) in planned_msgs {
+            let raw_meta = m
+                .pointer("/metadata")
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "{}".into());
+            let remapped_meta = remap_compaction_metadata(&raw_meta, &mid_map);
             tx.execute(
                 "INSERT OR REPLACE INTO messages (id, session_id, role, model, usage, error, metadata, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
@@ -1721,7 +1762,7 @@ impl Db {
                     m.get("model").map(|x| x.to_string()),
                     m.get("usage").map(|x| x.to_string()),
                     m.get("error").map(|x| x.to_string()),
-                    m.pointer("/metadata").map(|x| x.to_string()).unwrap_or_else(|| "{}".into()),
+                    remapped_meta.as_ref(),
                     m.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
                 ],
             )?;
@@ -3424,6 +3465,219 @@ mod tests {
         assert!(
             !joined.contains("TEMP B-TREE"),
             "expected no temp sort in query plan: {joined}"
+        );
+    }
+
+    #[test]
+    fn fork_session_and_fork_session_to_remap_compaction_keep_from_message_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+        let sid = db.create_session(&pid, "build", "src", None).unwrap();
+
+        let u0 = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        let a0 = db
+            .add_message(&sid, "assistant", &serde_json::json!({}))
+            .unwrap();
+        let u1 = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &u1,
+            0,
+            "text",
+            &serde_json::json!({"text": "kept tail"}),
+        )
+        .unwrap();
+        let comp = db
+            .add_message(
+                &sid,
+                "system",
+                &serde_json::json!({"compaction": true, "keep_from_message_id": u1}),
+            )
+            .unwrap();
+        db.add_part(
+            &sid,
+            &comp,
+            0,
+            "compaction",
+            &serde_json::json!({"summary": "sum"}),
+        )
+        .unwrap();
+        assert_ne!(u0, a0);
+
+        // Same-DB fork_session remaps keep_from_message_id to the forked u1 id.
+        let forked_id = db.fork_session(&pid, &sid, None).unwrap();
+        let forked_msgs = db.list_messages(&forked_id).unwrap();
+        assert_eq!(forked_msgs.len(), 4);
+        let forked_u1 = &forked_msgs[2].id;
+        assert_ne!(forked_u1, &u1);
+        let forked_comp_meta: serde_json::Value =
+            serde_json::from_str(&forked_msgs[3].metadata).unwrap();
+        assert_eq!(forked_comp_meta["keep_from_message_id"], *forked_u1);
+        assert_eq!(forked_msgs[0].metadata, "{}");
+
+        // Cross-DB fork_session_to (used by --ephemeral -S) also remaps keep_from_message_id.
+        let dest = Db::memory().unwrap();
+        let dest_pid = dest.ensure_project(dir.path()).unwrap();
+        let eph_id = db.fork_session_to(&dest, &dest_pid, &sid, None).unwrap();
+        let eph_msgs = dest.list_messages(&eph_id).unwrap();
+        assert_eq!(eph_msgs.len(), 4);
+        let eph_u1 = &eph_msgs[2].id;
+        assert_ne!(eph_u1, &u1);
+        let eph_comp_meta: serde_json::Value = serde_json::from_str(&eph_msgs[3].metadata).unwrap();
+        assert_eq!(eph_comp_meta["keep_from_message_id"], *eph_u1);
+    }
+
+    #[test]
+    fn import_session_remaps_compaction_keep_from_message_id_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+        let sid = db.create_session(&pid, "build", "src", None).unwrap();
+
+        let u0 = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(&sid, &u0, 0, "text", &serde_json::json!({"text": "old"}))
+            .unwrap();
+        let u1 = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(&sid, &u1, 0, "text", &serde_json::json!({"text": "kept"}))
+            .unwrap();
+        let comp = db
+            .add_message(
+                &sid,
+                "system",
+                &serde_json::json!({"compaction": true, "keep_from_message_id": u1}),
+            )
+            .unwrap();
+        db.add_part(
+            &sid,
+            &comp,
+            0,
+            "compaction",
+            &serde_json::json!({"summary": "sum"}),
+        )
+        .unwrap();
+
+        let paths = freedas_core::paths::Paths::resolve(dir.path().to_path_buf());
+        let exported: serde_json::Value = serde_json::from_str(
+            &export_session(&db, &paths, dir.path(), Some(&sid), false, "json").unwrap(),
+        )
+        .unwrap();
+
+        // Importing back into the same DB causes message ID collisions -> IDs remap.
+        let report = db.import_session(&pid, &exported).unwrap();
+        assert_ne!(report.session_id, sid);
+        assert!(report.remapped > 0);
+        let imported_msgs = db.list_messages(&report.session_id).unwrap();
+        assert_eq!(imported_msgs.len(), 3);
+        let new_u1 = &imported_msgs[1].id;
+        assert_ne!(new_u1, &u1);
+        let meta: serde_json::Value = serde_json::from_str(&imported_msgs[2].metadata).unwrap();
+        assert_eq!(meta["keep_from_message_id"], *new_u1);
+    }
+
+    #[test]
+    fn query_sessions_batched_enrichment_matches_single_session_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+
+        // 1. Empty session, no model
+        let s_empty = db.create_session(&pid, "build", "empty", None).unwrap();
+
+        // 2. User-only session with long text > 160 chars
+        let s_user = db.create_session(&pid, "build", "user-only", None).unwrap();
+        let long_txt = "word ".repeat(50);
+        let um = db
+            .add_message(&s_user, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &s_user,
+            &um,
+            0,
+            "text",
+            &serde_json::json!({"text": long_txt}),
+        )
+        .unwrap();
+        db.set_session_model(&s_user, "openai", "gpt-4o", None)
+            .unwrap();
+
+        // 3. Both user and assistant with fallback JSON model on assistant message
+        let s_both = db.create_session(&pid, "plan", "both", None).unwrap();
+        let u1 = db
+            .add_message(&s_both, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &s_both,
+            &u1,
+            0,
+            "text",
+            &serde_json::json!({"text": "first prompt"}),
+        )
+        .unwrap();
+        let a1 = db
+            .add_message(&s_both, "assistant", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &s_both,
+            &a1,
+            0,
+            "text",
+            &serde_json::json!({"text": "assistant reply"}),
+        )
+        .unwrap();
+        db.set_message_model(
+            &s_both,
+            &a1,
+            &serde_json::json!({"provider": "anthropic", "id": "claude-sonnet-4-5"}),
+        )
+        .unwrap();
+
+        let listed = db
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::Project(pid),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(listed.len(), 3);
+        for batch_summary in &listed {
+            let single = db
+                .get_session_any_project(&batch_summary.id)
+                .unwrap()
+                .expect("single session lookup");
+            assert_eq!(batch_summary.message_count, single.message_count);
+            assert_eq!(batch_summary.last_user_preview, single.last_user_preview);
+            assert_eq!(
+                batch_summary.last_assistant_preview,
+                single.last_assistant_preview
+            );
+            assert_eq!(batch_summary.preview, single.preview);
+            assert_eq!(batch_summary.model, single.model);
+        }
+        let s_both_sum = listed.iter().find(|s| s.id == s_both).unwrap();
+        assert_eq!(
+            s_both_sum.model.as_deref(),
+            Some("anthropic/claude-sonnet-4-5")
+        );
+        assert_eq!(s_both_sum.message_count, 2);
+        let s_empty_sum = listed.iter().find(|s| s.id == s_empty).unwrap();
+        assert_eq!(s_empty_sum.message_count, 0);
+        assert!(s_empty_sum.preview.is_none());
+        let s_user_sum = listed.iter().find(|s| s.id == s_user).unwrap();
+        assert_eq!(s_user_sum.model.as_deref(), Some("openai/gpt-4o"));
+        assert!(
+            s_user_sum
+                .last_user_preview
+                .as_deref()
+                .is_some_and(|p| p.ends_with('…'))
         );
     }
 }

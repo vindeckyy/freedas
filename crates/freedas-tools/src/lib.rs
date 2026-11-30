@@ -2917,18 +2917,43 @@ pub(crate) async fn kill_group(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
-fn walk_entry_rel(
-    entry: std::result::Result<ignore::DirEntry, ignore::Error>,
-    root: &Path,
-) -> Option<(PathBuf, String)> {
-    let entry = entry.ok()?;
+const MAX_WALK_FILES: usize = 100_000;
+const MAX_WALK_MATCHES: usize = 200;
+const MAX_GREP_LINE_CHARS: usize = 500;
+
+fn cap_grep_line(line: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = line.trim();
+    if trimmed.len() <= MAX_GREP_LINE_CHARS {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    match trimmed.char_indices().nth(MAX_GREP_LINE_CHARS) {
+        Some((idx, _)) => std::borrow::Cow::Owned(format!("{}...", &trimmed[..idx])),
+        None => std::borrow::Cow::Borrowed(trimmed),
+    }
+}
+
+fn walk_entry_rel(entry: &ignore::DirEntry, root: &Path) -> Option<(PathBuf, String)> {
     let p = entry.path();
-    if !p.is_file() {
+    let is_symlink = entry.path_is_symlink();
+    let is_file = if is_symlink {
+        p.is_file()
+    } else {
+        entry
+            .file_type()
+            .map(|ft| ft.is_file())
+            .unwrap_or_else(|| p.is_file())
+    };
+    if !is_file {
         return None;
     }
-    // Canonicalize before matching: a symlink like `link -> /etc`
-    // must not pass containment as `link/passwd`.
-    let canon = canonicalize_lenient(p);
+    // Canonicalize symlinks before matching: a symlink like `link -> /etc`
+    // must not pass containment as `link/passwd`. Non-symlinks walked from
+    // canonical `root` skip the per-entry `.canonicalize()` syscall.
+    let canon = if is_symlink {
+        canonicalize_lenient(p)
+    } else {
+        p.to_path_buf()
+    };
     if !canon.starts_with(root) {
         return None;
     }
@@ -2983,33 +3008,37 @@ impl Tool for Glob {
             .map_err(|e| FreedasError::Tool(format!("glob: {e}")))?
             .compile_matcher();
         let root = canonical_root(ctx);
-        let project_root = ctx.project_root.clone();
         let ctx_bg = ctx.clone();
         let (out, truncated) = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             let mut truncated = false;
-            let mut walked = 0usize;
-            for entry in ignore::WalkBuilder::new(&project_root)
+            let mut visited = 0usize;
+            for entry in ignore::WalkBuilder::new(&root)
                 .hidden(false)
                 .filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"))
                 .build()
-                .take(5000)
             {
-                walked += 1;
-                if let Some((canon, rel)) = walk_entry_rel(entry, &root)
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                visited += 1;
+                if visited > MAX_WALK_FILES {
+                    truncated = true;
+                    break;
+                }
+                if let Some((canon, rel)) = walk_entry_rel(&entry, &root)
                     && matcher.is_match(&rel)
                     && perm_allows_walk_entry(&ctx_bg, &rel, &canon)
                 {
                     out.push(rel);
+                    if out.len() >= MAX_WALK_MATCHES {
+                        truncated = true;
+                        break;
+                    }
                 }
-                if out.len() >= 200 {
-                    truncated = true;
-                    break;
-                }
-            }
-            if walked >= 5000 {
-                // The walk itself was capped: there may be more files.
-                truncated = true;
             }
             (out, truncated)
         })
@@ -3103,21 +3132,30 @@ impl Tool for Grep {
                 }
                 abs
             }
-            None => ctx.project_root.clone(),
+            None => root.clone(),
         };
         let ctx_bg = ctx.clone();
         let (lines, truncated) = tokio::task::spawn_blocking(move || {
             let mut lines = Vec::new();
             let mut truncated = false;
-            let mut walked = 0usize;
+            let mut visited = 0usize;
             for entry in ignore::WalkBuilder::new(&search_root)
                 .hidden(false)
                 .filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"))
                 .build()
-                .take(5000)
             {
-                walked += 1;
-                if let Some((canon, rel)) = walk_entry_rel(entry, &root) {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                visited += 1;
+                if visited > MAX_WALK_FILES {
+                    truncated = true;
+                    break;
+                }
+                if let Some((canon, rel)) = walk_entry_rel(&entry, &root) {
                     if let Some((ref matcher, basename_ok)) = glob_filter {
                         let matched_glob = matcher.is_match(&rel)
                             || (basename_ok
@@ -3145,9 +3183,9 @@ impl Tool for Grep {
                                     "{}:{}: {}",
                                     escape_path(&rel),
                                     i + 1,
-                                    line.trim()
+                                    cap_grep_line(line)
                                 ));
-                                if lines.len() >= 200 {
+                                if lines.len() >= MAX_WALK_MATCHES {
                                     truncated = true;
                                     break;
                                 }
@@ -3155,13 +3193,10 @@ impl Tool for Grep {
                         }
                     }
                 }
-                if lines.len() >= 200 {
+                if lines.len() >= MAX_WALK_MATCHES {
                     truncated = true;
                     break;
                 }
-            }
-            if walked >= 5000 {
-                truncated = true;
             }
             (lines, truncated)
         })
@@ -6375,6 +6410,97 @@ EOF\n";
             !unfiltered.content.contains(".env"),
             "{}",
             unfiltered.content
+        );
+    }
+
+    #[tokio::test]
+    async fn glob_and_grep_scan_past_5k_entries_and_preserve_symlink_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let outside = dir.path().join("outside.txt");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(&outside, "OUTSIDE_SECRET_NEEDLE\n").unwrap();
+
+        // Create >5,000 files across >200 subdirectories so raw WalkBuilder entries exceed 5,400.
+        for d in 0..210 {
+            let sub = root.join(format!("d{d:03}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..25 {
+                std::fs::write(sub.join(format!("f{f:02}.log")), "noise\n").unwrap();
+            }
+        }
+        std::fs::create_dir_all(root.join("zzz_tail")).unwrap();
+        std::fs::write(
+            root.join("zzz_tail/zzz_target.rs"),
+            "fn needle_target() { /* NEEDLE_BEYOND_5K */ }\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("zzz_tail/evil_link.rs")).unwrap();
+
+        let glob_out = Glob
+            .execute(&json!({"pattern": "**/zzz_*.rs"}), &ctx(&root))
+            .await
+            .unwrap();
+        assert!(
+            !glob_out.truncated,
+            "unexpected truncation: {}",
+            glob_out.content
+        );
+        assert!(
+            glob_out.content.contains("zzz_tail/zzz_target.rs"),
+            "glob missed file beyond 5k walk entries: {}",
+            glob_out.content
+        );
+        assert!(
+            !glob_out.content.contains("evil_link"),
+            "glob leaked outside symlink: {}",
+            glob_out.content
+        );
+
+        let grep_out = Grep
+            .execute(
+                &json!({"pattern": "NEEDLE_BEYOND_5K|OUTSIDE_SECRET_NEEDLE", "glob": "*.rs"}),
+                &ctx(&root),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !grep_out.truncated,
+            "unexpected truncation: {}",
+            grep_out.content
+        );
+        assert!(
+            grep_out.content.contains("zzz_tail/zzz_target.rs:1:"),
+            "grep missed file beyond 5k walk entries: {}",
+            grep_out.content
+        );
+        assert!(
+            !grep_out.content.contains("OUTSIDE_SECRET_NEEDLE"),
+            "grep leaked outside symlink target: {}",
+            grep_out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_caps_oversized_minified_lines_with_ellipsis() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let long_line = format!("prefix_MINIFIED_HIT_{}", "a".repeat(10_000));
+        std::fs::write(root.join("bundle.min.js"), format!("{long_line}\n")).unwrap();
+
+        let out = Grep
+            .execute(&json!({"pattern": "MINIFIED_HIT"}), &ctx(&root))
+            .await
+            .unwrap();
+        assert!(out.content.contains("bundle.min.js:1:"), "{}", out.content);
+        assert!(out.content.ends_with("..."), "{}", out.content);
+        assert!(
+            out.content.len() <= MAX_GREP_LINE_CHARS + 64,
+            "oversized minified line not capped: {} bytes",
+            out.content.len()
         );
     }
 }

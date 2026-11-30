@@ -34,6 +34,14 @@ fn format_model_label(provider: Option<&str>, model_id: Option<&str>) -> Option<
     }
 }
 
+fn parse_preview_row(created_at: i64, rowid: i64, data: &str) -> Option<(i64, i64, String)> {
+    let text = serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+        .and_then(|t| snippet_from_text(&t))?;
+    Some((created_at, rowid, text))
+}
+
 fn latest_role_preview(
     conn: &Connection,
     session_id: &str,
@@ -56,11 +64,26 @@ fn latest_role_preview(
     let Some((created_at, rowid, data)) = row else {
         return Ok(None);
     };
-    let text = serde_json::from_str::<serde_json::Value>(&data)
-        .ok()
-        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
-        .and_then(|t| snippet_from_text(&t));
-    Ok(text.map(|snippet| (created_at, rowid, snippet)))
+    Ok(parse_preview_row(created_at, rowid, &data))
+}
+
+fn parse_fallback_model(raw: &str) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if let Some(s) = v.as_str() {
+            return (!s.trim().is_empty()).then(|| s.trim().to_string());
+        }
+        let prov = v
+            .get("providerID")
+            .or_else(|| v.get("provider"))
+            .and_then(|x| x.as_str());
+        let id = v
+            .get("modelID")
+            .or_else(|| v.get("id"))
+            .or_else(|| v.get("model"))
+            .and_then(|x| x.as_str());
+        return format_model_label(prov, id);
+    }
+    Some(raw.to_string())
 }
 
 fn fallback_message_model(conn: &Connection, session_id: &str) -> Result<Option<String>> {
@@ -73,25 +96,7 @@ fn fallback_message_model(conn: &Connection, session_id: &str) -> Result<Option<
             |r| r.get(0),
         )
         .optional()?;
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-        if let Some(s) = v.as_str() {
-            return Ok((!s.trim().is_empty()).then(|| s.trim().to_string()));
-        }
-        let prov = v
-            .get("providerID")
-            .or_else(|| v.get("provider"))
-            .and_then(|x| x.as_str());
-        let id = v
-            .get("modelID")
-            .or_else(|| v.get("id"))
-            .or_else(|| v.get("model"))
-            .and_then(|x| x.as_str());
-        return Ok(format_model_label(prov, id));
-    }
-    Ok(Some(raw))
+    Ok(raw.as_deref().and_then(parse_fallback_model))
 }
 
 struct RawSessionMeta {
@@ -113,14 +118,13 @@ struct RawSessionMeta {
     updated_at: i64,
 }
 
-fn enrich_session_summary(conn: &Connection, raw: RawSessionMeta) -> Result<SessionSummary> {
-    let message_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
-        params![raw.id],
-        |r| r.get(0),
-    )?;
-    let user_msg = latest_role_preview(conn, &raw.id, "user")?;
-    let assistant_msg = latest_role_preview(conn, &raw.id, "assistant")?;
+fn assemble_session_summary(
+    raw: RawSessionMeta,
+    message_count: i64,
+    user_msg: Option<(i64, i64, String)>,
+    assistant_msg: Option<(i64, i64, String)>,
+    fallback_model: Option<String>,
+) -> SessionSummary {
     let preview = match (&user_msg, &assistant_msg) {
         (Some(u), Some(a)) => {
             if (a.0, a.1) >= (u.0, u.1) {
@@ -134,8 +138,8 @@ fn enrich_session_summary(conn: &Connection, raw: RawSessionMeta) -> Result<Sess
         (None, None) => None,
     };
     let model = format_model_label(raw.model_provider.as_deref(), raw.model_id.as_deref())
-        .or(fallback_message_model(conn, &raw.id)?);
-    Ok(SessionSummary {
+        .or(fallback_model);
+    SessionSummary {
         id: raw.id,
         project_id: raw.project_id,
         parent_id: raw.parent_id,
@@ -157,7 +161,162 @@ fn enrich_session_summary(conn: &Connection, raw: RawSessionMeta) -> Result<Sess
         preview,
         created_at: raw.created_at,
         updated_at: raw.updated_at,
-    })
+    }
+}
+
+fn enrich_session_summary(conn: &Connection, raw: RawSessionMeta) -> Result<SessionSummary> {
+    let message_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+        params![raw.id],
+        |r| r.get(0),
+    )?;
+    let user_msg = latest_role_preview(conn, &raw.id, "user")?;
+    let assistant_msg = latest_role_preview(conn, &raw.id, "assistant")?;
+    let fallback_model =
+        if format_model_label(raw.model_provider.as_deref(), raw.model_id.as_deref()).is_none() {
+            fallback_message_model(conn, &raw.id)?
+        } else {
+            None
+        };
+    Ok(assemble_session_summary(
+        raw,
+        message_count,
+        user_msg,
+        assistant_msg,
+        fallback_model,
+    ))
+}
+
+fn sql_placeholders(count: usize) -> String {
+    (1..=count)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn enrich_session_summaries(
+    conn: &Connection,
+    raws: Vec<RawSessionMeta>,
+) -> Result<Vec<SessionSummary>> {
+    if raws.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raws.len() == 1 {
+        let one = raws.into_iter().next().expect("single row");
+        return Ok(vec![enrich_session_summary(conn, one)?]);
+    }
+
+    const BATCH_SIZE: usize = 250;
+    let mut counts: HashMap<String, i64> = HashMap::with_capacity(raws.len());
+    let mut user_previews: HashMap<String, (i64, i64, String)> = HashMap::with_capacity(raws.len());
+    let mut assistant_previews: HashMap<String, (i64, i64, String)> =
+        HashMap::with_capacity(raws.len());
+    let mut fallback_models: HashMap<String, String> = HashMap::new();
+
+    for chunk in raws.chunks(BATCH_SIZE) {
+        let placeholders = sql_placeholders(chunk.len());
+        let id_params: Vec<SqlValue> = chunk.iter().map(|r| SqlValue::Text(r.id.clone())).collect();
+
+        let count_sql = format!(
+            "SELECT session_id, COUNT(*) FROM messages WHERE session_id IN ({placeholders}) GROUP BY session_id"
+        );
+        {
+            let mut stmt = conn.prepare(&count_sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(id_params.iter()))?;
+            while let Some(r) = rows.next()? {
+                counts.insert(r.get(0)?, r.get(1)?);
+            }
+        }
+
+        let preview_sql = format!(
+            "SELECT session_id, role, created_at, msg_rowid, data \
+             FROM ( \
+                 SELECT m.session_id, m.role, m.created_at, m.rowid AS msg_rowid, p.data, \
+                        ROW_NUMBER() OVER ( \
+                            PARTITION BY m.session_id, m.role \
+                            ORDER BY m.created_at DESC, m.rowid DESC, p.idx DESC \
+                        ) AS rn \
+                 FROM messages m \
+                 JOIN parts p ON p.message_id = m.id \
+                 WHERE m.session_id IN ({placeholders}) \
+                   AND m.role IN ('user', 'assistant') \
+                   AND p.kind = 'text' \
+                   AND json_valid(p.data) \
+                   AND TRIM(COALESCE(json_extract(p.data, '$.text'), '')) != '' \
+             ) \
+             WHERE rn = 1"
+        );
+        {
+            let mut stmt = conn.prepare(&preview_sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(id_params.iter()))?;
+            while let Some(r) = rows.next()? {
+                let sid: String = r.get(0)?;
+                let role: String = r.get(1)?;
+                let created_at: i64 = r.get(2)?;
+                let msg_rowid: i64 = r.get(3)?;
+                let data: String = r.get(4)?;
+                if let Some(parsed) = parse_preview_row(created_at, msg_rowid, &data) {
+                    if role == "user" {
+                        user_previews.insert(sid, parsed);
+                    } else {
+                        assistant_previews.insert(sid, parsed);
+                    }
+                }
+            }
+        }
+
+        let fallback_ids: Vec<SqlValue> = chunk
+            .iter()
+            .filter(|r| {
+                format_model_label(r.model_provider.as_deref(), r.model_id.as_deref()).is_none()
+            })
+            .map(|r| SqlValue::Text(r.id.clone()))
+            .collect();
+        if !fallback_ids.is_empty() {
+            let fb_placeholders = sql_placeholders(fallback_ids.len());
+            let fb_sql = format!(
+                "SELECT session_id, model \
+                 FROM ( \
+                     SELECT session_id, model, \
+                            ROW_NUMBER() OVER ( \
+                                PARTITION BY session_id \
+                                ORDER BY created_at DESC, rowid DESC \
+                            ) AS rn \
+                     FROM messages \
+                     WHERE session_id IN ({fb_placeholders}) \
+                       AND role = 'assistant' \
+                       AND model IS NOT NULL \
+                       AND TRIM(model) != '' \
+                 ) \
+                 WHERE rn = 1"
+            );
+            let mut stmt = conn.prepare(&fb_sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(fallback_ids.iter()))?;
+            while let Some(r) = rows.next()? {
+                let sid: String = r.get(0)?;
+                let raw_model: String = r.get(1)?;
+                if let Some(label) = parse_fallback_model(&raw_model) {
+                    fallback_models.insert(sid, label);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raws.len());
+    for raw in raws {
+        let message_count = counts.get(&raw.id).copied().unwrap_or(0);
+        let user_msg = user_previews.remove(&raw.id);
+        let assistant_msg = assistant_previews.remove(&raw.id);
+        let fallback_model = fallback_models.remove(&raw.id);
+        out.push(assemble_session_summary(
+            raw,
+            message_count,
+            user_msg,
+            assistant_msg,
+            fallback_model,
+        ));
+    }
+    Ok(out)
 }
 
 impl Db {
@@ -590,11 +749,7 @@ impl Db {
             .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
         };
 
-        let mut out = Vec::with_capacity(raw_rows.len());
-        for raw in raw_rows {
-            out.push(enrich_session_summary(&conn, raw)?);
-        }
-        Ok(out)
+        enrich_session_summaries(&conn, raw_rows)
     }
 
     /// Look up any session by ID across all projects (regardless of archived/interactive status),
@@ -843,13 +998,29 @@ fn fork_insert(
             now
         ],
     )?;
-    let mut msg_map: HashMap<String, String> = HashMap::new();
-    for (old_id, role, model, usage, error, metadata, created_at, parts) in payload.messages {
+    let mut msg_map: HashMap<String, String> = HashMap::with_capacity(payload.messages.len());
+    let mut new_mids: Vec<String> = Vec::with_capacity(payload.messages.len());
+    for (old_id, ..) in &payload.messages {
         let new_msg = format!("msg_{}", ulid::Ulid::new());
-        msg_map.insert(old_id, new_msg.clone());
+        msg_map.insert(old_id.clone(), new_msg.clone());
+        new_mids.push(new_msg);
+    }
+    for (new_msg, (_old_id, role, model, usage, error, metadata, created_at, parts)) in
+        new_mids.into_iter().zip(payload.messages)
+    {
+        let remapped_meta = super::remap_compaction_metadata(&metadata, &msg_map);
         tx.execute(
             "INSERT INTO messages (id, session_id, role, model, usage, error, metadata, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![new_msg, new_id, role, model, usage, error, metadata, created_at],
+            params![
+                new_msg,
+                new_id,
+                role,
+                model,
+                usage,
+                error,
+                remapped_meta.as_ref(),
+                created_at
+            ],
         )?;
         for (idx, kind, data, part_at) in parts {
             let new_part = format!("prt_{}", ulid::Ulid::new());
