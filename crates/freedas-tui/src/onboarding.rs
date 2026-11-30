@@ -713,10 +713,19 @@ pub(crate) struct LoginPickerState {
     pub filter: TextField,
     pub selected: usize,
     pub step: LoginStep,
+    pub onboarding: bool,
 }
 
 impl LoginPickerState {
     pub(crate) fn load(data_dir: &Path, cfg: Option<&Config>) -> Self {
+        Self::load_with_onboarding(data_dir, cfg, false)
+    }
+
+    pub(crate) fn load_onboarding(data_dir: &Path, cfg: Option<&Config>) -> Self {
+        Self::load_with_onboarding(data_dir, cfg, true)
+    }
+
+    fn load_with_onboarding(data_dir: &Path, cfg: Option<&Config>, onboarding: bool) -> Self {
         let status = active_auth_status(data_dir, cfg);
         let mut entries = Vec::new();
         let mut seen = BTreeSet::new();
@@ -760,6 +769,7 @@ impl LoginPickerState {
             filter: TextField::default(),
             selected: 0,
             step: LoginStep::SelectProvider,
+            onboarding,
         }
     }
 
@@ -928,12 +938,25 @@ impl LoginPickerState {
                 if inner.height < 3 || inner.width == 0 {
                     return;
                 }
-                let [input_area, list_area, footer_area] = Layout::vertical([
+                let show_banner = self.onboarding && inner.height >= 5;
+                let [banner_area, input_area, list_area, footer_area] = Layout::vertical([
+                    Constraint::Length(u16::from(show_banner)),
                     Constraint::Length(1),
                     Constraint::Min(0),
                     Constraint::Length(1),
                 ])
                 .areas(inner);
+
+                if show_banner {
+                    f.render_widget(
+                        Paragraph::new(truncate_display(
+                            "No provider configured yet. Sign in or press Esc to skip for now.",
+                            banner_area.width as usize,
+                        ))
+                        .style(style::muted()),
+                        banner_area,
+                    );
+                }
 
                 let avail = input_area.width.saturating_sub(3).max(1) as usize;
                 let (before, after, cursor_col) = self.filter.visible_parts(avail);
@@ -1029,12 +1052,14 @@ impl LoginPickerState {
                         .collect();
                     f.render_widget(Paragraph::new(rows), list_area);
                 }
+                let hint_text = if self.onboarding {
+                    "Type to filter · Up/Down move · Enter select · Esc Skip for now"
+                } else {
+                    "Type to filter · Up/Down move · Enter select · Esc cancel"
+                };
                 f.render_widget(
-                    Paragraph::new(truncate_display(
-                        "Type to filter · Up/Down move · Enter select · Esc cancel",
-                        footer_area.width as usize,
-                    ))
-                    .style(style::dim()),
+                    Paragraph::new(truncate_display(hint_text, footer_area.width as usize))
+                        .style(style::dim()),
                     footer_area,
                 );
             }
@@ -1428,6 +1453,21 @@ mod tests {
             rows.join("\n")
         );
 
+        let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
+    }
+
+    #[test]
+    fn login_picker_onboarding_shows_skip_for_now_and_cancels_on_esc() {
+        let paths = temp_paths("login-onboarding");
+        let mut picker = LoginPickerState::load_onboarding(&paths.data_dir, None);
+        assert!(picker.onboarding);
+        let rendered = render_str(90, 22, |f, a| picker.draw(f, a));
+        assert!(rendered.contains("Esc Skip for now"), "{rendered}");
+        assert!(rendered.contains("skip for now"), "{rendered}");
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Esc)),
+            Some(LoginPickerAction::Cancel)
+        );
         let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
     }
 }

@@ -1940,7 +1940,8 @@ fn requires_inline_arg(cmd: &str) -> bool {
 fn handle_completion_key<F>(
     key: crossterm::event::KeyEvent,
     composer: &mut Composer,
-    slash_items: &[popup::Row],
+    slash_items: &mut Option<Vec<popup::Row>>,
+    commands: &[SlashCommand],
     mut arg_rows_for: F,
     file_items: &[popup::Row],
     slash_selected: &mut usize,
@@ -1964,10 +1965,16 @@ where
         *file_selected = 0;
         *slash_arg_navigated = false;
     }
+    if !completion_visible {
+        return CompletionKeyAction::NotHandled;
+    }
     let slash = popup::slash_query(&draft)
         .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
-        .map(|query| popup::rank(query, slash_items, popup::MENU_ROWS))
-        .filter(|picks| !picks.is_empty());
+        .and_then(|query| {
+            let items = ensure_slash_rows(slash_items, commands);
+            let picks = popup::rank(query, items, popup::MENU_ROWS);
+            (!picks.is_empty()).then_some(picks)
+        });
     let slash_arg = popup::slash_arg_query(&draft)
         .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
         .and_then(|(cmd, arg, start, end)| {
@@ -1988,7 +1995,7 @@ where
         .map(|(_, _, query)| popup::rank(&query, file_items, popup::MENU_ROWS))
         .filter(|picks| !picks.is_empty());
 
-    if !((slash.is_some() || slash_arg.is_some() || file.is_some()) && completion_visible) {
+    if !(slash.is_some() || slash_arg.is_some() || file.is_some()) {
         return CompletionKeyAction::NotHandled;
     }
 
@@ -2022,8 +2029,9 @@ where
         }
         KeyCode::Tab if !ctrl && !alt => {
             if let Some(picks) = slash {
+                let items = ensure_slash_rows(slash_items, commands);
                 let pick = picks[popup::clamp(&picks, *slash_selected)];
-                composer.set(format!("/{} ", slash_items[pick].value));
+                composer.set(format!("/{} ", items[pick].value));
             } else if let Some((arg, rows, picks, start, end)) = slash_arg {
                 let cur_idx = popup::clamp(&picks, *slash_selected);
                 let pick = if picks.len() > 1 && arg == rows[picks[cur_idx]].value {
@@ -2043,8 +2051,9 @@ where
         }
         KeyCode::Enter if !ctrl && !alt && !shift => {
             if let Some(picks) = slash {
+                let items = ensure_slash_rows(slash_items, commands);
                 let pick = picks[popup::clamp(&picks, *slash_selected)];
-                let cmd = &slash_items[pick].value;
+                let cmd = &items[pick].value;
                 if requires_inline_arg(cmd) {
                     composer.set(format!("/{cmd} "));
                     CompletionKeyAction::Consumed
@@ -2136,6 +2145,269 @@ fn flush_burst_for_key(
     false
 }
 
+enum PendingCwdResolution {
+    Resume(freedas_db::SessionSummary),
+    Fork(freedas_db::SessionSummary),
+}
+
+fn build_cli_resume_cwd_mismatch(
+    db: &Db,
+    project_root: &std::path::Path,
+    session_id: Option<&str>,
+    resume_cwd_mismatch: Option<&std::path::Path>,
+    fork_on_pick: bool,
+) -> Option<(onboarding::CwdMismatchState, PendingCwdResolution)> {
+    let sess_cwd = resume_cwd_mismatch?;
+    let sid = session_id?;
+    if !onboarding::cwds_differ(sess_cwd, project_root) {
+        return None;
+    }
+    let sess = db.get_session_any_project(sid).ok().flatten()?;
+    let state = onboarding::CwdMismatchState::new(
+        &sess.id,
+        &sess.title,
+        sess_cwd.to_path_buf(),
+        project_root.to_path_buf(),
+        fork_on_pick,
+    );
+    let resolution = if fork_on_pick {
+        PendingCwdResolution::Fork(sess)
+    } else {
+        PendingCwdResolution::Resume(sess)
+    };
+    Some((state, resolution))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoginMethodDispatch {
+    LocalNoAuth,
+    StoreEnv {
+        stored_id: String,
+        env_var: String,
+        value: String,
+    },
+    PromptApiKey {
+        stored_id: String,
+    },
+    StartOAuth {
+        login_id: String,
+    },
+}
+
+fn plan_login_method_dispatch_with<F>(
+    method: &freedas_provider::LoginMethodInfo,
+    mut env_lookup: F,
+) -> LoginMethodDispatch
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    match method.kind {
+        freedas_provider::LoginMethodKind::LocalNoAuth => LoginMethodDispatch::LocalNoAuth,
+        freedas_provider::LoginMethodKind::ApiKey => {
+            let stored_id =
+                freedas_provider::oauth::credential_provider(&method.login_id).to_string();
+            for env in &method.env_vars {
+                if let Some(val) = env_lookup(env)
+                    && !val.trim().is_empty()
+                {
+                    return LoginMethodDispatch::StoreEnv {
+                        stored_id,
+                        env_var: env.clone(),
+                        value: val.trim().to_string(),
+                    };
+                }
+            }
+            LoginMethodDispatch::PromptApiKey { stored_id }
+        }
+        freedas_provider::LoginMethodKind::OAuthBrowser
+        | freedas_provider::LoginMethodKind::OAuthDevice => LoginMethodDispatch::StartOAuth {
+            login_id: method.login_id.clone(),
+        },
+    }
+}
+
+fn plan_login_method_dispatch(method: &freedas_provider::LoginMethodInfo) -> LoginMethodDispatch {
+    plan_login_method_dispatch_with(method, |var| std::env::var(var).ok())
+}
+
+fn is_composer_secret(
+    pending_login: Option<&str>,
+    login_rx_active: bool,
+    pending_login_prompt: Option<&freedas_provider::oauth::OAuthPrompt>,
+) -> bool {
+    pending_login_prompt.is_some_and(|prompt| prompt.secret)
+        || (pending_login.is_some() && !login_rx_active)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_pending_login(
+    pending_login: &mut Option<String>,
+    pending_login_prompt: &mut Option<(
+        freedas_provider::oauth::OAuthPrompt,
+        mpsc::Sender<Result<String, String>>,
+    )>,
+    pending_login_manual: &mut Option<mpsc::Sender<Result<String, String>>>,
+    login_cancel: &AtomicBool,
+    login_generation: &mut u64,
+    composer: &mut Composer,
+    paste_burst: &mut paste::PasteBurst,
+    large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut Vec<std::path::PathBuf>,
+    shell_mode: &mut bool,
+    history_pos: &mut Option<usize>,
+    transcript: &mut Transcript,
+) {
+    login_cancel.store(true, Ordering::Relaxed);
+    *login_generation += 1;
+    if let Some((_, reply)) = pending_login_prompt.take() {
+        let _ = reply.send(Err("login cancelled".into()));
+    }
+    if let Some(reply) = pending_login_manual.take() {
+        let _ = reply.send(Err("login cancelled".into()));
+    }
+    *pending_login = None;
+    composer.clear();
+    paste_burst.reset();
+    large_pastes.clear();
+    attached_images.clear();
+    *shell_mode = false;
+    *history_pos = None;
+    transcript.push("login cancelled".into());
+}
+
+fn has_startup_composer_payload(extra: &TuiExtraOptions) -> bool {
+    extra
+        .initial_prompt
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        || !extra.image_paths.is_empty()
+}
+
+fn ensure_help_lines<'a>(
+    slot: &'a mut Option<Vec<String>>,
+    commands: &[SlashCommand],
+) -> &'a [String] {
+    slot.get_or_insert_with(|| help_lines(commands))
+}
+
+fn ensure_slash_rows<'a>(
+    slot: &'a mut Option<Vec<popup::Row>>,
+    commands: &[SlashCommand],
+) -> &'a [popup::Row] {
+    slot.get_or_insert_with(|| slash_rows(commands))
+}
+
+fn maybe_trigger_file_index_with<F>(
+    draft: &str,
+    cursor: usize,
+    completions_active: bool,
+    file_index_started: &mut bool,
+    file_index_rx: &mut Option<mpsc::Receiver<Vec<popup::Row>>>,
+    spawn: F,
+) where
+    F: FnOnce() -> mpsc::Receiver<Vec<popup::Row>>,
+{
+    if !*file_index_started && completions_active && popup::at_token(draft, cursor).is_some() {
+        *file_index_started = true;
+        *file_index_rx = Some(spawn());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_startup_onboarding(
+    paths: &Paths,
+    cfg: &Config,
+    signed_in: &mut bool,
+    pending_login_onboarding: &mut bool,
+    trust_prompt: &Option<onboarding::TrustPromptState>,
+    cwd_mismatch: &Option<(onboarding::CwdMismatchState, PendingCwdResolution)>,
+    sessions_picker: &Option<sessions_picker::SessionsPicker>,
+    login_picker: &mut Option<onboarding::LoginPickerState>,
+    pending_login: &Option<String>,
+    pending_login_prompt_active: bool,
+    pending_login_manual_active: bool,
+    deferred_startup_extra: &mut Option<TuiExtraOptions>,
+    composer: &mut Composer,
+    attached_images: &mut Vec<std::path::PathBuf>,
+    shell_mode: &mut bool,
+) -> bool {
+    sync_startup_onboarding_with(
+        paths,
+        cfg,
+        || freedas_provider::active_auth_status(&paths.data_dir, Some(cfg)).signed_in,
+        signed_in,
+        pending_login_onboarding,
+        trust_prompt,
+        cwd_mismatch,
+        sessions_picker,
+        login_picker,
+        pending_login,
+        pending_login_prompt_active,
+        pending_login_manual_active,
+        deferred_startup_extra,
+        composer,
+        attached_images,
+        shell_mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_startup_onboarding_with<F>(
+    paths: &Paths,
+    cfg: &Config,
+    mut check_signed_in: F,
+    signed_in: &mut bool,
+    pending_login_onboarding: &mut bool,
+    trust_prompt: &Option<onboarding::TrustPromptState>,
+    cwd_mismatch: &Option<(onboarding::CwdMismatchState, PendingCwdResolution)>,
+    sessions_picker: &Option<sessions_picker::SessionsPicker>,
+    login_picker: &mut Option<onboarding::LoginPickerState>,
+    pending_login: &Option<String>,
+    pending_login_prompt_active: bool,
+    pending_login_manual_active: bool,
+    deferred_startup_extra: &mut Option<TuiExtraOptions>,
+    composer: &mut Composer,
+    attached_images: &mut Vec<std::path::PathBuf>,
+    shell_mode: &mut bool,
+) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let mut changed = false;
+    if trust_prompt.is_none()
+        && cwd_mismatch.is_none()
+        && sessions_picker.is_none()
+        && login_picker.is_none()
+        && *pending_login_onboarding
+    {
+        *signed_in = check_signed_in();
+        if !*signed_in {
+            *login_picker = Some(onboarding::LoginPickerState::load_onboarding(
+                &paths.data_dir,
+                Some(cfg),
+            ));
+            changed = true;
+        }
+        *pending_login_onboarding = false;
+    }
+
+    let login_active =
+        pending_login.is_some() || pending_login_prompt_active || pending_login_manual_active;
+    if trust_prompt.is_none()
+        && cwd_mismatch.is_none()
+        && sessions_picker.is_none()
+        && login_picker.is_none()
+        && !login_active
+        && !*pending_login_onboarding
+        && let Some(startup) = deferred_startup_extra.take()
+    {
+        apply_startup_extra(composer, attached_images, &startup);
+        *shell_mode = composer.text().starts_with('!');
+        changed = true;
+    }
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
@@ -2177,12 +2449,13 @@ fn event_loop(
     let mut paste_burst = paste::PasteBurst::new();
     let mut large_pastes = paste::LargePasteStore::default();
     let mut attached_images: Vec<std::path::PathBuf> = Vec::new();
-    apply_startup_extra(&mut composer, &mut attached_images, &extra);
+    let mut deferred_startup_extra: Option<TuiExtraOptions> =
+        has_startup_composer_payload(&extra).then(|| extra.clone());
     let mut pending_initial_submit = extra
         .initial_prompt
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let mut shell_mode = composer.text().starts_with('!');
+    let mut shell_mode = false;
     let mut collab_mode = cfg
         .tui
         .collaboration_mode
@@ -2199,16 +2472,22 @@ fn event_loop(
         } else {
             None
         };
-    enum PendingCwdResolution {
-        Resume(freedas_db::SessionSummary),
-        Fork(freedas_db::SessionSummary),
-    }
     struct BacktrackState {
         prompt: String,
         can_undo: bool,
         selected: usize,
     }
-    let mut cwd_mismatch: Option<(onboarding::CwdMismatchState, PendingCwdResolution)> = None;
+    let mut cwd_mismatch: Option<(onboarding::CwdMismatchState, PendingCwdResolution)> =
+        build_cli_resume_cwd_mismatch(
+            &db,
+            &project_root,
+            current_session.as_deref(),
+            extra.resume_cwd_mismatch.as_deref(),
+            extra.fork_on_pick,
+        );
+    if cwd_mismatch.is_some() {
+        current_session = None;
+    }
     let mut backtrack: Option<BacktrackState> = None;
     let mut login_picker: Option<onboarding::LoginPickerState> = None;
     let mut sessions_picker: Option<sessions_picker::SessionsPicker> = if extra.open_resume_picker {
@@ -2336,13 +2615,13 @@ fn event_loop(
     // How many sessions the picker shows and `/sessions` searches: one
     // window, so a session in the picker is always reachable by name.
     let mut settings: Option<config_panel::Panel> = None;
-    let mut help_text = help_lines(&commands);
+    let mut help_text: Option<Vec<String>> = None;
     let mut search: Option<(String, usize)> = None;
     let mut transcript_open = false;
     let mut transcript_scroll: u16 = 0;
     let mut picker: Option<popup::Picker> = None;
-    let mut slash_items = slash_rows(&commands);
-    // Indexed asynchronously after frame 1 paints so launch stays fast on large repos.
+    let mut slash_items: Option<Vec<popup::Row>> = None;
+    // Indexed asynchronously on first `@` in composer so startup stays fast and idle RSS stays low.
     let mut file_items: Vec<popup::Row> = Vec::new();
     let mut file_index_rx: Option<mpsc::Receiver<Vec<popup::Row>>> = None;
     let mut file_index_started = false;
@@ -2357,10 +2636,14 @@ fn event_loop(
     const ARMED: Duration = Duration::from_secs(3);
     // Check all auth sources (credentials.json, oauth.json, env vars, local endpoints).
     let mut signed_in = freedas_provider::active_auth_status(&paths.data_dir, Some(&cfg)).signed_in;
+    let mut pending_login_onboarding = !signed_in;
     let at_home = project_root == paths.home;
 
-    // `--continue`/`--session`: show the stored transcript, not an empty pane.
-    if let Some(sid) = current_session.clone() {
+    // `--continue`/`--session`: show the stored transcript, not an empty pane
+    // (deferred when CLI resume/fork needs `CwdMismatchState` resolution first).
+    if cwd_mismatch.is_none()
+        && let Some(sid) = current_session.clone()
+    {
         last_message = load_session(&db, &mut transcript, &sid, show_thinking);
         context_pct = context_used_pct(&db, Some(sid.as_str()));
         tail_mark = transcript.len();
@@ -2731,6 +3014,39 @@ fn event_loop(
             relay_checked = now;
         }
         redraw.sync_run(run_started, stream_dirty.swap(false, Ordering::AcqRel), now);
+        if sync_startup_onboarding(
+            &paths,
+            &cfg,
+            &mut signed_in,
+            &mut pending_login_onboarding,
+            &trust_prompt,
+            &cwd_mismatch,
+            &sessions_picker,
+            &mut login_picker,
+            &pending_login,
+            pending_login_prompt.is_some(),
+            pending_login_manual.is_some(),
+            &mut deferred_startup_extra,
+            &mut composer,
+            &mut attached_images,
+            &mut shell_mode,
+        ) {
+            redraw.mark_dirty();
+        }
+        let completions_ready = pending_login.is_none()
+            && pending_sync.is_none()
+            && trust_prompt.is_none()
+            && cwd_mismatch.is_none()
+            && login_picker.is_none()
+            && sessions_picker.is_none();
+        maybe_trigger_file_index_with(
+            composer.text(),
+            composer.cursor(),
+            completions_ready,
+            &mut file_index_started,
+            &mut file_index_rx,
+            || spawn_file_index(project_root.clone()),
+        );
         if redraw.take_redraw() {
             let unseen = if scroll > 0 {
                 transcript.len().saturating_sub(tail_mark)
@@ -2743,10 +3059,11 @@ fn event_loop(
                 last_frame_width = content_width;
                 // Mask secret login input (API keys, tokens) both for structured
                 // OAuth prompts AND legacy paste fallback (`pending_login` without worker).
-                let composer_secret = pending_login_prompt
-                    .as_ref()
-                    .is_some_and(|(prompt, _)| prompt.secret)
-                    || (pending_login.is_some() && login_rx.is_none());
+                let composer_secret = is_composer_secret(
+                    pending_login.as_deref(),
+                    login_rx.is_some(),
+                    pending_login_prompt.as_ref().map(|(prompt, _)| prompt),
+                );
                 let composer_display = if composer_secret {
                     "•".repeat(composer.text().chars().count())
                 } else {
@@ -2895,8 +3212,11 @@ fn event_loop(
                     });
                 let slash_picks = popup::slash_query(draft)
                     .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
-                    .map(|query| popup::rank(query, &slash_items, popup::MENU_ROWS))
-                    .filter(|picks| !picks.is_empty());
+                    .and_then(|query| {
+                        let items = ensure_slash_rows(&mut slash_items, &commands);
+                        let picks = popup::rank(query, items, popup::MENU_ROWS);
+                        (!picks.is_empty()).then_some(picks)
+                    });
                 let file_picks = popup::at_token(draft, composer.cursor())
                     .filter(|_| completions && file_dismissed.as_deref() != Some(draft))
                     .map(|(_, _, query)| popup::rank(&query, &file_items, popup::MENU_ROWS))
@@ -2916,7 +3236,8 @@ fn event_loop(
                     _ => false,
                 };
                 if let Some(picks) = &slash_picks {
-                    popup::draw_completion(f, chunks[3], &slash_items, picks, slash_selected);
+                    let items = ensure_slash_rows(&mut slash_items, &commands);
+                    popup::draw_completion(f, chunks[3], items, picks, slash_selected);
                 } else if let Some((rows, picks)) = &slash_arg_items {
                     popup::draw_completion(f, chunks[3], rows, picks, slash_selected);
                 } else if let Some(picks) = &file_picks {
@@ -2935,6 +3256,7 @@ fn event_loop(
                     login_picker_method: login_picker.as_ref().is_some_and(|lp| {
                         matches!(lp.step, onboarding::LoginStep::SelectMethod { .. })
                     }),
+                    login_picker_onboarding: login_picker.as_ref().is_some_and(|lp| lp.onboarding),
                     sessions_picker: sessions_picker.is_some(),
                     sessions_fork: sessions_picker.as_ref().is_some_and(|sp| sp.fork_on_pick),
                     backtrack: backtrack.is_some(),
@@ -3024,7 +3346,8 @@ fn event_loop(
                     shortcuts_scroll = shortcuts_scroll.min(max);
                 }
                 if help_open {
-                    let max = view::draw_help(f, area, &help_text, help_scroll);
+                    let lines = ensure_help_lines(&mut help_text, &commands);
+                    let max = view::draw_help(f, area, lines, help_scroll);
                     help_scroll = help_scroll.min(max);
                 }
                 if let Some((lines, dscroll)) = diff_view.as_mut() {
@@ -3068,10 +3391,6 @@ fn event_loop(
             })?;
         }
 
-        if !file_index_started {
-            file_index_started = true;
-            file_index_rx = Some(spawn_file_index(project_root.clone()));
-        }
         if let Some(rx) = &file_index_rx {
             match rx.try_recv() {
                 Ok(rows) => {
@@ -3174,10 +3493,23 @@ fn event_loop(
                         provider,
                         result,
                     } if generation == login_generation => {
+                        let was_secret = is_composer_secret(
+                            pending_login.as_deref(),
+                            login_rx.is_some(),
+                            pending_login_prompt.as_ref().map(|(prompt, _)| prompt),
+                        ) || pending_login_manual.is_some();
                         pending_login = None;
                         pending_login_prompt = None;
                         pending_login_manual = None;
                         login_rx = None;
+                        if was_secret {
+                            composer.clear();
+                            paste_burst.reset();
+                            large_pastes.clear();
+                            attached_images.clear();
+                            shell_mode = false;
+                            history_pos = None;
+                        }
                         if let Some(handle) = login_worker.take() {
                             let _ = handle.join();
                         }
@@ -3191,6 +3523,9 @@ fn event_loop(
                                 transcript.push(format!("stored credential for {provider}"));
                             }
                             Err(e) => {
+                                if !signed_in {
+                                    pending_initial_submit = false;
+                                }
                                 last_error = Some(format!("login failed: {e}"));
                                 transcript.push_error(format!("login failed: {e}"));
                             }
@@ -3213,10 +3548,26 @@ fn event_loop(
                     .is_some_and(|handle| handle.is_finished())
                 && login_rx.is_some()
             {
+                let was_secret = is_composer_secret(
+                    pending_login.as_deref(),
+                    login_rx.is_some(),
+                    pending_login_prompt.as_ref().map(|(prompt, _)| prompt),
+                ) || pending_login_manual.is_some();
                 pending_login = None;
                 pending_login_prompt = None;
                 pending_login_manual = None;
                 login_rx = None;
+                if was_secret {
+                    composer.clear();
+                    paste_burst.reset();
+                    large_pastes.clear();
+                    attached_images.clear();
+                    shell_mode = false;
+                    history_pos = None;
+                }
+                if !signed_in {
+                    pending_initial_submit = false;
+                }
                 if let Some(handle) = login_worker.take() {
                     let _ = handle.join();
                 }
@@ -3548,10 +3899,11 @@ fn event_loop(
                                             &cfg.skills,
                                             cfg.trust_project_code,
                                         );
-                                        slash_items = slash_rows(&commands);
-                                        help_text = help_lines(&commands);
-                                        file_index_rx =
-                                            Some(spawn_file_index(project_root.clone()));
+                                        slash_items = None;
+                                        help_text = None;
+                                        file_items.clear();
+                                        file_index_rx = None;
+                                        file_index_started = false;
                                         transcript.push(format!(
                                             "worktree created and active: {} ({branch})",
                                             path.display()
@@ -3591,10 +3943,35 @@ fn event_loop(
                 }
             }
         }
+        if sync_startup_onboarding(
+            &paths,
+            &cfg,
+            &mut signed_in,
+            &mut pending_login_onboarding,
+            &trust_prompt,
+            &cwd_mismatch,
+            &sessions_picker,
+            &mut login_picker,
+            &pending_login,
+            pending_login_prompt.is_some(),
+            pending_login_manual.is_some(),
+            &mut deferred_startup_extra,
+            &mut composer,
+            &mut attached_images,
+            &mut shell_mode,
+        ) {
+            redraw.mark_dirty();
+        }
         let next_event = if pending_initial_submit
             && trust_prompt.is_none()
             && sessions_picker.is_none()
             && cwd_mismatch.is_none()
+            && login_picker.is_none()
+            && pending_login.is_none()
+            && pending_login_prompt.is_none()
+            && pending_login_manual.is_none()
+            && !pending_login_onboarding
+            && deferred_startup_extra.is_none()
             && !approval_modal.is_open()
             && run_started.is_none()
         {
@@ -3769,6 +4146,8 @@ fn event_loop(
                         if ctrl && key.code == KeyCode::Char('c') {
                             trust_prompt = None;
                             pending_initial_submit = false;
+                            deferred_startup_extra = None;
+                            pending_login_onboarding = false;
                             continue;
                         }
                         if let Some(outcome) = tp.handle_key(key, &paths) {
@@ -3796,8 +4175,8 @@ fn event_loop(
                                         &cfg.skills,
                                         cfg.trust_project_code,
                                     );
-                                    slash_items = slash_rows(&commands);
-                                    help_text = help_lines(&commands);
+                                    slash_items = None;
+                                    help_text = None;
                                     transcript
                                         .push(format!("trusted directory: {}", target.display()));
                                 }
@@ -3827,6 +4206,7 @@ fn event_loop(
                             match action {
                                 onboarding::CwdMismatchAction::Cancel => {
                                     pending_initial_submit = false;
+                                    deferred_startup_extra = None;
                                 }
                                 onboarding::CwdMismatchAction::UseSessionCwd => {
                                     let sess_dir = std::path::PathBuf::from(&target_session.cwd);
@@ -3852,6 +4232,7 @@ fn event_loop(
                                             }
                                             branch = branch_of(&project_root)
                                                 .unwrap_or_else(|| "no git".into());
+                                            usage = usage_of(&db, &project_id);
                                             freedas_skill::invalidate_discovery_cache();
                                             commands = discover_commands(
                                                 &project_root,
@@ -3859,10 +4240,11 @@ fn event_loop(
                                                 &cfg.skills,
                                                 cfg.trust_project_code,
                                             );
-                                            slash_items = slash_rows(&commands);
-                                            help_text = help_lines(&commands);
-                                            file_index_rx =
-                                                Some(spawn_file_index(project_root.clone()));
+                                            slash_items = None;
+                                            help_text = None;
+                                            file_items.clear();
+                                            file_index_rx = None;
+                                            file_index_started = false;
                                         }
                                     } else {
                                         transcript.push_error(format!(
@@ -3871,7 +4253,15 @@ fn event_loop(
                                         ));
                                     }
                                     let next_id = if is_fork {
-                                        db.fork_session(&project_id, &target_session.id, None).ok()
+                                        match db.fork_session(&project_id, &target_session.id, None)
+                                        {
+                                            Ok(fid) => Some(fid),
+                                            Err(e) => {
+                                                last_error = Some(format!("fork failed: {e}"));
+                                                transcript.push_error(format!("fork failed: {e}"));
+                                                None
+                                            }
+                                        }
                                     } else {
                                         Some(target_session.id.clone())
                                     };
@@ -3951,79 +4341,79 @@ fn event_loop(
                     }
 
                     if let Some(lp) = login_picker.as_mut() {
+                        let was_onboarding = lp.onboarding;
                         if let Some(action) = lp.handle_key(key) {
                             login_picker = None;
-                            if let onboarding::LoginPickerAction::Selected { provider, method } =
-                                action
-                            {
-                                match method.kind {
-                                    freedas_provider::LoginMethodKind::LocalNoAuth => {
-                                        signed_in = freedas_provider::active_auth_status(
-                                            &paths.data_dir,
-                                            Some(&cfg),
-                                        )
-                                        .signed_in;
-                                        transcript.push(format!(
-                                            "{provider} uses local endpoint ({}) - no API key needed",
-                                            method.label
-                                        ));
+                            match action {
+                                onboarding::LoginPickerAction::Cancel => {
+                                    if was_onboarding {
+                                        transcript.push(
+                                            "skipped sign-in for now (run /login anytime)".into(),
+                                        );
                                     }
-                                    freedas_provider::LoginMethodKind::ApiKey => {
-                                        let mut stored_from_env = false;
-                                        for env in &method.env_vars {
-                                            if let Ok(key_val) = std::env::var(env)
-                                                && !key_val.trim().is_empty()
-                                            {
-                                                let stored_id =
-                                                    freedas_provider::oauth::credential_provider(
-                                                        &method.login_id,
-                                                    );
-                                                match freedas_provider::credentials::store(
-                                                    &paths.data_dir,
-                                                    stored_id,
-                                                    key_val.trim(),
-                                                ) {
-                                                    Ok(()) => {
-                                                        signed_in =
-                                                            freedas_provider::active_auth_status(
-                                                                &paths.data_dir,
-                                                                Some(&cfg),
-                                                            )
-                                                            .signed_in;
-                                                        transcript.push(format!(
-                                                            "stored credential for {provider} from {env}"
-                                                        ));
-                                                    }
-                                                    Err(e) => {
-                                                        last_error =
-                                                            Some(format!("login failed: {e}"));
-                                                        transcript.push_error(format!(
-                                                            "login failed: {e}"
-                                                        ));
-                                                    }
-                                                }
-                                                stored_from_env = true;
-                                                break;
-                                            }
-                                        }
-                                        if !stored_from_env {
-                                            if freedas_provider::oauth::find_provider(
-                                                &method.login_id,
+                                }
+                                onboarding::LoginPickerAction::Selected { provider, method } => {
+                                    match plan_login_method_dispatch(&method) {
+                                        LoginMethodDispatch::LocalNoAuth => {
+                                            signed_in = freedas_provider::active_auth_status(
+                                                &paths.data_dir,
+                                                Some(&cfg),
                                             )
-                                            .is_some()
-                                            {
-                                                start_login!(method.login_id.clone());
-                                            } else {
-                                                pending_login = Some(provider.clone());
-                                                transcript.push(format!(
-                                                    "paste the {provider} API key and press Enter (Esc cancels)"
-                                                ));
+                                            .signed_in;
+                                            transcript.push(format!(
+                                                "{provider} uses local endpoint ({}) - no API key needed",
+                                                method.label
+                                            ));
+                                        }
+                                        LoginMethodDispatch::StoreEnv {
+                                            stored_id,
+                                            env_var,
+                                            value,
+                                        } => {
+                                            match freedas_provider::credentials::store(
+                                                &paths.data_dir,
+                                                &stored_id,
+                                                &value,
+                                            ) {
+                                                Ok(()) => {
+                                                    signed_in =
+                                                        freedas_provider::active_auth_status(
+                                                            &paths.data_dir,
+                                                            Some(&cfg),
+                                                        )
+                                                        .signed_in;
+                                                    transcript.push(format!(
+                                                        "stored credential for {provider} from {env_var}"
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    last_error = Some(format!("login failed: {e}"));
+                                                    transcript
+                                                        .push_error(format!("login failed: {e}"));
+                                                }
                                             }
                                         }
-                                    }
-                                    freedas_provider::LoginMethodKind::OAuthBrowser
-                                    | freedas_provider::LoginMethodKind::OAuthDevice => {
-                                        start_login!(method.login_id.clone());
+                                        LoginMethodDispatch::PromptApiKey { stored_id } => {
+                                            composer.clear();
+                                            paste_burst.reset();
+                                            large_pastes.clear();
+                                            attached_images.clear();
+                                            shell_mode = false;
+                                            history_pos = None;
+                                            pending_login = Some(stored_id);
+                                            transcript.push(format!(
+                                                "paste the {provider} API key and press Enter (Esc cancels)"
+                                            ));
+                                        }
+                                        LoginMethodDispatch::StartOAuth { login_id } => {
+                                            composer.clear();
+                                            paste_burst.reset();
+                                            large_pastes.clear();
+                                            attached_images.clear();
+                                            shell_mode = false;
+                                            history_pos = None;
+                                            start_login!(login_id);
+                                        }
                                     }
                                 }
                             }
@@ -4113,6 +4503,7 @@ fn event_loop(
                             sessions_picker::SessionsPickerOutcome::Close => {
                                 sessions_picker = None;
                                 pending_initial_submit = false;
+                                deferred_startup_extra = None;
                             }
                             sessions_picker::SessionsPickerOutcome::Deleted(id) => {
                                 if current_session.as_deref() == Some(id.as_str()) {
@@ -4267,9 +4658,8 @@ fn event_loop(
                                         &cfg.skills,
                                         cfg.trust_project_code,
                                     );
-                                    slash_items = slash_rows(&commands);
-                                    help_text = help_lines(&commands);
-                                    file_index_rx = Some(spawn_file_index(project_root.clone()));
+                                    slash_items = None;
+                                    help_text = None;
                                 }
                             }};
                         }
@@ -4915,7 +5305,8 @@ fn event_loop(
                             handle_completion_key(
                                 key,
                                 &mut composer,
-                                &slash_items,
+                                &mut slash_items,
+                                &commands,
                                 |cmd| slash_arg_rows(
                                     cmd,
                                     &paths,
@@ -5126,30 +5517,42 @@ fn event_loop(
                             }
                             if let Some(provider) = pending_login.clone() {
                                 if login_rx.is_none() {
-                                    // Legacy paste path for the gateway and
-                                    // providers outside the login table.
+                                    // Direct masked API-key paste path (`LoginMethodKind::ApiKey`
+                                    // and providers outside the OAuth login table).
                                     let key = composer.take_trimmed();
+                                    paste_burst.reset();
+                                    large_pastes.clear();
+                                    attached_images.clear();
+                                    shell_mode = false;
+                                    history_pos = None;
                                     if !key.is_empty() {
-                                        match freedas_provider::credentials::store(
+                                        match freedas_provider::credentials::save_api_key(
                                             &paths.data_dir,
                                             &provider,
                                             &key,
                                         ) {
-                                            Ok(()) => {
+                                            Ok(outcome) => {
                                                 signed_in = freedas_provider::active_auth_status(
                                                     &paths.data_dir,
                                                     Some(&cfg),
                                                 )
                                                 .signed_in;
                                                 transcript.push(format!(
-                                                    "stored credential for {provider}"
+                                                    "stored credential for {} ({})",
+                                                    outcome.provider, outcome.masked_preview
                                                 ));
                                             }
                                             Err(e) => {
                                                 last_error = Some(format!("login failed: {e}"));
-                                                transcript.push(format!("login failed: {e}"));
+                                                transcript.push_error(format!("login failed: {e}"));
                                             }
                                         }
+                                    } else {
+                                        if !signed_in {
+                                            pending_initial_submit = false;
+                                            deferred_startup_extra = None;
+                                        }
+                                        transcript.push("login cancelled".into());
                                     }
                                     pending_login = None;
                                 } else {
@@ -6714,9 +7117,9 @@ fn event_loop(
                                                                 "no git".to_string()
                                                             });
                                                         usage = usage_of(&db, &project_id);
-                                                        file_index_rx = Some(spawn_file_index(
-                                                            project_root.clone(),
-                                                        ));
+                                                        file_items.clear();
+                                                        file_index_rx = None;
+                                                        file_index_started = false;
                                                         transcript.push(format!(
                                                             "moved {sid} → {}",
                                                             target.display()
@@ -6975,9 +7378,9 @@ fn event_loop(
                                                             branch = branch_of(&project_root)
                                                                 .unwrap_or_else(|| "no git".into());
                                                             usage = usage_of(&db, &project_id);
-                                                            file_index_rx = Some(spawn_file_index(
-                                                                project_root.clone(),
-                                                            ));
+                                                            file_items.clear();
+                                                            file_index_rx = None;
+                                                            file_index_started = false;
                                                             transcript.push(format!(
                                                                 "cwd -> {} ({branch})",
                                                                 project_root.display()
@@ -7288,7 +7691,8 @@ fn event_loop(
                                     &cfg.skills,
                                     cfg.trust_project_code,
                                 );
-                                slash_items = slash_rows(&commands);
+                                slash_items = None;
+                                help_text = None;
                                 continue;
                             }
                             if let Some(raw_cmd) = prompt.strip_prefix('!') {
@@ -7435,17 +7839,26 @@ fn event_loop(
                             let armed = esc_armed.take().is_some_and(|t| t.elapsed() < ARMED);
                             if pending_sync.take().is_some() {
                                 transcript.push("import cancelled".into());
-                            } else if pending_login.is_some() {
-                                login_cancel.store(true, Ordering::Relaxed);
-                                login_generation += 1;
-                                if let Some((_, reply)) = pending_login_prompt.take() {
-                                    let _ = reply.send(Err("login cancelled".into()));
-                                }
-                                if let Some(reply) = pending_login_manual.take() {
-                                    let _ = reply.send(Err("login cancelled".into()));
-                                }
-                                pending_login = None;
-                                transcript.push("login cancelled".into());
+                            } else if pending_login.is_some()
+                                || pending_login_prompt.is_some()
+                                || pending_login_manual.is_some()
+                            {
+                                cancel_pending_login(
+                                    &mut pending_login,
+                                    &mut pending_login_prompt,
+                                    &mut pending_login_manual,
+                                    &login_cancel,
+                                    &mut login_generation,
+                                    &mut composer,
+                                    &mut paste_burst,
+                                    &mut large_pastes,
+                                    &mut attached_images,
+                                    &mut shell_mode,
+                                    &mut history_pos,
+                                    &mut transcript,
+                                );
+                                pending_initial_submit = false;
+                                deferred_startup_extra = None;
                             } else if running {
                                 if let Some(token) = &cancel {
                                     token.cancel();
@@ -8133,7 +8546,7 @@ mod keymap_tests {
         let db = Db::open(&paths.db_path()).unwrap();
         let pid = db.ensure_project(&paths.project_root).unwrap();
         let cfg = Config::default();
-        let slash_items = slash_rows(&[]);
+        let mut slash_items = Some(slash_rows(&[]));
         let file_items = Vec::new();
         let key_ev = |code: KeyCode| {
             crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
@@ -8148,7 +8561,8 @@ mod keymap_tests {
         let act = handle_completion_key(
             key_ev(KeyCode::Enter),
             &mut composer,
-            &slash_items,
+            &mut slash_items,
+            &[],
             |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
             &file_items,
             &mut s_sel,
@@ -8167,7 +8581,8 @@ mod keymap_tests {
         let act = handle_completion_key(
             key_ev(KeyCode::Enter),
             &mut composer,
-            &slash_items,
+            &mut slash_items,
+            &[],
             |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
             &file_items,
             &mut s_sel,
@@ -8186,7 +8601,8 @@ mod keymap_tests {
         let act = handle_completion_key(
             key_ev(KeyCode::Tab),
             &mut composer,
-            &slash_items,
+            &mut slash_items,
+            &[],
             |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
             &file_items,
             &mut s_sel,
@@ -8206,7 +8622,8 @@ mod keymap_tests {
             handle_completion_key(
                 key_ev(KeyCode::Down),
                 &mut composer,
-                &slash_items,
+                &mut slash_items,
+                &[],
                 |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
                 &file_items,
                 &mut s_sel,
@@ -8223,7 +8640,8 @@ mod keymap_tests {
             handle_completion_key(
                 key_ev(KeyCode::Enter),
                 &mut composer,
-                &slash_items,
+                &mut slash_items,
+                &[],
                 |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
                 &file_items,
                 &mut s_sel,
@@ -8245,7 +8663,8 @@ mod keymap_tests {
             handle_completion_key(
                 key_ev(KeyCode::Enter),
                 &mut composer,
-                &slash_items,
+                &mut slash_items,
+                &[],
                 |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
                 &file_items,
                 &mut s_sel,
@@ -8267,7 +8686,8 @@ mod keymap_tests {
             handle_completion_key(
                 key_ev(KeyCode::Tab),
                 &mut composer,
-                &slash_items,
+                &mut slash_items,
+                &[],
                 |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
                 &file_items,
                 &mut s_sel,
@@ -8287,7 +8707,8 @@ mod keymap_tests {
             handle_completion_key(
                 key_ev(KeyCode::Enter),
                 &mut composer,
-                &slash_items,
+                &mut slash_items,
+                &[],
                 |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
                 &file_items,
                 &mut s_sel,
@@ -8311,7 +8732,7 @@ mod keymap_tests {
         let db = Db::open(&paths.db_path()).unwrap();
         let pid = db.ensure_project(&paths.project_root).unwrap();
         let cfg = Config::default();
-        let slash_items = slash_rows(&[]);
+        let mut slash_items = Some(slash_rows(&[]));
         let file_items = Vec::new();
 
         let mut composer = Composer::default();
@@ -8364,7 +8785,8 @@ mod keymap_tests {
         let act = handle_completion_key(
             enter_key,
             &mut composer,
-            &slash_items,
+            &mut slash_items,
+            &[],
             |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
             &file_items,
             &mut s_sel,
@@ -8525,5 +8947,360 @@ mod keymap_tests {
             poll_timeout_for_state(false, false, false, false, false, false, false),
             Duration::from_millis(200)
         );
+    }
+
+    #[test]
+    fn login_method_dispatch_separates_api_key_from_oauth() {
+        for provider in ["anthropic", "freedas", "openai-codex", "openai", "deepseek"] {
+            let methods = freedas_provider::provider_login_methods(provider);
+            let api_method = methods
+                .iter()
+                .find(|m| m.kind == freedas_provider::LoginMethodKind::ApiKey)
+                .unwrap_or_else(|| panic!("missing ApiKey method for {provider}"));
+            let dispatch = plan_login_method_dispatch_with(api_method, |_| None);
+            assert!(
+                matches!(dispatch, LoginMethodDispatch::PromptApiKey { .. }),
+                "provider {provider} ApiKey method hijacked by OAuth: {dispatch:?}"
+            );
+            if let LoginMethodDispatch::PromptApiKey { stored_id } = dispatch {
+                assert!(is_composer_secret(Some(&stored_id), false, None));
+            }
+            if !api_method.env_vars.is_empty() {
+                let first_env = api_method.env_vars[0].clone();
+                let env_dispatch = plan_login_method_dispatch_with(api_method, |var| {
+                    (var == first_env).then(|| "sk-env-secret".to_string())
+                });
+                assert!(
+                    matches!(env_dispatch, LoginMethodDispatch::StoreEnv { .. }),
+                    "expected StoreEnv when env var present for {provider}: {env_dispatch:?}"
+                );
+            }
+        }
+
+        for (provider, expected_kind) in [
+            ("anthropic", freedas_provider::LoginMethodKind::OAuthBrowser),
+            (
+                "openai-codex",
+                freedas_provider::LoginMethodKind::OAuthBrowser,
+            ),
+            (
+                "openai-codex",
+                freedas_provider::LoginMethodKind::OAuthDevice,
+            ),
+        ] {
+            let methods = freedas_provider::provider_login_methods(provider);
+            let oauth_method = methods
+                .iter()
+                .find(|m| m.kind == expected_kind)
+                .unwrap_or_else(|| panic!("missing {expected_kind:?} for {provider}"));
+            assert_eq!(
+                plan_login_method_dispatch_with(oauth_method, |_| None),
+                LoginMethodDispatch::StartOAuth {
+                    login_id: oauth_method.login_id.clone()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn esc_login_cancel_clears_composer_and_resets_secret_masking() {
+        let mut pending_login = Some("deepseek".to_string());
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        let mut pending_login_prompt = Some((
+            freedas_provider::oauth::OAuthPrompt {
+                message: "Paste API key".into(),
+                placeholder: Some("sk-...".into()),
+                allow_empty: false,
+                secret: true,
+            },
+            tx,
+        ));
+        let (manual_tx, manual_rx) = mpsc::channel::<Result<String, String>>();
+        let mut pending_login_manual = Some(manual_tx);
+        let login_cancel = AtomicBool::new(false);
+        let mut login_generation = 1u64;
+        let mut composer = Composer::default();
+        composer.set("?sk-ds-1234-secret");
+        let mut paste_burst = paste::PasteBurst::new();
+        let t0 = Instant::now();
+        for (i, ch) in "paste".chars().enumerate() {
+            paste_burst.on_char(ch, t0 + Duration::from_millis(i as u64));
+        }
+        let mut large_pastes = paste::LargePasteStore::default();
+        let mut attached_images = vec![std::path::PathBuf::from("/tmp/img.png")];
+        let mut shell_mode = true;
+        let mut history_pos = Some(0);
+        let mut transcript = Transcript::new();
+
+        assert!(is_composer_secret(
+            pending_login.as_deref(),
+            true,
+            pending_login_prompt.as_ref().map(|(p, _)| p)
+        ));
+
+        cancel_pending_login(
+            &mut pending_login,
+            &mut pending_login_prompt,
+            &mut pending_login_manual,
+            &login_cancel,
+            &mut login_generation,
+            &mut composer,
+            &mut paste_burst,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut shell_mode,
+            &mut history_pos,
+            &mut transcript,
+        );
+
+        assert!(pending_login.is_none());
+        assert!(pending_login_prompt.is_none());
+        assert!(pending_login_manual.is_none());
+        assert!(!is_composer_secret(pending_login.as_deref(), false, None));
+        assert!(composer.is_empty(), "leaked secret: {:?}", composer.text());
+        assert!(!paste_burst.is_active());
+        assert!(!shell_mode);
+        assert!(history_pos.is_none());
+        assert!(attached_images.is_empty());
+        assert!(login_cancel.load(Ordering::Relaxed));
+        assert_eq!(login_generation, 2);
+        assert_eq!(rx.recv().unwrap(), Err("login cancelled".into()));
+        assert_eq!(manual_rx.recv().unwrap(), Err("login cancelled".into()));
+        assert!(transcript.text().contains("login cancelled"));
+    }
+
+    #[test]
+    fn unsigned_in_onboarding_defers_after_trust_and_delays_initial_prompt() {
+        let paths = temp_paths("onboarding-flow");
+        let cfg = Config::default();
+        let mut signed_in = false;
+        let mut pending_login_onboarding = true;
+        let mut trust_prompt = Some(onboarding::TrustPromptState::new(&paths, &cfg));
+        let cwd_mismatch = None;
+        let sessions_picker = None;
+        let mut login_picker = None;
+        let mut pending_login = None;
+        let mut deferred_startup_extra = Some(TuiExtraOptions {
+            initial_prompt: Some("fix bug".into()),
+            ..Default::default()
+        });
+        let mut composer = Composer::default();
+        let mut attached_images = Vec::new();
+        let mut shell_mode = false;
+
+        // While trust_prompt is open, neither login_picker nor initial_prompt opens.
+        assert!(!sync_startup_onboarding_with(
+            &paths,
+            &cfg,
+            || false,
+            &mut signed_in,
+            &mut pending_login_onboarding,
+            &trust_prompt,
+            &cwd_mismatch,
+            &sessions_picker,
+            &mut login_picker,
+            &pending_login,
+            false,
+            false,
+            &mut deferred_startup_extra,
+            &mut composer,
+            &mut attached_images,
+            &mut shell_mode,
+        ));
+        assert!(login_picker.is_none());
+        assert!(composer.is_empty());
+        assert!(deferred_startup_extra.is_some());
+
+        // Once trust_prompt clears and still !signed_in, login_picker opens in onboarding mode,
+        // keeping initial_prompt deferred so the composer stays clean for any secret prompt.
+        trust_prompt = None;
+        assert!(sync_startup_onboarding_with(
+            &paths,
+            &cfg,
+            || false,
+            &mut signed_in,
+            &mut pending_login_onboarding,
+            &trust_prompt,
+            &cwd_mismatch,
+            &sessions_picker,
+            &mut login_picker,
+            &pending_login,
+            false,
+            false,
+            &mut deferred_startup_extra,
+            &mut composer,
+            &mut attached_images,
+            &mut shell_mode,
+        ));
+        assert!(login_picker.as_ref().is_some_and(|lp| lp.onboarding));
+        assert!(!pending_login_onboarding);
+        assert!(composer.is_empty());
+        assert!(deferred_startup_extra.is_some());
+
+        // Choosing an API key enters pending_login; initial_prompt remains deferred.
+        login_picker = None;
+        pending_login = Some("openai".into());
+        assert!(!sync_startup_onboarding_with(
+            &paths,
+            &cfg,
+            || false,
+            &mut signed_in,
+            &mut pending_login_onboarding,
+            &trust_prompt,
+            &cwd_mismatch,
+            &sessions_picker,
+            &mut login_picker,
+            &pending_login,
+            false,
+            false,
+            &mut deferred_startup_extra,
+            &mut composer,
+            &mut attached_images,
+            &mut shell_mode,
+        ));
+        assert!(composer.is_empty());
+        assert!(deferred_startup_extra.is_some());
+
+        // Once login finishes (or login_picker is skipped via Esc), initial_prompt populates composer.
+        pending_login = None;
+        assert!(sync_startup_onboarding_with(
+            &paths,
+            &cfg,
+            || true,
+            &mut signed_in,
+            &mut pending_login_onboarding,
+            &trust_prompt,
+            &cwd_mismatch,
+            &sessions_picker,
+            &mut login_picker,
+            &pending_login,
+            false,
+            false,
+            &mut deferred_startup_extra,
+            &mut composer,
+            &mut attached_images,
+            &mut shell_mode,
+        ));
+        assert_eq!(composer.text(), "fix bug");
+        assert!(deferred_startup_extra.is_none());
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn cli_resume_cwd_mismatch_opens_resume_and_fork_modals() {
+        let paths = temp_paths("cli-cwd-mismatch");
+        let p1 = paths.project_root.join("proj1");
+        let p2 = paths.project_root.join("proj2");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid1 = db.ensure_project(&p1).unwrap();
+        let sid = db
+            .create_session_with(
+                &pid1,
+                "build",
+                "Work in p1",
+                None,
+                Some(p1.to_str().unwrap()),
+                true,
+            )
+            .unwrap();
+
+        // Same directory -> no mismatch modal.
+        assert!(build_cli_resume_cwd_mismatch(&db, &p1, Some(&sid), Some(&p1), false).is_none());
+
+        // Resume from p2 -> Resume resolution.
+        let (state_r, res_r) =
+            build_cli_resume_cwd_mismatch(&db, &p2, Some(&sid), Some(&p1), false)
+                .expect("expected mismatch modal for resume");
+        assert!(!state_r.for_fork);
+        assert_eq!(state_r.session_id, sid);
+        assert!(matches!(res_r, PendingCwdResolution::Resume(s) if s.id == sid));
+
+        // Fork from p2 -> Fork resolution.
+        let (state_f, res_f) = build_cli_resume_cwd_mismatch(&db, &p2, Some(&sid), Some(&p1), true)
+            .expect("expected mismatch modal for fork");
+        assert!(state_f.for_fork);
+        assert!(matches!(res_f, PendingCwdResolution::Fork(s) if s.id == sid));
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn lazy_file_index_and_help_slash_caches_defer_until_first_use() {
+        use std::sync::atomic::AtomicUsize;
+
+        let mut file_started = false;
+        let mut file_rx: Option<mpsc::Receiver<Vec<popup::Row>>> = None;
+        let spawn_count = AtomicUsize::new(0);
+        let spawn_stub = || {
+            spawn_count.fetch_add(1, Ordering::Relaxed);
+            let (_tx, rx) = mpsc::channel();
+            rx
+        };
+
+        // Idle, plain text, slash command, or modal-blocked `@` must NOT trigger indexing.
+        maybe_trigger_file_index_with("", 0, true, &mut file_started, &mut file_rx, spawn_stub);
+        maybe_trigger_file_index_with(
+            "hello world",
+            11,
+            true,
+            &mut file_started,
+            &mut file_rx,
+            spawn_stub,
+        );
+        maybe_trigger_file_index_with(
+            "/status",
+            7,
+            true,
+            &mut file_started,
+            &mut file_rx,
+            spawn_stub,
+        );
+        maybe_trigger_file_index_with(
+            "@user",
+            5,
+            false,
+            &mut file_started,
+            &mut file_rx,
+            spawn_stub,
+        );
+        assert!(!file_started);
+        assert!(file_rx.is_none());
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 0);
+
+        // First active `@` token triggers indexing exactly once.
+        maybe_trigger_file_index_with(
+            "inspect @src",
+            12,
+            true,
+            &mut file_started,
+            &mut file_rx,
+            spawn_stub,
+        );
+        assert!(file_started);
+        assert!(file_rx.is_some());
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 1);
+
+        maybe_trigger_file_index_with(
+            "@another",
+            8,
+            true,
+            &mut file_started,
+            &mut file_rx,
+            spawn_stub,
+        );
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 1);
+
+        // Help lines & slash rows start None and populate lazily on first use.
+        let mut help_cache: Option<Vec<String>> = None;
+        let mut slash_cache: Option<Vec<popup::Row>> = None;
+        assert!(help_cache.is_none());
+        assert!(slash_cache.is_none());
+        assert!(!ensure_help_lines(&mut help_cache, &[]).is_empty());
+        assert!(!ensure_slash_rows(&mut slash_cache, &[]).is_empty());
+        assert!(help_cache.is_some());
+        assert!(slash_cache.is_some());
     }
 }

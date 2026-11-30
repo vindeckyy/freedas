@@ -98,6 +98,7 @@ pub(crate) struct FooterState {
     pub cwd_mismatch: bool,
     pub login_picker: bool,
     pub login_picker_method: bool,
+    pub login_picker_onboarding: bool,
     pub sessions_picker: bool,
     pub sessions_fork: bool,
     pub backtrack: bool,
@@ -134,6 +135,8 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
     } else if s.login_picker {
         if s.login_picker_method {
             "Up/Down move · Enter sign in · 1-9 quick select · Esc back".to_string()
+        } else if s.login_picker_onboarding {
+            "Type to filter · Up/Down move · Enter select · Esc Skip for now".to_string()
         } else {
             "Type to filter · Up/Down move · Enter select · Esc cancel".to_string()
         }
@@ -1481,5 +1484,12 @@ mod tests {
             let _ = draw_config(f, a, &panel);
         });
         assert!(edit_cfg.contains("▏freedas/auto"), "{edit_cfg}");
+
+        let onboard_hint = footer_hint(&FooterState {
+            login_picker: true,
+            login_picker_onboarding: true,
+            ..Default::default()
+        });
+        assert!(onboard_hint.contains("Esc Skip for now"), "{onboard_hint}");
     }
 }

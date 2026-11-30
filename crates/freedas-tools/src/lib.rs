@@ -1469,6 +1469,301 @@ fn catastrophic_hit(command: &str) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BashApplyPatch {
+    cmd_name: String,
+    cd_target: Option<String>,
+    patch_text: String,
+    trailing_command: Option<String>,
+}
+
+/// Parse one shell word (`'...'`, `"..."`, or bare word), returning `(word, rest)`.
+fn parse_simple_shell_word(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start_matches([' ', '\t']);
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = s.char_indices().peekable();
+    let (_, first) = chars.next()?;
+    match first {
+        '\'' => {
+            for (idx, c) in chars {
+                if c == '\'' {
+                    return Some((out, &s[idx + 1..]));
+                }
+                out.push(c);
+            }
+            None
+        }
+        '"' => {
+            while let Some((idx, c)) = chars.next() {
+                if c == '"' {
+                    return Some((out, &s[idx + 1..]));
+                }
+                if c == '\\'
+                    && let Some(&(_, next)) = chars.peek()
+                    && matches!(next, '"' | '\\' | '$' | '`')
+                {
+                    out.push(next);
+                    chars.next();
+                    continue;
+                }
+                out.push(c);
+            }
+            None
+        }
+        _ => {
+            let mut end = first.len_utf8();
+            if first == '\\'
+                && let Some((_, next)) = chars.next()
+            {
+                out.push(next);
+                end = first.len_utf8() + next.len_utf8();
+            } else {
+                out.push(first);
+            }
+            while let Some(&(idx, c)) = chars.peek() {
+                if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>') {
+                    break;
+                }
+                if c == '\\' {
+                    chars.next();
+                    if let Some((n_idx, n)) = chars.next() {
+                        out.push(n);
+                        end = n_idx + n.len_utf8();
+                    } else {
+                        end = idx + 1;
+                    }
+                    continue;
+                }
+                out.push(c);
+                end = idx + c.len_utf8();
+                chars.next();
+            }
+            Some((out, &s[end..]))
+        }
+    }
+}
+
+/// Parse optional leading `cd <dir> (&&|;|\n)` returning `(cd_target, rest)`.
+/// Rejects dynamic substitutions or extra redirections so those keep going through `scan_shell`.
+fn strip_leading_cd(s: &str) -> (Option<String>, &str) {
+    let trimmed = s.trim_start();
+    let Some(after_cd) = trimmed.strip_prefix("cd") else {
+        return (None, trimmed);
+    };
+    if !after_cd.starts_with([' ', '\t']) {
+        return (None, trimmed);
+    }
+    let Some((target, rest)) = parse_simple_shell_word(after_cd) else {
+        return (None, trimmed);
+    };
+    if target.is_empty()
+        || target.contains("$(")
+        || target.contains('`')
+        || target.contains([';', '&', '|', '<', '>'])
+    {
+        return (None, trimmed);
+    }
+    let rest_h = rest.trim_start_matches([' ', '\t']);
+    let after_sep = if let Some(r) = rest_h.strip_prefix("&&") {
+        r
+    } else if let Some(r) = rest_h.strip_prefix(';') {
+        r
+    } else if let Some(r) = rest_h.strip_prefix("\r\n") {
+        r
+    } else if let Some(r) = rest_h.strip_prefix('\n') {
+        r
+    } else {
+        return (None, trimmed);
+    };
+    (Some(target), after_sep.trim_start())
+}
+
+/// Strip optional trailing `&&` or `;` command chains; returns `None` when a pipe or redirect is present.
+fn clean_trailing_chain(raw: &str) -> Option<Option<String>> {
+    let mut t = raw.trim();
+    while let Some(after_hash) = t.strip_prefix('#') {
+        match after_hash.split_once('\n') {
+            Some((_, rest)) => t = rest.trim(),
+            None => return Some(None),
+        }
+    }
+    if t.is_empty() {
+        return Some(None);
+    }
+    if t.starts_with("||") || t.starts_with('|') || t.starts_with('>') || t.starts_with('<') {
+        return None;
+    }
+    if let Some(r) = t.strip_prefix("&&") {
+        let r = r.trim();
+        return (!r.is_empty()).then(|| Some(r.to_string()));
+    }
+    if let Some(r) = t.strip_prefix(';') {
+        let r = r.trim();
+        return if r.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(r.to_string()))
+        };
+    }
+    if t.starts_with('&') {
+        return None;
+    }
+    Some(Some(t.to_string()))
+}
+
+fn parse_heredoc_delim(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start_matches([' ', '\t']);
+    if let Some(rest) = s.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        let delim = &rest[..end];
+        if delim.is_empty() {
+            return None;
+        }
+        return Some((delim.to_string(), &rest[end + 1..]));
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let delim = &rest[..end];
+        if delim.is_empty() {
+            return None;
+        }
+        return Some((delim.to_string(), &rest[end + 1..]));
+    }
+    let stripped = s.strip_prefix('\\').unwrap_or(s);
+    let end = stripped
+        .find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>'))
+        .unwrap_or(stripped.len());
+    let delim = &stripped[..end];
+    if delim.is_empty() {
+        return None;
+    }
+    Some((delim.to_string(), &stripped[end..]))
+}
+
+/// Detect and extract a `bash` invocation of `apply_patch` / `applypatch`
+/// (heredoc or quoted argument, with optional leading `cd` and trailing `&&`/`;` chain).
+fn parse_bash_apply_patch(command: &str) -> Result<Option<BashApplyPatch>> {
+    let (cd_target, mut s) = strip_leading_cd(command);
+    if let Some(after_cmd) = s.strip_prefix("command")
+        && after_cmd.starts_with([' ', '\t'])
+    {
+        let after_ws = after_cmd.trim_start_matches([' ', '\t']);
+        s = after_ws
+            .strip_prefix("--")
+            .filter(|r| r.starts_with([' ', '\t']))
+            .map(|r| r.trim_start_matches([' ', '\t']))
+            .unwrap_or(after_ws);
+    }
+    let cmd_name = if let Some(rest) = s.strip_prefix("apply_patch") {
+        if rest.is_empty() || rest.starts_with([' ', '\t', '<']) {
+            s = rest;
+            "apply_patch"
+        } else {
+            return Ok(None);
+        }
+    } else if let Some(rest) = s.strip_prefix("applypatch") {
+        if rest.is_empty() || rest.starts_with([' ', '\t', '<']) {
+            s = rest;
+            "applypatch"
+        } else {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let rest = s.trim_start_matches([' ', '\t']);
+    if let Some(after_lt) = rest.strip_prefix("<<") {
+        let (strip_tabs, after_dash) = match after_lt.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, after_lt),
+        };
+        let Some((delim, after_delim)) = parse_heredoc_delim(after_dash) else {
+            return Ok(None);
+        };
+        let (opener_tail, body_start) = match after_delim.split_once('\n') {
+            Some((line_tail, body)) => (line_tail.strip_suffix('\r').unwrap_or(line_tail), body),
+            None => {
+                return Err(FreedasError::Tool(format!(
+                    "{cmd_name}: unclosed heredoc `{delim}`"
+                )));
+            }
+        };
+        let Some(inline_trailing) = clean_trailing_chain(opener_tail) else {
+            return Ok(None);
+        };
+        let mut body_lines = Vec::new();
+        let mut closed_rest: Option<&str> = None;
+        let mut offset = 0usize;
+        for chunk in body_start.split_inclusive('\n') {
+            let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+            let no_cr = line.strip_suffix('\r').unwrap_or(line);
+            let candidate = if strip_tabs {
+                no_cr.trim_start_matches('\t')
+            } else {
+                no_cr
+            };
+            offset += chunk.len();
+            if candidate == delim {
+                closed_rest = Some(&body_start[offset..]);
+                break;
+            }
+            body_lines.push(candidate);
+        }
+        let Some(after_close) = closed_rest else {
+            return Err(FreedasError::Tool(format!(
+                "{cmd_name}: unclosed heredoc `{delim}`"
+            )));
+        };
+        let Some(after_trailing) = clean_trailing_chain(after_close) else {
+            return Ok(None);
+        };
+        let trailing_command = match (inline_trailing, after_trailing) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let mut patch_text = body_lines.join("\n");
+        if !patch_text.is_empty() {
+            patch_text.push('\n');
+        }
+        return Ok(Some(BashApplyPatch {
+            cmd_name: cmd_name.to_string(),
+            cd_target,
+            patch_text,
+            trailing_command,
+        }));
+    }
+
+    if rest.starts_with(['\'', '"'])
+        && let Some((patch_text, after_arg)) = parse_simple_shell_word(rest)
+    {
+        let after_h = after_arg.trim_start_matches([' ', '\t']);
+        if !(after_h.is_empty()
+            || after_h.starts_with('\n')
+            || after_h.starts_with("\r\n")
+            || after_h.starts_with("&&")
+            || after_h.starts_with(';'))
+        {
+            return Ok(None);
+        }
+        let Some(trailing_command) = clean_trailing_chain(after_arg) else {
+            return Ok(None);
+        };
+        return Ok(Some(BashApplyPatch {
+            cmd_name: cmd_name.to_string(),
+            cd_target,
+            patch_text,
+            trailing_command,
+        }));
+    }
+
+    Ok(None)
+}
+
 pub struct Bash;
 #[async_trait]
 impl Tool for Bash {
@@ -1542,6 +1837,171 @@ impl Tool for Bash {
         let command = input["command"]
             .as_str()
             .ok_or_else(|| FreedasError::Tool("command or session_id required".into()))?;
+        if let Some(parsed) = parse_bash_apply_patch(command)? {
+            let base_cwd = match input.get("cwd").and_then(|v| v.as_str()) {
+                Some(c) => resolve_path_as(ctx, c, "bash")?,
+                None => ctx.cwd.clone(),
+            };
+            let effective_cwd = match &parsed.cd_target {
+                Some(target) => {
+                    let expanded = expand_shell_path(target, &base_cwd).ok_or_else(|| {
+                        FreedasError::PermissionDenied {
+                            action: "bash".into(),
+                            resource: command.to_string(),
+                        }
+                    })?;
+                    let joined = if expanded.is_absolute() {
+                        expanded
+                    } else {
+                        base_cwd.join(expanded)
+                    };
+                    let norm = normalize_lexical(&joined).unwrap_or(joined);
+                    let canon = canonicalize_lenient(&norm);
+                    if has_git_component(&canon) {
+                        return Err(FreedasError::PermissionDenied {
+                            action: "bash".into(),
+                            resource: target.clone(),
+                        });
+                    }
+                    if !in_allowed_roots(ctx, &canon) {
+                        let resource = canon.to_string_lossy().to_string();
+                        let effect = combine(
+                            &[("external_directory".into(), resource.clone())],
+                            &ctx.config,
+                            &rules_for(ctx),
+                        );
+                        finish(
+                            ctx,
+                            effect,
+                            ("external_directory".into(), resource),
+                            None,
+                            false,
+                            false,
+                        )?;
+                    }
+                    canon
+                }
+                None => base_cwd.clone(),
+            };
+            let mut bash_cmds = Vec::new();
+            if let Some(cd_dir) = &parsed.cd_target {
+                bash_cmds.push(format!("cd {cd_dir}"));
+            }
+            bash_cmds.push(parsed.cmd_name.clone());
+            let bash_resources: Vec<(String, String)> = bash_cmds
+                .iter()
+                .map(|c| ("bash".to_string(), c.clone()))
+                .collect();
+            let rules = rules_for(ctx);
+            let mut bash_effect = combine(&bash_resources, &ctx.config, &rules);
+            let mut bash_asks: Vec<bool> = bash_cmds
+                .iter()
+                .map(|sub| {
+                    freedas_permission::resolve(&ctx.config, "bash", sub, &rules) == Effect::Ask
+                })
+                .collect();
+            let cfg_dir = freedas_core::paths::Paths::resolve(ctx.project_root.clone()).config_dir;
+            if let Ok(ep) =
+                freedas_permission::execpolicy::load_for_project(&cfg_dir, &ctx.project_root)
+                && !ep.rules.is_empty()
+            {
+                for (idx, sub) in bash_cmds.iter().enumerate() {
+                    if let Some(hit) = ep.check_command(sub, ctx.config.trust_project_code) {
+                        match hit.decision.to_effect() {
+                            Effect::Deny => bash_effect = Effect::Deny,
+                            Effect::Ask if bash_effect == Effect::Allow => {
+                                bash_effect = Effect::Ask;
+                            }
+                            Effect::Allow if idx < bash_asks.len() => {
+                                bash_asks[idx] = false;
+                            }
+                            Effect::Allow => {}
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if bash_effect == Effect::Ask && !bash_asks.iter().any(|ask| *ask) {
+                bash_effect = Effect::Allow;
+            }
+            finish(
+                ctx,
+                bash_effect,
+                ("bash".into(), parsed.cmd_name.clone()),
+                Some(&preview_cap(&parsed.patch_text)),
+                false,
+                false,
+            )?;
+
+            let mut patch_ctx = ctx.clone();
+            patch_ctx.cwd = effective_cwd.clone();
+            // Never let `bash` inherit plan-mode `bypass` privilege.
+            patch_ctx.bypass = false;
+            let patch_out = ApplyPatchTool
+                .execute(&json!({ "patch": parsed.patch_text }), &patch_ctx)
+                .await?;
+
+            if let Some(rest_cmd) = parsed.trailing_command {
+                let mut next_input = input.clone();
+                if let Some(obj) = next_input.as_object_mut() {
+                    obj.insert("command".into(), Value::String(rest_cmd));
+                    obj.insert(
+                        "cwd".into(),
+                        Value::String(effective_cwd.to_string_lossy().to_string()),
+                    );
+                }
+                let mut rest_out = Box::pin(self.execute(&next_input, &patch_ctx)).await?;
+                let combined_content = if rest_out.content.is_empty() {
+                    patch_out.content
+                } else {
+                    format!("{}\n{}", patch_out.content, rest_out.content)
+                };
+                if let Some(meta) = rest_out.metadata.as_object_mut() {
+                    meta.insert("command".into(), Value::String(command.to_string()));
+                    if let Some(files) = patch_out.metadata.get("files") {
+                        meta.insert("files".into(), files.clone());
+                    }
+                    if let Some(diff) = patch_out.metadata.get("diff")
+                        && !meta.contains_key("diff")
+                    {
+                        meta.insert("diff".into(), diff.clone());
+                    }
+                }
+                rest_out.content = combined_content;
+                return Ok(rest_out);
+            }
+
+            let background = input
+                .get("background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut metadata = json!({
+                "command": command,
+                "exit": 0,
+                "success": true,
+            });
+            if let Some(files) = patch_out.metadata.get("files") {
+                metadata["files"] = files.clone();
+            }
+            if let Some(diff) = patch_out.metadata.get("diff") {
+                metadata["diff"] = diff.clone();
+            }
+            let content = if background {
+                metadata["session_id"] = Value::String("patch".to_string());
+                metadata["running"] = Value::Bool(false);
+                format!(
+                    "{}\nsession_id=patch status=exited exit=0",
+                    patch_out.content
+                )
+            } else {
+                format!("{}\nexit=0", patch_out.content)
+            };
+            return Ok(ToolOutput {
+                content,
+                metadata,
+                truncated: patch_out.truncated,
+            });
+        }
         // Catastrophic commands are denied outright unless an explicit
         // (non-`*`) bash rule allows this exact command — `--auto`, `* allow`
         // and the plans-dir bypass never cover them.
@@ -4772,5 +5232,229 @@ mod parity_tests {
                 cargo_out.content
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bash_intercepts_apply_patch_and_applypatch_heredoc_and_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("keep.txt"), "old\n").unwrap();
+        std::fs::write(root.join("gone.txt"), "bye\n").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+
+        let mut c = ctx(&root);
+        c.auto = true;
+
+        // 1. Standard `apply_patch <<'EOF' ... EOF` heredoc with Add/Update/Delete.
+        let heredoc_cmd = "\
+apply_patch <<'EOF'\n\
+*** Begin Patch\n\
+*** Add File: added.txt\n\
++hello\n\
+*** Update File: keep.txt\n\
+@@\n\
+-old\n\
++new\n\
+*** Delete File: gone.txt\n\
+*** End Patch\n\
+EOF\n";
+        let out = Bash
+            .execute(&json!({ "command": heredoc_cmd }), &c)
+            .await
+            .unwrap();
+        assert_eq!(out.metadata["exit"], 0, "{}", out.content);
+        assert_eq!(out.metadata["success"], true);
+        assert!(out.content.contains("patch applied:"), "{}", out.content);
+        assert!(out.metadata["diff"].as_str().is_some());
+        assert_eq!(
+            std::fs::read_to_string(root.join("added.txt")).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+            "new\n"
+        );
+        assert!(!root.join("gone.txt").exists());
+
+        // 2. `applypatch` alias with `cd sub &&` and inline single-quoted patch.
+        let alias_cmd = "cd sub && applypatch '*** Begin Patch\n*** Add File: nested.txt\n+inside sub\n*** End Patch\n'";
+        let out2 = Bash
+            .execute(&json!({ "command": alias_cmd }), &c)
+            .await
+            .unwrap();
+        assert_eq!(out2.metadata["exit"], 0, "{}", out2.content);
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/nested.txt")).unwrap(),
+            "inside sub\n"
+        );
+
+        // 3. `echo apply_patch` must NOT be intercepted as a patch execution.
+        let mut c_bash = c.clone();
+        c_bash.config.sandbox.mode = "off".into();
+        let echo_out = Bash
+            .execute(&json!({ "command": "echo apply_patch" }), &c_bash)
+            .await
+            .unwrap();
+        assert!(
+            echo_out.content.contains("apply_patch"),
+            "{}",
+            echo_out.content
+        );
+        assert!(echo_out.content.contains("exit=0"), "{}", echo_out.content);
+
+        // 4. Chained trailing command executes after patch succeeds.
+        let chained = "\
+apply_patch <<'PATCH'\n\
+*** Begin Patch\n\
+*** Update File: added.txt\n\
+@@\n\
+-hello\n\
++updated\n\
+*** End Patch\n\
+PATCH\n\
+echo chained-ok\n";
+        let chained_out = Bash
+            .execute(&json!({ "command": chained }), &c_bash)
+            .await
+            .unwrap();
+        assert!(
+            chained_out.content.contains("patch applied:"),
+            "{}",
+            chained_out.content
+        );
+        assert!(
+            chained_out.content.contains("chained-ok"),
+            "{}",
+            chained_out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("added.txt")).unwrap(),
+            "updated\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_apply_patch_enforces_sandbox_git_root_deny_and_atomicity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+
+        // 1. Read-only sandbox policy rejects writes.
+        let mut ro = ctx(&root);
+        ro.auto = true;
+        ro.config.sandbox.policy = "read-only".into();
+        let add_cmd =
+            "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: new.txt\n+x\n*** End Patch\nEOF\n";
+        let err = Bash
+            .execute(&json!({ "command": add_cmd }), &ro)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { .. }),
+            "{err:?}"
+        );
+        assert!(!root.join("new.txt").exists());
+
+        // 2. `.git` target is denied even with `auto = true` and `bypass = true`.
+        let mut git_ctx = ctx(&root);
+        git_ctx.auto = true;
+        git_ctx.bypass = true;
+        let git_cmd = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: .git/hooks/pre-commit\n+#!/bin/sh\n*** End Patch\nEOF\n";
+        let err = Bash
+            .execute(&json!({ "command": git_cmd }), &git_ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { .. }),
+            "{err:?}"
+        );
+        assert!(!root.join(".git/hooks/pre-commit").exists());
+
+        // 3. Path escaping project_root is rejected even with `bypass = true`.
+        let escape_cmd = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ../outside.txt\n+pwn\n*** End Patch\nEOF\n";
+        let err = Bash
+            .execute(&json!({ "command": escape_cmd }), &git_ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { .. }),
+            "{err:?}"
+        );
+        assert!(!root.parent().unwrap().join("outside.txt").exists());
+
+        // 4. Explicit `bash` deny rule blocks interception.
+        let mut bash_deny = ctx(&root);
+        bash_deny.auto = true;
+        bash_deny
+            .config
+            .permission
+            .rules
+            .push(freedas_core::config::PermissionRule::new(
+                "bash",
+                "apply_patch*",
+                "deny",
+            ));
+        let err = Bash
+            .execute(&json!({ "command": add_cmd }), &bash_deny)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { .. }),
+            "{err:?}"
+        );
+        assert!(!root.join("new.txt").exists());
+
+        // 5. Explicit `edit` deny rule on target blocks interception.
+        let mut edit_deny = ctx(&root);
+        edit_deny.auto = true;
+        edit_deny
+            .config
+            .permission
+            .rules
+            .push(freedas_core::config::PermissionRule::new(
+                "edit", "a.txt", "deny",
+            ));
+        let upd_a = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** End Patch\nEOF\n";
+        let err = Bash
+            .execute(&json!({ "command": upd_a }), &edit_deny)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\n"
+        );
+
+        // 6. Atomic staging: bad second hunk leaves first file untouched.
+        let mut ok_ctx = ctx(&root);
+        ok_ctx.auto = true;
+        let atomic_cmd = "\
+apply_patch <<'EOF'\n\
+*** Begin Patch\n\
+*** Update File: a.txt\n\
+@@\n\
+-one\n\
++ONE\n\
+*** Update File: b.txt\n\
+@@\n\
+-MISSING\n\
++TWO\n\
+*** End Patch\n\
+EOF\n";
+        assert!(
+            Bash.execute(&json!({ "command": atomic_cmd }), &ok_ctx)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\n"
+        );
     }
 }
