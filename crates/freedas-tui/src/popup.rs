@@ -1,4 +1,4 @@
-//! Composer popups (slash commands, `@` files) and the Ctrl+K/L/O/M pickers.
+//! Composer popups (slash commands, `@` files, `$` skills) and the Ctrl+K/L/O/M pickers.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -10,6 +10,7 @@ use crate::style;
 
 pub(crate) const MENU_ROWS: usize = 8;
 
+#[derive(Clone)]
 pub(crate) struct Row {
     /// Text the typed filter matches against.
     pub key: String,
@@ -47,64 +48,190 @@ pub(crate) fn detailed_row(
     }
 }
 
-/// Prefix matches first, then contiguous substring matches, then fuzzy
-/// subsequence matches scored by boundary hits and shorter paths, capped at `limit`.
+/// Prefix matches first, then optimal fuzzy subsequence matches scored by
+/// basename/stem relevance, contiguous runs, path-segment/subword boundaries,
+/// shallower depth, and shorter length, capped at `limit`.
 pub(crate) fn rank(query: &str, rows: &[Row], limit: usize) -> Vec<usize> {
+    if limit == 0 || rows.is_empty() {
+        return Vec::new();
+    }
     let query = query.to_lowercase();
-    let (mut prefix, mut contains) = (Vec::new(), Vec::new());
-    let mut fuzzy: Vec<(i32, usize, usize)> = Vec::new();
+    if query.is_empty() {
+        return (0..rows.len().min(limit)).collect();
+    }
+
+    let mut prefix: Vec<(bool, bool, usize, usize, usize)> = Vec::new();
+    let mut fuzzy: Vec<(i32, usize, usize, usize)> = Vec::new();
+
     for (i, row) in rows.iter().enumerate() {
         let key = row.key.to_lowercase();
-        if query.is_empty() || key.starts_with(&query) {
-            prefix.push(i);
-        } else if key.contains(&query) {
-            contains.push(i);
-        } else if let Some(score) = fuzzy_score(&query, &key) {
-            fuzzy.push((score, key.len(), i));
+        let depth = key.bytes().filter(|&b| b == b'/').count();
+        let len = key.chars().count();
+        let basename = key.rsplit('/').next().unwrap_or(&key);
+        let stem = basename.split('.').next().unwrap_or(basename);
+
+        if key.starts_with(&query) {
+            let exact_key = key == query;
+            let exact_stem = basename == query || stem == query;
+            prefix.push((exact_key, exact_stem, depth, len, i));
+        } else if is_subsequence(&query, &key)
+            && let Some(score) = fuzzy_score(&query, &key)
+        {
+            fuzzy.push((score, depth, len, i));
         }
     }
-    prefix.extend(contains);
-    if prefix.len() < limit && !fuzzy.is_empty() {
+
+    prefix.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+
+    let mut out: Vec<usize> = prefix
+        .into_iter()
+        .map(|(_, _, _, _, i)| i)
+        .take(limit)
+        .collect();
+
+    if out.len() < limit && !fuzzy.is_empty() {
         fuzzy.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
         });
-        prefix.extend(fuzzy.into_iter().map(|(_, _, i)| i));
+        let remaining = limit - out.len();
+        out.extend(fuzzy.into_iter().take(remaining).map(|(_, _, _, i)| i));
     }
-    prefix.truncate(limit);
-    prefix
+    out
 }
 
-/// Subsequence matcher rewarding path-segment boundaries and contiguous runs.
-fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
-    let mut score = 0i32;
-    let mut last_hit: Option<usize> = None;
-    let hchars: Vec<char> = hay.chars().collect();
-    let mut hi = 0usize;
-    for nc in needle.chars() {
-        let mut found = None;
-        while hi < hchars.len() {
-            if hchars[hi] == nc {
-                found = Some(hi);
-                hi += 1;
-                break;
-            }
-            hi += 1;
-        }
-        let pos = found?;
-        score += 10;
-        if pos == 0 || matches!(hchars[pos - 1], '/' | '_' | '-' | '.' | ' ') {
-            score += 15;
-        }
-        if let Some(prev) = last_hit
-            && pos == prev + 1
+fn has_boundary_match(key: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = key[start..].find(needle) {
+        let pos = start + rel;
+        if pos == 0
+            || key[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, '/' | '_' | '-' | '.' | ' '))
         {
-            score += 12;
+            return true;
         }
-        last_hit = Some(pos);
+        let step = key[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
     }
-    Some(score - (hchars.len() as i32 / 4))
+    false
+}
+
+fn is_subsequence(needle: &str, hay: &str) -> bool {
+    let mut hchars = hay.chars();
+    for nc in needle.chars() {
+        if !hchars.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Optimal DP subsequence matcher rewarding contiguous runs, path-segment and
+/// basename boundaries, shallower depth, and shorter paths.
+fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
+    const NEG_INF: i32 = i32::MIN / 4;
+    const BASE_MATCH: i32 = 10;
+    const CONTIGUOUS_BONUS: i32 = 24;
+    const SEGMENT_BOUNDARY: i32 = 16;
+    const SUBWORD_BOUNDARY: i32 = 12;
+    const BASENAME_BONUS: i32 = 10;
+    const GAP_PENALTY: i32 = 4;
+
+    let nchars: Vec<char> = needle.chars().collect();
+    let hchars: Vec<char> = hay.chars().collect();
+    if nchars.is_empty() {
+        return Some(0);
+    }
+    if nchars.len() > hchars.len() {
+        return None;
+    }
+
+    let basename_start = hchars
+        .iter()
+        .rposition(|&c| c == '/')
+        .map_or(0, |idx| idx + 1);
+    let depth = hchars.iter().filter(|&&c| c == '/').count() as i32;
+    let pos_scores: Vec<i32> = (0..hchars.len())
+        .map(|j| {
+            let mut s = BASE_MATCH;
+            if j == 0 || hchars[j - 1] == '/' {
+                s += SEGMENT_BOUNDARY;
+            } else if matches!(hchars[j - 1], '_' | '-' | '.' | ' ') {
+                s += SUBWORD_BOUNDARY;
+            }
+            if j >= basename_start {
+                s += BASENAME_BONUS;
+            }
+            s
+        })
+        .collect();
+
+    let mut prev = vec![NEG_INF; hchars.len()];
+    let mut curr = vec![NEG_INF; hchars.len()];
+    for (j, &hc) in hchars.iter().enumerate() {
+        if hc == nchars[0] {
+            prev[j] = pos_scores[j];
+        }
+    }
+
+    for &nc in &nchars[1..] {
+        curr.fill(NEG_INF);
+        let mut best_before = NEG_INF;
+        for (j, &hc) in hchars.iter().enumerate() {
+            if hc == nc {
+                let from_contig = if j > 0 && prev[j - 1] > NEG_INF {
+                    prev[j - 1] + CONTIGUOUS_BONUS
+                } else {
+                    NEG_INF
+                };
+                let from_gap = best_before;
+                let best_prev = from_contig.max(from_gap);
+                if best_prev > NEG_INF {
+                    curr[j] = best_prev + pos_scores[j];
+                }
+            }
+            let decayed = if best_before > NEG_INF {
+                best_before - GAP_PENALTY
+            } else {
+                NEG_INF
+            };
+            best_before = decayed.max(prev[j]);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    let best = prev.into_iter().max().filter(|&s| s > NEG_INF)?;
+    let basename = hay.rsplit('/').next().unwrap_or(hay);
+    let stem = basename.split('.').next().unwrap_or(basename);
+    let q_tail = needle.rsplit('/').next().unwrap_or(needle);
+    let mut bonus = 0i32;
+    if !q_tail.is_empty() {
+        if basename == q_tail || stem == q_tail {
+            bonus += 48;
+        } else if basename.starts_with(q_tail) {
+            bonus += 28;
+        } else if basename.contains(q_tail) {
+            bonus += 10;
+        }
+    }
+    if hay.contains(needle) {
+        bonus += if has_boundary_match(hay, needle) {
+            24
+        } else {
+            10
+        };
+    }
+    Some(best + bonus - depth * 3 - (hchars.len() as i32 / 6))
 }
 
 pub(crate) fn clamp(picks: &[usize], selected: usize) -> usize {
@@ -149,6 +276,37 @@ pub(crate) fn slash_arg_query(draft: &str) -> Option<(&str, &str, usize, usize)>
 
 /// The `@path` token around the cursor: `(start, end, query)` in chars.
 pub(crate) fn at_token(text: &str, cursor: usize) -> Option<(usize, usize, String)> {
+    prefixed_token(text, cursor, '@')
+}
+
+/// The `$skill` token around the cursor: `(start, end, query)` in chars.
+/// Ignores uppercase environment variables (e.g. `$HOME`, `$API_KEY`) and
+/// numeric/shell parameters (e.g. `$1`, `$$`, `$(`, `${`).
+pub(crate) fn dollar_token(text: &str, cursor: usize) -> Option<(usize, usize, String)> {
+    let (start, end, query) = prefixed_token(text, cursor, '$')?;
+    if !query.is_empty() {
+        let first = query.chars().next()?;
+        if first.is_ascii_digit() {
+            return None;
+        }
+        if !query
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+        {
+            return None;
+        }
+        let all_upper_env = query.chars().any(|c| c.is_ascii_uppercase())
+            && query
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if all_upper_env {
+            return None;
+        }
+    }
+    Some((start, end, query))
+}
+
+fn prefixed_token(text: &str, cursor: usize, prefix: char) -> Option<(usize, usize, String)> {
     let chars: Vec<char> = text.chars().collect();
     let cursor = cursor.min(chars.len());
     let start = (0..cursor)
@@ -159,7 +317,7 @@ pub(crate) fn at_token(text: &str, cursor: usize) -> Option<(usize, usize, Strin
         .find(|&i| chars[i].is_whitespace())
         .unwrap_or(chars.len());
     let token: String = chars[start..end].iter().collect();
-    let query = token.strip_prefix('@')?;
+    let query = token.strip_prefix(prefix)?;
     Some((start, end, query.to_string()))
 }
 
@@ -810,5 +968,69 @@ mod tests {
         );
         assert!(narrow_text.contains("freedas mcp add"), "{narrow_text}");
         assert!(narrow_text.contains("<name> -- <cmd>"), "{narrow_text}");
+    }
+
+    #[test]
+    fn rank_favors_segment_boundaries_and_shallower_paths_for_tui_view() {
+        let rows = vec![
+            row(
+                "docs/architecture/tui/overview.md",
+                "docs/architecture/tui/overview.md",
+                "docs/architecture/tui/overview.md",
+            ),
+            row(
+                "crates/freedas-core/src/tui_view_legacy.rs",
+                "crates/freedas-core/src/tui_view_legacy.rs",
+                "crates/freedas-core/src/tui_view_legacy.rs",
+            ),
+            row(
+                "crates/freedas-tui/src/review_panel.rs",
+                "crates/freedas-tui/src/review_panel.rs",
+                "crates/freedas-tui/src/review_panel.rs",
+            ),
+            row(
+                "crates/freedas-tui/src/view.rs",
+                "crates/freedas-tui/src/view.rs",
+                "crates/freedas-tui/src/view.rs",
+            ),
+            row(
+                "tests/fixtures/deep/tui/view/snapshot.txt",
+                "tests/fixtures/deep/tui/view/snapshot.txt",
+                "tests/fixtures/deep/tui/view/snapshot.txt",
+            ),
+        ];
+        let picks = rank("tui/view", &rows, 10);
+        assert_eq!(rows[picks[0]].value, "crates/freedas-tui/src/view.rs");
+
+        let depth_rows = vec![
+            row("a/b/c/view.rs", "a/b/c/view.rs", "a/b/c/view.rs"),
+            row("a/view.rs", "a/view.rs", "a/view.rs"),
+            row(
+                "crates/longer/view_helper.rs",
+                "x",
+                "crates/longer/view_helper.rs",
+            ),
+        ];
+        let view_picks = rank("view", &depth_rows, 10);
+        assert_eq!(depth_rows[view_picks[0]].value, "a/view.rs");
+    }
+
+    #[test]
+    fn dollar_token_matches_skills_and_ignores_env_and_positional_vars() {
+        assert_eq!(
+            dollar_token("run $tui-p", 10),
+            Some((4, 10, "tui-p".into()))
+        );
+        assert_eq!(dollar_token("run $", 5), Some((4, 5, String::new())));
+        assert_eq!(
+            dollar_token("use $freedas:debug next", 16),
+            Some((4, 18, "freedas:debug".into()))
+        );
+        assert_eq!(dollar_token("echo $HOME", 10), None);
+        assert_eq!(dollar_token("echo $API_KEY", 13), None);
+        assert_eq!(dollar_token("echo $1", 7), None);
+        assert_eq!(dollar_token("echo $$", 7), None);
+        assert_eq!(dollar_token("echo $(pwd)", 11), None);
+        assert_eq!(dollar_token("echo ${FOO}", 11), None);
     }
 }

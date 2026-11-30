@@ -27,7 +27,7 @@ const COMPOSER_ITEMS: &[Shortcut] = &[
         desc: "Send prompt (or steer while running)",
     },
     Shortcut {
-        keys: "Shift+Enter / Ctrl+J",
+        keys: "Shift+Enter / Alt+Enter / Ctrl+J",
         desc: "Insert newline",
     },
     Shortcut {
@@ -103,7 +103,7 @@ const NAVIGATION_ITEMS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "Ctrl+Y",
-        desc: "Copy transcript to clipboard",
+        desc: "Copy last response to clipboard",
     },
     Shortcut {
         keys: "Alt+R",
@@ -179,8 +179,8 @@ const PANELS_ITEMS: &[Shortcut] = &[
 
 const COMPLETION_ITEMS: &[Shortcut] = &[
     Shortcut {
-        keys: "/ / @",
-        desc: "Slash commands / fuzzy project files",
+        keys: "/ / @ / $",
+        desc: "Slash commands / project files / skills",
     },
     Shortcut {
         keys: "Up / Down",

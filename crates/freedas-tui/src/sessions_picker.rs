@@ -375,6 +375,9 @@ impl SessionsPicker {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return SessionsPickerOutcome::Close;
+        }
 
         match self.mode.clone() {
             PickerSubMode::Rename {
@@ -1455,6 +1458,20 @@ mod tests {
             "expected multiple compact session rows in 14-row inline area, got {visible_count}: {rendered}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_c_closes_sessions_picker() {
+        let (db, dir) = temp_db("ctrl-c-close");
+        let pid = db.ensure_project(&dir).unwrap();
+        let mut picker =
+            SessionsPicker::open(&db, &pid, dir.clone(), SessionsPickerOptions::default());
+        let outcome = picker.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &db,
+        );
+        assert!(matches!(outcome, SessionsPickerOutcome::Close));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

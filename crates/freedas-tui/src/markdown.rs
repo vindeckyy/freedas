@@ -61,9 +61,229 @@ fn fence_palette() -> CodePalette {
 
 pub(crate) fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
-    let raw_lines: Vec<&str> = text.split('\n').collect();
     let mut out = Vec::new();
     let mut fence: Option<FenceState> = None;
+    let mut last_blank = true;
+    render_with_state(text, width, &mut fence, &mut last_blank, &mut out);
+    out
+}
+
+/// Incremental markdown renderer for the in-flight streaming response buffer.
+/// Commits finalized lines (outside tables) and open-fence lines once
+/// newline-terminated so subsequent deltas only parse the trailing suffix.
+#[derive(Default)]
+pub(crate) struct StreamingCache {
+    width: usize,
+    theme: &'static str,
+    committed_bytes: usize,
+    committed_source: String,
+    last_live: String,
+    fence: Option<FenceState>,
+    last_blank: bool,
+    pub(crate) committed_lines: Vec<Line<'static>>,
+    pub(crate) tail_lines: Vec<Line<'static>>,
+    #[cfg(test)]
+    pub(crate) tail_renders: usize,
+}
+
+impl StreamingCache {
+    pub(crate) fn clear(&mut self) {
+        self.committed_bytes = 0;
+        self.committed_source.clear();
+        self.last_live.clear();
+        self.fence = None;
+        self.last_blank = true;
+        self.committed_lines.clear();
+        self.tail_lines.clear();
+    }
+
+    pub(crate) fn update(&mut self, live: &str, width: usize, theme: &'static str) {
+        let width = width.max(1);
+        if live.is_empty() {
+            self.clear();
+            return;
+        }
+        if self.width == width && self.theme == theme && self.last_live == live {
+            return;
+        }
+        if self.width != width
+            || self.theme != theme
+            || self.committed_bytes > live.len()
+            || !live.is_char_boundary(self.committed_bytes)
+            || &live.as_bytes()[..self.committed_bytes] != self.committed_source.as_bytes()
+        {
+            self.clear();
+            self.width = width;
+            self.theme = theme;
+        }
+
+        let uncommitted = &live[self.committed_bytes..];
+        if let Some(last_nl) = uncommitted.rfind('\n') {
+            let complete_slice = &uncommitted[..last_nl];
+            let complete_lines: Vec<&str> = complete_slice.split('\n').collect();
+            let mut newly_committed = 0usize;
+            let mut i = 0usize;
+            while i < complete_lines.len() {
+                let raw_line = complete_lines[i];
+                let line = raw_line.trim_end();
+                if let Some(state) = self.fence.as_mut() {
+                    if is_closing_fence(line.trim_start(), state.marker, state.len) {
+                        if !state.label.is_empty() {
+                            let tail = if width >= 2 { "╰─" } else { "╰" };
+                            self.committed_lines.push(Line::styled(tail, style::dim()));
+                            self.last_blank = false;
+                        }
+                        self.fence = None;
+                    } else {
+                        render_code_line(&mut self.committed_lines, line, state, width);
+                        self.last_blank = line_is_blank(self.committed_lines.last());
+                    }
+                    newly_committed += raw_line.len() + 1;
+                    i += 1;
+                    continue;
+                }
+
+                let trimmed = line.trim_start();
+                if trimmed.contains('|')
+                    && !trimmed.is_empty()
+                    && open_fence(trimmed).is_none()
+                    && !is_horizontal_rule(trimmed)
+                {
+                    if i + 1 >= complete_lines.len() {
+                        break;
+                    }
+                    if let Some((headers, aligns, next_i)) = try_parse_table(&complete_lines, i) {
+                        if next_i >= complete_lines.len() {
+                            break;
+                        }
+                        let body: Vec<Vec<String>> = complete_lines[i + 2..next_i]
+                            .iter()
+                            .map(|r| pad_row(split_table_row(r.trim_end()), headers.len()))
+                            .collect();
+                        self.committed_lines
+                            .extend(render_table(&headers, &aligns, &body, width));
+                        self.last_blank = line_is_blank(self.committed_lines.last());
+                        for consumed in &complete_lines[i..next_i] {
+                            newly_committed += consumed.len() + 1;
+                        }
+                        i = next_i;
+                        continue;
+                    }
+                }
+
+                render_single_non_table_line(
+                    line,
+                    width,
+                    &mut self.fence,
+                    &mut self.last_blank,
+                    &mut self.committed_lines,
+                );
+                newly_committed += raw_line.len() + 1;
+                i += 1;
+            }
+            if newly_committed > 0 {
+                let end = self.committed_bytes + newly_committed;
+                self.committed_source
+                    .push_str(&live[self.committed_bytes..end]);
+                self.committed_bytes = end;
+            }
+        }
+
+        let tail_str = &live[self.committed_bytes..];
+        let mut tail_fence = self.fence.clone();
+        let mut tail_last_blank = self.last_blank;
+        self.tail_lines.clear();
+        render_with_state(
+            tail_str,
+            width,
+            &mut tail_fence,
+            &mut tail_last_blank,
+            &mut self.tail_lines,
+        );
+        #[cfg(test)]
+        {
+            self.tail_renders += 1;
+        }
+        self.last_live.clear();
+        self.last_live.push_str(live);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn committed_bytes(&self) -> usize {
+        self.committed_bytes
+    }
+}
+
+fn line_is_blank(last: Option<&Line<'static>>) -> bool {
+    last.map(|l| l.spans.iter().all(|s| s.content.is_empty()))
+        .unwrap_or(true)
+}
+
+fn render_single_non_table_line(
+    line: &str,
+    width: usize,
+    fence: &mut Option<FenceState>,
+    last_blank: &mut bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    let trimmed = line.trim_start();
+    if let Some(opened) = open_fence(trimmed) {
+        if !opened.label.is_empty() {
+            let header = vec![
+                Span::styled("╭─ ", style::dim()),
+                Span::styled(opened.label.clone(), style::accent()),
+            ];
+            out.extend(wrap_spans(header, width));
+            *last_blank = line_is_blank(out.last());
+        }
+        *fence = Some(opened);
+        return;
+    }
+
+    if trimmed.is_empty() {
+        if !*last_blank {
+            out.push(Line::raw(""));
+            *last_blank = true;
+        }
+        return;
+    }
+
+    if is_horizontal_rule(trimmed) {
+        out.push(Line::styled("─".repeat(width), style::dim()));
+        *last_blank = false;
+        return;
+    }
+
+    if let Some(rest) = heading(trimmed) {
+        out.extend(wrap_spans(inline_styled(rest, style::bold(), 0), width));
+        *last_blank = line_is_blank(out.last());
+        return;
+    }
+
+    if let Some((depth, rest)) = parse_blockquote(trimmed) {
+        render_blockquote(out, depth, rest, width);
+        *last_blank = line_is_blank(out.last());
+        return;
+    }
+
+    if let Some(item) = parse_list_item(line) {
+        render_list_item(out, item, width);
+        *last_blank = line_is_blank(out.last());
+        return;
+    }
+
+    out.extend(wrap_spans(inline(trimmed), width));
+    *last_blank = line_is_blank(out.last());
+}
+
+fn render_with_state(
+    text: &str,
+    width: usize,
+    fence: &mut Option<FenceState>,
+    last_blank: &mut bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    let raw_lines: Vec<&str> = text.split('\n').collect();
     let mut i = 0usize;
 
     while i < raw_lines.len() {
@@ -73,49 +293,23 @@ pub(crate) fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 if !state.label.is_empty() {
                     let tail = if width >= 2 { "╰─" } else { "╰" };
                     out.push(Line::styled(tail, style::dim()));
+                    *last_blank = false;
                 }
-                fence = None;
+                *fence = None;
                 i += 1;
                 continue;
             }
-            render_code_line(&mut out, line, state, width);
+            render_code_line(out, line, state, width);
+            *last_blank = line_is_blank(out.last());
             i += 1;
             continue;
         }
 
         let trimmed = line.trim_start();
-        if let Some(opened) = open_fence(trimmed) {
-            if !opened.label.is_empty() {
-                let header = vec![
-                    Span::styled("╭─ ", style::dim()),
-                    Span::styled(opened.label.clone(), style::accent()),
-                ];
-                out.extend(wrap_spans(header, width));
-            }
-            fence = Some(opened);
-            i += 1;
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            let last_blank = out
-                .last()
-                .map(|l: &Line<'static>| l.spans.iter().all(|s| s.content.is_empty()))
-                .unwrap_or(true);
-            if !last_blank {
-                out.push(Line::raw(""));
-            }
-            i += 1;
-            continue;
-        }
-
-        if is_horizontal_rule(trimmed) {
-            out.push(Line::styled("─".repeat(width), style::dim()));
-            i += 1;
-            continue;
-        }
-
-        if i + 1 < raw_lines.len()
+        if open_fence(trimmed).is_none()
+            && !trimmed.is_empty()
+            && !is_horizontal_rule(trimmed)
+            && i + 1 < raw_lines.len()
             && let Some((headers, aligns, next_i)) = try_parse_table(&raw_lines, i)
         {
             let body: Vec<Vec<String>> = raw_lines[i + 2..next_i]
@@ -123,35 +317,17 @@ pub(crate) fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 .map(|r| pad_row(split_table_row(r.trim_end()), headers.len()))
                 .collect();
             out.extend(render_table(&headers, &aligns, &body, width));
+            *last_blank = line_is_blank(out.last());
             i = next_i;
             continue;
         }
 
-        if let Some(rest) = heading(trimmed) {
-            out.extend(wrap_spans(inline_styled(rest, style::bold(), 0), width));
-            i += 1;
-            continue;
-        }
-
-        if let Some((depth, rest)) = parse_blockquote(trimmed) {
-            render_blockquote(&mut out, depth, rest, width);
-            i += 1;
-            continue;
-        }
-
-        if let Some(item) = parse_list_item(line) {
-            render_list_item(&mut out, item, width);
-            i += 1;
-            continue;
-        }
-
-        out.extend(wrap_spans(inline(trimmed), width));
+        render_single_non_table_line(line, width, fence, last_blank, out);
         i += 1;
     }
-
-    out
 }
 
+#[derive(Clone)]
 struct FenceState {
     marker: char,
     len: usize,
@@ -2115,5 +2291,45 @@ mod tests {
         let evil = "*a ".repeat(5_000);
         let lines = render(&evil, 80);
         assert!(!lines.is_empty());
+    }
+
+    #[test]
+    fn streaming_cache_matches_full_render_and_commits_incrementally() {
+        let sample = "# Heading\n\nParagraph with **bold** and `code`.\n\n- first item\n- second item\n\n> quoted line\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```rust\nlet x = 42;\nprintln!(\"{x}\");\n```\n\nFinal trailing paragraph.\n";
+        let mut cache = StreamingCache::default();
+        let mut prev_committed = 0usize;
+        let mut cur = String::new();
+        for chunk in sample.as_bytes().chunks(5) {
+            cur.push_str(std::str::from_utf8(chunk).unwrap());
+            cache.update(&cur, 50, "dark");
+            assert!(
+                cache.committed_bytes() >= prev_committed,
+                "committed bytes regressed: {} < {}",
+                cache.committed_bytes(),
+                prev_committed
+            );
+            prev_committed = cache.committed_bytes();
+        }
+        assert!(
+            cache.committed_bytes() > 0,
+            "expected completed streaming blocks to commit incrementally"
+        );
+        let renders_after_stream = cache.tail_renders;
+        cache.update(sample, 50, "dark");
+        assert_eq!(cache.tail_renders, renders_after_stream);
+
+        let streamed_flat: Vec<String> = cache
+            .committed_lines
+            .iter()
+            .chain(cache.tail_lines.iter())
+            .map(flat)
+            .collect();
+        let full_flat: Vec<String> = render(sample, 50).iter().map(flat).collect();
+        assert_eq!(streamed_flat, full_flat);
+
+        cache.clear();
+        assert_eq!(cache.committed_bytes(), 0);
+        assert!(cache.committed_lines.is_empty());
+        assert!(cache.tail_lines.is_empty());
     }
 }

@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -13,7 +14,7 @@ use crate::config_panel;
 use crate::style;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const PERMISSION_KEYS: &str = "a/1 allow · A/2 always · d/3 deny";
+const PERMISSION_KEYS: &str = "a/1 allow once · A/2 always · p/3 allow prefix · d/4/Esc deny";
 
 pub(crate) fn header_line(
     project: &str,
@@ -148,8 +149,10 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
         }
     } else if s.backtrack {
         "Up/Down select · Enter confirm · Esc cancel".to_string()
-    } else if s.help || s.diff_view {
-        "Esc close · PgUp/PgDn scroll · Home/End jump".to_string()
+    } else if s.help {
+        "Esc/?/q close · Up/Down/PgUp/PgDn scroll · Home/End jump".to_string()
+    } else if s.diff_view {
+        "Esc/q close · j/k/PgUp/PgDn scroll · ]/[ hunk · / search".to_string()
     } else if s.shortcuts {
         "Esc close · PgUp/PgDn scroll".to_string()
     } else if s.picker {
@@ -165,7 +168,7 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
     } else if s.search {
         "Type to filter · Ctrl+R/S step · Enter insert · Esc cancel".to_string()
     } else if s.transcript {
-        "Esc close · PgUp/PgDn scroll · Home/End jump".to_string()
+        "Esc/Ctrl+T close · q · j/k/PgUp/PgDn · ]/[ turn · / search".to_string()
     } else if s.login {
         "Paste credential · Enter save · Esc cancel".to_string()
     } else if s.sync {
@@ -237,6 +240,86 @@ pub(crate) fn permission_mode_label(auto: bool, manual: bool) -> &'static str {
     } else {
         "ask"
     }
+}
+
+/// Inputs used to format configured `tui.statusline` segments.
+pub(crate) struct StatuslineData<'a> {
+    pub project: &'a str,
+    pub branch: &'a str,
+    pub agent: &'a str,
+    pub model: &'a str,
+    pub usage: (i64, i64, f64),
+    pub session: Option<&'a str>,
+    pub collab_plan: bool,
+    pub auto: bool,
+    pub manual: bool,
+    pub sandbox: bool,
+    pub relay: bool,
+    pub context_pct: Option<u8>,
+}
+
+/// Format right-aligned footer status according to `cfg.tui.statusline`.
+/// When `statusline` is `None`, keeps the built-in default layout intact.
+/// When `Some([])`, hides the statusline.
+pub(crate) fn status_right_with_config(
+    statusline: Option<&[String]>,
+    data: &StatuslineData<'_>,
+    width: u16,
+) -> String {
+    let Some(items) = statusline else {
+        return status_right_with_mode(
+            data.session,
+            data.collab_plan,
+            data.auto,
+            data.manual,
+            data.sandbox,
+            data.relay,
+            data.context_pct,
+            width,
+        );
+    };
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::with_capacity(items.len());
+    for raw in items {
+        let key = raw.trim().to_ascii_lowercase().replace('_', "-");
+        let seg = match key.as_str() {
+            "session" | "session-id" => Some(
+                data.session
+                    .map(short_id)
+                    .unwrap_or_else(|| "new".to_string()),
+            ),
+            "collab" | "collab-mode" | "collaboration-mode" | "plan" => {
+                data.collab_plan.then(|| "plan".to_string())
+            }
+            "mode" | "permission" | "permissions" | "permission-mode" => {
+                Some(permission_mode_label(data.auto, data.manual).to_string())
+            }
+            "sandbox" => Some(format!("sandbox {}", on_off(data.sandbox))),
+            "relay" => Some(format!("relay {}", on_off(data.relay))),
+            "ctx" | "context" | "context-used" | "context-remaining" => {
+                data.context_pct.map(|pct| format!("ctx {pct}%"))
+            }
+            "model" | "model-with-reasoning" => Some(data.model.to_string()),
+            "agent" => Some(data.agent.to_string()),
+            "branch" | "git-branch" => Some(data.branch.to_string()),
+            "project" | "cwd" | "current-dir" => Some(data.project.to_string()),
+            "usage" | "tokens" | "used-tokens" => Some(format!(
+                "{} in / {} out",
+                short_tokens(data.usage.0),
+                short_tokens(data.usage.1)
+            )),
+            "cost" => Some(format!("${:.2}", data.usage.2)),
+            _ => None,
+        };
+        if let Some(s) = seg
+            && !s.is_empty()
+        {
+            parts.push(s);
+        }
+    }
+    truncate(&parts.join(" · "), width as usize)
 }
 
 /// Right-aligned footer status: session, collaboration mode, permission mode, sandbox, relay.
@@ -348,6 +431,89 @@ pub(crate) fn reasoning_lines(text: &str, width: usize) -> Vec<Line<'static>> {
 
 pub(crate) fn draw_thinking(f: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
     f.render_widget(Paragraph::new(lines), area);
+}
+
+pub(crate) fn queue_strip_height(queued_len: usize, area_height: u16) -> u16 {
+    if queued_len == 0 || area_height < 6 {
+        return 0;
+    }
+    (queued_len.min(3) as u16).min(area_height.saturating_sub(5))
+}
+
+/// Live preview strip above the composer showing queued messages (`Tab` while running).
+pub(crate) fn draw_queue_strip(f: &mut Frame, area: Rect, items: &[(String, usize)]) {
+    if area.height == 0 || area.width == 0 || items.is_empty() {
+        return;
+    }
+    let max_rows = area.height as usize;
+    let total = items.len();
+    let format_entry = |idx: usize, text: &str, imgs: usize, with_hint: bool| -> Line<'static> {
+        let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let prefix = if total == 1 {
+            "  ↳ queued: ".to_string()
+        } else {
+            format!("  ↳ queued ({}/{total}): ", idx + 1)
+        };
+        let img_badge = match imgs {
+            0 => String::new(),
+            1 => " [1 image]".to_string(),
+            n => format!(" [{n} images]"),
+        };
+        let hint = if with_hint { " (Alt+Up edit)" } else { "" };
+        let body = if single_line.is_empty() {
+            "(attachment)".to_string()
+        } else {
+            single_line
+        };
+        let avail = (area.width as usize)
+            .saturating_sub(UnicodeWidthStr::width(prefix.as_str()))
+            .saturating_sub(UnicodeWidthStr::width(img_badge.as_str()))
+            .saturating_sub(UnicodeWidthStr::width(hint));
+        let preview = truncate(&body, avail.max(4));
+        let mut spans = vec![
+            Span::styled(prefix, style::accent()),
+            Span::styled(preview, style::muted()),
+        ];
+        if !img_badge.is_empty() {
+            spans.push(Span::styled(img_badge, style::accent()));
+        }
+        if !hint.is_empty() {
+            spans.push(Span::styled(hint.to_string(), style::dim()));
+        }
+        Line::from(spans)
+    };
+
+    let mut rows: Vec<Line<'static>> = Vec::with_capacity(max_rows);
+    if total <= max_rows {
+        for (i, (text, imgs)) in items.iter().enumerate() {
+            rows.push(format_entry(i, text, *imgs, i + 1 == total));
+        }
+    } else if max_rows == 1 {
+        let (text, imgs) = &items[total - 1];
+        rows.push(format_entry(total - 1, text, *imgs, true));
+    } else if max_rows == 2 {
+        let hidden = total - 1;
+        rows.push(Line::styled(
+            truncate(
+                &format!("  ↳ … +{hidden} earlier queued"),
+                area.width as usize,
+            ),
+            style::dim(),
+        ));
+        let (text, imgs) = &items[total - 1];
+        rows.push(format_entry(total - 1, text, *imgs, true));
+    } else {
+        let (first_t, first_i) = &items[0];
+        rows.push(format_entry(0, first_t, *first_i, false));
+        let hidden = total - 2;
+        rows.push(Line::styled(
+            truncate(&format!("  ↳ … +{hidden} more queued"), area.width as usize),
+            style::dim(),
+        ));
+        let (last_t, last_i) = &items[total - 1];
+        rows.push(format_entry(total - 1, last_t, *last_i, true));
+    }
+    f.render_widget(Paragraph::new(rows), area);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -506,19 +672,40 @@ pub(crate) fn draw_welcome(
     );
 }
 
-pub(crate) fn draw_pane(f: &mut Frame, area: Rect, lines: &[Line<'static>], scroll: u16) {
+pub(crate) fn draw_pane_segments(
+    f: &mut Frame,
+    area: Rect,
+    segments: &[&[Line<'static>]],
+    scroll: u16,
+) {
     let height = area.height as usize;
-    let offset = lines
-        .len()
-        .saturating_sub(height)
-        .saturating_sub(scroll as usize);
-    f.render_widget(Paragraph::new(lines[offset..].to_vec()), area);
+    if height == 0 {
+        return;
+    }
+    let total: usize = segments.iter().map(|s| s.len()).sum();
+    let offset = total.saturating_sub(height).saturating_sub(scroll as usize);
+    let end = (offset + height).min(total);
+    let mut visible = Vec::with_capacity(end.saturating_sub(offset));
+    let mut cursor = 0usize;
+    for seg in segments {
+        let seg_end = cursor + seg.len();
+        if seg_end > offset && cursor < end {
+            let local_start = offset.saturating_sub(cursor);
+            let local_end = (end - cursor).min(seg.len());
+            visible.extend(seg[local_start..local_end].iter().cloned());
+        }
+        cursor = seg_end;
+        if cursor >= end {
+            break;
+        }
+    }
+    f.render_widget(Paragraph::new(visible), area);
 }
 
-fn overlay_block(title: &str) -> Block<'_> {
+fn overlay_block(title: impl Into<String>) -> Block<'static> {
     Block::new()
         .borders(Borders::ALL)
-        .title(title)
+        .title(title.into())
         .border_style(style::dim())
 }
 
@@ -674,67 +861,761 @@ fn draw_rows_highlighted(
     f.render_widget(Paragraph::new(rows), area);
 }
 
+fn scroll_percent(top_offset: usize, max_scroll: usize) -> u8 {
+    top_offset
+        .min(max_scroll)
+        .saturating_mul(100)
+        .checked_div(max_scroll)
+        .unwrap_or(100) as u8
+}
+
+fn line_flat_text(line: &Line<'_>) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+fn highlight_line_spans(line: Line<'static>, query: &str) -> (Line<'static>, bool) {
+    let q = query.trim();
+    if q.is_empty() {
+        return (line, false);
+    }
+    let lower_q = q.to_lowercase();
+    if lower_q.is_empty() {
+        return (line, false);
+    }
+    let flat = line_flat_text(&line);
+    if !flat.to_lowercase().contains(&lower_q) {
+        return (line, false);
+    }
+    let hl = style::warning().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    let mut new_spans = Vec::with_capacity(line.spans.len() + 2);
+    for span in line.spans {
+        let text = span.content.as_ref();
+        let lower_span = text.to_lowercase();
+        if !lower_span.contains(&lower_q) {
+            new_spans.push(span);
+            continue;
+        }
+        let base = span.style;
+        let mut idx = 0usize;
+        while idx < text.len() {
+            if let Some(rel) = lower_span[idx..].find(&lower_q) {
+                let byte_pos = idx + rel;
+                if text.is_char_boundary(byte_pos) && text.is_char_boundary(byte_pos + q.len()) {
+                    if byte_pos > idx {
+                        new_spans.push(Span::styled(text[idx..byte_pos].to_string(), base));
+                    }
+                    new_spans.push(Span::styled(
+                        text[byte_pos..byte_pos + q.len()].to_string(),
+                        hl,
+                    ));
+                    idx = byte_pos + q.len();
+                    continue;
+                }
+            }
+            new_spans.push(Span::styled(text[idx..].to_string(), base));
+            break;
+        }
+    }
+    let mut out = Line::from(new_spans);
+    out.style = line.style;
+    out.alignment = line.alignment;
+    (out, true)
+}
+
+fn collect_segment_matches(segments: &[&[Line<'static>]], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut idx = 0usize;
+    for seg in segments {
+        for line in *seg {
+            if line_flat_text(line).to_lowercase().contains(&q) {
+                hits.push(idx);
+            }
+            idx += 1;
+        }
+    }
+    hits
+}
+
+fn transcript_jump_targets(segments: &[&[Line<'static>]]) -> Vec<usize> {
+    let mut user_turns = Vec::new();
+    let mut tool_turns = Vec::new();
+    let mut idx = 0usize;
+    for seg in segments {
+        for line in *seg {
+            let flat = line_flat_text(line);
+            if flat.starts_with("› ") {
+                user_turns.push(idx);
+            } else if flat.starts_with("⏺ ") || flat.starts_with("✔ ") || flat.starts_with("✖ ")
+            {
+                tool_turns.push(idx);
+            }
+            idx += 1;
+        }
+    }
+    if user_turns.is_empty() {
+        tool_turns
+    } else {
+        user_turns
+    }
+}
+
+fn diff_jump_targets(lines: &[Line<'static>]) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let flat = line_flat_text(line);
+            (flat.starts_with("diff --git ")
+                || flat.starts_with("@@")
+                || flat.starts_with("Untracked files:"))
+            .then_some(idx)
+        })
+        .collect()
+}
+
+fn next_jump_after(targets: &[usize], cur: usize) -> Option<usize> {
+    targets.iter().copied().find(|&pos| pos > cur)
+}
+
+fn prev_jump_before(targets: &[usize], cur: usize) -> Option<usize> {
+    targets.iter().copied().rfind(|&pos| pos < cur)
+}
+
+fn render_search_bar(
+    f: &mut Frame,
+    area: Rect,
+    query: &str,
+    selected: usize,
+    matches: usize,
+    active: bool,
+) {
+    let count = if query.trim().is_empty() {
+        String::new()
+    } else if matches == 0 {
+        " (0 matches)".to_string()
+    } else {
+        format!(" ({}/{})", selected.min(matches - 1) + 1, matches)
+    };
+    let mut spans = vec![
+        Span::styled("/ ", style::accent()),
+        Span::raw(query.to_string()),
+    ];
+    if active {
+        spans.push(Span::styled("▏", style::accent()));
+    }
+    if !count.is_empty() {
+        spans.push(Span::styled(count, style::dim()));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+#[derive(Default)]
+pub(crate) struct TranscriptOverlayState {
+    pub open: bool,
+    /// Lines scrolled back from the tail (`0` = bottom, `max_scroll` = top).
+    pub scroll: u16,
+    pub max_scroll: u16,
+    pub page_height: u16,
+    pub search_active: bool,
+    pub search_query: String,
+    pub search_selected: usize,
+}
+
+impl TranscriptOverlayState {
+    pub(crate) fn open(&mut self) {
+        self.open = true;
+        self.scroll = 0;
+        self.search_active = false;
+        self.search_query.clear();
+        self.search_selected = 0;
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+        self.scroll = 0;
+        self.search_active = false;
+        self.search_query.clear();
+        self.search_selected = 0;
+    }
+
+    fn jump_to_line(&mut self, line_idx: usize, total: usize, page: usize, center: bool) {
+        let max_scroll = total.saturating_sub(page);
+        let target_offset = if center {
+            line_idx.saturating_sub(page / 2).min(max_scroll)
+        } else {
+            line_idx.min(max_scroll)
+        };
+        let from_bottom = max_scroll.saturating_sub(target_offset);
+        self.scroll = from_bottom.min(u16::MAX as usize) as u16;
+    }
+
+    fn sync_search_jump(&mut self, segments: &[&[Line<'static>]]) {
+        let total: usize = segments.iter().map(|s| s.len()).sum();
+        let page = self.page_height.max(1) as usize;
+        self.max_scroll = total.saturating_sub(page).min(u16::MAX as usize) as u16;
+        let matches = collect_segment_matches(segments, &self.search_query);
+        if let Some(&idx) = matches.get(self.search_selected.min(matches.len().saturating_sub(1))) {
+            self.jump_to_line(idx, total, page, true);
+        }
+    }
+
+    pub(crate) fn handle_key(&mut self, key: KeyEvent, segments: &[&[Line<'static>]]) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let total: usize = segments.iter().map(|s| s.len()).sum();
+        let page = self.page_height.max(1) as usize;
+        let max_scroll = total.saturating_sub(page).min(u16::MAX as usize) as u16;
+        self.max_scroll = max_scroll;
+        let page_step = page.saturating_sub(1).max(5).min(u16::MAX as usize) as u16;
+
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.close();
+            return;
+        }
+
+        if self.search_active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.search_active = false;
+                }
+                KeyCode::Enter => {
+                    self.search_active = false;
+                    self.sync_search_jump(segments);
+                }
+                KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl || alt => {
+                    let matches = collect_segment_matches(segments, &self.search_query);
+                    if !matches.is_empty() {
+                        self.search_selected = self.search_selected.saturating_sub(1);
+                        self.sync_search_jump(segments);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || ctrl || alt => {
+                    let matches = collect_segment_matches(segments, &self.search_query);
+                    if !matches.is_empty() {
+                        self.search_selected =
+                            (self.search_selected + 1).min(matches.len().saturating_sub(1));
+                        self.sync_search_jump(segments);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.search_query.pop();
+                    self.search_selected = 0;
+                    self.sync_search_jump(segments);
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.search_query.push(c);
+                    self.search_selected = 0;
+                    self.sync_search_jump(segments);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if key.code == KeyCode::Esc {
+            if !self.search_query.is_empty() {
+                self.search_query.clear();
+                self.search_selected = 0;
+            } else {
+                self.close();
+            }
+            return;
+        }
+        if (ctrl && key.code == KeyCode::Char('t')) || key.code == KeyCode::Char('q') {
+            self.close();
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('/') if !ctrl && !alt => {
+                self.search_active = true;
+                self.search_query.clear();
+                self.search_selected = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                self.scroll = self
+                    .scroll
+                    .min(max_scroll)
+                    .saturating_add(1)
+                    .min(max_scroll);
+            }
+            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                self.scroll = self.scroll.min(max_scroll).saturating_sub(1);
+            }
+            KeyCode::PageUp => {
+                self.scroll = self
+                    .scroll
+                    .min(max_scroll)
+                    .saturating_add(page_step)
+                    .min(max_scroll);
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.min(max_scroll).saturating_sub(page_step);
+            }
+            KeyCode::Home | KeyCode::Char('g') if !ctrl && !alt => {
+                self.scroll = max_scroll;
+            }
+            KeyCode::End | KeyCode::Char('G') if !ctrl && !alt => {
+                self.scroll = 0;
+            }
+            KeyCode::Char(']') if !ctrl && !alt => {
+                let targets = transcript_jump_targets(segments);
+                let cur_top =
+                    (max_scroll as usize).saturating_sub(self.scroll.min(max_scroll) as usize);
+                if let Some(pos) = next_jump_after(&targets, cur_top) {
+                    self.jump_to_line(pos, total, page, false);
+                }
+            }
+            KeyCode::Char('[') if !ctrl && !alt => {
+                let targets = transcript_jump_targets(segments);
+                let cur_top =
+                    (max_scroll as usize).saturating_sub(self.scroll.min(max_scroll) as usize);
+                if let Some(pos) = prev_jump_before(&targets, cur_top) {
+                    self.jump_to_line(pos, total, page, false);
+                }
+            }
+            KeyCode::Char('n') if ctrl || !self.search_query.is_empty() => {
+                if !self.search_query.is_empty() {
+                    let matches = collect_segment_matches(segments, &self.search_query);
+                    if !matches.is_empty() {
+                        self.search_selected =
+                            (self.search_selected + 1).min(matches.len().saturating_sub(1));
+                        self.sync_search_jump(segments);
+                    }
+                } else {
+                    let targets = transcript_jump_targets(segments);
+                    let cur_top =
+                        (max_scroll as usize).saturating_sub(self.scroll.min(max_scroll) as usize);
+                    if let Some(pos) = next_jump_after(&targets, cur_top) {
+                        self.jump_to_line(pos, total, page, false);
+                    }
+                }
+            }
+            KeyCode::Char('p') if ctrl => {
+                if !self.search_query.is_empty() {
+                    let matches = collect_segment_matches(segments, &self.search_query);
+                    if !matches.is_empty() {
+                        self.search_selected = self.search_selected.saturating_sub(1);
+                        self.sync_search_jump(segments);
+                    }
+                } else {
+                    let targets = transcript_jump_targets(segments);
+                    let cur_top =
+                        (max_scroll as usize).saturating_sub(self.scroll.min(max_scroll) as usize);
+                    if let Some(pos) = prev_jump_before(&targets, cur_top) {
+                        self.jump_to_line(pos, total, page, false);
+                    }
+                }
+            }
+            KeyCode::Char('N') if !ctrl && !alt && !self.search_query.is_empty() => {
+                let matches = collect_segment_matches(segments, &self.search_query);
+                if !matches.is_empty() {
+                    self.search_selected = self.search_selected.saturating_sub(1);
+                    self.sync_search_jump(segments);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn draw(&mut self, f: &mut Frame, area: Rect, segments: &[&[Line<'static>]]) -> u16 {
+        let total: usize = segments.iter().map(|s| s.len()).sum();
+        let search_visible = self.search_active || !self.search_query.is_empty();
+        let probe = overlay_block("Transcript").inner(area);
+        let body_h = if probe.height >= 3 && search_visible {
+            probe.height - 2
+        } else if probe.height >= 2 {
+            probe.height - 1
+        } else {
+            probe.height
+        };
+        self.page_height = body_h.max(1);
+        let max_scroll = total.saturating_sub(body_h as usize);
+        self.max_scroll = max_scroll.min(u16::MAX as usize) as u16;
+        self.scroll = self.scroll.min(self.max_scroll);
+        let top_offset = max_scroll.saturating_sub(self.scroll as usize);
+        let pct = scroll_percent(top_offset, max_scroll);
+        let block = overlay_block(format!("Transcript ({pct}%)"));
+        let inner = block.inner(area);
+        f.render_widget(Clear, area);
+        f.render_widget(block, area);
+        if inner.height == 0 || inner.width == 0 {
+            return 0;
+        }
+        let (search_area, body_area, footer_area) = if inner.height >= 3 && search_visible {
+            let [s, b, ft] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+            (Some(s), b, Some(ft))
+        } else if inner.height >= 2 {
+            let [b, ft] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+            (None, b, Some(ft))
+        } else {
+            (None, inner, None)
+        };
+
+        if let Some(sa) = search_area {
+            let match_count = collect_segment_matches(segments, &self.search_query).len();
+            render_search_bar(
+                f,
+                sa,
+                &self.search_query,
+                self.search_selected,
+                match_count,
+                self.search_active,
+            );
+        }
+
+        if self.search_query.trim().is_empty() {
+            draw_pane_segments(f, body_area, segments, self.scroll);
+        } else {
+            let height = body_area.height as usize;
+            let offset = total
+                .saturating_sub(height)
+                .saturating_sub(self.scroll as usize);
+            let end = (offset + height).min(total);
+            let mut visible = Vec::with_capacity(end.saturating_sub(offset));
+            let mut cursor = 0usize;
+            for seg in segments {
+                let seg_end = cursor + seg.len();
+                if seg_end > offset && cursor < end {
+                    let local_start = offset.saturating_sub(cursor);
+                    let local_end = (end - cursor).min(seg.len());
+                    for line in &seg[local_start..local_end] {
+                        let (hl, _) = highlight_line_spans(line.clone(), &self.search_query);
+                        visible.push(hl);
+                    }
+                }
+                cursor = seg_end;
+                if cursor >= end {
+                    break;
+                }
+            }
+            f.render_widget(Paragraph::new(visible), body_area);
+        }
+
+        if let Some(footer) = footer_area {
+            let msg = if self.search_active {
+                "Type query · Enter apply · Up/Down or Ctrl+N/P step · Esc stop"
+            } else {
+                "Esc/Ctrl+T close · q · j/k/PgUp/PgDn · ]/[ turn · / search · g/G"
+            };
+            let hint = truncate(msg, footer.width as usize);
+            f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
+        }
+        self.max_scroll
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn draw_transcript_overlay(
     f: &mut Frame,
     area: Rect,
     lines: &[Line<'static>],
     scroll: u16,
 ) -> u16 {
-    let block = overlay_block("Transcript");
+    let mut state = TranscriptOverlayState {
+        open: true,
+        scroll,
+        ..Default::default()
+    };
+    state.draw(f, area, &[lines])
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DiffOverlayState {
+    pub lines: Vec<String>,
+    /// Lines scrolled down from the top (`0` = top, `max_scroll` = bottom).
+    pub scroll: u16,
+    pub max_scroll: u16,
+    pub page_height: u16,
+    pub last_width: usize,
+    pub search_active: bool,
+    pub search_query: String,
+    pub search_selected: usize,
+}
+
+impl DiffOverlayState {
+    pub(crate) fn new(lines: Vec<String>) -> Self {
+        Self {
+            lines,
+            scroll: 0,
+            max_scroll: 0,
+            page_height: 10,
+            last_width: 80,
+            search_active: false,
+            search_query: String::new(),
+            search_selected: 0,
+        }
+    }
+
+    fn rendered(&self) -> Vec<Line<'static>> {
+        crate::diff_render::render_diff(&self.lines, self.last_width.max(1))
+    }
+
+    fn collect_matches(styled: &[Line<'static>], query: &str) -> Vec<usize> {
+        collect_segment_matches(&[styled], query)
+    }
+
+    fn sync_search_jump(&mut self) {
+        let styled = self.rendered();
+        let page = self.page_height.max(1) as usize;
+        let max_scroll = styled.len().saturating_sub(page);
+        self.max_scroll = max_scroll.min(u16::MAX as usize) as u16;
+        let matches = Self::collect_matches(&styled, &self.search_query);
+        if let Some(&idx) = matches.get(self.search_selected.min(matches.len().saturating_sub(1))) {
+            let centered = idx.saturating_sub(page / 2).min(max_scroll);
+            self.scroll = centered.min(u16::MAX as usize) as u16;
+        }
+    }
+
+    /// Handle a key event; returns `false` when the overlay should close.
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let page = self.page_height.max(1) as usize;
+        let page_step = page.saturating_sub(1).max(10).min(u16::MAX as usize) as u16;
+
+        if ctrl && key.code == KeyCode::Char('c') {
+            return false;
+        }
+
+        if self.search_active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.search_active = false;
+                }
+                KeyCode::Enter => {
+                    self.search_active = false;
+                    self.sync_search_jump();
+                }
+                KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl || alt => {
+                    let styled = self.rendered();
+                    let matches = Self::collect_matches(&styled, &self.search_query);
+                    if !matches.is_empty() {
+                        self.search_selected = self.search_selected.saturating_sub(1);
+                        self.sync_search_jump();
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || ctrl || alt => {
+                    let styled = self.rendered();
+                    let matches = Self::collect_matches(&styled, &self.search_query);
+                    if !matches.is_empty() {
+                        self.search_selected =
+                            (self.search_selected + 1).min(matches.len().saturating_sub(1));
+                        self.sync_search_jump();
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.search_query.pop();
+                    self.search_selected = 0;
+                    self.sync_search_jump();
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.search_query.push(c);
+                    self.search_selected = 0;
+                    self.sync_search_jump();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.search_selected = 0;
+                    return true;
+                }
+                return false;
+            }
+            KeyCode::Char('q') if !ctrl && !alt => return false,
+            KeyCode::Char('/') if !ctrl && !alt => {
+                self.search_active = true;
+                self.search_query.clear();
+                self.search_selected = 0;
+            }
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page_step),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(page_step),
+            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                self.scroll = self.scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                self.scroll = self.scroll.saturating_add(1);
+            }
+            KeyCode::Home | KeyCode::Char('g') if !ctrl && !alt => self.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') if !ctrl && !alt => self.scroll = u16::MAX,
+            KeyCode::Char(']') if !ctrl && !alt => {
+                let styled = self.rendered();
+                let max_s = styled.len().saturating_sub(page).min(u16::MAX as usize) as u16;
+                self.max_scroll = max_s;
+                let targets = diff_jump_targets(&styled);
+                if let Some(pos) = next_jump_after(&targets, self.scroll.min(max_s) as usize) {
+                    self.scroll = (pos.min(u16::MAX as usize) as u16).min(max_s);
+                }
+            }
+            KeyCode::Char('[') if !ctrl && !alt => {
+                let styled = self.rendered();
+                let max_s = styled.len().saturating_sub(page).min(u16::MAX as usize) as u16;
+                self.max_scroll = max_s;
+                let targets = diff_jump_targets(&styled);
+                if let Some(pos) = prev_jump_before(&targets, self.scroll.min(max_s) as usize) {
+                    self.scroll = (pos.min(u16::MAX as usize) as u16).min(max_s);
+                }
+            }
+            KeyCode::Char('n') if ctrl || !self.search_query.is_empty() => {
+                let styled = self.rendered();
+                let max_s = styled.len().saturating_sub(page).min(u16::MAX as usize) as u16;
+                self.max_scroll = max_s;
+                if !self.search_query.is_empty() {
+                    let matches = Self::collect_matches(&styled, &self.search_query);
+                    if !matches.is_empty() {
+                        self.search_selected =
+                            (self.search_selected + 1).min(matches.len().saturating_sub(1));
+                        self.sync_search_jump();
+                    }
+                } else {
+                    let targets = diff_jump_targets(&styled);
+                    if let Some(pos) = next_jump_after(&targets, self.scroll.min(max_s) as usize) {
+                        self.scroll = (pos.min(u16::MAX as usize) as u16).min(max_s);
+                    }
+                }
+            }
+            KeyCode::Char('p') if ctrl => {
+                let styled = self.rendered();
+                let max_s = styled.len().saturating_sub(page).min(u16::MAX as usize) as u16;
+                self.max_scroll = max_s;
+                if !self.search_query.is_empty() {
+                    let matches = Self::collect_matches(&styled, &self.search_query);
+                    if !matches.is_empty() {
+                        self.search_selected = self.search_selected.saturating_sub(1);
+                        self.sync_search_jump();
+                    }
+                } else {
+                    let targets = diff_jump_targets(&styled);
+                    if let Some(pos) = prev_jump_before(&targets, self.scroll.min(max_s) as usize) {
+                        self.scroll = (pos.min(u16::MAX as usize) as u16).min(max_s);
+                    }
+                }
+            }
+            KeyCode::Char('N') if !ctrl && !alt && !self.search_query.is_empty() => {
+                let styled = self.rendered();
+                let matches = Self::collect_matches(&styled, &self.search_query);
+                if !matches.is_empty() {
+                    self.search_selected = self.search_selected.saturating_sub(1);
+                    self.sync_search_jump();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+pub(crate) fn draw_diff_overlay_state(
+    f: &mut Frame,
+    area: Rect,
+    state: &mut DiffOverlayState,
+) -> u16 {
+    let search_visible = state.search_active || !state.search_query.is_empty();
+    let probe = overlay_block("Git diff").inner(area);
+    let body_w = probe.width.max(1) as usize;
+    let body_h = if probe.height >= 3 && search_visible {
+        probe.height - 2
+    } else if probe.height >= 2 {
+        probe.height - 1
+    } else {
+        probe.height
+    };
+    state.last_width = body_w;
+    state.page_height = body_h.max(1);
+    let mut styled = crate::diff_render::render_diff(&state.lines, body_w);
+    let max_scroll = styled.len().saturating_sub(body_h as usize);
+    let max_u16 = max_scroll.min(u16::MAX as usize) as u16;
+    state.max_scroll = max_u16;
+    state.scroll = state.scroll.min(max_u16);
+    let pct = scroll_percent(state.scroll as usize, max_scroll);
+    let block = overlay_block(format!("Git diff ({pct}%)"));
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
         return 0;
     }
-    if inner.height >= 2 {
-        let [body_area, footer_area] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-        draw_pane(f, body_area, lines, scroll);
-        let hint = truncate(
-            "Esc/Ctrl+T close · PgUp/PgDn scroll · Home/End jump",
-            footer_area.width as usize,
-        );
-        f.render_widget(Paragraph::new(hint).style(style::dim()), footer_area);
-        (lines.len().min(u16::MAX as usize) as u16).saturating_sub(body_area.height)
+    let (search_area, body_area, footer_area) = if inner.height >= 3 && search_visible {
+        let [s, b, ft] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        (Some(s), b, Some(ft))
+    } else if inner.height >= 2 {
+        let [b, ft] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        (None, b, Some(ft))
     } else {
-        draw_pane(f, inner, lines, scroll);
-        (lines.len().min(u16::MAX as usize) as u16).saturating_sub(inner.height)
+        (None, inner, None)
+    };
+
+    let mut match_count = 0usize;
+    if !state.search_query.trim().is_empty() {
+        for line in &mut styled {
+            let owned = std::mem::take(line);
+            let (hl, matched) = highlight_line_spans(owned, &state.search_query);
+            *line = hl;
+            if matched {
+                match_count += 1;
+            }
+        }
     }
+    if let Some(sa) = search_area {
+        render_search_bar(
+            f,
+            sa,
+            &state.search_query,
+            state.search_selected,
+            match_count,
+            state.search_active,
+        );
+    }
+
+    f.render_widget(Paragraph::new(styled).scroll((state.scroll, 0)), body_area);
+    if let Some(footer) = footer_area {
+        let msg = if state.search_active {
+            "Type query · Enter apply · Up/Down or Ctrl+N/P step · Esc stop"
+        } else {
+            "Esc/q close · j/k/PgUp/PgDn scroll · ]/[ hunk · / search · g/G jump"
+        };
+        let hint = truncate(msg, footer.width as usize);
+        f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
+    }
+    max_u16
 }
 
 /// Scrollable colored diff viewer for `/diff`. Wraps long lines and adds syntax emphasis.
 /// Returns the max scroll offset.
+#[cfg(test)]
 pub(crate) fn draw_diff_overlay(f: &mut Frame, area: Rect, lines: &[String], scroll: u16) -> u16 {
-    let block = overlay_block("Git diff");
-    let inner = block.inner(area);
-    f.render_widget(Clear, area);
-    f.render_widget(block, area);
-    if inner.height == 0 || inner.width == 0 {
-        return 0;
-    }
-    let (body_area, footer_area) = if inner.height >= 2 {
-        let [body, footer] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-        (body, Some(footer))
-    } else {
-        (inner, None)
+    let mut state = DiffOverlayState {
+        lines: lines.to_vec(),
+        scroll,
+        max_scroll: 0,
+        page_height: area.height.max(1),
+        last_width: area.width.max(1) as usize,
+        search_active: false,
+        search_query: String::new(),
+        search_selected: 0,
     };
-    let width = body_area.width.max(1) as usize;
-    let styled = crate::diff_render::render_diff(lines, width);
-    let max = (styled.len().min(u16::MAX as usize) as u16).saturating_sub(body_area.height);
-    f.render_widget(
-        Paragraph::new(styled).scroll((scroll.min(max), 0)),
-        body_area,
-    );
-    if let Some(footer) = footer_area {
-        let hint = truncate(
-            "Esc/q close · Up/Down/j/k/PgUp/PgDn scroll · g/G jump",
-            footer.width as usize,
-        );
-        f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
-    }
-    max
+    draw_diff_overlay_state(f, area, &mut state)
 }
 
 /// Ctrl+F transcript search overlay.
@@ -875,7 +1756,7 @@ pub(crate) fn draw_permission(
             Span::styled("[d] Deny", style::error()),
         ]),
         Line::styled(
-            "1 = allow once · 2 = always · 3 = deny · Esc = deny",
+            "1 = allow once · 2 = always · 3 = allow prefix · 4/Esc = deny",
             style::dim(),
         ),
         Line::styled(
@@ -1499,5 +2380,190 @@ mod tests {
             ..Default::default()
         });
         assert!(onboard_hint.contains("Esc Skip for now"), "{onboard_hint}");
+    }
+
+    #[test]
+    fn permission_keys_statusline_config_and_queue_strip_work() {
+        assert!(PERMISSION_KEYS.contains("p/3 allow prefix"));
+        assert!(PERMISSION_KEYS.contains("d/4/Esc deny"));
+
+        let data = StatuslineData {
+            project: "freedas",
+            branch: "main",
+            agent: "build",
+            model: "anthropic/claude-sonnet-4",
+            usage: (1200, 300, 0.04),
+            session: Some("ses_01ABCDEF"),
+            collab_plan: true,
+            auto: true,
+            manual: false,
+            sandbox: true,
+            relay: true,
+            context_pct: Some(42),
+        };
+        let default_status = status_right_with_config(None, &data, 120);
+        assert!(default_status.contains("plan · auto · sandbox on · relay on · ctx 42%"));
+
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(status_right_with_config(Some(&empty), &data, 120), "");
+
+        let custom = vec!["model".into(), "branch".into(), "ctx".into(), "cost".into()];
+        let custom_status = status_right_with_config(Some(&custom), &data, 120);
+        assert_eq!(
+            custom_status,
+            "anthropic/claude-sonnet-4 · main · ctx 42% · $0.04"
+        );
+
+        let previews = vec![
+            ("first queued message".to_string(), 1usize),
+            ("second message".to_string(), 0usize),
+        ];
+        assert_eq!(queue_strip_height(previews.len(), 20), 2);
+        assert_eq!(queue_strip_height(5, 20), 3);
+        assert_eq!(queue_strip_height(0, 20), 0);
+        assert_eq!(queue_strip_height(2, 5), 0);
+
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut term = Terminal::new(TestBackend::new(80, 4)).unwrap();
+        term.draw(|f| draw_queue_strip(f, f.area(), &previews))
+            .unwrap();
+        let buf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf.contains("queued (1/2)"), "{buf}");
+        assert!(buf.contains("Alt+Up edit"), "{buf}");
+        assert!(buf.contains("[1 image]"), "{buf}");
+        assert!(buf.contains("first queued message"), "{buf}");
+        assert!(buf.contains("queued (2/2)"), "{buf}");
+        assert!(buf.contains("second message"), "{buf}");
+    }
+
+    #[test]
+    fn diff_and_transcript_overlays_support_navigation_jumps_search_and_pct() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let diff_lines = vec![
+            "diff --git a/a.rs b/a.rs".to_string(),
+            "@@ -1,3 +1,3 @@".to_string(),
+            "-old line".to_string(),
+            "+new line alpha".to_string(),
+            " context".to_string(),
+            "@@ -20,3 +20,3 @@".to_string(),
+            " context 2".to_string(),
+            " context 3".to_string(),
+            "diff --git a/b.rs b/b.rs".to_string(),
+            "@@ -5,3 +5,3 @@".to_string(),
+            "+target needle line".to_string(),
+            " trailing".to_string(),
+        ];
+        let mut diff_state = DiffOverlayState::new(diff_lines);
+        let mut term = Terminal::new(TestBackend::new(60, 7)).unwrap();
+        term.draw(|f| {
+            let _ = draw_diff_overlay_state(f, f.area(), &mut diff_state);
+        })
+        .unwrap();
+        assert!(diff_state.max_scroll > 0);
+        let initial_buf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(initial_buf.contains("Git diff (0%)"), "{initial_buf}");
+
+        assert!(diff_state.handle_key(KeyEvent::from(KeyCode::Char('j'))));
+        assert_eq!(diff_state.scroll, 1);
+        assert!(diff_state.handle_key(KeyEvent::from(KeyCode::Char('k'))));
+        assert_eq!(diff_state.scroll, 0);
+        assert!(diff_state.handle_key(KeyEvent::from(KeyCode::Char(']'))));
+        assert!(diff_state.scroll > 0);
+        assert!(diff_state.handle_key(KeyEvent::from(KeyCode::End)));
+        term.draw(|f| {
+            let _ = draw_diff_overlay_state(f, f.area(), &mut diff_state);
+        })
+        .unwrap();
+        let end_buf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(end_buf.contains("Git diff (100%)"), "{end_buf}");
+
+        assert!(diff_state.handle_key(KeyEvent::from(KeyCode::Char('/'))));
+        for ch in "needle".chars() {
+            assert!(diff_state.handle_key(KeyEvent::from(KeyCode::Char(ch))));
+        }
+        assert!(diff_state.handle_key(KeyEvent::from(KeyCode::Enter)));
+        assert!(!diff_state.search_active);
+        assert_eq!(diff_state.search_query, "needle");
+        assert!(!diff_state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(!diff_state.handle_key(KeyEvent::from(KeyCode::Char('q'))));
+
+        let t_lines: Vec<Line<'static>> = vec![
+            Line::raw("› first turn"),
+            Line::raw("answer one"),
+            Line::raw("line three"),
+            Line::raw("⏺ bash echo hi"),
+            Line::raw("✔ ok"),
+            Line::raw("› second turn"),
+            Line::raw("target answer body"),
+            Line::raw("line eight"),
+            Line::raw("line nine"),
+        ];
+        let segs = [t_lines.as_slice(), &[], &[]];
+        let mut t_state = TranscriptOverlayState {
+            open: true,
+            scroll: 0,
+            ..Default::default()
+        };
+        term.draw(|f| {
+            let _ = t_state.draw(f, f.area(), &segs);
+        })
+        .unwrap();
+        let t_bottom: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(t_bottom.contains("Transcript (100%)"), "{t_bottom}");
+
+        t_state.handle_key(KeyEvent::from(KeyCode::Home), &segs);
+        term.draw(|f| {
+            let _ = t_state.draw(f, f.area(), &segs);
+        })
+        .unwrap();
+        let t_top: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(t_top.contains("Transcript (0%)"), "{t_top}");
+        t_state.handle_key(KeyEvent::from(KeyCode::Char(']')), &segs);
+        assert!(t_state.scroll < t_state.max_scroll);
+        t_state.handle_key(KeyEvent::from(KeyCode::Char('/')), &segs);
+        for ch in "target".chars() {
+            t_state.handle_key(KeyEvent::from(KeyCode::Char(ch)), &segs);
+        }
+        t_state.handle_key(KeyEvent::from(KeyCode::Enter), &segs);
+        assert_eq!(t_state.search_query, "target");
+        t_state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &segs,
+        );
+        assert!(!t_state.open);
     }
 }
