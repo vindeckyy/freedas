@@ -285,13 +285,17 @@ impl Provider for MissingProvider {
     }
 }
 
+fn provider_base_url_env(provider_id: &str) -> Option<&'static str> {
+    match freedas_provider::credentials::normalize_provider_id(provider_id) {
+        "anthropic" => Some("ANTHROPIC_BASE_URL"),
+        "openai" | "openai-responses" => Some("OPENAI_BASE_URL"),
+        "openai-codex" => Some("OPENAI_CODEX_BASE_URL"),
+        _ => None,
+    }
+}
+
 fn invalid_env_base_reason(provider_id: &str) -> Option<String> {
-    let var = match freedas_provider::credentials::normalize_provider_id(provider_id) {
-        "anthropic" => "ANTHROPIC_BASE_URL",
-        "openai" | "openai-responses" => "OPENAI_BASE_URL",
-        "openai-codex" => "OPENAI_CODEX_BASE_URL",
-        _ => return None,
-    };
+    let var = provider_base_url_env(provider_id)?;
     let val = std::env::var(var).ok()?;
     let trimmed = val.trim();
     if !trimmed.is_empty() && !freedas_provider::endpoint_url_ok(trimmed) {
@@ -301,6 +305,16 @@ fn invalid_env_base_reason(provider_id: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn has_loopback_env_base(provider_id: &str) -> bool {
+    let Some(var) = provider_base_url_env(provider_id) else {
+        return false;
+    };
+    std::env::var(var).ok().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && freedas_provider::is_loopback_url(trimmed)
+    })
 }
 
 impl Runner {
@@ -1904,6 +1918,7 @@ impl Runner {
             );
             let mut buf = StepBuffer::default();
             let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+            let mut reasoning_items: Vec<serde_json::Value> = Vec::new();
             let mut usage = UsageTotals::default();
             let mut stream_error: Option<String> = None;
             while let Some(event) = stream.next().await {
@@ -1926,6 +1941,9 @@ impl Runner {
                             p(format!("\u{3}{t}"));
                         }
                         buf.reasoning.push_str(&t);
+                    }
+                    Ok(ChatEvent::ReasoningItem(item)) => {
+                        reasoning_items.push(item);
                     }
                     Ok(ChatEvent::ToolCallStart { id, name }) => {
                         tool_calls.push((id, name, serde_json::Value::Null));
@@ -1967,12 +1985,11 @@ impl Runner {
                 "text",
                 &serde_json::json!({"text": buf.text}),
             );
-            self.persist_part(
-                &session_id,
-                &assistant_msg,
-                "reasoning",
-                &serde_json::json!({"text": buf.reasoning}),
-            );
+            let mut reasoning_part = serde_json::json!({"text": buf.reasoning});
+            if !reasoning_items.is_empty() {
+                reasoning_part["items"] = serde_json::Value::Array(reasoning_items.clone());
+            }
+            self.persist_part(&session_id, &assistant_msg, "reasoning", &reasoning_part);
             let calls: Vec<serde_json::Value> = tool_calls
                 .iter()
                 .map(|(id, name, args)| {
@@ -2068,10 +2085,13 @@ impl Runner {
                 // The visible reply is already persisted as a text part.
                 // Keep it in the request context as well: the gate nudge and
                 // the next step must see what the model just said.
-                if !buf.final_text.trim().is_empty() {
+                if !buf.final_text.trim().is_empty() || !reasoning_items.is_empty() {
                     messages.push(
                         Some(assistant_msg.clone()),
-                        ChatMessage::new("assistant", buf.final_text.clone()),
+                        ChatMessage {
+                            reasoning_items: reasoning_items.clone(),
+                            ..ChatMessage::new("assistant", buf.final_text.clone())
+                        },
                     );
                 }
                 // Standards gate: runs once an edit batch ends without more
@@ -2253,6 +2273,7 @@ impl Runner {
                         .collect(),
                     tool_call_id: None,
                     images: Vec::new(),
+                    reasoning_items: reasoning_items.clone(),
                 },
             );
             // Every branch that produces a tool result persists it, so resume
@@ -2696,6 +2717,7 @@ impl Runner {
                                     // the parent's stream.
                                     interactive: interactive.clone(),
                                     collaboration_mode,
+                                    ephemeral,
                                     ..Default::default()
                                 },
                                 cancel.clone(),
@@ -3256,6 +3278,7 @@ impl Runner {
                     let mut m = m.clone();
                     m.tool_calls.clear();
                     m.tool_call_id = None;
+                    m.reasoning_items.clear();
                     m
                 })
                 .collect();
@@ -3543,6 +3566,7 @@ impl Runner {
                     .map(|mut m| {
                         m.tool_calls.clear();
                         m.tool_call_id = None;
+                        m.reasoning_items.clear();
                         m
                     })
                     .collect::<Vec<_>>()
@@ -4450,12 +4474,18 @@ fn stored_message(role: &str, parts: &[(String, serde_json::Value)]) -> Option<S
     let mut text = String::new();
     let mut images: Vec<freedas_provider::ImageInput> = Vec::new();
     let mut calls: Vec<ToolCallRef> = Vec::new();
+    let mut reasoning_items: Vec<serde_json::Value> = Vec::new();
     let mut call_id: Option<String> = None;
     for (kind, data) in parts {
         match kind.as_str() {
             "text" => {
                 if let Some(t) = data["text"].as_str() {
                     text.push_str(t);
+                }
+            }
+            "reasoning" => {
+                if let Some(items) = data["items"].as_array() {
+                    reasoning_items.extend(items.iter().cloned());
                 }
             }
             "images" => {
@@ -4492,12 +4522,18 @@ fn stored_message(role: &str, parts: &[(String, serde_json::Value)]) -> Option<S
     if role == "system" {
         return (!text.trim().is_empty()).then_some(Stored::System(text));
     }
-    if text.trim().is_empty() && images.is_empty() && calls.is_empty() && call_id.is_none() {
+    if text.trim().is_empty()
+        && images.is_empty()
+        && calls.is_empty()
+        && call_id.is_none()
+        && reasoning_items.is_empty()
+    {
         return None;
     }
     let mut msg = ChatMessage::new(role, text);
     msg.tool_calls = calls;
     msg.images = images;
+    msg.reasoning_items = reasoning_items;
     if role == "tool" {
         msg.tool_call_id = Some(call_id?);
     }
@@ -4602,7 +4638,10 @@ fn pair_tool_results_tracked(
         m.role != "tool" || m.tool_call_id.as_ref().is_some_and(|id| calls.contains(id))
     });
     messages.retain(|(_, m)| {
-        m.role != "assistant" || !m.content.is_empty() || !m.tool_calls.is_empty()
+        m.role != "assistant"
+            || !m.content.is_empty()
+            || !m.tool_calls.is_empty()
+            || !m.reasoning_items.is_empty()
     });
     messages
 }
@@ -5212,7 +5251,8 @@ impl Runner {
         }
         let key =
             freedas_provider::oauth::access_token_for(&self.paths.data_dir, &provider_id).await;
-        let requires_key = !matches!(provider_id.as_str(), "ollama" | "lmstudio");
+        let requires_key = !matches!(provider_id.as_str(), "ollama" | "lmstudio")
+            && !has_loopback_env_base(&provider_id);
         if !is_custom && requires_key && key.is_none() {
             return None;
         }
@@ -10822,5 +10862,220 @@ for line in sys.stdin:
             with_img_tokens >= base_tokens + 1_024,
             "expected non-zero realistic image tokens, got base={base_tokens}, with_img={with_img_tokens}"
         );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_task_subagent_skips_shadow_snapshots() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(init.success());
+
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_ref = step.clone();
+        let (base, log) = start_mock_http(move |_req| {
+            let n = step_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match n {
+                0 => {
+                    let args_json =
+                        r#"{"agent":"general","prompt":"write sub.txt"}"#.replace('"', "\\\"");
+                    (
+                        200,
+                        "text/event-stream",
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_task_1\",\"type\":\"function\",\"function\":{{\"name\":\"task\",\"arguments\":\"{args_json}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                        ),
+                    )
+                }
+                1 => {
+                    let args_json = r#"{"path":"sub.txt","content":"from-sub"}"#.replace('"', "\\\"");
+                    (
+                        200,
+                        "text/event-stream",
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_write_1\",\"type\":\"function\",\"function\":{{\"name\":\"write\",\"arguments\":\"{args_json}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                        ),
+                    )
+                }
+                2 => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"subagent wrote sub.txt\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                ),
+                _ => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"parent done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                ),
+            }
+        })
+        .await;
+
+        let mut cfg = Config {
+            small_model: Some("fake/fake-1".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-ephem-sub").unwrap();
+
+        let cat = vec![ModelInfo {
+            provider: "mockprov".into(),
+            id: "m1".into(),
+            name: "m1".into(),
+            context: 128_000,
+            max_output: 8_000,
+            cost_input: 0.1,
+            cost_output: 0.2,
+            cost_cache_read: 0.0,
+            cost_cache_write: 0.0,
+            tools: true,
+            reasoning: false,
+            vision: false,
+            quality: 0.9,
+            tier: "mid".into(),
+            variants: std::borrow::Cow::Borrowed(&[]),
+        }];
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(db, paths.clone(), cfg, cat);
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("mockprov/m1".into()),
+                    prompt: "delegate write".into(),
+                    auto: true,
+                    ephemeral: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+        assert_eq!(res.text, "parent done");
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub.txt")).unwrap(),
+            "from-sub"
+        );
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert!(
+            reqs[3]
+                .body
+                .contains("subagent general done: subagent wrote sub.txt"),
+            "expected parent step 2 to receive subagent result: {}",
+            reqs[3].body
+        );
+        assert!(
+            !paths.data_dir.join("snapshots").exists(),
+            "ephemeral subagent must not create shadow snapshots"
+        );
+    }
+
+    #[tokio::test]
+    async fn summarize_with_provider_calls_loopback_env_without_api_key() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let (openai_base, openai_log) = start_mock_http(|_req| {
+            (
+                200,
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"OPENAI_LOOPBACK_SUMMARY\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_string(),
+            )
+        })
+        .await;
+        let (anthropic_base, anthropic_log) = start_mock_http(|_req| {
+            (
+                200,
+                "text/event-stream",
+                concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ANTHROPIC_LOOPBACK_SUMMARY\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                )
+                .to_string(),
+            )
+        })
+        .await;
+
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_TEST_PROVIDER", None),
+            ("OPENAI_API_KEY", None),
+            ("ANTHROPIC_API_KEY", None),
+            ("OPENAI_BASE_URL", Some(&openai_base)),
+            ("ANTHROPIC_BASE_URL", Some(&anthropic_base)),
+        ]);
+
+        let (_dir, _root, runner) = temp_runner(Config::default());
+        let (sum_openai, _) = runner
+            .summarize_with_provider("user: test\nassistant: ok", "openai/gpt-4o-mini", None)
+            .await
+            .expect("loopback openai summary should succeed without api key");
+        assert_eq!(sum_openai, "OPENAI_LOOPBACK_SUMMARY");
+        assert_eq!(openai_log.lock().unwrap().len(), 1);
+
+        let (sum_anth, _) = runner
+            .summarize_with_provider(
+                "user: test\nassistant: ok",
+                "anthropic/claude-haiku-4-5",
+                None,
+            )
+            .await
+            .expect("loopback anthropic summary should succeed without api key");
+        assert_eq!(sum_anth, "ANTHROPIC_LOOPBACK_SUMMARY");
+        assert_eq!(anthropic_log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stored_message_and_pair_preserve_reasoning_items() {
+        let item = serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "thought"}],
+            "encrypted_content": "enc_123"
+        });
+        let stored = stored_message(
+            "assistant",
+            &[(
+                "reasoning".to_string(),
+                serde_json::json!({"text": "thought", "items": [item.clone()]}),
+            )],
+        )
+        .expect("assistant message with reasoning items should be retained");
+        let Stored::Chat(msg) = stored else {
+            panic!("expected chat message");
+        };
+        assert_eq!(msg.reasoning_items, vec![item.clone()]);
+        let paired = pair_tool_results(vec![ChatMessage::new("user", "hi"), msg]);
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[1].reasoning_items, vec![item]);
     }
 }

@@ -1,7 +1,7 @@
 //! OpenAI Responses API (`/v1/responses`) streaming provider adapter.
 
 use async_trait::async_trait;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -134,6 +134,58 @@ struct ResponsesHandler {
     usage_emitted: bool,
     finished: bool,
     errored: bool,
+    saw_reasoning_item_done: bool,
+    seen_reasoning_ids: BTreeSet<String>,
+}
+
+fn normalize_reasoning_item(item: &serde_json::Value) -> Option<serde_json::Value> {
+    if item.get("type").and_then(|t| t.as_str()) != Some("reasoning") {
+        return None;
+    }
+    let encrypted = item
+        .get("encrypted_content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let summary_arr = item.get("summary").and_then(|v| v.as_array());
+    let content_arr = item.get("content").and_then(|v| v.as_array());
+    let has_summary = summary_arr.is_some_and(|a| !a.is_empty());
+    let has_content = content_arr.is_some_and(|a| !a.is_empty());
+    if encrypted.is_none() && !has_summary && !has_content {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), serde_json::json!("reasoning"));
+    if let Some(id) = item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("id".into(), serde_json::json!(id));
+    }
+    obj.insert(
+        "summary".into(),
+        serde_json::Value::Array(summary_arr.cloned().unwrap_or_default()),
+    );
+    if let Some(content) = content_arr {
+        obj.insert("content".into(), serde_json::Value::Array(content.clone()));
+    }
+    if let Some(enc) = encrypted {
+        obj.insert("encrypted_content".into(), serde_json::json!(enc));
+    }
+    Some(serde_json::Value::Object(obj))
+}
+
+fn is_responses_reasoning_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let short = lower.rsplit('/').next().unwrap_or(&lower);
+    short.starts_with("gpt-5")
+        || short == "o1"
+        || short.starts_with("o1-")
+        || short == "o3"
+        || short.starts_with("o3-")
+        || short == "o4"
+        || short.starts_with("o4-")
+        || short.contains("codex")
 }
 
 impl ResponsesHandler {
@@ -318,38 +370,66 @@ impl SseHandler for ResponsesHandler {
             }
             "response.output_item.done" => {
                 let item = &v["item"];
-                if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
-                    let item_id = item.get("id").and_then(|s| s.as_str()).unwrap_or("");
-                    if let Some(call) = self.calls.get_mut(item_id) {
-                        if let Some(full) = item.get("arguments").and_then(|a| a.as_str())
-                            && !full.is_empty()
-                        {
-                            call.args = full.to_string();
+                match item.get("type").and_then(|t| t.as_str()) {
+                    Some("reasoning") => {
+                        if let Some(normalized) = normalize_reasoning_item(item) {
+                            if let Some(id) = normalized.get("id").and_then(|s| s.as_str()) {
+                                self.seen_reasoning_ids.insert(id.to_string());
+                            }
+                            self.saw_reasoning_item_done = true;
+                            out.push(Ok(ChatEvent::ReasoningItem(normalized)));
                         }
-                        Self::flush_call(call, &mut out);
-                    } else if let Some(name) = item.get("name").and_then(|s| s.as_str()) {
-                        let call_id = item
-                            .get("call_id")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or(item_id)
-                            .to_string();
-                        let args_str = item.get("arguments").and_then(|s| s.as_str()).unwrap_or("");
-                        out.push(Ok(ChatEvent::ToolCallStart {
-                            id: call_id.clone(),
-                            name: name.to_string(),
-                        }));
-                        let mut call = PendingCall {
-                            call_id,
-                            name: name.to_string(),
-                            args: args_str.to_string(),
-                            emitted_end: false,
-                        };
-                        Self::flush_call(&mut call, &mut out);
                     }
+                    Some("function_call") => {
+                        let item_id = item.get("id").and_then(|s| s.as_str()).unwrap_or("");
+                        if let Some(call) = self.calls.get_mut(item_id) {
+                            if let Some(full) = item.get("arguments").and_then(|a| a.as_str())
+                                && !full.is_empty()
+                            {
+                                call.args = full.to_string();
+                            }
+                            Self::flush_call(call, &mut out);
+                        } else if let Some(name) = item.get("name").and_then(|s| s.as_str()) {
+                            let call_id = item
+                                .get("call_id")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or(item_id)
+                                .to_string();
+                            let args_str =
+                                item.get("arguments").and_then(|s| s.as_str()).unwrap_or("");
+                            out.push(Ok(ChatEvent::ToolCallStart {
+                                id: call_id.clone(),
+                                name: name.to_string(),
+                            }));
+                            let mut call = PendingCall {
+                                call_id,
+                                name: name.to_string(),
+                                args: args_str.to_string(),
+                                emitted_end: false,
+                            };
+                            Self::flush_call(&mut call, &mut out);
+                        }
+                    }
+                    _ => {}
                 }
             }
             "response.completed" | "response.incomplete" => {
                 let resp = &v["response"];
+                if !self.saw_reasoning_item_done
+                    && let Some(output) = resp.get("output").and_then(|o| o.as_array())
+                {
+                    for item in output {
+                        if let Some(normalized) = normalize_reasoning_item(item) {
+                            let is_dup = normalized
+                                .get("id")
+                                .and_then(|s| s.as_str())
+                                .is_some_and(|id| !self.seen_reasoning_ids.insert(id.to_string()));
+                            if !is_dup {
+                                out.push(Ok(ChatEvent::ReasoningItem(normalized)));
+                            }
+                        }
+                    }
+                }
                 if let Some(usage) = resp.get("usage").filter(|u| u.is_object()) {
                     let input = usage
                         .get("input_tokens")
@@ -519,6 +599,9 @@ impl Provider for OpenAiResponses {
                     }));
                 }
                 "assistant" => {
+                    for item in &m.reasoning_items {
+                        input_items.push(item.clone());
+                    }
                     if !m.content.is_empty() {
                         input_items.push(serde_json::json!({
                             "type": "message",
@@ -557,15 +640,28 @@ impl Provider for OpenAiResponses {
                 }
             }
         }
+        let reasoning_effort = request
+            .model
+            .variant
+            .as_deref()
+            .and_then(map_reasoning_effort);
+        let reasoning_disabled = reasoning_effort == Some("none");
+        let has_replayed_reasoning = request
+            .messages
+            .iter()
+            .any(|m| !m.reasoning_items.is_empty());
+        let reasoning_active = reasoning_effort.is_some_and(|e| e != "none")
+            || (!reasoning_disabled
+                && (self.chatgpt_codex
+                    || is_responses_reasoning_model(&request.model.id)
+                    || has_replayed_reasoning));
+
         let mut body = serde_json::Map::new();
         body.insert("model".into(), serde_json::json!(request.model.id));
-        if self.chatgpt_codex {
+        if self.chatgpt_codex || reasoning_active {
             body.insert("store".into(), serde_json::json!(false));
-            body.insert(
-                "instructions".into(),
-                serde_json::json!(instructions.join("\n\n")),
-            );
-        } else if !instructions.is_empty() {
+        }
+        if self.chatgpt_codex || !instructions.is_empty() {
             body.insert(
                 "instructions".into(),
                 serde_json::json!(instructions.join("\n\n")),
@@ -591,12 +687,16 @@ impl Provider for OpenAiResponses {
                 .collect();
             body.insert("tools".into(), serde_json::json!(tools));
         }
-        if let Some(variant) = request.model.variant.as_deref()
-            && let Some(effort) = map_reasoning_effort(variant)
-        {
+        if let Some(effort) = reasoning_effort {
             body.insert(
                 "reasoning".into(),
                 serde_json::json!({"effort": effort, "summary": "auto"}),
+            );
+        }
+        if reasoning_active {
+            body.insert(
+                "include".into(),
+                serde_json::json!(["reasoning.encrypted_content"]),
             );
         }
         if let Some(schema) = &request.output_schema {
@@ -629,6 +729,8 @@ impl Provider for OpenAiResponses {
             usage_emitted: false,
             finished: false,
             errored: false,
+            saw_reasoning_item_done: false,
+            seen_reasoning_ids: BTreeSet::new(),
         };
         let resp = send_with_retry_for(&cancel, self.auth_provider.as_deref(), || {
             self.with_headers(

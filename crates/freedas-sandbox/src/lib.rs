@@ -361,24 +361,10 @@ pub fn macos_profile(policy: &SandboxPolicy) -> String {
     let toolchains = toolchain_paths();
     let (git_literals, git_subpaths) = git_user_read_paths();
     let darwin_folder = user_darwin_folder();
-    // Stock Rust and Homebrew commands live outside /usr: rustup shims in
-    // ~/.cargo and ~/.rustup, `cargo install` binaries in ~/.local/bin,
-    // Homebrew formulas under /opt/homebrew/{bin,opt,Cellar} and
-    // /usr/local/{bin,opt,Cellar}, and Xcode/CLT tools for /usr/bin/git.
-    // Allow read+exec only (never write) there; everything else stays
-    // deny-by-default.
-    let mut exec_rule = String::from(
-        "(allow process-exec (subpath \"/bin\") (subpath \"/usr/bin\") (subpath \"/usr/sbin\") \
-         (subpath \"/usr/local/bin\") (subpath \"/usr/local/opt\") (subpath \"/usr/local/Cellar\") \
-         (subpath \"/opt/homebrew/bin\") (subpath \"/opt/homebrew/opt\") (subpath \"/opt/homebrew/Cellar\") \
-         (subpath \"/opt/local/bin\") (subpath \"/opt/bin\") \
-         (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\")",
-    );
-    for p in &toolchains {
-        exec_rule.push_str(&format!(" (subpath \"{}\")", esc(p)));
-    }
-    exec_rule.push_str(")\n");
-    s.push_str(&exec_rule);
+    // Allow process-exec across system, toolchain, and workspace paths
+    // (matching Seatbelt base policy); `file-read*`, `file-write*`, and
+    // `network*` rules bound filesystem and network access.
+    s.push_str("(allow process-exec)\n");
     s.push_str("(allow process-fork)\n");
     if policy.allow_all_reads {
         eprintln!("freedas: sandbox: allowing all file reads because allow_all_reads is set");
@@ -1738,6 +1724,109 @@ mod tests {
                 assert!(!bad.exists());
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn can_run_seatbelt() -> bool {
+        if which("sandbox-exec").is_none() {
+            return false;
+        }
+        std::process::Command::new("sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "--", "/usr/bin/true"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn macos_profile_allows_process_exec_without_unbounding_fs_or_net() {
+        let p = macos_profile(&policy("deny"));
+        assert!(p.contains("(allow process-exec)\n"), "{p}");
+        assert!(!p.contains("(allow process-exec (subpath"), "{p}");
+        assert!(p.contains("(deny default)\n"), "{p}");
+        assert!(!p.contains("(allow file-read*)\n"), "{p}");
+        assert!(p.contains("(deny network*)\n"), "{p}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_allows_workspace_script_and_binary_exec() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !can_run_seatbelt() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("freedas-sbx-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(dir.join(".venv/bin")).unwrap();
+
+        let make_exec_script = |path: &Path, msg: &str| {
+            std::fs::write(path, format!("#!/bin/sh\necho {msg}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        make_exec_script(&dir.join("hello.sh"), "ws_script_ok");
+        make_exec_script(&dir.join("node_modules/.bin/tool"), "node_bin_ok");
+        make_exec_script(&dir.join(".venv/bin/tool"), "venv_bin_ok");
+
+        let bin_path = dir.join("target/debug/hello-bin");
+        std::fs::copy("/bin/echo", &bin_path).unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let root = dir.canonicalize().unwrap();
+        let pol = SandboxPolicy::for_mode("workspace-write", &root, &[], "deny", 5000).unwrap();
+
+        let run_in_sandbox = |prog: &str, args: &[&str]| {
+            let wrapped = wrap_command(&pol, prog, args).unwrap();
+            std::process::Command::new(&wrapped[0])
+                .args(&wrapped[1..])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+        };
+
+        let out_sh = run_in_sandbox("/bin/sh", &["-c", "./hello.sh"]);
+        assert!(
+            out_sh.status.success(),
+            "./hello.sh failed: stderr={}",
+            String::from_utf8_lossy(&out_sh.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_sh.stdout).trim(),
+            "ws_script_ok"
+        );
+
+        let out_node = run_in_sandbox("./node_modules/.bin/tool", &[]);
+        assert!(
+            out_node.status.success(),
+            "node_modules/.bin/tool failed: stderr={}",
+            String::from_utf8_lossy(&out_node.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_node.stdout).trim(),
+            "node_bin_ok"
+        );
+
+        let out_venv = run_in_sandbox("./.venv/bin/tool", &[]);
+        assert!(
+            out_venv.status.success(),
+            ".venv/bin/tool failed: stderr={}",
+            String::from_utf8_lossy(&out_venv.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_venv.stdout).trim(),
+            "venv_bin_ok"
+        );
+
+        let out_bin = run_in_sandbox("./target/debug/hello-bin", &["ws_bin_ok"]);
+        assert!(
+            out_bin.status.success(),
+            "./target/debug/hello-bin failed: stderr={}",
+            String::from_utf8_lossy(&out_bin.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out_bin.stdout).trim(), "ws_bin_ok");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

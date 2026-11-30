@@ -148,12 +148,31 @@ fn record_connect_status(
     );
 }
 
-fn record_tools_status(server_name: &str, outcome: Result<usize, &str>) {
+enum ListingKind {
+    Tools,
+    Prompts,
+}
+
+fn record_listing_status(
+    server_name: &str,
+    data_dir: Option<&std::path::Path>,
+    kind: ListingKind,
+    outcome: Result<usize, &str>,
+) {
+    let matches_scope = |entry_name: &str, entry_dir: &std::path::Path| {
+        entry_name == server_name && data_dir.is_some_and(|dir| entry_dir == dir)
+    };
     let mut map = runtime_statuses().lock().expect("mcp runtime statuses");
-    for entry in map.values_mut().filter(|e| e.server_name == server_name) {
+    for entry in map
+        .values_mut()
+        .filter(|e| matches_scope(&e.server_name, &e.data_dir))
+    {
         match outcome {
             Ok(n) => {
-                entry.tools = Some(n);
+                match kind {
+                    ListingKind::Tools => entry.tools = Some(n),
+                    ListingKind::Prompts => entry.prompts = Some(n),
+                }
                 entry.error = None;
             }
             Err(err) => {
@@ -163,31 +182,32 @@ fn record_tools_status(server_name: &str, outcome: Result<usize, &str>) {
     }
     if let Ok(n) = outcome {
         let mut cached = cache().lock().expect("mcp cache");
-        for entry in cached.values_mut().filter(|e| e.server_name == server_name) {
-            entry.tools = Some(n);
+        for entry in cached
+            .values_mut()
+            .filter(|e| matches_scope(&e.server_name, &e.data_dir))
+        {
+            match kind {
+                ListingKind::Tools => entry.tools = Some(n),
+                ListingKind::Prompts => entry.prompts = Some(n),
+            }
         }
     }
 }
 
-fn record_prompts_status(server_name: &str, outcome: Result<usize, &str>) {
-    let mut map = runtime_statuses().lock().expect("mcp runtime statuses");
-    for entry in map.values_mut().filter(|e| e.server_name == server_name) {
-        match outcome {
-            Ok(n) => {
-                entry.prompts = Some(n);
-                entry.error = None;
-            }
-            Err(err) => {
-                entry.error = Some(err.to_string());
-            }
-        }
-    }
-    if let Ok(n) = outcome {
-        let mut cached = cache().lock().expect("mcp cache");
-        for entry in cached.values_mut().filter(|e| e.server_name == server_name) {
-            entry.prompts = Some(n);
-        }
-    }
+fn record_tools_status(
+    server_name: &str,
+    data_dir: Option<&std::path::Path>,
+    outcome: Result<usize, &str>,
+) {
+    record_listing_status(server_name, data_dir, ListingKind::Tools, outcome);
+}
+
+fn record_prompts_status(
+    server_name: &str,
+    data_dir: Option<&std::path::Path>,
+    outcome: Result<usize, &str>,
+) {
+    record_listing_status(server_name, data_dir, ListingKind::Prompts, outcome);
 }
 
 /// Approval store for project-sourced MCP servers, mirroring the plugin trust
@@ -574,6 +594,7 @@ pub struct McpServer {
     pub client: RunningService<RoleClient, FreedasClientHandler>,
     /// Timeout bound applied to handshakes and calls (`0` = none).
     pub timeout_ms: u64,
+    data_dir: Option<std::path::PathBuf>,
 }
 
 /// A prompt advertised by an MCP server, exposed as the slash command
@@ -677,6 +698,7 @@ pub async fn connect_stdio_with_handler(
         name: name.to_string(),
         client,
         timeout_ms,
+        data_dir: None,
     })
 }
 
@@ -749,7 +771,7 @@ pub async fn connect_configured_with_options(
         record_connect_status(paths, name, cfg, Err(&err));
         return Err(err);
     }
-    let result = if let Some(url) = &cfg.url {
+    let mut result = if let Some(url) = &cfg.url {
         connect_http_with_handler(
             name,
             url,
@@ -772,6 +794,9 @@ pub async fn connect_configured_with_options(
     } else {
         Err(format!("no url or command for mcp server {name}"))
     };
+    if let Ok(ref mut server) = result {
+        server.data_dir = Some(paths.data_dir.clone());
+    }
     match &result {
         Ok(_) => record_connect_status(paths, name, cfg, Ok(())),
         Err(err) => record_connect_status(paths, name, cfg, Err(err)),
@@ -952,6 +977,7 @@ pub async fn connect_http_with_handler(
         name: name.to_string(),
         client,
         timeout_ms,
+        data_dir: None,
     })
 }
 
@@ -989,8 +1015,12 @@ async fn guarded_call<T>(
 pub async fn list_tools(server: &McpServer) -> Result<ListToolsResult, String> {
     let result = guarded_call(server, "tools/list", server.client.list_tools(None)).await;
     match &result {
-        Ok(res) => record_tools_status(&server.name, Ok(res.tools.len())),
-        Err(err) => record_tools_status(&server.name, Err(err)),
+        Ok(res) => record_tools_status(
+            &server.name,
+            server.data_dir.as_deref(),
+            Ok(res.tools.len()),
+        ),
+        Err(err) => record_tools_status(&server.name, server.data_dir.as_deref(), Err(err)),
     }
     result
 }
@@ -999,11 +1029,15 @@ pub async fn list_prompts(server: &McpServer) -> Result<Vec<String>, String> {
     let result = guarded_call(server, "prompts/list", server.client.list_prompts(None)).await;
     match &result {
         Ok(res) => {
-            record_prompts_status(&server.name, Ok(res.prompts.len()));
+            record_prompts_status(
+                &server.name,
+                server.data_dir.as_deref(),
+                Ok(res.prompts.len()),
+            );
             Ok(res.prompts.iter().map(|p| p.name.to_string()).collect())
         }
         Err(err) => {
-            record_prompts_status(&server.name, Err(err));
+            record_prompts_status(&server.name, server.data_dir.as_deref(), Err(err));
             Err(err.clone())
         }
     }
@@ -2041,5 +2075,92 @@ for line in sys.stdin:
 
         evict_cached(&paths, "once-srv");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_status_updates_are_scoped_by_data_dir() {
+        if !have_python() {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let server_script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"tools": {}, "prompts": {}},
+            "serverInfo": {"name": "scoped", "version": "1.0"},
+        }
+    elif method == "tools/list":
+        result = {"tools": [{"name": "ping", "description": "pong", "inputSchema": {"type": "object"}}]}
+    elif method == "prompts/list":
+        result = {"prompts": [{"name": "hello", "description": "hi"}]}
+    else:
+        if ident is None:
+            continue
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+"#;
+        let dir_a = unique_dir("scope-a");
+        let dir_b = unique_dir("scope-b");
+        let make_paths = |d: &std::path::Path| freedas_core::paths::Paths {
+            home: d.join("home"),
+            config_dir: d.join("cfg"),
+            data_dir: d.join("data"),
+            state_dir: d.join("state"),
+            cache_dir: d.join("cache"),
+            bin_dir: d.join("bin"),
+            project_root: d.to_path_buf(),
+        };
+        let paths_a = make_paths(&dir_a);
+        let paths_b = make_paths(&dir_b);
+        let cfg = McpServerConfig {
+            command: Some(vec![
+                "python3".into(),
+                "-c".into(),
+                server_script.trim().into(),
+            ]),
+            timeout_ms: 10_000,
+            ..McpServerConfig::default()
+        };
+
+        // Project B has a recorded connection status with no tools/prompts listed yet
+        // (and an error recorded) under the same server name "shared-srv".
+        record_connect_status(&paths_b, "shared-srv", &cfg, Err("project b offline"));
+
+        // Connect and list tools/prompts in Project A.
+        let srv_a = cached_connect_with_approval_in(&paths_a, "shared-srv", &cfg, true, None)
+            .await
+            .unwrap();
+        let tools_a = list_tools(&srv_a).await.unwrap();
+        assert_eq!(tools_a.tools.len(), 1);
+        let prompts_a = list_prompts(&srv_a).await.unwrap();
+        assert_eq!(prompts_a.len(), 1);
+
+        let mut full_cfg = freedas_core::config::Config::default();
+        full_cfg.mcp.insert("shared-srv".into(), cfg.clone());
+
+        let statuses_a = status_from_config_with_paths(&paths_a, &full_cfg);
+        assert_eq!(statuses_a[0].state, "connected");
+        assert_eq!(statuses_a[0].tools, Some(1));
+        assert_eq!(statuses_a[0].prompts, Some(1));
+        assert_eq!(statuses_a[0].error, None);
+
+        // Project B must not inherit Project A's tools/prompts counts or clear its error.
+        let statuses_b = status_from_config_with_paths(&paths_b, &full_cfg);
+        assert_eq!(statuses_b[0].state, "error");
+        assert_eq!(statuses_b[0].tools, None);
+        assert_eq!(statuses_b[0].prompts, None);
+        assert_eq!(statuses_b[0].error.as_deref(), Some("project b offline"));
+
+        evict_cached(&paths_a, "shared-srv");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

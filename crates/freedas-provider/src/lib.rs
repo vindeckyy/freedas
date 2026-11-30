@@ -126,6 +126,10 @@ pub struct ChatMessage {
     /// Optional multimodal image attachments on user messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageInput>,
+    /// Optional provider-native reasoning items (e.g. OpenAI Responses
+    /// `type: "reasoning"` with `encrypted_content`) for multi-step replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_items: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +147,7 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             images: Vec::new(),
+            reasoning_items: Vec::new(),
         }
     }
 
@@ -177,6 +182,7 @@ pub enum ChatEvent {
     Start,
     TextDelta(String),
     ReasoningDelta(String),
+    ReasoningItem(serde_json::Value),
     ToolCallStart {
         id: String,
         name: String,
@@ -436,7 +442,8 @@ fn provider_for_model_config_inner(
     let canonical = credentials::normalize_provider_id(provider_id);
     match canonical {
         "anthropic" => {
-            let base = resolve_env_v1_base("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")?;
+            let base =
+                resolve_env_compat_base("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")?;
             let require_key = !is_loopback_url(&base);
             Some(std::sync::Arc::new(
                 anthropic::Anthropic::with_base_url(&base, key).with_required_auth(require_key),
@@ -968,10 +975,6 @@ fn resolve_env_base_with(
         return None;
     }
     Some(normalized)
-}
-
-fn resolve_env_v1_base(env_var: &str, default_base: &str) -> Option<String> {
-    resolve_env_base_with(env_var, default_base, normalize_v1_base)
 }
 
 fn resolve_env_compat_base(env_var: &str, default_base: &str) -> Option<String> {
@@ -1868,7 +1871,7 @@ pub mod anthropic {
 
         pub fn with_base_url(base_url: &str, api_key: Option<String>) -> Self {
             Self {
-                base_url: normalize_v1_base(base_url),
+                base_url: normalize_openai_compat_base(base_url),
                 api_key,
                 client: http_client(),
                 headers: Vec::new(),
@@ -2016,6 +2019,7 @@ pub mod anthropic {
             let v = match serde_json::from_str::<serde_json::Value>(data) {
                 Ok(v) => v,
                 Err(e) => {
+                    self.errored = true;
                     out.push(Ok(ChatEvent::Error(ProviderError {
                         kind: "decode".into(),
                         status: None,
@@ -2518,6 +2522,7 @@ pub mod gemini {
             let v = match serde_json::from_str::<serde_json::Value>(data) {
                 Ok(v) => v,
                 Err(e) => {
+                    self.errored = true;
                     out.push(Ok(ChatEvent::Error(ProviderError {
                         kind: "decode".into(),
                         status: None,
@@ -2646,6 +2651,77 @@ pub mod gemini {
         }
     }
 
+    fn push_gemini_user_parts(
+        contents: &mut Vec<serde_json::Value>,
+        mut parts: Vec<serde_json::Value>,
+    ) {
+        if parts.is_empty() {
+            return;
+        }
+        if let Some(last) = contents.last_mut()
+            && last.get("role").and_then(|r| r.as_str()) == Some("user")
+            && let Some(existing) = last.get_mut("parts").and_then(|p| p.as_array_mut())
+        {
+            existing.append(&mut parts);
+            return;
+        }
+        contents.push(serde_json::json!({
+            "role": "user",
+            "parts": parts,
+        }));
+    }
+
+    fn sanitize_gemini_schema(value: &mut serde_json::Value) {
+        let Some(obj) = value.as_object_mut() else {
+            if let Some(arr) = value.as_array_mut() {
+                for item in arr {
+                    sanitize_gemini_schema(item);
+                }
+            }
+            return;
+        };
+        for key in [
+            "additionalProperties",
+            "$schema",
+            "$id",
+            "$comment",
+            "$anchor",
+            "$dynamicAnchor",
+            "$dynamicRef",
+            "$vocabulary",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+            "examples",
+            "propertyNames",
+        ] {
+            obj.remove(key);
+        }
+        for map_key in ["properties", "$defs", "definitions", "patternProperties"] {
+            if let Some(map) = obj.get_mut(map_key).and_then(|v| v.as_object_mut()) {
+                for sub in map.values_mut() {
+                    sanitize_gemini_schema(sub);
+                }
+            }
+        }
+        for key in [
+            "items",
+            "additionalItems",
+            "prefixItems",
+            "anyOf",
+            "oneOf",
+            "allOf",
+            "not",
+            "if",
+            "then",
+            "else",
+            "contains",
+        ] {
+            if let Some(sub) = obj.get_mut(key) {
+                sanitize_gemini_schema(sub);
+            }
+        }
+    }
+
     #[async_trait]
     impl super::Provider for Gemini {
         fn id(&self) -> &str {
@@ -2694,13 +2770,15 @@ pub mod gemini {
                 } else if m.role == "tool" || m.tool_call_id.is_some() {
                     let id = m.tool_call_id.clone().unwrap_or_default();
                     let name = tool_names.get(id.as_str()).copied().unwrap_or(&id);
-                    contents.push(serde_json::json!({
-                        "role": "user",
-                        "parts": [{"functionResponse": {
-                            "name": name,
-                            "response": {"result": m.content},
-                        }}],
-                    }));
+                    push_gemini_user_parts(
+                        &mut contents,
+                        vec![serde_json::json!({
+                            "functionResponse": {
+                                "name": name,
+                                "response": {"result": m.content},
+                            }
+                        })],
+                    );
                 } else if m.role == "assistant" {
                     let mut parts = Vec::new();
                     if !m.content.is_empty() {
@@ -2718,7 +2796,7 @@ pub mod gemini {
                     }
                 } else {
                     let mut parts = Vec::new();
-                    if !m.content.is_empty() || m.images.is_empty() {
+                    if !m.content.is_empty() {
                         parts.push(serde_json::json!({"text": m.content}));
                     }
                     for img in &m.images {
@@ -2729,21 +2807,32 @@ pub mod gemini {
                             }
                         }));
                     }
-                    contents.push(serde_json::json!({
-                        "role": "user",
-                        "parts": parts,
-                    }));
+                    if parts.is_empty() {
+                        if contents
+                            .last()
+                            .and_then(|l| l.get("role").and_then(|r| r.as_str()))
+                            != Some("user")
+                        {
+                            contents.push(serde_json::json!({
+                                "role": "user",
+                                "parts": [{"text": ""}],
+                            }));
+                        }
+                    } else {
+                        push_gemini_user_parts(&mut contents, parts);
+                    }
                 }
             }
-            let mut tools = Vec::new();
+            let mut function_declarations = Vec::with_capacity(request.tools.len());
             for t in &request.tools {
                 // Gemini rejects `additionalProperties` and other JSON-schema extensions.
                 let mut schema = t.schema.clone();
-                if let Some(obj) = schema.as_object_mut() {
-                    obj.remove("additionalProperties");
-                    obj.remove("$schema");
-                }
-                tools.push(serde_json::json!({"functionDeclarations": [{"name": t.name, "description": t.description, "parameters": schema}]}));
+                sanitize_gemini_schema(&mut schema);
+                function_declarations.push(serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": schema,
+                }));
             }
             let mut generation = serde_json::Map::new();
             generation.insert(
@@ -2755,10 +2844,7 @@ pub mod gemini {
             }
             if let Some(schema) = &request.output_schema {
                 let mut cleaned = schema.clone();
-                if let Some(obj) = cleaned.as_object_mut() {
-                    obj.remove("additionalProperties");
-                    obj.remove("$schema");
-                }
+                sanitize_gemini_schema(&mut cleaned);
                 generation.insert(
                     "responseMimeType".into(),
                     serde_json::json!("application/json"),
@@ -2773,8 +2859,11 @@ pub mod gemini {
                 );
             }
             body.insert("contents".into(), serde_json::json!(contents));
-            if !tools.is_empty() {
-                body.insert("tools".into(), serde_json::json!(tools));
+            if !function_declarations.is_empty() {
+                body.insert(
+                    "tools".into(),
+                    serde_json::json!([{"functionDeclarations": function_declarations}]),
+                );
             }
             body.insert(
                 "generationConfig".into(),
@@ -3198,6 +3287,7 @@ mod tests {
                 }],
                 tool_call_id: None,
                 images: Vec::new(),
+                reasoning_items: Vec::new(),
             },
             ChatMessage {
                 tool_call_id: Some("toolu_1".into()),
@@ -3554,6 +3644,7 @@ mod tests {
                 }],
                 tool_call_id: None,
                 images: Vec::new(),
+                reasoning_items: Vec::new(),
             },
             ChatMessage {
                 tool_call_id: Some("call_fake_1".into()),
@@ -4402,6 +4493,7 @@ mod tests {
                 ],
                 tool_call_id: None,
                 images: Vec::new(),
+                reasoning_items: Vec::new(),
             },
             ChatMessage {
                 tool_call_id: Some("t1".into()),
@@ -4651,5 +4743,417 @@ mod tests {
             .map(|v| v.to_str().unwrap())
             .collect();
         assert_eq!(auths_1, vec!["Bearer sk-custom-resp"]);
+    }
+
+    #[tokio::test]
+    async fn gemini_sanitizes_nested_schemas_groups_tools_and_merges_user_turns() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1beta/models/gemini-2.0-flash:streamGenerateContent",
+            ))
+            .respond_with(sse(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            ))
+            .mount(&server)
+            .await;
+
+        let provider = gemini::Gemini {
+            base_url: format!("{}/v1beta", server.uri()),
+            api_key: Some("secret-key".into()),
+            client: http_client(),
+        };
+        let mut req = request("google", "gemini-2.0-flash");
+        req.tools = vec![
+            ToolSchema {
+                name: "complex".into(),
+                description: "Complex nested schema".into(),
+                schema: serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "items_list": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "$schema": "http://json-schema.org/draft-07/schema#",
+                                "properties": {
+                                    "additionalProperties": {"type": "string"}
+                                }
+                            }
+                        },
+                        "choice": {
+                            "anyOf": [
+                                {"type": "object", "additionalProperties": false},
+                                {"type": "string"}
+                            ],
+                            "oneOf": [
+                                {"type": "object", "additionalProperties": false}
+                            ],
+                            "allOf": [
+                                {"type": "object", "$id": "sub", "additionalProperties": false}
+                            ]
+                        }
+                    },
+                    "$defs": {
+                        "Sub": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {"k": {"type": "integer"}}
+                        }
+                    }
+                }),
+            },
+            ToolSchema {
+                name: "second".into(),
+                description: "Second tool".into(),
+                schema: serde_json::json!({"type": "object", "additionalProperties": false}),
+            },
+        ];
+        req.output_schema = Some(serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "nested": {
+                    "type": "object",
+                    "additionalProperties": false
+                }
+            }
+        }));
+        req.messages = vec![
+            ChatMessage::new("user", "part a"),
+            ChatMessage::new("user", "part b"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![
+                    ToolCallRef {
+                        id: "c1".into(),
+                        name: "complex".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCallRef {
+                        id: "c2".into(),
+                        name: "second".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+            ChatMessage {
+                tool_call_id: Some("c1".into()),
+                ..ChatMessage::new("tool", "r1")
+            },
+            ChatMessage {
+                tool_call_id: Some("c2".into()),
+                ..ChatMessage::new("tool", "r2")
+            },
+            ChatMessage::new("user", "follow-up"),
+        ];
+
+        let mut s = provider
+            .stream(req, CancellationToken::new())
+            .await
+            .unwrap();
+        while s.next().await.is_some() {}
+
+        let received = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.len(),
+            1,
+            "tools must be grouped into one entry: {tools:?}"
+        );
+        let decls = tools[0]["functionDeclarations"].as_array().unwrap();
+        assert_eq!(decls.len(), 2);
+        let p0 = &decls[0]["parameters"];
+        assert!(p0.get("$schema").is_none());
+        assert!(p0.get("additionalProperties").is_none());
+        let nested_item = &p0["properties"]["items_list"]["items"];
+        assert!(nested_item.get("additionalProperties").is_none());
+        assert!(nested_item.get("$schema").is_none());
+        // A user property named "additionalProperties" under "properties" stays intact.
+        assert_eq!(
+            nested_item["properties"]["additionalProperties"]["type"],
+            "string"
+        );
+        assert!(
+            p0["properties"]["choice"]["anyOf"][0]
+                .get("additionalProperties")
+                .is_none()
+        );
+        assert!(
+            p0["properties"]["choice"]["oneOf"][0]
+                .get("additionalProperties")
+                .is_none()
+        );
+        assert!(
+            p0["properties"]["choice"]["allOf"][0]
+                .get("additionalProperties")
+                .is_none()
+        );
+        assert!(p0["properties"]["choice"]["allOf"][0].get("$id").is_none());
+        assert!(p0["$defs"]["Sub"].get("additionalProperties").is_none());
+        assert!(decls[1]["parameters"].get("additionalProperties").is_none());
+
+        let resp_schema = &body["generationConfig"]["responseSchema"];
+        assert!(resp_schema.get("$schema").is_none());
+        assert!(resp_schema.get("additionalProperties").is_none());
+        assert!(
+            resp_schema["properties"]["nested"]
+                .get("additionalProperties")
+                .is_none()
+        );
+
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(
+            contents.len(),
+            3,
+            "expected user, model, merged user: {contents:?}"
+        );
+        assert_eq!(contents[0]["role"], "user");
+        let u0_parts = contents[0]["parts"].as_array().unwrap();
+        assert_eq!(u0_parts.len(), 2);
+        assert_eq!(u0_parts[0]["text"], "part a");
+        assert_eq!(u0_parts[1]["text"], "part b");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[2]["role"], "user");
+        let merged_parts = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(merged_parts.len(), 3);
+        assert_eq!(merged_parts[0]["functionResponse"]["name"], "complex");
+        assert_eq!(merged_parts[1]["functionResponse"]["name"], "second");
+        assert_eq!(merged_parts[2]["text"], "follow-up");
+    }
+
+    #[tokio::test]
+    async fn gemini_invalid_json_emits_single_decode_error_without_eof_duplicate() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1beta/models/gemini-2.0-flash:streamGenerateContent",
+            ))
+            .respond_with(sse("data: {broken json\n\n"))
+            .mount(&server)
+            .await;
+
+        let provider = gemini::Gemini {
+            base_url: format!("{}/v1beta", server.uri()),
+            api_key: Some("secret-key".into()),
+            client: http_client(),
+        };
+        let mut s = provider
+            .stream(
+                request("google", "gemini-2.0-flash"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = s.next().await {
+            events.push(ev);
+        }
+        assert_eq!(
+            events.len(),
+            1,
+            "expected single error without EOF duplicate: {events:?}"
+        );
+        match &events[0] {
+            Ok(ChatEvent::Error(err)) => assert_eq!(err.kind, "decode"),
+            other => panic!("expected Ok(ChatEvent::Error(decode)), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_with_base_url_preserves_v2_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/messages"))
+            .respond_with(sse(concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"v2-ok\"}}\n\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )))
+            .mount(&server)
+            .await;
+
+        let v2_base = format!("{}/v2", server.uri());
+        let client = anthropic::Anthropic::with_base_url(&v2_base, Some("sk-ant-test".into()));
+        assert_eq!(client.base_url, v2_base);
+        let mut s = client
+            .stream(
+                request("anthropic", "claude-sonnet-4-5"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut out = String::new();
+        while let Some(ev) = s.next().await {
+            if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                out.push_str(&t);
+            }
+        }
+        assert_eq!(out, "v2-ok");
+
+        let from_env = {
+            let _lock = crate::test_env::LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let env = crate::test_env::EnvGuard::clear(&["ANTHROPIC_BASE_URL"]);
+            env.set("ANTHROPIC_BASE_URL", &v2_base);
+            provider_for_config("anthropic", None, "http://127.0.0.1:8081/v1", None).unwrap()
+        };
+        let mut s2 = from_env
+            .stream(
+                request("anthropic", "claude-sonnet-4-5"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut out2 = String::new();
+        while let Some(ev) = s2.next().await {
+            if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                out2.push_str(&t);
+            }
+        }
+        assert_eq!(out2, "v2-ok");
+    }
+
+    #[tokio::test]
+    async fn openai_responses_requests_encrypted_reasoning_and_replays_in_tool_loop() {
+        let server = MockServer::start().await;
+        let step1_sse = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"checked\"}],\"encrypted_content\":\"enc_blob_123\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+        );
+        let step2_sse = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":15,\"output_tokens\":3}}}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(sse(step1_sse))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(sse(step2_sse))
+            .mount(&server)
+            .await;
+
+        let provider = responses::OpenAiResponses::new(
+            &format!("{}/v1", server.uri()),
+            Some("sk-test".into()),
+        );
+        let mut req1 = request("openai-responses", "gpt-5.3-codex");
+        req1.model.variant = Some("high".into());
+        req1.messages = vec![ChatMessage::new("user", "read a.txt")];
+
+        let mut s1 = provider
+            .stream(req1, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut captured_reasoning = Vec::new();
+        let mut captured_calls = Vec::new();
+        while let Some(ev) = s1.next().await {
+            match ev.unwrap() {
+                ChatEvent::ReasoningItem(item) => captured_reasoning.push(item),
+                ChatEvent::ToolCallStart { id, name } => {
+                    captured_calls.push((id, name, String::new()));
+                }
+                ChatEvent::ToolCallEnd { id, args } => {
+                    if let Some(slot) = captured_calls.iter_mut().find(|(cid, _, _)| *cid == id) {
+                        slot.2 = args.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(captured_reasoning.len(), 1);
+        assert_eq!(captured_reasoning[0]["id"], "rs_1");
+        assert_eq!(captured_reasoning[0]["encrypted_content"], "enc_blob_123");
+        assert!(captured_reasoning[0].get("status").is_none());
+
+        let mut req2 = request("openai-responses", "gpt-5.3-codex");
+        req2.model.variant = Some("high".into());
+        req2.messages = vec![
+            ChatMessage::new("user", "read a.txt"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: captured_calls
+                    .into_iter()
+                    .map(|(id, name, arguments)| ToolCallRef {
+                        id,
+                        name,
+                        arguments,
+                    })
+                    .collect(),
+                reasoning_items: captured_reasoning,
+                ..Default::default()
+            },
+            ChatMessage {
+                tool_call_id: Some("call_1".into()),
+                ..ChatMessage::new("tool", "file contents")
+            },
+        ];
+        let mut s2 = provider
+            .stream(req2, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(ev) = s2.next().await {
+            if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "done");
+
+        // Non-reasoning model with variant=none does not request encrypted reasoning.
+        let mut req3 = request("openai-responses", "gpt-4o");
+        req3.model.variant = Some("none".into());
+        let mut s3 = provider
+            .stream(req3, CancellationToken::new())
+            .await
+            .unwrap();
+        while s3.next().await.is_some() {}
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 3);
+        let b1: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(b1["store"], false);
+        assert_eq!(
+            b1["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+
+        let b2: Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert_eq!(b2["store"], false);
+        assert_eq!(
+            b2["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+        let input = b2["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(input[1]["type"], "reasoning");
+        assert_eq!(input[1]["id"], "rs_1");
+        assert_eq!(input[1]["encrypted_content"], "enc_blob_123");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "call_1");
+        assert_eq!(input[3]["type"], "function_call_output");
+
+        let b3: Value = serde_json::from_slice(&received[2].body).unwrap();
+        assert!(b3.get("include").is_none());
     }
 }
