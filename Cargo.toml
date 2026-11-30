@@ -80,6 +80,7 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
 
 [workspace.metadata.dist]
 cargo-dist-version = "0.34"

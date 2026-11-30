@@ -2125,6 +2125,7 @@ dependencies = [
 name = "freedas-web"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "freedas-core",
  "serde",
  "serde_json",

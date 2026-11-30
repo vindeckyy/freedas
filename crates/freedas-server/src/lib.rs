@@ -753,22 +753,61 @@ pub fn app(db: Arc<Db>, paths: Paths) -> Router {
     app_with_auth(db, paths, Auth::from_env(false))
 }
 
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|part| {
+            let mut segs = part.split(';').map(str::trim);
+            let Some(enc) = segs.next() else {
+                return false;
+            };
+            if !enc.eq_ignore_ascii_case("gzip") {
+                return false;
+            }
+            !segs.any(|param| {
+                param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                    .and_then(|q| q.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            })
+        })
+}
+
 /// The SPA with hardening headers: no framing, no sniffing, no referer, no
 /// cache (the page embeds session views that should not persist on disk).
-async fn spa() -> impl axum::response::IntoResponse {
-    (
-        [
-            (
-                header::CONTENT_SECURITY_POLICY.as_str(),
-                "default-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-            ),
-            (header::X_CONTENT_TYPE_OPTIONS.as_str(), "nosniff"),
-            (header::REFERRER_POLICY.as_str(), "no-referrer"),
-            (header::CACHE_CONTROL.as_str(), "no-store"),
-            ("x-frame-options", "DENY"),
-        ],
-        axum::response::Html(freedas_web::INDEX_HTML),
-    )
+async fn spa(headers: HeaderMap) -> axum::response::Response {
+    let base_headers = [
+        (
+            header::CONTENT_SECURITY_POLICY.as_str(),
+            "default-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS.as_str(), "nosniff"),
+        (header::REFERRER_POLICY.as_str(), "no-referrer"),
+        (header::CACHE_CONTROL.as_str(), "no-store"),
+        ("x-frame-options", "DENY"),
+        (header::VARY.as_str(), "Accept-Encoding"),
+    ];
+    if accepts_gzip(&headers) {
+        (
+            base_headers,
+            [
+                (header::CONTENT_TYPE.as_str(), "text/html; charset=utf-8"),
+                (header::CONTENT_ENCODING.as_str(), "gzip"),
+            ],
+            freedas_web::INDEX_HTML_GZ,
+        )
+            .into_response()
+    } else {
+        (
+            base_headers,
+            axum::response::Html(freedas_web::index_html_decompressed()),
+        )
+            .into_response()
+    }
 }
 
 pub fn app_with_auth(db: Arc<Db>, paths: Paths, auth: Auth) -> Router {
@@ -2481,6 +2520,52 @@ mod tests {
         assert!(text.contains("permission.asked"), "{text}");
         assert!(text.contains("perm_1"), "{text}");
         assert!(text.contains("git push"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn spa_serves_precompressed_gzip_when_accepted_and_plain_html_otherwise() {
+        let (_dir, db, paths) = setup();
+        let router = app(db, paths);
+
+        let gz_resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/")
+                    .header(header::ACCEPT_ENCODING, "deflate, gzip, br")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let gz_bytes = axum::body::to_bytes(gz_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(gz_bytes.as_ref(), freedas_web::INDEX_HTML_GZ);
+
+        let plain_resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(plain_resp.status(), StatusCode::OK);
+        assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain_bytes = axum::body::to_bytes(plain_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(plain_bytes.as_ref(), freedas_web::INDEX_HTML.as_bytes());
     }
 
     /// A client that reconnects with a cursor from a previous server process

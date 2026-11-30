@@ -103,6 +103,7 @@ pub(crate) struct TuiLaunchExtra {
     pub resume_include_non_interactive: bool,
     pub no_alt_screen: bool,
     pub image_paths: Vec<PathBuf>,
+    pub resume_cwd_mismatch: Option<PathBuf>,
 }
 
 impl From<TuiLaunchExtra> for freedas_tui::TuiExtraOptions {
@@ -116,6 +117,7 @@ impl From<TuiLaunchExtra> for freedas_tui::TuiExtraOptions {
             resume_include_non_interactive: extra.resume_include_non_interactive,
             no_alt_screen: extra.no_alt_screen,
             image_paths: extra.image_paths,
+            resume_cwd_mismatch: extra.resume_cwd_mismatch,
         }
     }
 }
@@ -335,13 +337,32 @@ async fn apply_oss_provider(
     Ok((resolved, true))
 }
 
+#[cfg(unix)]
+fn stdout_tty_path() -> Option<std::ffi::CString> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe {
+        libc::ttyname_r(
+            libc::STDOUT_FILENO,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    std::ffi::CStr::from_bytes_until_nul(&buf)
+        .ok()
+        .map(ToOwned::to_owned)
+}
+
 fn has_controlling_tty() -> bool {
     #[cfg(unix)]
     {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .open("/dev/tty")
-            .is_ok()
+        stdout_tty_path().is_some()
+            || std::fs::OpenOptions::new()
+                .read(true)
+                .open("/dev/tty")
+                .is_ok()
     }
     #[cfg(not(unix))]
     {
@@ -365,12 +386,80 @@ fn resolve_tui_initial_prompt(
     }
 }
 
-fn tui_tty_available(used_stdin_dash: bool) -> bool {
-    let stdin_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+fn tui_tty_available_with(
+    stdin_tty: bool,
+    stdout_tty: bool,
+    used_stdin_dash: bool,
+    check_controlling_tty: impl FnOnce() -> bool,
+) -> bool {
+    if !stdout_tty {
+        return false;
+    }
     if stdin_tty {
         return true;
     }
-    used_stdin_dash && std::io::IsTerminal::is_terminal(&std::io::stdout()) && has_controlling_tty()
+    used_stdin_dash && check_controlling_tty()
+}
+
+fn tui_tty_available(used_stdin_dash: bool) -> bool {
+    tui_tty_available_with(
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        used_stdin_dash,
+        has_controlling_tty,
+    )
+}
+
+/// Reattach stdin (fd 0) to the terminal after reading a piped `-` prompt so
+/// ratatui/crossterm initializes its input reader cleanly on macOS and Linux.
+fn reopen_tty_stdin() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return Ok(());
+        }
+        // On macOS, kqueue (used by crossterm/mio) rejects `/dev/tty` with
+        // EINVAL, so open stdout's real PTY slave device via `ttyname_r`
+        // (e.g. `/dev/ttys005`), falling back to `O_RDWR` stdout or `/dev/tty`.
+        if let Some(tty_path) = stdout_tty_path() {
+            let fd = unsafe { libc::open(tty_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                let rc = unsafe { libc::dup2(fd, libc::STDIN_FILENO) };
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(fd);
+                }
+                if rc < 0 {
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        }
+        let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+        if flags >= 0
+            && (flags & libc::O_ACCMODE) == libc::O_RDWR
+            && std::io::IsTerminal::is_terminal(&std::io::stdout())
+        {
+            if unsafe { libc::dup2(libc::STDOUT_FILENO, libc::STDIN_FILENO) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .or_else(|_| std::fs::OpenOptions::new().read(true).open("/dev/tty"))?;
+        if unsafe { libc::dup2(tty.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
 }
 
 /// Fast synchronous TUI entry for the common `freedas` launch (no subcommand
@@ -402,6 +491,9 @@ pub fn try_run_tui_sync(
         if !tui_tty_available(used_dash) {
             eprintln!("{}", freedas_tui::not_interactive_message());
             return Ok(2);
+        }
+        if used_dash {
+            reopen_tty_stdin()?;
         }
         let p = paths(project_root.clone())?;
         let (cfg, layers, effective_overrides) =
@@ -638,6 +730,9 @@ pub async fn run(
                 }
             };
             if tui_tty_available(used_dash) {
+                if used_dash {
+                    reopen_tty_stdin()?;
+                }
                 let (oss_model, _is_oss) =
                     apply_oss_provider(&cli, &p, &mut cfg, cli.model.clone()).await?;
                 let project_root = match &cli_worktree {
@@ -962,14 +1057,22 @@ pub async fn run(
             }
         }
         Some(Commands::Session { command }) => match command {
-            crate::SessionCommands::List { all, archived } => {
-                let pid = d.ensure_project(&project_root)?;
-                for s in d.list_sessions_filtered(&pid, 50, all, archived)? {
-                    let kind = if s.parent_id.is_some() { "sub" } else { "main" };
-                    // Titles carry prompt/API text: drop control chars so an
-                    // ANSI escape cannot move the cursor or fake output.
-                    let title = flat(&s.title);
-                    println!("{}\t{}\t{}\t{}\t{}", s.id, s.status, kind, s.agent, title);
+            crate::SessionCommands::List {
+                all,
+                archived,
+                json,
+            } => {
+                let rows = session_list_rows(&d, &project_root, all, archived)?;
+                if json {
+                    println!("{}", format_session_list_json(&rows)?);
+                } else {
+                    for s in rows {
+                        let kind = if s.parent_id.is_some() { "sub" } else { "main" };
+                        // Titles carry prompt/API text: drop control chars so an
+                        // ANSI escape cannot move the cursor or fake output.
+                        let title = flat(&s.title);
+                        println!("{}\t{}\t{}\t{}\t{}", s.id, s.status, kind, s.agent, title);
+                    }
                 }
                 Ok(0)
             }
@@ -2301,6 +2404,50 @@ fn disambiguate_resume_fork(
     (session_id, prompt, args)
 }
 
+fn session_list_rows(
+    d: &Db,
+    project_root: &Path,
+    all: bool,
+    archived: bool,
+) -> Result<Vec<freedas_db::SessionRow>, Box<dyn std::error::Error>> {
+    let pid = d.ensure_project(project_root)?;
+    Ok(d.list_sessions_filtered(&pid, 50, all, archived)?)
+}
+
+fn format_session_list_json(rows: &[freedas_db::SessionRow]) -> Result<String, serde_json::Error> {
+    let payload: Vec<_> = rows
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "title": s.title,
+                "agent": s.agent,
+                "status": s.status,
+                "kind": if s.parent_id.is_some() { "sub" } else { "main" },
+                "parent_id": s.parent_id,
+                "created_at": s.created_at,
+                "updated_at": s.updated_at,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&payload)
+}
+
+fn cwds_differ(a: &Path, b: &Path) -> bool {
+    let ca = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+    let cb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+    ca != cb
+}
+
+fn session_recorded_cwd(summary: &SessionSummary) -> PathBuf {
+    let raw = if summary.cwd.is_empty() {
+        &summary.project_root
+    } else {
+        &summary.cwd
+    };
+    PathBuf::from(raw)
+}
+
 fn resolve_session_workspace(summary: &SessionSummary, fallback: &Path) -> PathBuf {
     for candidate in [&summary.cwd, &summary.project_root] {
         if !candidate.is_empty() {
@@ -2311,6 +2458,58 @@ fn resolve_session_workspace(summary: &SessionSummary, fallback: &Path) -> PathB
         }
     }
     fallback.to_path_buf()
+}
+
+struct ResumePlan {
+    target_root: PathBuf,
+    target_pid: String,
+    target_sid: Option<String>,
+    open_picker: bool,
+    resume_cwd_mismatch: Option<PathBuf>,
+}
+
+fn plan_interactive_resume_or_fork(
+    d: &Db,
+    project_root: &Path,
+    current_pid: &str,
+    summary: Option<SessionSummary>,
+    fork_mode: bool,
+) -> Result<ResumePlan, Box<dyn std::error::Error>> {
+    let Some(summary) = summary else {
+        return Ok(ResumePlan {
+            target_root: project_root.to_path_buf(),
+            target_pid: current_pid.to_string(),
+            target_sid: None,
+            open_picker: true,
+            resume_cwd_mismatch: None,
+        });
+    };
+    let session_cwd = session_recorded_cwd(&summary);
+    if cwds_differ(&session_cwd, project_root) {
+        // Keep the user's current project_root and defer any fork until the
+        // TUI's CwdMismatchState modal confirms the target directory.
+        return Ok(ResumePlan {
+            target_root: project_root.to_path_buf(),
+            target_pid: current_pid.to_string(),
+            target_sid: Some(summary.id),
+            open_picker: false,
+            resume_cwd_mismatch: Some(session_cwd),
+        });
+    }
+    let target_root = resolve_session_workspace(&summary, project_root);
+    let target_pid = summary.project_id.clone();
+    let target_sid = if fork_mode {
+        d.fork_session(&target_pid, &summary.id, None)?
+    } else {
+        summary.id
+    };
+    Ok(ResumePlan {
+        target_root,
+        target_pid,
+        target_sid: Some(target_sid),
+        open_picker: false,
+        resume_cwd_mismatch: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2342,19 +2541,12 @@ async fn handle_resume_or_fork(
     let pid = d.ensure_project(project_root)?;
     let tty = tui_tty_available(used_dash);
 
-    let (target_root, target_pid, target_sid, open_picker) = if let Some(sid) = session_id {
+    let summary = if let Some(sid) = session_id {
         let Some(summary) = d.get_session_any_project(&sid)? else {
             eprintln!("freedas: session {sid} not found");
             return Ok(2);
         };
-        let target_root = resolve_session_workspace(&summary, project_root);
-        let target_pid = summary.project_id.clone();
-        let target_sid = if fork_mode {
-            d.fork_session(&target_pid, &summary.id, None)?
-        } else {
-            summary.id
-        };
-        (target_root, target_pid, Some(target_sid), false)
+        Some(summary)
     } else if args.last {
         let found = d.query_sessions(&SessionListFilter {
             scope: if args.all {
@@ -2376,24 +2568,21 @@ async fn handle_resume_or_fork(
             );
             return Ok(1);
         };
-        let target_root = resolve_session_workspace(&summary, project_root);
-        let target_pid = summary.project_id.clone();
-        let target_sid = if fork_mode {
-            d.fork_session(&target_pid, &summary.id, None)?
-        } else {
-            summary.id
-        };
-        (target_root, target_pid, Some(target_sid), false)
+        Some(summary)
     } else if !tty {
         eprintln!(
             "freedas {verb}: non-interactive stdin cannot open session picker; pass <SESSION_ID> or --last"
         );
         return Ok(2);
     } else {
-        (project_root.to_path_buf(), pid, None, true)
+        None
     };
 
     if tty {
+        if used_dash {
+            reopen_tty_stdin()?;
+        }
+        let plan = plan_interactive_resume_or_fork(d, project_root, &pid, summary, fork_mode)?;
         let cli_auto = cli.auto || cli.full_auto;
         let (auto_in, manual_in) = if args.auto || args.manual {
             (args.auto, args.manual)
@@ -2405,13 +2594,13 @@ async fn handle_resume_or_fork(
         let (oss_model, _is_oss) = apply_oss_provider(cli, p, cfg, req_model).await?;
         let variant = args.variant.or_else(|| cli.variant.clone());
         let no_alt = cli.no_alt_screen || cfg.tui.no_alt_screen;
-        let tui_paths = if target_root != project_root {
-            Paths::resolve(target_root.clone())
+        let tui_paths = if plan.target_root != project_root {
+            Paths::resolve(plan.target_root.clone())
         } else {
             p.clone()
         };
         let opts = freedas_tui::TuiOptions {
-            project_root: target_root,
+            project_root: plan.target_root,
             agent: cli
                 .agent
                 .clone()
@@ -2420,30 +2609,36 @@ async fn handle_resume_or_fork(
             variant,
             auto,
             manual,
-            session_id: target_sid,
+            session_id: plan.target_sid,
             profile: cli.profile.clone(),
             config_overrides: effective_overrides,
         };
         let extra = TuiLaunchExtra {
             initial_prompt,
-            open_resume_picker: open_picker,
+            open_resume_picker: plan.open_picker,
             fork_on_pick: fork_mode,
             resume_all_scopes: args.all,
             resume_include_archived: false,
             resume_include_non_interactive: args.include_non_interactive,
             no_alt_screen: no_alt,
             image_paths: resolve_cli_image_paths(&cli.image),
+            resume_cwd_mismatch: plan.resume_cwd_mismatch,
         };
         launch_tui(
             d.clone(),
             tui_paths,
             cfg.clone(),
             layers,
-            target_pid,
+            plan.target_pid,
             opts,
             extra,
         )?;
-    } else if let Some(target_sid) = target_sid {
+    } else if let Some(summary) = summary {
+        let target_sid = if fork_mode {
+            d.fork_session(&summary.project_id, &summary.id, None)?
+        } else {
+            summary.id
+        };
         println!("{target_sid}");
     }
     Ok(0)
@@ -5398,6 +5593,7 @@ mod tests {
             resume_include_non_interactive: true,
             no_alt_screen: true,
             image_paths: vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.png")],
+            resume_cwd_mismatch: Some(PathBuf::from("/tmp/other-proj")),
         };
         let mapped: freedas_tui::TuiExtraOptions = extra.into();
         assert_eq!(mapped.initial_prompt.as_deref(), Some("fix bug"));
@@ -5410,6 +5606,10 @@ mod tests {
         assert_eq!(
             mapped.image_paths,
             vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.png")]
+        );
+        assert_eq!(
+            mapped.resume_cwd_mismatch,
+            Some(PathBuf::from("/tmp/other-proj"))
         );
     }
 
@@ -5568,6 +5768,70 @@ mod tests {
             })
             .unwrap();
         assert!(with_non_interactive.iter().any(|s| s.id == headless_sid));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tui_tty_available_requires_stdout_tty_and_supports_dash_with_controlling_tty() {
+        assert!(!tui_tty_available_with(true, false, false, || true));
+        assert!(!tui_tty_available_with(true, false, true, || true));
+        assert!(tui_tty_available_with(true, true, false, || false));
+        assert!(tui_tty_available_with(false, true, true, || true));
+        assert!(!tui_tty_available_with(false, true, true, || false));
+        assert!(!tui_tty_available_with(false, true, false, || true));
+    }
+
+    #[test]
+    fn session_list_json_and_resume_cwd_mismatch_plan_work() {
+        let dir = temp_dir("session-json-cwd");
+        let p1 = dir.join("proj1");
+        let p2 = dir.join("proj2");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        let paths_obj = test_paths(&dir, &p2);
+        paths_obj.ensure_dirs().unwrap();
+        let d = Db::open(&paths_obj.db_path()).unwrap();
+        let pid1 = d.ensure_project(&p1).unwrap();
+        let pid2 = d.ensure_project(&p2).unwrap();
+        let s1 = d
+            .create_session_with(
+                &pid1,
+                "build",
+                "Work in p1",
+                None,
+                Some(p1.to_str().unwrap()),
+                true,
+            )
+            .unwrap();
+
+        let rows = session_list_rows(&d, &p1, false, false).unwrap();
+        let json_str = format_session_list_json(&rows).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed[0]["id"], s1);
+        assert_eq!(parsed[0]["title"], "Work in p1");
+        assert_eq!(parsed[0]["kind"], "main");
+
+        let summary = d.get_session_any_project(&s1).unwrap().unwrap();
+        let mismatch =
+            plan_interactive_resume_or_fork(&d, &p2, &pid2, Some(summary.clone()), true).unwrap();
+        assert_eq!(
+            mismatch.target_root.canonicalize().unwrap(),
+            p2.canonicalize().unwrap()
+        );
+        assert_eq!(mismatch.target_pid, pid2);
+        assert_eq!(mismatch.target_sid.as_deref(), Some(s1.as_str()));
+        assert_eq!(
+            mismatch
+                .resume_cwd_mismatch
+                .as_ref()
+                .map(|p| p.canonicalize().unwrap()),
+            Some(p1.canonicalize().unwrap())
+        );
+
+        let same = plan_interactive_resume_or_fork(&d, &p1, &pid1, Some(summary), false).unwrap();
+        assert!(same.resume_cwd_mismatch.is_none());
+        assert_eq!(same.target_sid.as_deref(), Some(s1.as_str()));
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

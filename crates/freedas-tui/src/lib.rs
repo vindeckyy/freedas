@@ -611,6 +611,9 @@ pub struct TuiExtraOptions {
     pub resume_include_non_interactive: bool,
     pub no_alt_screen: bool,
     pub image_paths: Vec<std::path::PathBuf>,
+    /// Set by CLI `resume`/`fork` when the session's recorded `cwd` differs
+    /// from `opts.project_root`, so the TUI opens `CwdMismatchState`.
+    pub resume_cwd_mismatch: Option<std::path::PathBuf>,
 }
 
 impl Default for TuiOptions {

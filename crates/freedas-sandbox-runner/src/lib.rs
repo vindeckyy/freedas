@@ -2165,19 +2165,33 @@ mod tests {
         .expect("workspace");
     }
 
+    async fn cleanup_test_workspace(pool: &PgPool, ws: &str) {
+        let _ = sqlx::query("DELETE FROM sandboxes WHERE workspace_id = $1")
+            .bind(ws)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM workspaces WHERE id = $1")
+            .bind(ws)
+            .execute(pool)
+            .await;
+    }
+
     #[tokio::test]
     async fn lease_moves_queued_to_provisioning() {
         let Some(pool) = test_pool().await else {
             return;
         };
+        let ws = new_id("ws");
         let id = new_id("sbx");
+        seed_workspace(&pool, &ws).await;
         sqlx::query(
             "INSERT INTO sandboxes (id, workspace_id, repo, base_branch, task, branch, status,
              compute_rate_usd, created_at, updated_at)
-             VALUES ($1, 'ws_runner_test', '/tmp/fixture', 'main', 'task',
+             VALUES ($1, $2, '/tmp/fixture', 'main', 'task',
                      'freedas/sandbox-test', 'queued', 0.002, 1, 1)",
         )
         .bind(&id)
+        .bind(&ws)
         .execute(&pool)
         .await
         .expect("insert queued sandbox");
@@ -2192,9 +2206,7 @@ mod tests {
         let again = lease(&pool).await;
         assert!(again.map(|s| s.id) != Some(id.clone()));
 
-        let _ = sqlx::query("DELETE FROM sandboxes WHERE workspace_id = 'ws_runner_test'")
-            .execute(&pool)
-            .await;
+        cleanup_test_workspace(&pool, &ws).await;
     }
 
     #[tokio::test]
@@ -2202,14 +2214,17 @@ mod tests {
         let Some(pool) = test_pool().await else {
             return;
         };
+        let ws = new_id("ws");
         let id = new_id("sbx");
+        seed_workspace(&pool, &ws).await;
         sqlx::query(
             "INSERT INTO sandboxes (id, workspace_id, repo, base_branch, task, branch, status,
              compute_rate_usd, created_at, updated_at)
-             VALUES ($1, 'ws_runner_test', '/tmp/fixture', 'main', 'task',
+             VALUES ($1, $2, '/tmp/fixture', 'main', 'task',
                      'freedas/sandbox-test', 'provisioning', 0.002, 1, 1)",
         )
         .bind(&id)
+        .bind(&ws)
         .execute(&pool)
         .await
         .expect("insert provisioning sandbox");
@@ -2230,9 +2245,7 @@ mod tests {
         // A stopped row is never started.
         assert!(mark_running(&pool, &id).await.is_err());
 
-        let _ = sqlx::query("DELETE FROM sandboxes WHERE workspace_id = 'ws_runner_test'")
-            .execute(&pool)
-            .await;
+        cleanup_test_workspace(&pool, &ws).await;
     }
 
     #[tokio::test]

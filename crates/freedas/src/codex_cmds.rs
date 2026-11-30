@@ -907,19 +907,26 @@ pub fn summarize_diff(diff: &str) -> Vec<(String, u32, u32)> {
     let mut files = Vec::new();
     let mut current: Option<(String, u32, u32)> = None;
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(done) = current.take() {
                 files.push(done);
             }
+            if let Some((_, b)) = rest.split_once(" b/") {
+                current = Some((b.to_string(), 0, 0));
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
             let path = rest.strip_prefix("b/").unwrap_or(rest).trim().to_string();
             if path != "/dev/null" {
-                current = Some((path, 0, 0));
+                match current.as_mut() {
+                    Some((cur_path, 0, 0)) if *cur_path == path => {}
+                    _ => {
+                        if let Some(done) = current.take() {
+                            files.push(done);
+                        }
+                        current = Some((path, 0, 0));
+                    }
+                }
             }
-        } else if let Some(rest) = line.strip_prefix("diff --git ")
-            && current.is_none()
-            && let Some((_, b)) = rest.split_once(" b/")
-        {
-            current = Some((b.to_string(), 0, 0));
         } else if let Some(file) = current.as_mut() {
             if line.starts_with('+') && !line.starts_with("+++") {
                 file.1 += 1;
@@ -932,6 +939,69 @@ pub fn summarize_diff(diff: &str) -> Vec<(String, u32, u32)> {
         files.push(done);
     }
     files
+}
+
+struct TempIndexDir(PathBuf);
+
+impl TempIndexDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("freedas-apply-idx-{}", ulid::Ulid::new()));
+        let _ = std::fs::create_dir_all(&dir);
+        Self(dir)
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.0.join("index")
+    }
+}
+
+impl Drop for TempIndexDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_valid_git_rev(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn shadow_diff_against_worktree(
+    repo_git: &Path,
+    excludes: &Path,
+    commit: &str,
+    work_tree: &Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if !is_valid_git_rev(commit) || !work_tree.is_dir() {
+        return Ok(String::new());
+    }
+    let tmp = TempIndexDir::new();
+    let idx = tmp.index_path();
+    let run_shadow = |args: &[&str]| -> Result<std::process::Output, std::io::Error> {
+        let mut cmd = Command::new("git");
+        if excludes.is_file() {
+            cmd.args(["-c", &format!("core.excludesFile={}", excludes.display())]);
+        }
+        cmd.args(args)
+            .current_dir(work_tree)
+            .env("GIT_DIR", repo_git)
+            .env("GIT_WORK_TREE", work_tree)
+            .env("GIT_INDEX_FILE", &idx)
+            .output()
+    };
+
+    if !run_shadow(&["read-tree", "--", commit])?.status.success() {
+        return Ok(String::new());
+    }
+    if !run_shadow(&["add", "-N", "-A"])?.status.success() {
+        return Ok(String::new());
+    }
+    let out = run_shadow(&["diff", "--no-color", "--no-ext-diff", commit, "--"])?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+    }
+    Ok(String::new())
 }
 
 fn collect_diff_from_session(
@@ -972,28 +1042,44 @@ fn collect_diff_from_session(
         }
     }
 
-    // 2. Shadow-git snapshot diff (first -> last snapshot for the session).
+    // 2. Shadow-git snapshot diff: works for both single-turn sessions (1
+    // pre-write snapshot vs session working tree, including newly created
+    // files via intent-to-add in a temp index) and multi-turn sessions
+    // (falling back to first..last snapshot if the worktree matches first).
     let snapshots = db.list_snapshot_rows(&summary.id)?;
-    let repo_git = paths.snapshot_dir(&summary.project_id).join("repo.git");
-    if snapshots.len() >= 2 && repo_git.exists() {
+    let snap_dir = paths.snapshot_dir(&summary.project_id);
+    let repo_git = snap_dir.join("repo.git");
+    let excludes = snap_dir.join("excludes");
+    if !snapshots.is_empty() && repo_git.exists() {
         let first = &snapshots[0].commit_sha;
-        let last = &snapshots[snapshots.len() - 1].commit_sha;
-        let out = Command::new("git")
-            .args([
-                "--git-dir",
-                repo_git.to_string_lossy().as_ref(),
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                first,
-                last,
-            ])
-            .current_dir(target_root)
-            .output()?;
-        if out.status.success() {
-            let diff = String::from_utf8_lossy(&out.stdout).to_string();
-            if !diff.trim().is_empty() {
-                return Ok(diff);
+        let work_tree = if session_dir.is_dir() {
+            session_dir.as_path()
+        } else {
+            target_root
+        };
+        let wt_diff = shadow_diff_against_worktree(&repo_git, &excludes, first, work_tree)?;
+        if !wt_diff.trim().is_empty() {
+            return Ok(wt_diff);
+        }
+        if snapshots.len() >= 2 {
+            let last = &snapshots[snapshots.len() - 1].commit_sha;
+            let out = Command::new("git")
+                .args([
+                    "--git-dir",
+                    repo_git.to_string_lossy().as_ref(),
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    first,
+                    last,
+                ])
+                .current_dir(target_root)
+                .output()?;
+            if out.status.success() {
+                let diff = String::from_utf8_lossy(&out.stdout).to_string();
+                if !diff.trim().is_empty() {
+                    return Ok(diff);
+                }
             }
         }
     }
@@ -1571,6 +1657,115 @@ mod tests {
         assert_eq!(
             run_apply(&p, &db, &repo, Some(&sid), false, false).unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn apply_supports_single_turn_shadow_snapshot_for_modified_and_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init"]);
+        std::fs::write(repo.join("existing.txt"), "one\n").unwrap();
+        git(&repo, &["add", "existing.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ],
+        );
+
+        let p = Paths {
+            home: dir.path().join("home"),
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            bin_dir: dir.path().join("bin"),
+            project_root: repo.clone(),
+        };
+        p.ensure_dirs().unwrap();
+        let db = Db::open(&p.db_path()).unwrap();
+        let pid = db.ensure_project(&repo).unwrap();
+        let sid = db
+            .create_session_with(
+                &pid,
+                "build",
+                "single-turn edit",
+                None,
+                Some(repo.to_str().unwrap()),
+                false,
+            )
+            .unwrap();
+        let msg_id = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+
+        // Capture the single pre-write shadow-git snapshot just like a single-turn session.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sha = rt.block_on(async {
+            let store = freedas_git::SnapshotStore::open(&p.data_dir, &pid)
+                .await
+                .unwrap();
+            store
+                .snapshot(&repo, &tokio_util::sync::CancellationToken::new())
+                .await
+                .unwrap()
+        });
+        db.record_snapshot(&sid, &msg_id, &sha).unwrap();
+
+        // Single-turn edits: modify a tracked file and create a brand-new untracked file.
+        std::fs::write(repo.join("existing.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(repo.join("hello.txt"), "world\n").unwrap();
+
+        // Check and apply in the same repo detect that changes are already present (exit 0).
+        assert_eq!(run_apply(&p, &db, &repo, None, true, false).unwrap(), 0);
+        assert_eq!(
+            run_apply(&p, &db, &repo, Some(&sid), false, false).unwrap(),
+            0
+        );
+
+        // Apply the single-turn session diff cleanly onto a clean target repo.
+        assert_eq!(
+            run_apply(&p, &db, &target, Some(&sid), true, false).unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("existing.txt")).unwrap(),
+            "one\n"
+        );
+        assert!(!target.join("hello.txt").exists());
+
+        assert_eq!(
+            run_apply(&p, &db, &target, Some(&sid), false, false).unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("existing.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("hello.txt")).unwrap(),
+            "world\n"
         );
     }
 

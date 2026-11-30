@@ -15,7 +15,7 @@ Examples:
   freedas resume --last            Resume the most recent session
   freedas login                    Configure provider credentials";
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Debug, Clone, Default)]
 #[command(
     name = "freedas",
     version,
@@ -619,6 +619,7 @@ pub(crate) enum ExecpolicyCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum SessionCommands {
+    /// List saved sessions for the current project
     List {
         /// Include archived sessions
         #[arg(long)]
@@ -626,23 +627,38 @@ pub(crate) enum SessionCommands {
         /// Show only archived sessions
         #[arg(long)]
         archived: bool,
+        /// Emit sessions as JSON
+        #[arg(long)]
+        json: bool,
     },
+    /// Permanently delete a session by ID
     Delete {
+        /// Session ID to delete
         id: String,
     },
+    /// Archive a session by ID
     Archive {
+        /// Session ID to archive
         id: String,
     },
+    /// Unarchive a session by ID
     Unarchive {
+        /// Session ID to unarchive
         id: String,
     },
+    /// Fork an existing session into a new session
     Fork {
+        /// Session ID to fork
         id: String,
+        /// Optional message ID to fork at
         #[arg(long)]
         at: Option<String>,
     },
+    /// Rename a session's title
     Rename {
+        /// Session ID to rename
         id: String,
+        /// New session title
         title: String,
     },
 }
@@ -892,22 +908,301 @@ pub(crate) fn resolve_project_and_prompt(
     Ok((freedas_core::paths::find_project_root(Path::new(".")), None))
 }
 
-fn version_line() -> &'static str {
-    concat!("freedas ", env!("CARGO_PKG_VERSION"))
+const STATIC_VERSION: &str = concat!("freedas ", env!("CARGO_PKG_VERSION"), "\n");
+
+const STATIC_ROOT_HELP_SHORT: &str = "\
+Freedas - open-source coding agent
+
+Usage: freedas [OPTIONS] [PROJECT] [COMMAND]
+
+Commands:
+  run         Run one task headlessly [aliases: exec, e]
+  review      Run a non-interactive code review against uncommitted changes, a branch, or a commit
+  resume      Resume a previous interactive session
+  fork        Fork a previous session and open it interactively
+  apply       Apply the latest diff from a session to the working tree [alias: a]
+  login       Authenticate with a provider or check login status
+  logout      Remove stored provider credentials
+  features    Inspect or toggle configuration feature flags
+  archive     Archive a saved session by ID
+  unarchive   Unarchive a saved session by ID
+  delete      Delete a saved session by ID
+  doctor      Diagnose local installation, config, credentials, sandbox, and storage health
+  sandbox     Run a command inside Freedas's OS sandbox
+  completion  Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
+  hooks       Inspect or test lifecycle hooks (`hooks.json`)
+  execpolicy  Evaluate prefix execution policy rules (`.rules`)
+  attach      Connect the TUI to a running server
+  pr          Check out a pull request and start
+  session     Session management
+  export      Export a session as JSON
+  import      Import a session JSON file
+  stats       Token and cost statistics
+  sync        Preview or apply import of instruction/skill files
+  agent       Agent management
+  skill       Skill registry
+  mcp         MCP server management
+  plugin      Plugins
+  models      List models
+  providers   Provider credentials
+  workspace   Workspace selection
+  web         Start the local web interface
+  serve       Start the headless server
+  acp         Agent Client Protocol server over stdio
+  relay       Remote control relay
+  router      Router diagnostics
+  memory      Memory management
+  rules       Print instructions for external coding agents invoking freedas
+  bench       Benchmark harness
+  debug       Print data/config/state paths, config layers, or prompt preview
+  upgrade     Upgrade to the latest version
+  uninstall   Uninstall
+  help        Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [PROJECT]  Project directory, initial prompt, or `-` to read prompt from stdin
+
+Options:
+  -C, --cd <DIR>                   Working directory override
+  -p, --profile <PROFILE>          Named configuration profile from freedas.jsonc
+      --config <KEY=VALUE>         Inline config override as `key=value` (repeatable, dot-separated paths) [alias: --set]
+  -s, --sandbox <POLICY>           Sandbox filesystem posture: read-only, workspace-write, or full-access
+      --add-dir <DIR>              Extra writable directory for the sandbox (repeatable)
+      --full-auto                  Convenience alias for `--auto --sandbox workspace-write`
+      --no-alt-screen              Disable alternate screen buffer in the TUI (inline viewport)
+      --oss                        Use a local open-weight model server (Ollama or LM Studio)
+      --local-provider <PROVIDER>  Select local open-weight provider (`ollama` or `lmstudio`) [possible values: ollama, lmstudio, lm-studio]
+      --strict-config              Fail when config files or overrides contain unknown keys
+  -c, --continue                   Continue the most recent session in this project
+  -S, --session <ID>               Resume a specific session ID
+      --fork                       Fork the target session before launching the TUI
+      --worktree [<WORKTREE>]      Run inside a git worktree
+      --agent <AGENT>              Primary agent for the session
+  -m, --model <MODEL>              Pin the model as `provider/model`
+      --variant <VARIANT>          Reasoning variant for the model
+  -i, --image <FILE>               Image(s) to attach to the initial prompt (png, jpeg, webp, gif)
+      --auto                       Approve permission asks automatically (excludes explicit deny rules) [alias: --yolo]
+      --manual                     Prompt before every permissioned action
+  -h, --help                       Print help
+  -V, --version                    Print version
+
+Examples:
+  freedas                          Start the interactive terminal UI
+  freedas \"fix the failing test\"   Start the UI with an initial prompt
+  freedas run \"summarize git log\"  Run a single task headlessly
+  freedas exec --json - < task     Stream JSONL events from stdin
+  freedas resume --last            Resume the most recent session
+  freedas login                    Configure provider credentials
+";
+
+const STATIC_ROOT_HELP_LONG: &str = "\
+Freedas - open-source coding agent
+
+Usage: freedas [OPTIONS] [PROJECT] [COMMAND]
+
+Commands:
+  run         Run one task headlessly [aliases: exec, e]
+  review      Run a non-interactive code review against uncommitted changes, a branch, or a commit
+  resume      Resume a previous interactive session
+  fork        Fork a previous session and open it interactively
+  apply       Apply the latest diff from a session to the working tree [alias: a]
+  login       Authenticate with a provider or check login status
+  logout      Remove stored provider credentials
+  features    Inspect or toggle configuration feature flags
+  archive     Archive a saved session by ID
+  unarchive   Unarchive a saved session by ID
+  delete      Delete a saved session by ID
+  doctor      Diagnose local installation, config, credentials, sandbox, and storage health
+  sandbox     Run a command inside Freedas's OS sandbox
+  completion  Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
+  hooks       Inspect or test lifecycle hooks (`hooks.json`)
+  execpolicy  Evaluate prefix execution policy rules (`.rules`)
+  attach      Connect the TUI to a running server
+  pr          Check out a pull request and start
+  session     Session management
+  export      Export a session as JSON
+  import      Import a session JSON file
+  stats       Token and cost statistics
+  sync        Preview or apply import of instruction/skill files
+  agent       Agent management
+  skill       Skill registry
+  mcp         MCP server management
+  plugin      Plugins
+  models      List models
+  providers   Provider credentials
+  workspace   Workspace selection
+  web         Start the local web interface
+  serve       Start the headless server
+  acp         Agent Client Protocol server over stdio
+  relay       Remote control relay
+  router      Router diagnostics
+  memory      Memory management
+  rules       Print instructions for external coding agents invoking freedas
+  bench       Benchmark harness
+  debug       Print data/config/state paths, config layers, or prompt preview
+  upgrade     Upgrade to the latest version
+  uninstall   Uninstall
+  help        Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [PROJECT]
+          Project directory, initial prompt, or `-` to read prompt from stdin
+
+Options:
+  -C, --cd <DIR>
+          Working directory override
+
+  -p, --profile <PROFILE>
+          Named configuration profile from freedas.jsonc
+
+      --config <KEY=VALUE>
+          Inline config override as `key=value` (repeatable, dot-separated paths)\n          \n          [alias: --set]
+
+  -s, --sandbox <POLICY>
+          Sandbox filesystem posture: read-only, workspace-write, or full-access
+
+      --add-dir <DIR>
+          Extra writable directory for the sandbox (repeatable)
+
+      --full-auto
+          Convenience alias for `--auto --sandbox workspace-write`
+
+      --no-alt-screen
+          Disable alternate screen buffer in the TUI (inline viewport)
+
+      --oss
+          Use a local open-weight model server (Ollama or LM Studio)
+
+      --local-provider <PROVIDER>
+          Select local open-weight provider (`ollama` or `lmstudio`)\n          \n          [possible values: ollama, lmstudio, lm-studio]
+
+      --strict-config
+          Fail when config files or overrides contain unknown keys
+
+  -c, --continue
+          Continue the most recent session in this project
+
+  -S, --session <ID>
+          Resume a specific session ID
+
+      --fork
+          Fork the target session before launching the TUI
+
+      --worktree [<WORKTREE>]
+          Run inside a git worktree
+
+      --agent <AGENT>
+          Primary agent for the session
+
+  -m, --model <MODEL>
+          Pin the model as `provider/model`
+
+      --variant <VARIANT>
+          Reasoning variant for the model
+
+  -i, --image <FILE>
+          Image(s) to attach to the initial prompt (png, jpeg, webp, gif)
+
+      --auto
+          Approve permission asks automatically (excludes explicit deny rules)\n          \n          [alias: --yolo]
+
+      --manual
+          Prompt before every permissioned action
+
+  -h, --help
+          Print help
+
+  -V, --version
+          Print version
+
+Examples:
+  freedas                          Start the interactive terminal UI
+  freedas \"fix the failing test\"   Start the UI with an initial prompt
+  freedas run \"summarize git log\"  Run a single task headlessly
+  freedas exec --json - < task     Stream JSONL events from stdin
+  freedas resume --last            Resume the most recent session
+  freedas login                    Configure provider credentials
+";
+
+const ROOT_SUBCOMMANDS: &[&str] = &[
+    "run",
+    "exec",
+    "e",
+    "review",
+    "resume",
+    "fork",
+    "apply",
+    "a",
+    "login",
+    "logout",
+    "features",
+    "archive",
+    "unarchive",
+    "delete",
+    "doctor",
+    "sandbox",
+    "completion",
+    "hooks",
+    "execpolicy",
+    "attach",
+    "pr",
+    "session",
+    "export",
+    "import",
+    "stats",
+    "sync",
+    "agent",
+    "skill",
+    "mcp",
+    "plugin",
+    "models",
+    "providers",
+    "workspace",
+    "web",
+    "serve",
+    "acp",
+    "relay",
+    "router",
+    "memory",
+    "rules",
+    "bench",
+    "debug",
+    "upgrade",
+    "uninstall",
+    "help",
+];
+
+enum FastPath {
+    Print(&'static str),
+    Cli(Box<Cli>),
+    Fallback,
 }
 
-fn handle_version_fast_path() -> bool {
-    let mut args = std::env::args_os();
+fn try_fast_path(mut args: impl Iterator<Item = std::ffi::OsString>) -> FastPath {
     let _prog = args.next();
-    if matches!(
-        args.next().as_deref().and_then(|s| s.to_str()),
-        Some("--version" | "-V")
-    ) && args.next().is_none()
-    {
-        println!("{}", version_line());
-        return true;
+    let Some(arg1) = args.next() else {
+        return FastPath::Cli(Box::default());
+    };
+    if args.next().is_some() {
+        return FastPath::Fallback;
     }
-    false
+    let Some(s) = arg1.to_str() else {
+        return FastPath::Fallback;
+    };
+    match s {
+        "--version" | "-V" => FastPath::Print(STATIC_VERSION),
+        "-h" => FastPath::Print(STATIC_ROOT_HELP_SHORT),
+        "--help" | "help" => FastPath::Print(STATIC_ROOT_HELP_LONG),
+        "-" => FastPath::Cli(Box::new(Cli {
+            project: Some("-".to_string()),
+            ..Cli::default()
+        })),
+        _ if s.starts_with('-') || ROOT_SUBCOMMANDS.contains(&s) => FastPath::Fallback,
+        _ => FastPath::Cli(Box::new(Cli {
+            project: Some(s.to_string()),
+            ..Cli::default()
+        })),
+    }
 }
 
 fn main() {
@@ -920,13 +1215,16 @@ fn main() {
     }
 
     // Zero-overhead fast path before Clap command-tree construction.
-    if handle_version_fast_path() {
-        return;
-    }
-
-    // Parse CLI before starting Tokio or initializing tracing so `--help` and
-    // pure-sync commands exit in ~3ms with minimal RSS.
-    let cli = Cli::parse();
+    let cli = match try_fast_path(std::env::args_os()) {
+        FastPath::Print(text) => {
+            print!("{text}");
+            return;
+        }
+        FastPath::Cli(cli) => *cli,
+        // Parse CLI before starting Tokio or initializing tracing so subcommands
+        // and `--help` on subcommands exit quickly with minimal RSS.
+        FastPath::Fallback => Cli::parse(),
+    };
 
     if let Some(Commands::Completion {
         ref shell,
@@ -994,7 +1292,81 @@ mod tests {
     fn version_fast_path_matches_clap_output() {
         let cmd = Cli::command();
         let clap_ver = cmd.render_version().to_string();
-        assert_eq!(format!("{}\n", version_line()), clap_ver);
+        assert_eq!(STATIC_VERSION, clap_ver);
+    }
+
+    #[test]
+    fn help_fast_path_matches_clap_output() {
+        let mut cmd = Cli::command();
+        assert_eq!(STATIC_ROOT_HELP_SHORT, cmd.render_help().to_string());
+        assert_eq!(STATIC_ROOT_HELP_LONG, cmd.render_long_help().to_string());
+    }
+
+    #[test]
+    fn fast_path_matches_clap_parse_and_guards_subcommands() {
+        let cmd = Cli::command();
+        for sub in cmd.get_subcommands() {
+            assert!(
+                ROOT_SUBCOMMANDS.contains(&sub.get_name()),
+                "missing subcommand `{}` in ROOT_SUBCOMMANDS",
+                sub.get_name()
+            );
+            for alias in sub.get_all_aliases() {
+                assert!(
+                    ROOT_SUBCOMMANDS.contains(&alias),
+                    "missing alias `{alias}` in ROOT_SUBCOMMANDS"
+                );
+            }
+            assert!(matches!(
+                try_fast_path(
+                    ["freedas", sub.get_name()]
+                        .into_iter()
+                        .map(std::ffi::OsString::from)
+                ),
+                FastPath::Fallback | FastPath::Print(_)
+            ));
+        }
+
+        for argv in [
+            vec!["freedas"],
+            vec!["freedas", "-"],
+            vec!["freedas", "fix the bug"],
+            vec!["freedas", "."],
+            vec!["freedas", "./run"],
+            vec!["freedas", ""],
+        ] {
+            let FastPath::Cli(fast) =
+                try_fast_path(argv.iter().copied().map(std::ffi::OsString::from))
+            else {
+                panic!("expected FastPath::Cli for {argv:?}");
+            };
+            let parsed = Cli::parse_from(argv);
+            assert_eq!(format!("{fast:?}"), format!("{parsed:?}"));
+        }
+
+        for argv in [
+            vec!["freedas", "--auto"],
+            vec!["freedas", "--unknown-flag"],
+            vec!["freedas", "run", "--help"],
+            vec!["freedas", "fix", "bug"],
+        ] {
+            assert!(matches!(
+                try_fast_path(argv.iter().copied().map(std::ffi::OsString::from)),
+                FastPath::Fallback
+            ));
+        }
+
+        let session_cli = Cli::parse_from(["freedas", "session", "list", "--json"]);
+        assert!(matches!(
+            session_cli.command,
+            Some(Commands::Session {
+                command: SessionCommands::List {
+                    all: false,
+                    archived: false,
+                    json: true,
+                }
+            })
+        ));
     }
 
     #[test]

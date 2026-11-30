@@ -24,6 +24,23 @@ pub const ROUTES: &[&str] = &[
 ];
 
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
+pub const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
+
+/// Return the pre-compressed gzip payload for `index.html`.
+pub fn index_html_gz() -> &'static [u8] {
+    INDEX_HTML_GZ
+}
+
+/// Decompress the embedded gzip SPA HTML on demand for non-gzip clients.
+pub fn index_html_decompressed() -> String {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(INDEX_HTML_GZ);
+    let mut out = String::new();
+    decoder
+        .read_to_string(&mut out)
+        .expect("embedded index.html.gz is valid gzipped UTF-8");
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -365,5 +382,17 @@ function runSpa() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn compressed_index_html_round_trips_and_saves_bytes() {
+        assert!(
+            INDEX_HTML_GZ.len() * 2 < INDEX_HTML.len(),
+            "expected gzipped SPA ({}) to be under half of raw ({})",
+            INDEX_HTML_GZ.len(),
+            INDEX_HTML.len()
+        );
+        assert_eq!(index_html_gz(), INDEX_HTML_GZ);
+        assert_eq!(index_html_decompressed(), INDEX_HTML);
     }
 }

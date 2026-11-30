@@ -5,6 +5,10 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+flate2 = "1"
 freedas-core = { path = "../freedas-core" }
 serde.workspace = true
 serde_json.workspace = true
+
+[build-dependencies]
+flate2 = "1"
