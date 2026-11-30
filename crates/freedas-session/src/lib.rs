@@ -1089,7 +1089,18 @@ impl Runner {
         .await
     }
 
-    pub async fn run_task_opts(
+    /// Execute one task turn with explicit options (boxed so the large state
+    /// machine is emitted once instead of duplicated across caller crates).
+    #[inline(never)]
+    pub fn run_task_opts(
+        &self,
+        opts: RunOpts,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RunResult>> + Send + '_>> {
+        Box::pin(self.run_task_opts_inner(opts, cancel))
+    }
+
+    async fn run_task_opts_inner(
         &self,
         opts: RunOpts,
         cancel: tokio_util::sync::CancellationToken,

@@ -8,7 +8,7 @@ use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Sse},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use base64::Engine as _;
 use serde::Deserialize;
@@ -1101,6 +1101,11 @@ fn router(state: AppState, auth: Auth) -> Router {
         .route("/provider/auth", get(provider_auth))
         .route("/auth/{id}", put(set_auth))
         .route("/mcp", get(list_mcp).post(add_mcp))
+        .route("/mcp/{name}", delete(delete_named_resource))
+        .route("/skill", get(get_collection))
+        .route("/plugin", get(get_collection))
+        .route("/memory", get(get_collection).post(create_memory))
+        .route("/memory/{id}", delete(delete_named_resource))
         .with_state(state)
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
@@ -2088,6 +2093,7 @@ struct DiffQuery {
 }
 
 async fn working_tree_diff(root: &std::path::Path) -> (String, Vec<String>) {
+    const MAX_DIFF_LINES: usize = 4000;
     let inside = freedas_git::git_text(&["rev-parse", "--is-inside-work-tree"], root)
         .await
         .map(|t| t.trim() == "true")
@@ -2095,44 +2101,52 @@ async fn working_tree_diff(root: &std::path::Path) -> (String, Vec<String>) {
     if !inside {
         return (String::new(), Vec::new());
     }
-    let diff = match freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff", "HEAD"], root)
-        .await
-    {
-        Ok(text) => text,
-        Err(_) => {
-            // Fresh repo without HEAD: match TUI git_diff_lines cached + unstaged fallback.
-            let staged =
-                freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff", "--cached"], root)
-                    .await
-                    .unwrap_or_default();
-            let unstaged = freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff"], root)
+    let mut diff =
+        match freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff", "HEAD"], root).await {
+            Ok(text) => text,
+            Err(_) => {
+                // Fresh repo without HEAD: match TUI git_diff_lines cached + unstaged fallback.
+                let staged = freedas_git::git_text(
+                    &["diff", "--no-color", "--no-ext-diff", "--cached"],
+                    root,
+                )
                 .await
                 .unwrap_or_default();
-            match (staged.is_empty(), unstaged.is_empty()) {
-                (true, true) => String::new(),
-                (false, true) => staged,
-                (true, false) => unstaged,
-                (false, false) => {
-                    let mut combined = staged;
-                    if !combined.ends_with('\n') {
-                        combined.push('\n');
+                let unstaged =
+                    freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff"], root)
+                        .await
+                        .unwrap_or_default();
+                match (staged.is_empty(), unstaged.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => staged,
+                    (true, false) => unstaged,
+                    (false, false) => {
+                        let mut combined = staged;
+                        if !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&unstaged);
+                        combined
                     }
-                    combined.push_str(&unstaged);
-                    combined
                 }
             }
+        };
+    let mut untracked = Vec::new();
+    let budget = MAX_DIFF_LINES.saturating_sub(diff.lines().count());
+    if let Ok(out) =
+        freedas_git::git(&["ls-files", "--others", "--exclude-standard", "-z"], root).await
+        && out.status.success()
+    {
+        let (paths, lines) = freedas_git::collect_untracked_diffs(root, &out.stdout, budget);
+        untracked = paths;
+        if !lines.is_empty() {
+            if !diff.is_empty() && !diff.ends_with('\n') {
+                diff.push('\n');
+            }
+            diff.push_str(&lines.join("\n"));
+            diff.push('\n');
         }
-    };
-    let status =
-        freedas_git::git_text(&["status", "--porcelain", "--untracked-files=normal"], root)
-            .await
-            .unwrap_or_default();
-    let untracked = status
-        .lines()
-        .filter_map(|line| line.strip_prefix("?? "))
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
+    }
     (diff, untracked)
 }
 
@@ -2791,6 +2805,296 @@ async fn list_mcp(State(s): State<AppState>) -> Json<Value> {
             }))
             .collect::<Vec<_>>()
     ))
+}
+
+fn json_obj(entries: Vec<(&'static str, Value)>) -> Value {
+    let mut map = serde_json::Map::with_capacity(entries.len());
+    for (k, v) in entries {
+        map.insert(k.to_string(), v);
+    }
+    Value::Object(map)
+}
+
+fn delete_mcp_sync(s: &AppState, name: &str) -> ApiResult {
+    let root = &s.paths.project_root;
+    let candidates = [
+        root.join(".freedas").join("freedas.jsonc"),
+        root.join(".freedas").join("freedas.json"),
+        root.join("freedas.jsonc"),
+        root.join("freedas.json"),
+    ];
+    let mut removed_path = None;
+    for candidate in &candidates {
+        if !candidate.exists() {
+            continue;
+        }
+        if freedas_core::config::remove_config_segments_from_file(candidate, &["mcp", name])
+            .map_err(|error| bad_request(error.to_string()))?
+        {
+            removed_path = Some(candidate.to_string_lossy().into_owned());
+            break;
+        }
+    }
+    let Some(path) = removed_path else {
+        return Err(missing("mcp server not found in project config"));
+    };
+    for suffix in ["", "-refresh", "-token-url"] {
+        let _ = freedas_provider::credentials::remove(
+            &s.paths.data_dir,
+            &format!("mcp-{name}{suffix}"),
+        );
+    }
+    s.invalidate_config_cache();
+    Ok(Json(json_obj(vec![
+        ("ok", Value::Bool(true)),
+        ("removed", Value::Bool(true)),
+        ("name", Value::String(name.to_string())),
+        ("path", Value::String(path)),
+    ])))
+}
+
+fn list_skills_sync(s: &AppState) -> Value {
+    let cfg = s.effective_config();
+    let skills =
+        freedas_skill::discover_with(&s.paths.project_root, &cfg.skills, cfg.trust_project_code);
+    Value::Array(
+        skills
+            .into_iter()
+            .map(|sk| {
+                let scope = if sk.source.starts_with(&s.paths.project_root) {
+                    "project"
+                } else {
+                    "global"
+                };
+                json_obj(vec![
+                    ("id", Value::String(sk.id)),
+                    ("name", Value::String(sk.name)),
+                    ("description", Value::String(sk.description)),
+                    ("scope", Value::String(scope.to_string())),
+                    ("autoinvoke", Value::Bool(sk.autoinvoke)),
+                    ("autogenerated", Value::Bool(sk.autogenerated)),
+                    ("shadowed", Value::Bool(sk.shadowed)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn plugin_kind_for_entry(path: &std::path::Path) -> Option<&'static str> {
+    if path.is_dir() {
+        if path.join("freedas-plugin.json").is_file() {
+            return Some("manifest");
+        }
+        if path.join("plugin.wasm").is_file() {
+            return Some("wasm");
+        }
+        if ["index.js", "index.ts", "plugin.js", "plugin.ts"]
+            .iter()
+            .any(|name| path.join(name).is_file())
+        {
+            return Some("js");
+        }
+        return None;
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("wasm") => Some("wasm"),
+        Some("js" | "ts" | "mjs" | "cjs") => Some("js"),
+        _ => None,
+    }
+}
+
+fn plugin_row(id: &str, kind: &str, scope: &str, configured: bool, has_options: bool) -> Value {
+    json_obj(vec![
+        ("id", Value::String(id.to_string())),
+        ("kind", Value::String(kind.to_string())),
+        ("scope", Value::String(scope.to_string())),
+        ("configured", Value::Bool(configured)),
+        ("has_options", Value::Bool(has_options)),
+    ])
+}
+
+fn sort_values_by_id(slice: &mut [Value]) {
+    for i in 1..slice.len() {
+        let mut j = i;
+        while j > 0 && slice[j - 1]["id"].as_str() > slice[j]["id"].as_str() {
+            slice.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+fn list_plugins_sync(s: &AppState) -> Value {
+    let cfg = s.effective_config();
+    let mut out: Vec<Value> = Vec::new();
+    for spec in &cfg.plugin {
+        let (package, has_options) = match spec {
+            freedas_core::config::PluginSpec::Simple(pkg) => (pkg.as_str(), false),
+            freedas_core::config::PluginSpec::WithOptions { package, options } => {
+                (package.as_str(), !options.is_null())
+            }
+        };
+        if !out
+            .iter()
+            .any(|v| v["id"].as_str() == Some(package) && v["configured"].as_bool() == Some(true))
+        {
+            out.push(plugin_row(
+                package,
+                "configured",
+                "config",
+                true,
+                has_options,
+            ));
+        }
+    }
+    for (scope, dir) in [
+        (
+            "project",
+            s.paths.project_root.join(".freedas").join("plugins"),
+        ),
+        ("global", s.paths.config_dir.join("plugins")),
+        ("installed", s.paths.data_dir.join("plugins")),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let start = out.len();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(kind) = plugin_kind_for_entry(&path) else {
+                continue;
+            };
+            let id = path
+                .file_stem()
+                .or_else(|| path.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if id.is_empty() || out[start..].iter().any(|v| v["id"].as_str() == Some(&id)) {
+                continue;
+            }
+            out.push(plugin_row(&id, kind, scope, false, false));
+        }
+        sort_values_by_id(&mut out[start..]);
+    }
+    Value::Array(out)
+}
+
+fn list_memories_sync(s: &AppState, q: &PageQuery) -> ApiResult {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let project_scope = if q.all {
+        None
+    } else {
+        Some(
+            s.db.ensure_project(&s.paths.project_root)
+                .map_err(internal)?,
+        )
+    };
+    let rows =
+        s.db.list_memories(project_scope.as_deref(), limit)
+            .map_err(internal)?;
+    Ok(Json(Value::Array(
+        rows.into_iter()
+            .map(|(id, kind, text)| {
+                json_obj(vec![
+                    ("id", Value::String(id)),
+                    ("kind", Value::String(kind)),
+                    ("text", Value::String(freedas_core::redact::redact(&text))),
+                ])
+            })
+            .collect(),
+    )))
+}
+
+async fn get_collection(
+    State(s): State<AppState>,
+    uri: axum::http::Uri,
+    Query(q): Query<PageQuery>,
+) -> ApiResult {
+    match uri.path() {
+        "/skill" => Ok(Json(list_skills_sync(&s))),
+        "/plugin" => Ok(Json(list_plugins_sync(&s))),
+        _ => list_memories_sync(&s, &q),
+    }
+}
+
+fn create_memory_sync(s: &AppState, body: &Value) -> ApiResult {
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("fact")
+        .trim();
+    if !matches!(kind, "fact" | "preference" | "decision" | "lesson") {
+        return Err(bad_request(
+            "kind must be one of: fact, preference, decision, lesson",
+        ));
+    }
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let len = text.chars().count();
+    if !(12..=500).contains(&len) {
+        return Err(bad_request("memory text must be 12 to 500 characters"));
+    }
+    if freedas_core::redact::redact(text) != text {
+        return Err(bad_request("memory cannot contain secrets or credentials"));
+    }
+    if s.db.memory_tombstoned(text) {
+        return Err(conflict("memory matches a previously forgotten entry"));
+    }
+    let global = body.get("global").and_then(Value::as_bool).unwrap_or(false);
+    let (scope, project_id) = if global {
+        ("user", None)
+    } else {
+        (
+            "project",
+            Some(
+                s.db.ensure_project(&s.paths.project_root)
+                    .map_err(internal)?,
+            ),
+        )
+    };
+    let id =
+        s.db.add_memory(scope, project_id.as_deref(), kind, text, 0.8)
+            .map_err(internal)?;
+    Ok(Json(json_obj(vec![
+        ("ok", Value::Bool(true)),
+        ("id", Value::String(id)),
+        ("kind", Value::String(kind.to_string())),
+        ("scope", Value::String(scope.to_string())),
+        ("text", Value::String(text.to_string())),
+    ])))
+}
+
+async fn create_memory(State(s): State<AppState>, Json(body): Json<Value>) -> ApiResult {
+    create_memory_sync(&s, &body)
+}
+
+fn delete_memory_sync(s: &AppState, id: &str) -> ApiResult {
+    if !s.db.delete_memory(id).map_err(internal)? {
+        return Err(missing("memory not found"));
+    }
+    Ok(Json(json_obj(vec![
+        ("ok", Value::Bool(true)),
+        ("deleted", Value::Bool(true)),
+        ("id", Value::String(id.to_string())),
+    ])))
+}
+
+async fn delete_named_resource(
+    State(s): State<AppState>,
+    uri: axum::http::Uri,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult {
+    if uri.path().starts_with("/mcp/") {
+        let name = validate_mcp_server_name(&id)
+            .map_err(bad_request)?
+            .to_string();
+        let _guard = s.config_lock.lock().await;
+        delete_mcp_sync(&s, &name)
+    } else {
+        delete_memory_sync(&s, &id)
+    }
 }
 
 fn sse_event(value: &Value) -> axum::response::sse::Event {
@@ -5337,6 +5641,240 @@ for line in sys.stdin:
         assert!(arch_body.get(&s_arch).is_some());
         assert!(arch_body.get(&s1).is_none());
     }
+
+    #[tokio::test]
+    async fn working_tree_diff_includes_untracked_files_and_excludes_gitignored() {
+        let (_dir, db, paths) = setup();
+        let root = &paths.project_root;
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "t@t.local"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Tester"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", ".gitignore", "tracked.txt"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+
+        std::fs::write(root.join("tracked.txt"), "base\nedited\n").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/fresh.txt"), "line1\nline2\n").unwrap();
+        std::fs::write(root.join("ignored.log"), "secret\n").unwrap();
+
+        let pid = db.ensure_project(root).unwrap();
+        let sid = db
+            .create_session(&pid, "build", "wt-untracked", None)
+            .unwrap();
+        let server = app_with_auth(db, paths, Auth::default());
+
+        let (status, body) = send(
+            &server,
+            "GET",
+            &format!("/session/{sid}/diff?scope=working"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"], "working_tree");
+        let diff = body["diff"].as_str().unwrap();
+        assert!(diff.contains("+edited"), "{diff}");
+        assert!(diff.contains("+++ b/sub/fresh.txt"), "{diff}");
+        assert!(diff.contains("+line1\n+line2"), "{diff}");
+        assert!(!diff.contains("ignored.log"), "{diff}");
+        let files = body["files"].as_array().unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == "tracked.txt" && f["added"] == 1)
+        );
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == "sub/fresh.txt" && f["added"] == 2)
+        );
+        let untracked = body["untracked"].as_array().unwrap();
+        assert!(
+            untracked.iter().any(|u| u == "sub/fresh.txt"),
+            "{untracked:?}"
+        );
+        assert!(
+            !untracked.iter().any(|u| u == "ignored.log"),
+            "{untracked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_delete_and_skill_plugin_memory_endpoints_work() {
+        let (_dir, db, paths) = setup();
+        let root = &paths.project_root;
+        std::fs::create_dir_all(root.join(".freedas/skills/deploy")).unwrap();
+        std::fs::write(
+            root.join(".freedas/skills/deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Ship release\n---\nRun release checklist.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".freedas/plugins")).unwrap();
+        std::fs::write(
+            root.join(".freedas/plugins/lint.js"),
+            "export function init() {}",
+        )
+        .unwrap();
+
+        let server = app_with_auth(db.clone(), paths.clone(), Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        // POST /mcp then DELETE /mcp/{name}
+        let (st, add_res) = send(
+            &server,
+            "POST",
+            "/mcp",
+            Some(r#"{"name":"temp-srv","config":{"type":"remote","url":"http://127.0.0.1:4321/mcp"}}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{add_res}");
+        let (st, list_before) = send(&server, "GET", "/mcp", None, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            list_before
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "temp-srv")
+        );
+
+        let (st, del_res) = send(&server, "DELETE", "/mcp/temp-srv", None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{del_res}");
+        assert_eq!(del_res["removed"], true);
+        let (st, list_after) = send(&server, "GET", "/mcp", None, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            !list_after
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "temp-srv")
+        );
+        let (st, missing_del) = send(&server, "DELETE", "/mcp/temp-srv", None, &[]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{missing_del}");
+
+        // GET /skill (respects trust_project_code) & GET /plugin
+        let (st, untrusted_skills) = send(&server, "GET", "/skill", None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{untrusted_skills}");
+        assert!(
+            !untrusted_skills
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == "deploy")
+        );
+
+        let (st, _) = send(
+            &server,
+            "PATCH",
+            "/config",
+            Some(r#"{"trust_project_code":true}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, skills) = send(&server, "GET", "/skill", None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{skills}");
+        assert!(
+            skills
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == "deploy")
+        );
+
+        let (st, plugins) = send(&server, "GET", "/plugin", None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{plugins}");
+        assert!(
+            plugins
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == "lint" && p["kind"] == "js" && p["scope"] == "project"),
+            "{plugins}"
+        );
+
+        // GET/POST/DELETE /memory & ?all=true
+        let (st, mem_create) = send(
+            &server,
+            "POST",
+            "/memory",
+            Some(r#"{"kind":"decision","text":"Always run cargo clippy before commit"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{mem_create}");
+        let mem_id = mem_create["id"].as_str().unwrap().to_string();
+
+        // Secret rejection
+        let (st, secret_err) = send(
+            &server,
+            "POST",
+            "/memory",
+            Some(r#"{"kind":"fact","text":"api key is sk-ant-api03-secret1234567890"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{secret_err}");
+
+        let (st, mem_list) = send(&server, "GET", "/memory", None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{mem_list}");
+        assert!(
+            mem_list
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == mem_id)
+        );
+
+        let (st, mem_all) = send(&server, "GET", "/memory?all=true", None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{mem_all}");
+        assert!(
+            mem_all
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == mem_id)
+        );
+
+        let (st, mem_del) = send(&server, "DELETE", &format!("/memory/{mem_id}"), None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{mem_del}");
+
+        // Tombstone blocks re-adding forgotten text
+        let (st, tomb_err) = send(
+            &server,
+            "POST",
+            "/memory",
+            Some(r#"{"kind":"decision","text":"Always run cargo clippy before commit"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{tomb_err}");
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -5492,7 +6030,7 @@ async fn session_status(State(s): State<AppState>, AxumPath(id): AxumPath<String
 }
 
 async fn openapi_doc() -> Json<Value> {
-    let routes: [(&str, &[&str]); 48] = [
+    let routes: &[(&str, &[&str])] = &[
         ("/global/health", &["get"]),
         ("/global/event", &["get"]),
         ("/event", &["get"]),
@@ -5538,12 +6076,17 @@ async fn openapi_doc() -> Json<Value> {
         ("/lsp", &["get"]),
         ("/formatter", &["get"]),
         ("/mcp", &["get", "post"]),
+        ("/mcp/{name}", &["delete"]),
+        ("/skill", &["get"]),
+        ("/plugin", &["get"]),
+        ("/memory", &["get", "post"]),
+        ("/memory/{id}", &["delete"]),
         ("/agent", &["get"]),
         ("/model", &["get"]),
         ("/command", &["get"]),
     ];
     let mut paths = serde_json::Map::new();
-    for (path, methods) in routes {
+    for &(path, methods) in routes {
         let mut ops = serde_json::Map::new();
         for method in methods {
             ops.insert(

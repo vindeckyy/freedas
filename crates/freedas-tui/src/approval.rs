@@ -141,10 +141,17 @@ impl TextField {
     }
 
     pub(crate) fn char_len(&self) -> usize {
-        self.text.chars().count()
+        if self.text.is_ascii() {
+            self.text.len()
+        } else {
+            self.text.chars().count()
+        }
     }
 
     fn byte_idx(&self, char_idx: usize) -> usize {
+        if self.text.is_ascii() {
+            return char_idx.min(self.text.len());
+        }
         self.text
             .char_indices()
             .nth(char_idx)

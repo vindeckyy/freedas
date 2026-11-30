@@ -563,6 +563,115 @@ pub fn shadow_diff_against_worktree(
     Ok(String::new())
 }
 
+/// Maximum bytes read from an untracked file when formatting an in-process diff.
+const MAX_UNTRACKED_DIFF_BYTES: usize = 512 * 1024;
+
+/// Format an untracked regular file as a unified diff in-process without
+/// spawning `git diff --no-index`. Respects `max_lines` and marks NUL-byte
+/// payloads as binary.
+pub fn format_untracked_file_diff(
+    rel: &str,
+    full_path: &Path,
+    max_lines: usize,
+) -> Option<Vec<String>> {
+    if max_lines == 0 {
+        return Some(Vec::new());
+    }
+    let meta = std::fs::symlink_metadata(full_path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(full_path).ok()?;
+    use std::io::Read as _;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_UNTRACKED_DIFF_BYTES));
+    (&mut file)
+        .take((MAX_UNTRACKED_DIFF_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let truncated_bytes = buf.len() > MAX_UNTRACKED_DIFF_BYTES;
+    if truncated_bytes {
+        buf.truncate(MAX_UNTRACKED_DIFF_BYTES);
+    }
+
+    let cleaned;
+    let safe_rel = if rel.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        cleaned = rel.replace(['\n', '\r', '\0'], "");
+        cleaned.as_str()
+    } else {
+        rel
+    };
+    let mut lines = Vec::new();
+    lines.push(format!("diff --git a/{safe_rel} b/{safe_rel}"));
+    if lines.len() >= max_lines {
+        return Some(lines);
+    }
+    lines.push("new file mode 100644".to_string());
+    if buf.is_empty() {
+        return Some(lines);
+    }
+    if buf[..buf.len().min(8000)].contains(&0) {
+        if lines.len() < max_lines {
+            lines.push(format!("Binary files /dev/null and b/{safe_rel} differ"));
+        }
+        return Some(lines);
+    }
+    if lines.len() + 3 > max_lines {
+        return Some(lines);
+    }
+    lines.push("--- /dev/null".to_string());
+    lines.push(format!("+++ b/{safe_rel}"));
+    let hunk_idx = lines.len();
+    lines.push(String::new());
+
+    let text = String::from_utf8_lossy(&buf);
+    let mut count = 0usize;
+    for raw_line in text.lines() {
+        if lines.len() >= max_lines {
+            break;
+        }
+        lines.push(format!("+{raw_line}"));
+        count += 1;
+    }
+    lines[hunk_idx] = if count == 1 {
+        "@@ -0,0 +1 @@".to_string()
+    } else {
+        format!("@@ -0,0 +1,{count} @@")
+    };
+    if (!buf.ends_with(b"\n") || truncated_bytes) && lines.len() < max_lines {
+        lines.push(if truncated_bytes {
+            "\\ Truncated large untracked file".to_string()
+        } else {
+            "\\ No newline at end of file".to_string()
+        });
+    }
+    Some(lines)
+}
+
+/// Format diffs for NUL-separated `git ls-files --others --exclude-standard -z` output,
+/// returning `(untracked_paths, formatted_diff_lines)` within `max_lines`.
+pub fn collect_untracked_diffs(
+    root: &Path,
+    ls_files_z: &[u8],
+    max_lines: usize,
+) -> (Vec<String>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut lines_out = Vec::new();
+    for raw_rel in ls_files_z.split(|&b| b == 0) {
+        if raw_rel.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(raw_rel).to_string();
+        if lines_out.len() < max_lines {
+            let budget = max_lines - lines_out.len();
+            if let Some(lines) = format_untracked_file_diff(&rel, &root.join(&rel), budget) {
+                lines_out.extend(lines);
+            }
+        }
+        paths.push(rel);
+    }
+    (paths, lines_out)
+}
+
 /// Async wrapper over [`shadow_diff_against_worktree`] for server handlers.
 pub async fn shadow_diff_against_worktree_async(
     repo_git: &Path,
@@ -1007,5 +1116,44 @@ mod restore_tests {
             "-fn gone() {}\n",
         );
         assert_eq!(summarize_diff(raw), vec![("removed.rs".into(), 0, 2)]);
+    }
+
+    #[test]
+    fn format_untracked_file_diff_handles_text_empty_binary_and_summarize() {
+        let dir = tempfile::tempdir().unwrap();
+        let text_path = dir.path().join("note.txt");
+        let empty_path = dir.path().join("empty.txt");
+        let bin_path = dir.path().join("blob.bin");
+        std::fs::write(&text_path, "hello\nworld\n").unwrap();
+        std::fs::write(&empty_path, b"").unwrap();
+        std::fs::write(&bin_path, b"\x00\x01\x02").unwrap();
+
+        let text_lines = format_untracked_file_diff("note.txt", &text_path, 100).unwrap();
+        let text_joined = text_lines.join("\n");
+        assert!(text_joined.contains("diff --git a/note.txt b/note.txt"));
+        assert!(text_joined.contains("+++ b/note.txt"));
+        assert!(text_joined.contains("@@ -0,0 +1,2 @@"));
+        assert!(text_joined.contains("+hello\n+world"));
+        assert_eq!(
+            summarize_diff(&text_joined),
+            vec![("note.txt".into(), 2, 0)]
+        );
+
+        let empty_lines = format_untracked_file_diff("empty.txt", &empty_path, 100).unwrap();
+        assert_eq!(
+            empty_lines,
+            vec!["diff --git a/empty.txt b/empty.txt", "new file mode 100644"]
+        );
+        assert_eq!(
+            summarize_diff(&empty_lines.join("\n")),
+            vec![("empty.txt".into(), 0, 0)]
+        );
+
+        let bin_lines = format_untracked_file_diff("blob.bin", &bin_path, 100).unwrap();
+        assert!(
+            bin_lines
+                .iter()
+                .any(|l| l.contains("Binary files /dev/null and b/blob.bin differ"))
+        );
     }
 }

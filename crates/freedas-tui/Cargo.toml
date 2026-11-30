@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 freedas-agent = { path = "../freedas-agent" }
 freedas-skill = { path = "../freedas-skill" }
+freedas-git = { path = "../freedas-git" }
 freedas-sync = { path = "../freedas-sync" }
 freedas-mcp = { path = "../freedas-mcp" }
 freedas-provider = { path = "../freedas-provider" }

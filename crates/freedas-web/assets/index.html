@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-mI5OParSTLuSnmhz3ft5plbhS2bWX30EyVHcsgSc8PQ='; script-src 'self' 'sha256-uULBJ1xhTNXq8h8z6Q7BWax+kYnu7m4gFC5pEQH+6AE='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-7WbLOjjp7/fnjgqmy8aEhnncwjJlrL8wKERtrNpOlhM='; script-src 'self' 'sha256-L9qFAdAu5eStgzuRLez9pbmVzFqNC4OLtL8jv3W4kIM='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -436,6 +436,19 @@
     margin-top: 8px;
     background: var(--ink);
   }
+  details.tool-result-err { border-color: var(--err); }
+  .tool-result-summary {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .diff-pre .add { color: var(--accent-text); }
+  .diff-pre .del { color: var(--err); }
+  .diff-pre .hunk { color: var(--muted); }
+  .badge.ok { color: var(--accent-text); border-color: var(--accent-text); }
+  .badge.err { color: var(--err); border-color: var(--err); }
+  button.danger:hover:not(:disabled) { color: var(--err); border-color: var(--err); }
   .skip-link {
     position: absolute;
     width: 1px;
@@ -2919,16 +2932,75 @@ function renderToolPart(data) {
   return d;
 }
 
+function renderDiffPre(diffText) {
+  const pre = document.createElement("pre");
+  pre.className = "diff-pre";
+  for (const line of String(diffText || "").split("\n")) {
+    const span = document.createElement("span");
+    if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("@@")) {
+      span.className = "hunk";
+    } else if (line.startsWith("+")) {
+      span.className = "add";
+    } else if (line.startsWith("-")) {
+      span.className = "del";
+    }
+    span.textContent = line + "\n";
+    pre.append(span);
+  }
+  return pre;
+}
+
 function renderToolResultPart(data) {
   if (!data || typeof data !== "object") return null;
   const output = typeof data.output === "string" ? data.output : "";
+  const diff = typeof data.diff === "string"
+    ? data.diff
+    : (data.metadata && typeof data.metadata.diff === "string" ? data.metadata.diff : "");
   const tool = data.tool || "tool";
-  if (!output && !tool) return null;
-  const lines = output ? output.split("\n").length : 0;
-  const label = output
-    ? "output: " + tool + " (" + lines + (lines === 1 ? " line" : " lines") + ")"
+  const hasOk = typeof data.ok === "boolean";
+  if (!output && !diff && !tool) return null;
+
+  const d = document.createElement("details");
+  d.className = data.ok === false ? "tool-result tool-result-err" : "tool-result";
+  const s = document.createElement("summary");
+  const wrap = document.createElement("span");
+  wrap.className = "tool-result-summary";
+
+  const parts = [];
+  if (output) {
+    const lines = output.split("\n").length;
+    parts.push(lines + (lines === 1 ? " line" : " lines"));
+  }
+  if (diff) {
+    parts.push("diff");
+  }
+  const titleText = parts.length
+    ? "output: " + tool + " (" + parts.join(", ") + ")"
     : "output: " + tool;
-  return collapsible(label, output || JSON.stringify(data, null, 2));
+  wrap.append(el("span", { text: titleText }));
+  if (hasOk) {
+    wrap.append(el("span", {
+      class: data.ok ? "badge ok" : "badge err",
+      text: data.ok ? "ok" : "error",
+    }));
+  }
+  s.append(wrap);
+  d.append(s);
+
+  if (output) {
+    const pre = document.createElement("pre");
+    pre.textContent = output;
+    d.append(pre);
+  }
+  if (diff) {
+    d.append(renderDiffPre(diff));
+  }
+  if (!output && !diff) {
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(data, null, 2);
+    d.append(pre);
+  }
+  return d;
 }
 
 async function loadUsage(id) {
@@ -3677,7 +3749,11 @@ function buildSessionExport(session, messages, usage, format) {
         lines.push("```json\n" + JSON.stringify(data, null, 2) + "\n```");
         lines.push("");
       } else if (part.type === "tool_result") {
+        const diff = typeof data.diff === "string"
+          ? data.diff
+          : (data.metadata && typeof data.metadata.diff === "string" ? data.metadata.diff : "");
         lines.push("```text\n" + (data.output || JSON.stringify(data, null, 2)) + "\n```");
+        if (diff) lines.push("```diff\n" + diff + "\n```");
         lines.push("");
       } else if (part.type === "compaction") {
         lines.push("Context compacted: " + (data.summary || ""));
@@ -3835,22 +3911,7 @@ async function loadDiff() {
       body.append(list);
     }
     if (data.diff) {
-      const pre = document.createElement("pre");
-      for (const line of data.diff.split("\n")) {
-        const span = document.createElement("span");
-        if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ")) {
-          span.className = "hunk";
-        } else if (line.startsWith("+")) {
-          span.className = "add";
-        } else if (line.startsWith("-")) {
-          span.className = "del";
-        } else if (line.startsWith("@@")) {
-          span.className = "hunk";
-        }
-        span.textContent = line + "\n";
-        pre.append(span);
-      }
-      body.append(pre);
+      body.append(renderDiffPre(data.diff));
     }
     if (untracked.length) {
       const note = el("div", { class: "untracked" },
@@ -5428,21 +5489,102 @@ PAGES["/agents"] = async (root) => {
 };
 
 PAGES["/skills"] = async (root) => {
-  const box = page(root, "Skills", "Skills discovered from the project and global skill folders.");
-  let commands;
+  const box = page(root, "Skills", "Discovered project and global skills from GET /skill, plus custom commands and MCP prompts.");
+  let skills, commands;
   try {
-    commands = await api("/command");
+    [skills, commands] = await Promise.all([api("/skill"), api("/command")]);
   } catch (err) {
     pageFailure(root, "Skills", err, () => route());
     return;
   }
-  box.append(el("p", { class: "muted", text: "This server has no /skills endpoint. GET /command merges project commands, discovered skills, and MCP prompts, and does not label each entry's kind." }));
-  if (!commands.length) {
-    box.append(el("p", { class: "muted", text: "No commands or skills discovered." }));
-    return;
+  const skillList = Array.isArray(skills) ? skills : [];
+  const cmdList = Array.isArray(commands) ? commands : [];
+  const skillIds = new Set(skillList.map((s) => s.id));
+  const extraCommands = cmdList.filter((c) => c.mcp || !skillIds.has(c.name));
+
+  const filterInput = el("input", { id: "skill-filter", type: "search", placeholder: "Filter skills by name or description" });
+  const refreshBtn = el("button", { type: "button", id: "refresh-skills", text: "Refresh" });
+  const listWrap = el("div", {});
+  const statusLine = el("p", { class: "muted", text: "" });
+
+  const renderSkills = () => {
+    const q = (filterInput.value || "").trim().toLowerCase();
+    const filtered = skillList.filter((s) =>
+      !q
+      || String(s.id || "").toLowerCase().includes(q)
+      || String(s.name || "").toLowerCase().includes(q)
+      || String(s.description || "").toLowerCase().includes(q)
+    );
+    if (!filtered.length) {
+      listWrap.replaceChildren(el("p", { class: "muted", text: skillList.length ? "No skills match this filter." : "No skills discovered yet." }));
+      return;
+    }
+    listWrap.replaceChildren(dataTable(
+      ["Skill", "Scope", "Mode", "Description", "Action"],
+      filtered.map((s) => {
+        const flags = [
+          el("span", { class: s.autoinvoke === false ? "badge" : "badge ok", text: s.autoinvoke === false ? "manual" : "auto" }),
+          s.autogenerated ? badge("learned") : null,
+          s.shadowed ? badge("shadowed") : null,
+        ].filter(Boolean);
+        const actionBtn = state.current
+          ? el("button", { type: "button", text: "Use in session", onclick: () => {
+            const promptEl = $("prompt");
+            if (promptEl) {
+              promptEl.value = "/" + s.id + " ";
+              location.hash = "#/session/" + state.current;
+              promptEl.focus();
+            }
+          } })
+          : el("button", { type: "button", text: "Copy /" + s.id, onclick: (ev) => {
+            copyTextWithFeedback("/" + s.id, ev.currentTarget, "Copy /" + s.id);
+          } });
+        return [
+          el("code", { text: "/" + s.id }),
+          badge(s.scope || "project"),
+          el("span", {}, ...flags),
+          s.description || "-",
+          actionBtn,
+        ];
+      })
+    ));
+  };
+
+  refreshBtn.addEventListener("click", async () => {
+    refreshBtn.disabled = true;
+    statusLine.textContent = "Refreshing...";
+    try {
+      [skills, commands] = await Promise.all([api("/skill"), api("/command")]);
+      statusLine.textContent = "";
+      await route();
+    } catch (err) {
+      statusLine.textContent = "Refresh failed: " + apiErrorMessage(err);
+      refreshBtn.disabled = false;
+    }
+  });
+  filterInput.addEventListener("input", renderSkills);
+
+  box.append(
+    el("div", { class: "actions" },
+      el("label", { for: "skill-filter", class: "muted", text: "Filter" }),
+      filterInput,
+      refreshBtn,
+      statusLine),
+    listWrap
+  );
+  renderSkills();
+
+  if (extraCommands.length) {
+    box.append(el("h3", { class: "page-title", text: "Commands and MCP prompts" }));
+    box.append(dataTable(
+      ["Name", "Description", "Kind"],
+      extraCommands.map((c) => [
+        el("code", { text: "/" + c.name }),
+        c.description || "-",
+        c.mcp ? badge("MCP prompt") : badge("command"),
+      ])
+    ));
   }
-  box.append(dataTable(["Name", "Description", "Kind"],
-    commands.map((c) => [el("code", { text: c.name }), c.description || "-", c.mcp ? badge("MCP prompt") : el("span", { class: "muted", text: "command or skill" })])));
 };
 
 PAGES["/mcp"] = async (root) => {
@@ -5454,9 +5596,45 @@ PAGES["/mcp"] = async (root) => {
     pageFailure(root, "MCP servers", err, () => route());
     return;
   }
+  const statusMsg = el("p", { id: "mcp-status", class: "muted", text: "" });
+  const refreshBtn = el("button", { id: "refresh-mcp", type: "button", text: "Refresh", onclick: () => route() });
+  box.append(el("div", { class: "actions" }, refreshBtn, statusMsg));
+
   box.append(servers.length
-    ? dataTable(["Name", "State", "Tools", "Prompts", "Error"],
-        servers.map((s) => [el("code", { text: s.name }), badge(s.state || "unknown"), s.tools == null ? "-" : String(s.tools), s.prompts == null ? "-" : String(s.prompts), s.error || "-"]))
+    ? dataTable(["Name", "State", "Tools", "Prompts", "Error", "Action"],
+        servers.map((s) => {
+          const stateText = s.state || "unknown";
+          const stateBadge = stateText === "connected"
+            ? el("span", { class: "badge ok", text: stateText })
+            : stateText === "error" || stateText === "failed"
+              ? el("span", { class: "badge err", text: stateText })
+              : badge(stateText);
+          const removeBtn = el("button", {
+            type: "button",
+            class: "danger",
+            "aria-label": "Remove MCP server " + s.name,
+            text: "Remove",
+            onclick: async () => {
+              removeBtn.disabled = true;
+              statusMsg.textContent = "Removing " + s.name + "...";
+              try {
+                await api("/mcp/" + encodeURIComponent(s.name), { method: "DELETE" });
+                await route();
+              } catch (err) {
+                statusMsg.textContent = "Remove failed: " + apiErrorMessage(err);
+                removeBtn.disabled = false;
+              }
+            },
+          });
+          return [
+            el("code", { text: s.name }),
+            stateBadge,
+            s.tools == null ? "-" : String(s.tools),
+            s.prompts == null ? "-" : String(s.prompts),
+            s.error || "-",
+            removeBtn,
+          ];
+        }))
     : el("p", { class: "muted", text: "No MCP servers configured." }));
   const name = el("input", { id: "mcp-name", required: true, placeholder: "server-name" });
   const type = el("select", { id: "mcp-type" },
@@ -5498,15 +5676,181 @@ PAGES["/mcp"] = async (root) => {
     el("p", { text: "Adding a server patches .freedas/freedas.jsonc (or the active project config file) atomically with 0600 permissions while preserving existing JSONC comments and formatting." })));
 };
 
-PAGES["/plugins"] = (root) => notePage(root, "Plugins", [
-  "Not available on this server. freedas-server exposes no plugins API, so this page has no data to show.",
-  "Plugins are managed by the CLI: `freedas plugin list`, `freedas plugin remove <name>`, and `freedas plugin update`.",
-]);
+PAGES["/plugins"] = async (root) => {
+  const box = page(root, "Plugins", "Configured and discovered WASM, JS, and process plugins from GET /plugin.");
+  let plugins;
+  try {
+    plugins = await api("/plugin");
+  } catch (err) {
+    pageFailure(root, "Plugins", err, () => route());
+    return;
+  }
+  const list = Array.isArray(plugins) ? plugins : [];
+  const configuredCount = list.filter((p) => p.configured).length;
+  const discoveredCount = list.length - configuredCount;
+  const refreshBtn = el("button", { id: "refresh-plugins", type: "button", text: "Refresh", onclick: () => route() });
 
-PAGES["/memory"] = (root) => notePage(root, "Memory", [
-  "Not available on this server. freedas-server exposes no memory API.",
-  "Memory lives in the local database and is managed with `freedas memory list`, `freedas memory export`, and `freedas memory forget`.",
-]);
+  box.append(
+    el("div", { class: "actions" }, refreshBtn),
+    el("dl", { class: "kv" },
+      el("dt", { text: "total" }), el("dd", { text: String(list.length) }),
+      el("dt", { text: "configured" }), el("dd", { text: String(configuredCount) }),
+      el("dt", { text: "discovered" }), el("dd", { text: String(discoveredCount) }))
+  );
+
+  if (list.length) {
+    box.append(dataTable(
+      ["Plugin", "Kind", "Scope", "Source"],
+      list.map((p) => [
+        el("code", { text: p.id }),
+        badge(p.kind || "unknown"),
+        badge(p.scope || "local"),
+        p.configured ? el("span", { class: "badge ok", text: "config" }) : badge("directory"),
+      ])
+    ));
+  } else {
+    box.append(el("p", { class: "muted", text: "No plugins configured or discovered." }));
+  }
+
+  box.append(el("div", { class: "note-box" },
+    el("p", { text: "Install or remove plugins locally using `freedas plugin <package>`, `freedas plugin list`, or `freedas plugin remove <name>` so trust hashes are verified on disk." })));
+};
+
+PAGES["/memory"] = async (root) => {
+  const box = page(root, "Memory", "Project and global memories stored in the local database.");
+  const scopeSelect = el("select", { id: "memory-scope" },
+    el("option", { value: "project", text: "Project + user scope" }),
+    el("option", { value: "all", text: "All scopes" }));
+  const filterInput = el("input", { id: "memory-filter", type: "search", placeholder: "Filter memories" });
+  const refreshBtn = el("button", { id: "refresh-memory", type: "button", text: "Refresh" });
+  const exportBtn = el("button", { id: "export-memory", type: "button", text: "Export Markdown" });
+  const statusMsg = el("p", { id: "memory-status", class: "muted", text: "" });
+  const listWrap = el("div", {});
+  const exportPre = el("pre", { id: "memory-export-preview", class: "export-preview", hidden: true });
+
+  let memories = [];
+  const renderMemories = () => {
+    const q = (filterInput.value || "").trim().toLowerCase();
+    const filtered = memories.filter((m) =>
+      !q
+      || String(m.kind || "").toLowerCase().includes(q)
+      || String(m.text || "").toLowerCase().includes(q)
+    );
+    if (!filtered.length) {
+      listWrap.replaceChildren(el("p", { class: "muted", text: memories.length ? "No memories match this filter." : "No memories stored yet." }));
+      return;
+    }
+    listWrap.replaceChildren(dataTable(
+      ["Kind", "Memory", "Action"],
+      filtered.map((m) => {
+        const forgetBtn = el("button", {
+          type: "button",
+          class: "danger",
+          "aria-label": "Forget memory " + m.id,
+          text: "Forget",
+          onclick: async () => {
+            forgetBtn.disabled = true;
+            statusMsg.textContent = "Forgetting memory...";
+            try {
+              await api("/memory/" + encodeURIComponent(m.id), { method: "DELETE" });
+              await loadMemories();
+              statusMsg.textContent = "Memory forgotten and tombstoned.";
+            } catch (err) {
+              statusMsg.textContent = "Forget failed: " + apiErrorMessage(err);
+              forgetBtn.disabled = false;
+            }
+          },
+        });
+        return [badge(m.kind || "fact"), m.text || "", forgetBtn];
+      })
+    ));
+  };
+
+  const loadMemories = async () => {
+    const allFlag = scopeSelect.value === "all" ? "true" : "false";
+    const rows = await api("/memory?all=" + allFlag);
+    memories = Array.isArray(rows) ? rows : [];
+    renderMemories();
+  };
+
+  try {
+    await loadMemories();
+  } catch (err) {
+    pageFailure(root, "Memory", err, () => route());
+    return;
+  }
+
+  scopeSelect.addEventListener("change", () => loadMemories().catch((err) => { statusMsg.textContent = apiErrorMessage(err); }));
+  filterInput.addEventListener("input", renderMemories);
+  refreshBtn.addEventListener("click", () => loadMemories().catch((err) => { statusMsg.textContent = apiErrorMessage(err); }));
+  exportBtn.addEventListener("click", async () => {
+    exportBtn.disabled = true;
+    try {
+      const rows = await api("/memory?all=true");
+      const list = Array.isArray(rows) ? rows : [];
+      exportPre.textContent = list.length
+        ? "# Memories\n\n" + list.map((m) => "- [" + (m.kind || "fact") + "] " + (m.text || "")).join("\n")
+        : "(no memories)";
+      exportPre.hidden = false;
+    } catch (err) {
+      statusMsg.textContent = "Export failed: " + apiErrorMessage(err);
+    } finally {
+      exportBtn.disabled = false;
+    }
+  });
+
+  const memKind = el("select", { id: "memory-kind" },
+    el("option", { value: "fact", text: "fact" }),
+    el("option", { value: "preference", text: "preference" }),
+    el("option", { value: "decision", text: "decision" }),
+    el("option", { value: "lesson", text: "lesson" }));
+  const memText = el("input", { id: "memory-text", required: true, placeholder: "Concise fact or preference (12-500 chars)" });
+  const memGlobal = el("input", { id: "memory-global", type: "checkbox" });
+  const formStatus = el("p", { id: "memory-form-status", class: "muted", text: "" });
+  const memForm = el("form", {
+    class: "grid-form",
+    onsubmit: async (event) => {
+      event.preventDefault();
+      const text = memText.value.trim();
+      if (text.length < 12 || text.length > 500) {
+        formStatus.textContent = "Memory text must be between 12 and 500 characters.";
+        return;
+      }
+      formStatus.textContent = "Saving...";
+      try {
+        await api("/memory", {
+          method: "POST",
+          body: JSON.stringify({ kind: memKind.value, text, global: Boolean(memGlobal.checked) }),
+        });
+        memText.value = "";
+        formStatus.textContent = "Memory saved.";
+        await loadMemories();
+      } catch (err) {
+        formStatus.textContent = "Save failed: " + apiErrorMessage(err);
+      }
+    },
+  },
+    el("div", {}, el("label", { for: "memory-kind", text: "Kind" }), memKind),
+    el("div", {}, el("label", { for: "memory-text", text: "Memory text" }), memText),
+    el("div", {}, el("label", { class: "check", for: "memory-global" }, memGlobal, el("span", { text: "Store globally (user scope)" }))),
+    el("div", { class: "actions" }, el("button", { type: "submit", class: "primary", text: "Save memory" }), formStatus)
+  );
+
+  box.append(
+    el("div", { class: "actions" },
+      el("label", { for: "memory-scope", class: "muted", text: "Scope" }),
+      scopeSelect,
+      el("label", { for: "memory-filter", class: "muted", text: "Filter" }),
+      filterInput,
+      refreshBtn,
+      exportBtn,
+      statusMsg),
+    listWrap,
+    exportPre,
+    el("h3", { class: "page-title", text: "Add memory" }),
+    memForm
+  );
+};
 
 const barChart = (items, ariaLabel) => {
   const H = 150, barW = 26, gap = 12, pad = 14, labelH = 44;

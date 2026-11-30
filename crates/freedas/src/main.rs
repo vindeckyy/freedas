@@ -4,7 +4,7 @@ mod completion;
 
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 const ROOT_AFTER_HELP: &str = "\
 Examples:
@@ -1363,6 +1363,208 @@ fn try_fast_path(mut args: impl Iterator<Item = std::ffi::OsString>) -> FastPath
     }
 }
 
+const CONFLICT_GLOBAL_ARGS: &[(&str, &str)] = &[
+    ("cd", "--cd"),
+    ("profile", "--profile"),
+    ("sandbox", "--sandbox"),
+    ("agent", "--agent"),
+];
+
+#[derive(Debug)]
+pub(crate) enum CliParseError {
+    Clap(clap::Error),
+    Conflict { message: String, json: bool },
+}
+
+impl CliParseError {
+    fn exit(&self) -> ! {
+        match self {
+            Self::Clap(err) => err.exit(),
+            Self::Conflict { message, json } => {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "session.error",
+                            "sessionID": "",
+                            "error": message,
+                        })
+                    );
+                }
+                eprintln!("{message}");
+                std::process::exit(2);
+            }
+        }
+    }
+}
+
+fn conflict_flag_index(long: Option<&str>, short: Option<char>) -> Option<usize> {
+    match (long, short) {
+        (Some("cd"), _) | (_, Some('C')) => Some(0),
+        (Some("profile"), _) | (_, Some('p')) => Some(1),
+        (Some("sandbox"), _) | (_, Some('s')) => Some(2),
+        (Some("agent"), _) => Some(3),
+        _ => None,
+    }
+}
+
+fn find_option_arg<'a>(
+    cmd_stack: &[&'a clap::Command],
+    long: Option<&str>,
+    short: Option<char>,
+) -> Option<&'a clap::Arg> {
+    for (idx, cmd) in cmd_stack.iter().rev().enumerate() {
+        for arg in cmd.get_arguments() {
+            if idx > 0 && !arg.is_global_set() {
+                continue;
+            }
+            if let Some(name) = long
+                && arg.get_long() == Some(name)
+            {
+                return Some(arg);
+            }
+            if let Some(ch) = short
+                && arg.get_short() == Some(ch)
+            {
+                return Some(arg);
+            }
+        }
+    }
+    None
+}
+
+fn record_conflict_flag<'a>(
+    seen: &mut [Option<(usize, &'a std::ffi::OsStr)>; 4],
+    idx: usize,
+    scope: usize,
+    val: &'a std::ffi::OsStr,
+    json: bool,
+) -> Result<(), CliParseError> {
+    if let Some((prev_scope, prev_val)) = &seen[idx]
+        && *prev_scope != scope
+        && *prev_val != val
+    {
+        let label = CONFLICT_GLOBAL_ARGS[idx].1;
+        return Err(CliParseError::Conflict {
+            message: format!(
+                "conflicting {label} values before and after subcommand: `{}` vs `{}`",
+                prev_val.to_string_lossy(),
+                val.to_string_lossy()
+            ),
+            json,
+        });
+    }
+    seen[idx] = Some((scope, val));
+    Ok(())
+}
+
+fn check_global_flag_conflicts(
+    args: &[std::ffi::OsString],
+    cli: &Cli,
+) -> Result<(), CliParseError> {
+    let root_cmd = Cli::command();
+    let mut cmd_stack: Vec<&clap::Command> = vec![&root_cmd];
+    let mut seen: [Option<(usize, &std::ffi::OsStr)>; 4] = Default::default();
+    let json = match &cli.command {
+        Some(Commands::Run(r)) => r.json || r.format == "json",
+        Some(Commands::Review { json, format, .. }) => *json || format == "json",
+        _ => false,
+    };
+
+    let mut i = 1usize;
+    while i < args.len() {
+        let cur_cmd = *cmd_stack.last().unwrap_or(&&root_cmd);
+        let tok = args[i].to_string_lossy();
+        if tok == "--" {
+            break;
+        }
+        if let Some(rest) = tok.strip_prefix("--") {
+            if let Some((name, _)) = rest.split_once('=') {
+                if let Some(idx) = conflict_flag_index(Some(name), None)
+                    && let Some(raw_str) = args[i].to_str()
+                    && let Some((_, val_str)) = raw_str.split_once('=')
+                {
+                    record_conflict_flag(
+                        &mut seen,
+                        idx,
+                        cmd_stack.len() - 1,
+                        std::ffi::OsStr::new(val_str),
+                        json,
+                    )?;
+                }
+            } else if let Some(idx) = conflict_flag_index(Some(rest), None) {
+                if i + 1 < args.len() {
+                    i += 1;
+                    record_conflict_flag(&mut seen, idx, cmd_stack.len() - 1, &args[i], json)?;
+                }
+            } else if let Some(arg) = find_option_arg(&cmd_stack, Some(rest), None)
+                && arg.get_action().takes_values()
+            {
+                let optional = arg.get_num_args().is_some_and(|r| r.min_values() == 0);
+                if i + 1 < args.len()
+                    && (!optional || !args[i + 1].to_string_lossy().starts_with('-'))
+                {
+                    i += 1;
+                }
+            }
+        } else if let Some(rest) = tok.strip_prefix('-').filter(|s| !s.is_empty()) {
+            for (pos, ch) in rest.char_indices() {
+                if let Some(idx) = conflict_flag_index(None, Some(ch)) {
+                    let val: &std::ffi::OsStr = if pos + ch.len_utf8() < rest.len() {
+                        if let Some(s) = args[i].to_str() {
+                            std::ffi::OsStr::new(&s[1 + pos + ch.len_utf8()..])
+                        } else {
+                            args[i].as_os_str()
+                        }
+                    } else if i + 1 < args.len() {
+                        i += 1;
+                        args[i].as_os_str()
+                    } else {
+                        break;
+                    };
+                    record_conflict_flag(&mut seen, idx, cmd_stack.len() - 1, val, json)?;
+                    break;
+                }
+                if let Some(arg) = find_option_arg(&cmd_stack, None, Some(ch))
+                    && arg.get_action().takes_values()
+                {
+                    let optional = arg.get_num_args().is_some_and(|r| r.min_values() == 0);
+                    if pos + ch.len_utf8() == rest.len()
+                        && i + 1 < args.len()
+                        && (!optional || !args[i + 1].to_string_lossy().starts_with('-'))
+                    {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+        } else if let Some(sub) = cur_cmd.find_subcommand(&*tok) {
+            cmd_stack.push(sub);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Parse CLI args and reject conflicting global flag values before vs after a subcommand.
+pub(crate) fn parse_cli_from<I, T>(itr: I) -> Result<Cli, CliParseError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
+    let cli = Cli::try_parse_from(&args).map_err(CliParseError::Clap)?;
+    if cli.command.is_some()
+        && (cli.cd.is_some()
+            || cli.profile.is_some()
+            || cli.sandbox.is_some()
+            || cli.agent.is_some())
+    {
+        check_global_flag_conflicts(&args, &cli)?;
+    }
+    Ok(cli)
+}
+
 fn main() {
     // Unix pipes should terminate output-producing commands quietly when the
     // consumer closes them, not turn `println!` into a panic. Rust ignores
@@ -1388,7 +1590,10 @@ fn main() {
         FastPath::Cli(cli) => *cli,
         // Parse CLI before starting Tokio or initializing tracing so subcommands
         // and `--help` on subcommands exit quickly with minimal RSS.
-        FastPath::Fallback => Cli::parse(),
+        FastPath::Fallback => match parse_cli_from(std::env::args_os()) {
+            Ok(cli) => cli,
+            Err(err) => err.exit(),
+        },
     };
 
     if let Some(Commands::Completion {
@@ -1818,5 +2023,106 @@ mod tests {
         assert!(!STATIC_ROOT_HELP_SHORT.contains("Connect the TUI"));
         assert!(!STATIC_ROOT_HELP_LONG.contains("Connect the TUI"));
         assert!(STATIC_ROOT_HELP_SHORT.contains("Stream live events from a running server"));
+    }
+
+    #[test]
+    fn global_flags_reject_pre_post_conflicts_and_preserve_valid_placements() {
+        for conflict_argv in [
+            vec![
+                "freedas",
+                "-s",
+                "read-only",
+                "exec",
+                "-s",
+                "workspace-write",
+                "hi",
+            ],
+            vec![
+                "freedas",
+                "--sandbox",
+                "full-access",
+                "review",
+                "--uncommitted",
+                "-s",
+                "read-only",
+            ],
+            vec![
+                "freedas",
+                "-s",
+                "read-only",
+                "exec",
+                "resume",
+                "--last",
+                "--sandbox",
+                "workspace-write",
+            ],
+            vec![
+                "freedas", "--agent", "plan", "exec", "--agent", "build", "hi",
+            ],
+            vec![
+                "freedas",
+                "--agent",
+                "explore",
+                "review",
+                "--uncommitted",
+                "--agent",
+                "plan",
+            ],
+            vec!["freedas", "-p", "fast", "exec", "--profile", "strict", "hi"],
+            vec![
+                "freedas",
+                "--profile",
+                "dev",
+                "review",
+                "--uncommitted",
+                "-p",
+                "prod",
+            ],
+            vec!["freedas", "-C", "/tmp/a", "exec", "--cd", "/tmp/b", "hi"],
+            vec![
+                "freedas", "--cd", "/tmp/a", "debug", "prompt", "-C", "/tmp/b",
+            ],
+        ] {
+            let err = parse_cli_from(&conflict_argv).expect_err("expected conflict");
+            assert!(
+                matches!(err, CliParseError::Conflict { .. }),
+                "expected Conflict error for {conflict_argv:?}, got {err:?}"
+            );
+        }
+
+        // Identical values and single-side pre/post placements succeed.
+        for valid_argv in [
+            vec!["freedas", "-s", "read-only", "exec", "hi"],
+            vec!["freedas", "exec", "-s", "read-only", "hi"],
+            vec![
+                "freedas",
+                "-s",
+                "read-only",
+                "exec",
+                "-s",
+                "read-only",
+                "hi",
+            ],
+            vec!["freedas", "--agent", "plan", "review", "--uncommitted"],
+            vec!["freedas", "review", "--uncommitted", "--agent", "plan"],
+            vec!["freedas", "-p", "fast", "exec", "hi"],
+            vec!["freedas", "exec", "-p", "fast", "hi"],
+            vec!["freedas", "-C", ".", "exec", "hi"],
+            vec!["freedas", "exec", "-C", ".", "hi"],
+            vec!["freedas", "debug", "prompt", "--agent", "plan"],
+            vec![
+                "freedas",
+                "-s",
+                "read-only",
+                "sandbox",
+                "--",
+                "echo",
+                "-s",
+                "x",
+            ],
+        ] {
+            parse_cli_from(&valid_argv)
+                .unwrap_or_else(|e| panic!("expected valid parse for {valid_argv:?}: {e:?}"));
+        }
     }
 }

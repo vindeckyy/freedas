@@ -30,6 +30,52 @@ fn cli_exec_conflicts_exit_2_for_model_variant_and_worktree_while_completions_wo
             vec!["--worktree", "--auto", "exec", "--worktree=wt-b", "hi"],
             "--worktree",
         ),
+        (
+            vec![
+                "-s",
+                "read-only",
+                "exec",
+                "--skip-git-repo-check",
+                "-s",
+                "workspace-write",
+                "hi",
+            ],
+            "--sandbox",
+        ),
+        (
+            vec!["--agent", "plan", "exec", "--agent", "build", "hi"],
+            "--agent",
+        ),
+        (
+            vec!["-p", "alpha", "exec", "--profile", "beta", "hi"],
+            "--profile",
+        ),
+        (
+            vec!["-C", "/tmp/one", "exec", "-C", "/tmp/two", "hi"],
+            "--cd",
+        ),
+        (
+            vec![
+                "-s",
+                "read-only",
+                "review",
+                "--uncommitted",
+                "-s",
+                "workspace-write",
+            ],
+            "--sandbox",
+        ),
+        (
+            vec![
+                "--agent",
+                "plan",
+                "review",
+                "--uncommitted",
+                "--agent",
+                "build",
+            ],
+            "--agent",
+        ),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_freedas"))
             .current_dir(&proj)

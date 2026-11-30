@@ -2012,6 +2012,7 @@ dependencies = [
  "freedas-catalog",
  "freedas-core",
  "freedas-db",
+ "freedas-git",
  "freedas-mcp",
  "freedas-provider",
  "freedas-review",

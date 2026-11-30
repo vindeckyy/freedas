@@ -17,6 +17,7 @@ mod notify;
 mod onboarding;
 mod paste;
 mod popup;
+mod selection;
 mod sessions_picker;
 mod shortcuts;
 mod style;
@@ -32,8 +33,8 @@ use cell::Cell;
 use composer::{Composer, cursor_row_col, wrapped_height};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use freedas_core::config::{Config, PermissionMode};
@@ -453,18 +454,6 @@ impl Transcript {
     }
     fn len(&self) -> usize {
         self.entries.len()
-    }
-    fn extend(&mut self, other: Vec<(i64, Cell)>) {
-        for (ts, cell) in other {
-            self.push_entry(ts, cell);
-        }
-    }
-    fn split_off(&mut self, at: usize) -> Vec<(i64, Cell)> {
-        self.entries
-            .split_off(at)
-            .into_iter()
-            .map(|e| (e.ts, e.cell))
-            .collect()
     }
     fn text(&self) -> String {
         self.entries
@@ -1408,6 +1397,54 @@ fn history_step(len: usize, pos: Option<usize>, up: bool) -> Option<usize> {
     }
 }
 
+fn step_prompt_history_up(
+    history: &[String],
+    history_pos: &mut Option<usize>,
+    history_draft: &mut Option<String>,
+    composer: &mut Composer,
+    shell_mode: &mut bool,
+) {
+    if history.is_empty() {
+        return;
+    }
+    if history_pos.is_none() {
+        *history_draft = Some(composer.text().to_string());
+    }
+    if let Some(pos) = history_step(history.len(), *history_pos, true) {
+        *history_pos = Some(pos);
+        composer.set(history[pos].clone());
+        *shell_mode = composer.text().starts_with('!');
+    }
+}
+
+fn step_prompt_history_down(
+    history: &[String],
+    history_pos: &mut Option<usize>,
+    history_draft: &mut Option<String>,
+    composer: &mut Composer,
+    shell_mode: &mut bool,
+) {
+    if history_pos.is_none() {
+        return;
+    }
+    *history_pos = history_step(history.len(), *history_pos, false);
+    match *history_pos {
+        Some(pos) => composer.set(history[pos].clone()),
+        None => {
+            if let Some(draft) = history_draft.take() {
+                if draft.is_empty() {
+                    composer.clear();
+                } else {
+                    composer.set(draft);
+                }
+            } else {
+                composer.clear();
+            }
+        }
+    }
+    *shell_mode = composer.text().starts_with('!');
+}
+
 fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
     clipboard::copy_to_clipboard(text)
 }
@@ -1562,44 +1599,48 @@ fn git_diff_lines(root: &std::path::Path) -> Vec<String> {
             .output()
         && untracked.status.success()
     {
-        for raw_rel in untracked.stdout.split(|&b| b == 0) {
-            if raw_rel.is_empty() || out.len() >= MAX_DIFF_LINES {
+        let (_, lines) = freedas_git::collect_untracked_diffs(
+            root,
+            &untracked.stdout,
+            MAX_DIFF_LINES - out.len(),
+        );
+        for line in lines {
+            if out.len() >= MAX_DIFF_LINES {
+                out.push("... diff truncated at 4000 lines ...".to_string());
                 break;
             }
-            let rel = String::from_utf8_lossy(raw_rel).to_string();
-            let full = root.join(&rel);
-            if !full.is_file() {
-                continue;
-            }
-            if let Ok(ni) = std::process::Command::new("git")
-                .args([
-                    "diff",
-                    "--no-index",
-                    "--no-textconv",
-                    "--no-ext-diff",
-                    "--",
-                    "/dev/null",
-                    &rel,
-                ])
-                .current_dir(root)
-                .output()
-            {
-                let code = ni.status.code().unwrap_or(2);
-                if code == 0 || code == 1 {
-                    if ni.stdout.is_empty() {
-                        out.push(sanitize_terminal(&format!("diff --git a/{rel} b/{rel}")));
-                        out.push("new file mode 100644".to_string());
-                    } else if push_diff_output(&mut out, &ni.stdout, MAX_DIFF_LINES) {
-                        break;
-                    }
-                }
-            }
+            out.push(sanitize_terminal(&line));
         }
     }
     if out.is_empty() {
         out.push("Working tree clean (no tracked diffs or untracked files).".to_string());
     }
     out
+}
+
+/// Collect shadow-snapshot diff when session snapshots exist, falling back to
+/// working-tree git diff + in-process untracked diffs.
+fn session_or_git_diff_lines(
+    root: &std::path::Path,
+    snap_dir: &std::path::Path,
+    snapshots: &[freedas_db::SnapshotRow],
+) -> Vec<String> {
+    const MAX_DIFF_LINES: usize = 4000;
+    let repo = snap_dir.join("repo.git");
+    let excludes = snap_dir.join("excludes");
+    if let Some(first) = snapshots.first()
+        && repo.exists()
+        && let Ok(raw) =
+            freedas_git::shadow_diff_against_worktree(&repo, &excludes, &first.commit_sha, root)
+        && !raw.trim().is_empty()
+    {
+        let mut out = Vec::new();
+        let _ = push_diff_output(&mut out, raw.as_bytes(), MAX_DIFF_LINES);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    git_diff_lines(root)
 }
 
 /// Create a git worktree matching `freedas-git`'s `<data_dir>/worktrees/<project_id>/<name>` layout.
@@ -2258,8 +2299,25 @@ fn sync_after_redo_with(
     }
 }
 
+fn parse_compaction_keep_from(metadata: &str) -> Option<Option<String>> {
+    let v: serde_json::Value = serde_json::from_str(metadata).ok()?;
+    if v.get("compaction").and_then(|c| c.as_bool()) == Some(true) {
+        let keep_from = v
+            .get("keep_from_message_id")
+            .and_then(|k| k.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(keep_from)
+    } else {
+        None
+    }
+}
+
 /// Replace the transcript with a stored session's messages and parts; returns
 /// the newest user message id (used for `/undo` and `Esc-Esc` backtrack).
+/// When the session has been compacted, displays the compaction marker and
+/// summary before the retained tail (`keep_from_message_id` or post-compaction
+/// turns).
 fn load_session(
     db: &Db,
     transcript: &mut Transcript,
@@ -2268,8 +2326,35 @@ fn load_session(
 ) -> Option<String> {
     transcript.clear();
     let mut last = None;
+    let msgs = db.list_messages(session_id).unwrap_or_default();
     let parts_by_msg = db.list_parts_for_session(session_id).unwrap_or_default();
-    for message in db.list_messages(session_id).unwrap_or_default() {
+    let comp_idx = msgs
+        .iter()
+        .rposition(|m| m.role == "system" && parse_compaction_keep_from(&m.metadata).is_some());
+    let start = if let Some(idx) = comp_idx {
+        transcript.push("[context compacted - older turns summarized]".to_string());
+        let summary = parts_by_msg
+            .get(&msgs[idx].id)
+            .into_iter()
+            .flatten()
+            .find(|p| p.kind == "compaction")
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p.data).ok())
+            .and_then(|v| v["summary"].as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty());
+        if let Some(summary) = summary {
+            transcript.push_assistant(summary);
+        }
+        parse_compaction_keep_from(&msgs[idx].metadata)
+            .flatten()
+            .and_then(|keep_id| msgs.iter().position(|m| m.id == keep_id))
+            .unwrap_or(idx + 1)
+    } else {
+        0
+    };
+    for message in msgs.into_iter().skip(start) {
+        if message.role == "system" && parse_compaction_keep_from(&message.metadata).is_some() {
+            continue;
+        }
         for part in parts_by_msg
             .get(&message.id)
             .map(Vec::as_slice)
@@ -2314,6 +2399,41 @@ fn load_session(
         }
     }
     last
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_after_compact(
+    db: &Db,
+    sid: &str,
+    summary: &str,
+    thinking: bool,
+    model: Option<&str>,
+    catalog: &[freedas_catalog::ModelInfo],
+    cfg: Option<&Config>,
+    transcript: &mut Transcript,
+    last_message: &mut Option<String>,
+    context_pct: &mut Option<u8>,
+    tail_mark: &mut usize,
+    scroll: &mut u16,
+) {
+    let has_db_compaction = db
+        .list_messages(sid)
+        .unwrap_or_default()
+        .iter()
+        .any(|m| m.role == "system" && parse_compaction_keep_from(&m.metadata).is_some());
+    if has_db_compaction {
+        *last_message = load_session(db, transcript, sid, thinking);
+    } else {
+        transcript.clear();
+        transcript.push("[context compacted - older turns summarized]".to_string());
+        if !summary.trim().is_empty() {
+            transcript.push_assistant(summary.to_string());
+        }
+        *last_message = None;
+    }
+    *context_pct = context_used_pct_with_config(db, Some(sid), model, catalog, cfg);
+    *scroll = 0;
+    *tail_mark = transcript.len();
 }
 
 fn primary_agents(root: &std::path::Path, trust_project: bool) -> Vec<freedas_agent::AgentDef> {
@@ -3480,6 +3600,174 @@ fn reload_into(
             cfg.clone(),
             auth_snapshot,
         )));
+    }
+}
+
+struct ProjectSwitchCtx<'a> {
+    db: &'a Arc<Db>,
+    load_opts: &'a freedas_core::config::LoadOptions,
+    auth_snapshot: &'a freedas_provider::AuthSnapshot,
+    project_root: &'a mut std::path::PathBuf,
+    paths: &'a mut Paths,
+    project_id: &'a mut String,
+    cfg: &'a mut Config,
+    layers: &'a mut Vec<freedas_core::config::ConfigLayerInfo>,
+    runner: &'a mut Option<Arc<freedas_session::Runner>>,
+    vim_mode: &'a mut bool,
+    branch: &'a mut String,
+    commands: &'a mut Option<Vec<SlashCommand>>,
+    slash_items: &'a mut Option<Vec<popup::Row>>,
+    skill_items: &'a mut Option<Vec<popup::Row>>,
+    help_text: &'a mut Option<Vec<String>>,
+    slash_arg_cache: &'a mut SlashArgCache,
+    file_items: &'a mut Vec<popup::Row>,
+    file_index_rx: &'a mut Option<mpsc::Receiver<FileIndexResult>>,
+    file_index_started: &'a mut bool,
+    current_session: &'a mut Option<String>,
+    last_message: &'a mut Option<String>,
+    context_pct: &'a mut Option<u8>,
+    last_error: &'a mut Option<String>,
+    history: &'a mut Vec<String>,
+    history_loaded: &'a mut bool,
+    history_pos: &'a mut Option<usize>,
+    history_draft: &'a mut Option<String>,
+    usage: &'a mut (i64, i64, f64),
+    scroll: &'a mut u16,
+    session_rules: &'a Arc<Mutex<Vec<freedas_core::config::PermissionRule>>>,
+    session_goal: &'a mut Option<String>,
+    disabled_mcps: &'a mut Vec<String>,
+    transcript_selection: &'a mut selection::TranscriptSelection,
+}
+
+fn switch_project_context(
+    ctx: ProjectSwitchCtx<'_>,
+    target: std::path::PathBuf,
+) -> Result<(), String> {
+    let pid = ctx.db.ensure_project(&target).map_err(|e| e.to_string())?;
+    *ctx.project_root = target;
+    *ctx.paths = Paths::resolve(ctx.project_root.clone());
+    *ctx.project_id = pid;
+    if let Ok((next_cfg, next_layers)) =
+        freedas_core::config::load_detailed(ctx.paths, ctx.load_opts)
+    {
+        reload_into(
+            ctx.cfg,
+            ctx.layers,
+            ctx.runner,
+            ctx.paths,
+            ctx.db,
+            ctx.auth_snapshot,
+            next_cfg,
+            next_layers,
+        );
+        if let Some(theme) = ctx.cfg.theme.as_deref() {
+            let _ = style::set_theme(theme);
+        }
+        *ctx.vim_mode = ctx.cfg.vim_mode;
+    } else {
+        *ctx.runner = None;
+    }
+    freedas_skill::invalidate_discovery_cache();
+    *ctx.commands = None;
+    *ctx.slash_items = None;
+    *ctx.skill_items = None;
+    *ctx.help_text = None;
+    ctx.slash_arg_cache.invalidate();
+    hyperlinks::invalidate_file_cache();
+    ctx.file_items.clear();
+    *ctx.file_index_rx = None;
+    *ctx.file_index_started = false;
+    *ctx.branch = branch_of(ctx.project_root).unwrap_or_else(|| "no git".into());
+
+    // Reset session, history, and usage state so the previous project's session
+    // or prompt history cannot leak into the new directory/worktree.
+    *ctx.current_session = None;
+    *ctx.last_message = None;
+    *ctx.context_pct = None;
+    *ctx.last_error = None;
+    *ctx.scroll = 0;
+    ctx.history.clear();
+    *ctx.history_loaded = false;
+    *ctx.history_pos = None;
+    *ctx.history_draft = None;
+    ctx.session_rules.lock().unwrap().clear();
+    *ctx.session_goal = None;
+    ctx.disabled_mcps.clear();
+    ctx.transcript_selection.clear();
+    *ctx.usage = usage_of(ctx.db, ctx.project_id);
+    Ok(())
+}
+
+fn transcript_point_at(
+    area: ratatui::layout::Rect,
+    offset: usize,
+    total: usize,
+    col: u16,
+    row: u16,
+) -> (usize, u16) {
+    let rel_y = row.saturating_sub(area.y) as usize;
+    let line_idx = (offset + rel_y).min(total.saturating_sub(1));
+    (line_idx, col.saturating_sub(area.x))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_transcript_mouse(
+    sel: &mut selection::TranscriptSelection,
+    transcript: &mut Transcript,
+    live_text: &std::sync::Mutex<String>,
+    frame_width: usize,
+    area: ratatui::layout::Rect,
+    offset: usize,
+    total: usize,
+    col: u16,
+    row: u16,
+    is_drag: bool,
+) {
+    if !is_drag
+        && (total == 0
+            || col < area.x
+            || col >= area.right()
+            || row < area.y
+            || row >= area.bottom())
+    {
+        sel.clear();
+        return;
+    }
+    let cx = if is_drag {
+        col.clamp(area.x, area.right().saturating_sub(1))
+    } else {
+        col
+    };
+    let cy = if is_drag {
+        row.clamp(area.y, area.bottom().saturating_sub(1))
+    } else {
+        row
+    };
+    let (line_idx, rel_col) = transcript_point_at(area, offset, total, cx, cy);
+    let live = live_text.lock().unwrap();
+    let segments = transcript.display_segments(&live, frame_width);
+    let line = selection::line_at_segments(&segments, line_idx);
+    if is_drag {
+        sel.update_drag(line_idx, rel_col, line, area.width);
+    } else {
+        sel.begin_click(line_idx, rel_col, col, row, line, area.width);
+    }
+}
+
+fn copy_active_selection(
+    sel: &selection::TranscriptSelection,
+    transcript: &mut Transcript,
+    live_text: &std::sync::Mutex<String>,
+    frame_width: usize,
+    copied_at: &mut Option<Instant>,
+) {
+    let selected = {
+        let live = live_text.lock().unwrap();
+        let segments = transcript.display_segments(&live, frame_width);
+        sel.extract_text(&segments)
+    };
+    if !selected.is_empty() && copy_to_clipboard(&selected).is_ok() {
+        *copied_at = Some(Instant::now());
     }
 }
 
@@ -5833,6 +6121,12 @@ fn event_loop(
     let mut history: Vec<String> = Vec::new();
     let mut history_loaded = false;
     let mut history_pos: Option<usize> = None;
+    let mut history_draft: Option<String> = None;
+    let mut transcript_selection = selection::TranscriptSelection::default();
+    let mut selection_copied_at: Option<Instant> = None;
+    let mut last_transcript_area = Rect::default();
+    let mut last_transcript_offset: usize = 0;
+    let mut last_transcript_total: usize = 0;
     let mut scroll: u16 = 0;
     let mut prev_pane_layout: Option<(usize, usize)> = None;
     let mut tail_mark = 0usize;
@@ -6447,6 +6741,10 @@ fn event_loop(
             esc_armed = None;
             redraw.mark_dirty();
         }
+        if selection_copied_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+            selection_copied_at = None;
+            redraw.mark_dirty();
+        }
         if let Some(panel) = settings.as_mut()
             && panel
                 .notice
@@ -6650,6 +6948,10 @@ fn event_loop(
                 if welcome {
                     scroll = 0;
                     prev_pane_layout = None;
+                    last_transcript_area = Rect::default();
+                    last_transcript_offset = 0;
+                    last_transcript_total = 0;
+                    transcript_selection.clear();
                     view::draw_welcome(f, chunks[1], &project_shown, &branch, at_home, signed_in);
                 } else {
                     let segments = transcript.display_segments(&live, content_width);
@@ -6668,12 +6970,22 @@ fn event_loop(
                     );
                     scroll = pinned_scroll;
                     prev_pane_layout = next_layout;
+                    last_transcript_area = chunks[1];
+                    last_transcript_total = total_lines;
+                    last_transcript_offset = total_lines
+                        .saturating_sub(chunks[1].height as usize)
+                        .saturating_sub(scroll as usize);
                     view::draw_pane_segments_with_links(
                         f,
                         chunks[1],
                         &segments,
                         scroll,
                         Some(&project_root),
+                    );
+                    transcript_selection.highlight_buffer(
+                        f.buffer_mut(),
+                        chunks[1],
+                        last_transcript_offset,
                     );
                 }
                 if let Some(started) = run_started {
@@ -6922,10 +7234,16 @@ fn event_loop(
                     relay: relay_on,
                     context_pct,
                 };
+                let footer_text =
+                    if selection_copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                        "copied selection to clipboard".to_string()
+                    } else {
+                        view::footer_hint(&state)
+                    };
                 view::draw_footer(
                     f,
                     chunks[5],
-                    &view::footer_hint(&state),
+                    &footer_text,
                     &view::status_right_with_config(
                         cfg.tui.statusline.as_deref(),
                         &status_data,
@@ -7465,26 +7783,21 @@ fn event_loop(
                                 } else {
                                     match result {
                                         Ok(summary) => {
-                                            let kept = transcript
-                                                .split_off(transcript.len().saturating_sub(20));
-                                            let keep_ts = transcript.timestamps;
-                                            let mut fresh = Transcript::new();
-                                            fresh.timestamps = keep_ts;
-                                            fresh.push(
-                                                "[context compacted - older turns summarized]"
-                                                    .to_string(),
-                                            );
-                                            fresh.extend(kept);
-                                            transcript = fresh;
-                                            transcript.push(summary);
-                                            context_pct = context_used_pct_with_config(
+                                            transcript_selection.clear();
+                                            sync_after_compact(
                                                 &db,
-                                                current_session.as_deref(),
+                                                &sid,
+                                                &summary,
+                                                show_thinking,
                                                 model.as_deref(),
                                                 runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
                                                 Some(&cfg),
+                                                &mut transcript,
+                                                &mut last_message,
+                                                &mut context_pct,
+                                                &mut tail_mark,
+                                                &mut scroll,
                                             );
-                                            tail_mark = transcript.len();
                                         }
                                         Err(e) => {
                                             last_error = Some(format!("compact failed: {e}"));
@@ -7657,43 +7970,45 @@ fn event_loop(
                                 }
                             }
                             BgDone::Worktree(result) => match result {
-                                Ok(path) => match db.ensure_project(&path) {
-                                    Ok(pid) => {
-                                        project_root = path.clone();
-                                        paths = Paths::resolve(project_root.clone());
-                                        project_id = pid;
-                                        if let Ok((next_cfg, next_layers)) =
-                                            freedas_core::config::load_detailed(&paths, &load_opts)
-                                        {
-                                            reload_into(
-                                                &mut cfg,
-                                                &mut layers,
-                                                &mut runner,
-                                                &paths,
-                                                &db,
-                                                &auth_snapshot,
-                                                next_cfg,
-                                                next_layers,
-                                            );
-                                            if let Some(theme) = cfg.theme.as_deref() {
-                                                let _ = style::set_theme(theme);
-                                            }
-                                            vim_mode = cfg.vim_mode;
-                                        } else {
-                                            runner = None;
-                                        }
-                                        branch = branch_of(&project_root)
-                                            .unwrap_or_else(|| "no git".into());
-                                        freedas_skill::invalidate_discovery_cache();
-                                        commands = None;
-                                        slash_items = None;
-                                        skill_items = None;
-                                        slash_arg_cache.invalidate();
-                                        hyperlinks::invalidate_file_cache();
-                                        help_text = None;
-                                        file_items.clear();
-                                        file_index_rx = None;
-                                        file_index_started = false;
+                                Ok(path) => match switch_project_context(
+                                    ProjectSwitchCtx {
+                                        db: &db,
+                                        load_opts: &load_opts,
+                                        auth_snapshot: &auth_snapshot,
+                                        project_root: &mut project_root,
+                                        paths: &mut paths,
+                                        project_id: &mut project_id,
+                                        cfg: &mut cfg,
+                                        layers: &mut layers,
+                                        runner: &mut runner,
+                                        vim_mode: &mut vim_mode,
+                                        branch: &mut branch,
+                                        commands: &mut commands,
+                                        slash_items: &mut slash_items,
+                                        skill_items: &mut skill_items,
+                                        help_text: &mut help_text,
+                                        slash_arg_cache: &mut slash_arg_cache,
+                                        file_items: &mut file_items,
+                                        file_index_rx: &mut file_index_rx,
+                                        file_index_started: &mut file_index_started,
+                                        current_session: &mut current_session,
+                                        last_message: &mut last_message,
+                                        context_pct: &mut context_pct,
+                                        last_error: &mut last_error,
+                                        history: &mut history,
+                                        history_loaded: &mut history_loaded,
+                                        history_pos: &mut history_pos,
+                                        history_draft: &mut history_draft,
+                                        usage: &mut usage,
+                                        scroll: &mut scroll,
+                                        session_rules: &session_rules,
+                                        session_goal: &mut session_goal,
+                                        disabled_mcps: &mut disabled_mcps,
+                                        transcript_selection: &mut transcript_selection,
+                                    },
+                                    path.clone(),
+                                ) {
+                                    Ok(()) => {
                                         transcript.push(format!(
                                             "worktree created and active: {} ({branch})",
                                             path.display()
@@ -7799,6 +8114,7 @@ fn event_loop(
                 file_index_rx.is_some(),
                 quit_armed.is_some()
                     || esc_armed.is_some()
+                    || selection_copied_at.is_some()
                     || settings.as_ref().is_some_and(|p| p.notice.is_some()),
             );
             if event::poll(timeout)? {
@@ -7809,7 +8125,10 @@ fn event_loop(
         };
         if let Some(ev) = next_event {
             match ev {
-                Event::Resize(_, _) => {
+                Event::Resize(w, _) => {
+                    if w != last_draw_width {
+                        transcript_selection.clear();
+                    }
                     redraw.mark_dirty();
                 }
                 Event::Paste(text) => {
@@ -7933,6 +8252,69 @@ fn event_loop(
                             transcript_overlay.scroll = transcript_overlay.scroll.saturating_sub(3);
                         } else {
                             scroll = scroll.saturating_sub(3);
+                        }
+                        redraw.mark_dirty();
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
+                        if !approval_modal.is_open()
+                            && plan_prompt.is_none()
+                            && trust_prompt.is_none()
+                            && cwd_mismatch.is_none()
+                            && login_picker.is_none()
+                            && sessions_picker.is_none()
+                            && backtrack.is_none()
+                            && transcript_find.is_none()
+                            && search.is_none()
+                            && settings.is_none()
+                            && !shortcuts_open
+                            && !help_open
+                            && picker.is_none()
+                            && diff_view.is_none()
+                            && !transcript_overlay.open =>
+                    {
+                        handle_transcript_mouse(
+                            &mut transcript_selection,
+                            &mut transcript,
+                            &live_text,
+                            last_frame_width,
+                            last_transcript_area,
+                            last_transcript_offset,
+                            last_transcript_total,
+                            mouse.column,
+                            mouse.row,
+                            false,
+                        );
+                        redraw.mark_dirty();
+                    }
+                    MouseEventKind::Drag(MouseButton::Left)
+                        if transcript_selection.dragging
+                            && last_transcript_area.width > 0
+                            && last_transcript_area.height > 0
+                            && last_transcript_total > 0 =>
+                    {
+                        handle_transcript_mouse(
+                            &mut transcript_selection,
+                            &mut transcript,
+                            &live_text,
+                            last_frame_width,
+                            last_transcript_area,
+                            last_transcript_offset,
+                            last_transcript_total,
+                            mouse.column,
+                            mouse.row,
+                            true,
+                        );
+                        redraw.mark_dirty();
+                    }
+                    MouseEventKind::Up(MouseButton::Left) if transcript_selection.dragging => {
+                        if transcript_selection.finish_drag() && last_transcript_total > 0 {
+                            copy_active_selection(
+                                &transcript_selection,
+                                &mut transcript,
+                                &live_text,
+                                last_frame_width,
+                                &mut selection_copied_at,
+                            );
                         }
                         redraw.mark_dirty();
                     }
@@ -8135,6 +8517,7 @@ fn event_loop(
                                         scroll = 0;
                                         tail_mark = transcript.len();
                                         history_pos = None;
+                                        history_draft = None;
                                         let _ = drop_queued_for_session(&mut queue, Some(&id));
                                         transcript.push(if is_fork {
                                             format!("forked -> {id}")
@@ -8177,6 +8560,7 @@ fn event_loop(
                                         scroll = 0;
                                         tail_mark = transcript.len();
                                         history_pos = None;
+                                        history_draft = None;
                                         let _ = drop_queued_for_session(&mut queue, Some(&id));
                                         transcript.push(if is_fork {
                                             format!("forked -> {id} (cwd updated)")
@@ -8247,6 +8631,7 @@ fn event_loop(
                                 scroll = 0;
                                 tail_mark = 0;
                                 history_pos = None;
+                                history_draft = None;
                                 session_rules.lock().unwrap().clear();
                                 session_goal = None;
                                 disabled_mcps.clear();
@@ -9312,6 +9697,16 @@ fn event_loop(
                         transcript_find = Some((String::new(), 0));
                         continue;
                     }
+                    if selection::is_copy_key(key) && transcript_selection.is_active() {
+                        copy_active_selection(
+                            &transcript_selection,
+                            &mut transcript,
+                            &live_text,
+                            last_frame_width,
+                            &mut selection_copied_at,
+                        );
+                        continue;
+                    }
                     if key.code == KeyCode::Char('r') && alt {
                         let raw = term_guard.toggle_raw();
                         transcript.push(if raw {
@@ -9615,23 +10010,24 @@ fn event_loop(
                                     &mut history,
                                     &mut history_loaded,
                                 );
-                                if let Some(pos) = history_step(history.len(), history_pos, true) {
-                                    history_pos = Some(pos);
-                                    composer.set(history[pos].clone());
-                                    shell_mode = composer.text().starts_with('!');
-                                }
+                                step_prompt_history_up(
+                                    &history,
+                                    &mut history_pos,
+                                    &mut history_draft,
+                                    &mut composer,
+                                    &mut shell_mode,
+                                );
                                 vim_pending_d = false;
                                 continue;
                             }
                             KeyCode::Char('j') if composer.is_empty() => {
-                                if history_pos.is_some() {
-                                    history_pos = history_step(history.len(), history_pos, false);
-                                    match history_pos {
-                                        Some(pos) => composer.set(history[pos].clone()),
-                                        None => composer.clear(),
-                                    }
-                                    shell_mode = composer.text().starts_with('!');
-                                }
+                                step_prompt_history_down(
+                                    &history,
+                                    &mut history_pos,
+                                    &mut history_draft,
+                                    &mut composer,
+                                    &mut shell_mode,
+                                );
                                 vim_pending_d = false;
                                 continue;
                             }
@@ -9815,6 +10211,7 @@ fn event_loop(
                                 history.push(prompt.clone());
                             }
                             history_pos = None;
+                            history_draft = None;
                             scroll = 0;
                             tail_mark = transcript.len();
                             last_prompt = Some(prompt.clone());
@@ -9844,9 +10241,11 @@ fn event_loop(
                                         last_message = None;
                                         context_pct = None;
                                         transcript.clear();
+                                        transcript_selection.clear();
                                         scroll = 0;
                                         tail_mark = 0;
                                         history_pos = None;
+                                        history_draft = None;
                                         session_rules.lock().unwrap().clear();
                                         session_goal = None;
                                         disabled_mcps.clear();
@@ -11619,9 +12018,18 @@ fn event_loop(
                                         let diff_gen = diff_generation;
                                         diff_view = Some(view::DiffOverlayState::loading());
                                         let root2 = project_root.clone();
+                                        let snap_dir2 = paths.snapshot_dir(&project_id);
+                                        let snapshots2 = current_session
+                                            .as_deref()
+                                            .and_then(|sid| db.list_snapshot_rows(sid).ok())
+                                            .unwrap_or_default();
                                         let (tx, rx) = mpsc::channel();
                                         let handle = std::thread::spawn(move || {
-                                            let lines = git_diff_lines(&root2);
+                                            let lines = session_or_git_diff_lines(
+                                                &root2,
+                                                &snap_dir2,
+                                                &snapshots2,
+                                            );
                                             let _ = tx.send(BgDone::Diff {
                                                 generation: diff_gen,
                                                 lines,
@@ -11813,44 +12221,47 @@ fn event_loop(
                                             };
                                             match candidate.canonicalize() {
                                                 Ok(target) if target.is_dir() => {
-                                                    match db.ensure_project(&target) {
-                                                        Ok(pid) => {
-                                                            project_root = target.clone();
-                                                            paths = Paths::resolve(
-                                                                project_root.clone(),
-                                                            );
-                                                            project_id = pid;
-                                                            if let Ok((next_cfg, next_layers)) =
-                                                                freedas_core::config::load_detailed(
-                                                                    &paths, &load_opts,
-                                                                )
-                                                            {
-                                                                reload_into(
-                                                                    &mut cfg,
-                                                                    &mut layers,
-                                                                    &mut runner,
-                                                                    &paths,
-                                                                    &db,
-                                                                    &auth_snapshot,
-                                                                    next_cfg,
-                                                                    next_layers,
-                                                                );
-                                                                if let Some(theme) =
-                                                                    cfg.theme.as_deref()
-                                                                {
-                                                                    let _ = style::set_theme(theme);
-                                                                }
-                                                                vim_mode = cfg.vim_mode;
-                                                            } else {
-                                                                runner = None;
-                                                            }
-                                                            freedas_skill::invalidate_discovery_cache();
-                                                            branch = branch_of(&project_root)
-                                                                .unwrap_or_else(|| "no git".into());
-                                                            usage = usage_of(&db, &project_id);
-                                                            file_items.clear();
-                                                            file_index_rx = None;
-                                                            file_index_started = false;
+                                                    match switch_project_context(
+                                                        ProjectSwitchCtx {
+                                                            db: &db,
+                                                            load_opts: &load_opts,
+                                                            auth_snapshot: &auth_snapshot,
+                                                            project_root: &mut project_root,
+                                                            paths: &mut paths,
+                                                            project_id: &mut project_id,
+                                                            cfg: &mut cfg,
+                                                            layers: &mut layers,
+                                                            runner: &mut runner,
+                                                            vim_mode: &mut vim_mode,
+                                                            branch: &mut branch,
+                                                            commands: &mut commands,
+                                                            slash_items: &mut slash_items,
+                                                            skill_items: &mut skill_items,
+                                                            help_text: &mut help_text,
+                                                            slash_arg_cache: &mut slash_arg_cache,
+                                                            file_items: &mut file_items,
+                                                            file_index_rx: &mut file_index_rx,
+                                                            file_index_started:
+                                                                &mut file_index_started,
+                                                            current_session: &mut current_session,
+                                                            last_message: &mut last_message,
+                                                            context_pct: &mut context_pct,
+                                                            last_error: &mut last_error,
+                                                            history: &mut history,
+                                                            history_loaded: &mut history_loaded,
+                                                            history_pos: &mut history_pos,
+                                                            history_draft: &mut history_draft,
+                                                            usage: &mut usage,
+                                                            scroll: &mut scroll,
+                                                            session_rules: &session_rules,
+                                                            session_goal: &mut session_goal,
+                                                            disabled_mcps: &mut disabled_mcps,
+                                                            transcript_selection:
+                                                                &mut transcript_selection,
+                                                        },
+                                                        target,
+                                                    ) {
+                                                        Ok(()) => {
                                                             transcript.push(format!(
                                                                 "cwd -> {} ({branch})",
                                                                 project_root.display()
@@ -12407,6 +12818,7 @@ fn event_loop(
                                     &mut history_pos,
                                     &mut transcript,
                                 );
+                                history_draft = None;
                                 pending_initial_submit = false;
                                 deferred_startup_extra = None;
                             } else if running {
@@ -12416,6 +12828,8 @@ fn event_loop(
                                 activity = "interrupting".to_string();
                             } else if cancel_shell(&bg_jobs) {
                                 transcript.push("cancelling command...".into());
+                            } else if transcript_selection.is_active() {
+                                transcript_selection.clear();
                             } else if vim_mode && !vim_normal {
                                 vim_normal = true;
                                 vim_pending_d = false;
@@ -12432,6 +12846,8 @@ fn event_loop(
                                     &mut attached_images,
                                     &mut shell_mode,
                                 );
+                                history_pos = None;
+                                history_draft = None;
                             } else if armed {
                                 if let Some(prompt) = last_prompt.clone() {
                                     let can_undo =
@@ -12455,8 +12871,8 @@ fn event_loop(
                             );
                         }
                         KeyCode::Up => {
-                            if composer.is_multiline() && composer.move_line_up() {
-                                // Multiline cursor stays within draft before cycling history.
+                            if composer.move_visual_up(last_frame_width) {
+                                // Visual-row cursor stays within draft before cycling history.
                             } else {
                                 ensure_prompt_history_loaded(
                                     &db,
@@ -12464,23 +12880,26 @@ fn event_loop(
                                     &mut history,
                                     &mut history_loaded,
                                 );
-                                if let Some(pos) = history_step(history.len(), history_pos, true) {
-                                    history_pos = Some(pos);
-                                    composer.set(history[pos].clone());
-                                    shell_mode = composer.text().starts_with('!');
-                                }
+                                step_prompt_history_up(
+                                    &history,
+                                    &mut history_pos,
+                                    &mut history_draft,
+                                    &mut composer,
+                                    &mut shell_mode,
+                                );
                             }
                         }
                         KeyCode::Down => {
-                            if composer.is_multiline() && composer.move_line_down() {
-                                // Multiline cursor stays within draft before cycling history.
-                            } else if history_pos.is_some() {
-                                history_pos = history_step(history.len(), history_pos, false);
-                                match history_pos {
-                                    Some(pos) => composer.set(history[pos].clone()),
-                                    None => composer.clear(),
-                                }
-                                shell_mode = composer.text().starts_with('!');
+                            if composer.move_visual_down(last_frame_width) {
+                                // Visual-row cursor stays within draft before cycling history.
+                            } else {
+                                step_prompt_history_down(
+                                    &history,
+                                    &mut history_pos,
+                                    &mut history_draft,
+                                    &mut composer,
+                                    &mut shell_mode,
+                                );
                             }
                         }
                         KeyCode::PageUp => scroll = scroll.saturating_add(5),
@@ -12518,6 +12937,7 @@ fn event_loop(
                                     if !queued_text.is_empty() || !queued_images.is_empty() {
                                         shell_mode = false;
                                         history_pos = None;
+                                        history_draft = None;
                                         queue.push_back(QueuedPrompt {
                                             session_id: current_session.clone(),
                                             text: queued_text,
@@ -16814,5 +17234,336 @@ mod keymap_tests {
             .map(|c| c.symbol())
             .collect();
         assert!(buf_text.contains("https://example.com/docs"), "{buf_text}");
+    }
+
+    #[test]
+    fn prompt_history_preserves_unsent_draft_when_stepping_back_down() {
+        let history = vec!["first cmd".to_string(), "second cmd".to_string()];
+        let mut history_pos = None;
+        let mut history_draft = None;
+        let mut composer = Composer::default();
+        let mut shell_mode = false;
+
+        composer.set("unsent draft");
+        step_prompt_history_up(
+            &history,
+            &mut history_pos,
+            &mut history_draft,
+            &mut composer,
+            &mut shell_mode,
+        );
+        assert_eq!(history_pos, Some(1));
+        assert_eq!(composer.text(), "second cmd");
+
+        step_prompt_history_up(
+            &history,
+            &mut history_pos,
+            &mut history_draft,
+            &mut composer,
+            &mut shell_mode,
+        );
+        assert_eq!(history_pos, Some(0));
+        assert_eq!(composer.text(), "first cmd");
+
+        step_prompt_history_down(
+            &history,
+            &mut history_pos,
+            &mut history_draft,
+            &mut composer,
+            &mut shell_mode,
+        );
+        assert_eq!(history_pos, Some(1));
+        assert_eq!(composer.text(), "second cmd");
+
+        step_prompt_history_down(
+            &history,
+            &mut history_pos,
+            &mut history_draft,
+            &mut composer,
+            &mut shell_mode,
+        );
+        assert_eq!(history_pos, None);
+        assert_eq!(composer.text(), "unsent draft");
+        assert!(history_draft.is_none());
+    }
+
+    #[test]
+    fn compact_places_summary_before_kept_tail_using_keep_from_message_id() {
+        let paths = temp_paths("compact-order");
+        let db = Arc::new(Db::memory().unwrap());
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let sid = db.create_session(&pid, "build", "compact", None).unwrap();
+
+        let m_old = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &m_old,
+            0,
+            "text",
+            &serde_json::json!({"text": "OLD_TURN_1"}),
+        )
+        .unwrap();
+        let m_keep = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &m_keep,
+            0,
+            "text",
+            &serde_json::json!({"text": "KEPT_TAIL_USER"}),
+        )
+        .unwrap();
+        let m_tail = db
+            .add_message(&sid, "assistant", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &m_tail,
+            0,
+            "text",
+            &serde_json::json!({"text": "KEPT_TAIL_REPLY"}),
+        )
+        .unwrap();
+
+        let comp = db
+            .add_message(
+                &sid,
+                "system",
+                &serde_json::json!({"compaction": true, "keep_from_message_id": m_keep}),
+            )
+            .unwrap();
+        db.add_part(
+            &sid,
+            &comp,
+            0,
+            "compaction",
+            &serde_json::json!({"summary": "SUMMARY_OF_OLDER_TURNS"}),
+        )
+        .unwrap();
+
+        let mut transcript = Transcript::new();
+        let mut last_message = Some(m_old.clone());
+        let mut context_pct = None;
+        let mut tail_mark = 0;
+        let mut scroll = 7;
+
+        sync_after_compact(
+            &db,
+            &sid,
+            "SUMMARY_OF_OLDER_TURNS",
+            false,
+            None,
+            &[],
+            None,
+            &mut transcript,
+            &mut last_message,
+            &mut context_pct,
+            &mut tail_mark,
+            &mut scroll,
+        );
+
+        let rendered = transcript.text();
+        let marker_pos = rendered
+            .find("[context compacted")
+            .expect("compaction marker");
+        let sum_pos = rendered.find("SUMMARY_OF_OLDER_TURNS").expect("summary");
+        let kept_u_pos = rendered.find("KEPT_TAIL_USER").expect("kept user");
+        let kept_a_pos = rendered.find("KEPT_TAIL_REPLY").expect("kept reply");
+        assert!(marker_pos < sum_pos, "{rendered}");
+        assert!(
+            sum_pos < kept_u_pos,
+            "summary must appear before kept tail: {rendered}"
+        );
+        assert!(kept_u_pos < kept_a_pos, "{rendered}");
+        assert!(
+            !rendered.contains("OLD_TURN_1"),
+            "compacted old turn must be hidden: {rendered}"
+        );
+        assert_eq!(last_message.as_deref(), Some(m_keep.as_str()));
+        assert_eq!(scroll, 0);
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn switch_project_context_resets_session_history_and_usage() {
+        let paths1 = temp_paths("cd-one");
+        let paths2 = temp_paths("cd-two");
+        let target2 = paths2.project_root.canonicalize().unwrap();
+        let db = Arc::new(Db::memory().unwrap());
+        let pid1 = db.ensure_project(&paths1.project_root).unwrap();
+        let sid1 = db.create_session(&pid1, "build", "s1", None).unwrap();
+        db.record_usage(
+            Some(&sid1),
+            "openai",
+            "gpt-4o",
+            500,
+            120,
+            0,
+            0,
+            0.42,
+            "turn",
+        )
+        .unwrap();
+        let _ = db.record_prompt_history(
+            Some(&pid1),
+            &paths1.project_root.to_string_lossy(),
+            "old prompt",
+        );
+
+        let mut project_root = paths1.project_root.clone();
+        let mut paths = paths1;
+        let mut project_id = pid1;
+        let mut cfg = Config::default();
+        let mut layers = Vec::new();
+        let mut runner = None;
+        let mut vim_mode = false;
+        let mut branch = "main".to_string();
+        let mut commands = None;
+        let mut slash_items = None;
+        let mut skill_items = None;
+        let mut help_text = None;
+        let mut slash_arg_cache = SlashArgCache::default();
+        let mut file_items = Vec::new();
+        let mut file_index_rx = None;
+        let mut file_index_started = true;
+        let mut current_session = Some(sid1);
+        let mut last_message = Some("msg_1".to_string());
+        let mut context_pct = Some(40);
+        let mut last_error = Some("old error".to_string());
+        let mut history = vec!["old prompt".to_string()];
+        let mut history_loaded = true;
+        let mut history_pos = Some(0);
+        let mut history_draft = Some("wip".to_string());
+        let mut usage = (500, 120, 0.42);
+        let mut scroll = 5;
+        let session_rules = Arc::new(Mutex::new(Vec::new()));
+        let mut session_goal = Some("old goal".to_string());
+        let mut disabled_mcps = vec!["srv".to_string()];
+        let mut transcript_selection = selection::TranscriptSelection::default();
+        let auth_snapshot = freedas_provider::AuthSnapshot::default();
+        let load_opts = freedas_core::config::LoadOptions::default();
+
+        switch_project_context(
+            ProjectSwitchCtx {
+                db: &db,
+                load_opts: &load_opts,
+                auth_snapshot: &auth_snapshot,
+                project_root: &mut project_root,
+                paths: &mut paths,
+                project_id: &mut project_id,
+                cfg: &mut cfg,
+                layers: &mut layers,
+                runner: &mut runner,
+                vim_mode: &mut vim_mode,
+                branch: &mut branch,
+                commands: &mut commands,
+                slash_items: &mut slash_items,
+                skill_items: &mut skill_items,
+                help_text: &mut help_text,
+                slash_arg_cache: &mut slash_arg_cache,
+                file_items: &mut file_items,
+                file_index_rx: &mut file_index_rx,
+                file_index_started: &mut file_index_started,
+                current_session: &mut current_session,
+                last_message: &mut last_message,
+                context_pct: &mut context_pct,
+                last_error: &mut last_error,
+                history: &mut history,
+                history_loaded: &mut history_loaded,
+                history_pos: &mut history_pos,
+                history_draft: &mut history_draft,
+                usage: &mut usage,
+                scroll: &mut scroll,
+                session_rules: &session_rules,
+                session_goal: &mut session_goal,
+                disabled_mcps: &mut disabled_mcps,
+                transcript_selection: &mut transcript_selection,
+            },
+            target2.clone(),
+        )
+        .unwrap();
+
+        assert_eq!(project_root, target2);
+        assert_eq!(current_session, None);
+        assert_eq!(last_message, None);
+        assert_eq!(context_pct, None);
+        assert_eq!(last_error, None);
+        assert!(history.is_empty());
+        assert!(!history_loaded);
+        assert_eq!(history_pos, None);
+        assert_eq!(history_draft, None);
+        assert_eq!(usage, (0, 0, 0.0));
+        assert_eq!(session_goal, None);
+        assert!(disabled_mcps.is_empty());
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[tokio::test]
+    async fn session_or_git_diff_lines_uses_snapshots_and_inprocess_untracked() {
+        let paths = temp_paths("tui-diff");
+        let root = &paths.project_root;
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "t@t.local"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Tester"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "tracked.txt"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+
+        // Untracked file rendered in-process without git diff --no-index spawns.
+        std::fs::write(root.join("untracked_note.txt"), "alpha\nbeta\n").unwrap();
+        let wt_lines = git_diff_lines(root);
+        let wt_joined = wt_lines.join("\n");
+        assert!(
+            wt_joined.contains("+++ b/untracked_note.txt"),
+            "{wt_joined}"
+        );
+        assert!(wt_joined.contains("+alpha\n+beta"), "{wt_joined}");
+
+        // Snapshot diff when snapshots exist.
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(root).unwrap();
+        let sid = db.create_session(&pid, "build", "snap", None).unwrap();
+        let msg = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        let store = freedas_git::SnapshotStore::open(&paths.data_dir, &pid)
+            .await
+            .unwrap();
+        let sha = store
+            .snapshot(root, &tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        db.record_snapshot(&sid, &msg, &sha).unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\nsnapshot-delta\n").unwrap();
+        let snapshots = db.list_snapshot_rows(&sid).unwrap();
+        let snap_lines = session_or_git_diff_lines(root, &paths.snapshot_dir(&pid), &snapshots);
+        let snap_joined = snap_lines.join("\n");
+        assert!(snap_joined.contains("+snapshot-delta"), "{snap_joined}");
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
     }
 }
