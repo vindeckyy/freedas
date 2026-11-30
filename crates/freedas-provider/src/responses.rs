@@ -178,14 +178,7 @@ fn normalize_reasoning_item(item: &serde_json::Value) -> Option<serde_json::Valu
 fn is_responses_reasoning_model(model_id: &str) -> bool {
     let lower = model_id.trim().to_ascii_lowercase();
     let short = lower.rsplit('/').next().unwrap_or(&lower);
-    short.starts_with("gpt-5")
-        || short == "o1"
-        || short.starts_with("o1-")
-        || short == "o3"
-        || short.starts_with("o3-")
-        || short == "o4"
-        || short.starts_with("o4-")
-        || short.contains("codex")
+    crate::is_openai_reasoning_chat_model(model_id) || short.contains("codex")
 }
 
 impl ResponsesHandler {
@@ -600,7 +593,9 @@ impl Provider for OpenAiResponses {
                 }
                 "assistant" => {
                     for item in &m.reasoning_items {
-                        input_items.push(item.clone());
+                        if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
+                            input_items.push(item.clone());
+                        }
                     }
                     if !m.content.is_empty() {
                         input_items.push(serde_json::json!({
@@ -713,7 +708,9 @@ impl Provider for OpenAiResponses {
             );
         }
         if !self.chatgpt_codex {
-            if let Some(temperature) = request.temperature {
+            if !is_responses_reasoning_model(&request.model.id)
+                && let Some(temperature) = request.temperature
+            {
                 body.insert("temperature".into(), serde_json::json!(temperature));
             }
             if let Some(max_tokens) = request.max_tokens {

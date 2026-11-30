@@ -500,28 +500,107 @@ fn bwrap_ro_covered(p: &Path, policy: &SandboxPolicy, write_canons: &[PathBuf]) 
         || p.starts_with("/dev")
 }
 
-fn bwrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Vec<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-    let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
-    bwrap_command_with(
-        policy,
-        program,
-        args,
-        home.as_deref(),
-        cargo_home.as_deref(),
-        rustup_home.as_deref(),
-    )
+#[derive(Debug)]
+struct ActiveSyntheticEntry {
+    key: PathBuf,
+    path: PathBuf,
 }
 
-fn bwrap_command_with(
+/// Guards empty mountpoint directories created by bubblewrap (`--tmpfs` on
+/// missing protected subpaths such as `.git` or `.freedas`). Dropping or
+/// calling [`SyntheticMountGuard::cleanup`] removes only newly created empty
+/// directories after all active overlapping guards finish, never touching
+/// pre-existing or non-empty directories.
+#[derive(Debug, Default)]
+pub struct SyntheticMountGuard {
+    entries: Vec<ActiveSyntheticEntry>,
+}
+
+static ACTIVE_SYNTHETIC_MOUNTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn synthetic_mount_key(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+impl SyntheticMountGuard {
+    fn acquire(paths: Vec<PathBuf>) -> Self {
+        if paths.is_empty() {
+            return Self::default();
+        }
+        let mut active = ACTIVE_SYNTHETIC_MOUNTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            let key = synthetic_mount_key(&path);
+            if entries.iter().any(|e: &ActiveSyntheticEntry| e.key == key) {
+                continue;
+            }
+            *active.entry(key.clone()).or_insert(0) += 1;
+            entries.push(ActiveSyntheticEntry { key, path });
+        }
+        Self { entries }
+    }
+
+    /// Newly tracked synthetic mountpoint paths pending post-exit cleanup.
+    pub fn tracked_paths(&self) -> Vec<&Path> {
+        self.entries.iter().map(|e| e.path.as_path()).collect()
+    }
+
+    /// Remove any tracked empty mountpoint directories created during the
+    /// sandboxed run once no active guard in this process still references them.
+    pub fn cleanup(&mut self) {
+        let entries = std::mem::take(&mut self.entries);
+        if entries.is_empty() {
+            return;
+        }
+        let mut active = ACTIVE_SYNTHETIC_MOUNTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for entry in entries.into_iter().rev() {
+            let remove_now = match active.get_mut(&entry.key) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    active.remove(&entry.key);
+                    true
+                }
+                None => true,
+            };
+            if remove_now
+                && let Ok(meta) = std::fs::symlink_metadata(&entry.path)
+                && meta.file_type().is_dir()
+            {
+                let _ = std::fs::remove_dir(&entry.path);
+            }
+        }
+    }
+}
+
+impl Drop for SyntheticMountGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn bwrap_command_with_mounts(
     policy: &SandboxPolicy,
     program: &str,
     args: &[&str],
     home: Option<&Path>,
     cargo_home: Option<&Path>,
     rustup_home: Option<&Path>,
-) -> Vec<String> {
+    check_active: bool,
+) -> (Vec<String>, Vec<PathBuf>) {
     let mut out = vec![
         "bwrap".to_string(),
         "--die-with-parent".to_string(),
@@ -604,10 +683,17 @@ fn bwrap_command_with(
     // inside all writable roots after binding them so a later overlapping
     // writable root cannot re-expose an earlier protected directory.
     // Non-existent subpaths still receive a read-only `555` tmpfs mount so a
-    // sandboxed command cannot create `.freedas/hooks.json` or `.git/hooks`.
+    // sandboxed command cannot create `.freedas/hooks.json` or `.git/hooks`,
+    // and are tracked for post-exit cleanup when bwrap creates empty mountpoints.
+    let mut synthetic_mounts = Vec::new();
     for prot in protected_write_subpaths(&policy.write) {
         let prot_s = prot.to_string_lossy().to_string();
-        if prot.exists() {
+        let active_synthetic = check_active
+            && ACTIVE_SYNTHETIC_MOUNTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&synthetic_mount_key(&prot));
+        if std::fs::symlink_metadata(&prot).is_ok() && !active_synthetic {
             out.push("--ro-bind".to_string());
             out.push(prot_s.clone());
             out.push(prot_s);
@@ -618,6 +704,7 @@ fn bwrap_command_with(
             out.push(prot_s.clone());
             out.push("--remount-ro".to_string());
             out.push(prot_s);
+            synthetic_mounts.push(prot);
         }
     }
     if let Some(cwd) = &policy.cwd {
@@ -637,12 +724,33 @@ fn bwrap_command_with(
     out.push("--".to_string());
     out.push(program.to_string());
     out.extend(args.iter().map(|a| a.to_string()));
-    out
+    (out, synthetic_mounts)
 }
 
-/// Wrap a command with the platform sandbox. `None` means no backend is
-/// available; the caller must warn and decide what to do.
-pub fn wrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Option<Vec<String>> {
+#[cfg(test)]
+fn bwrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Vec<String> {
+    bwrap_command_with(policy, program, args, None, None, None)
+}
+
+fn bwrap_command_with(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[&str],
+    home: Option<&Path>,
+    cargo_home: Option<&Path>,
+    rustup_home: Option<&Path>,
+) -> Vec<String> {
+    bwrap_command_with_mounts(policy, program, args, home, cargo_home, rustup_home, false).0
+}
+
+/// Wrap a command with the platform sandbox and return a cleanup guard for
+/// any synthetic mountpoint directories created by bubblewrap on Linux.
+/// Callers must hold the returned guard until the sandboxed child exits.
+pub fn wrap_command_with_cleanup(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[&str],
+) -> Option<(Vec<String>, SyntheticMountGuard)> {
     if which("sandbox-exec").is_some() {
         let profile = macos_profile(policy);
         let mut out = vec![
@@ -653,12 +761,30 @@ pub fn wrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Opt
             program.to_string(),
         ];
         out.extend(args.iter().map(|a| a.to_string()));
-        Some(out)
+        Some((out, SyntheticMountGuard::default()))
     } else if bwrap_works() {
-        Some(bwrap_command(policy, program, args))
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+        let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+        let (argv, missing) = bwrap_command_with_mounts(
+            policy,
+            program,
+            args,
+            home.as_deref(),
+            cargo_home.as_deref(),
+            rustup_home.as_deref(),
+            true,
+        );
+        Some((argv, SyntheticMountGuard::acquire(missing)))
     } else {
         None
     }
+}
+
+/// Wrap a command with the platform sandbox. `None` means no backend is
+/// available; the caller must warn and decide what to do.
+pub fn wrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Option<Vec<String>> {
+    wrap_command_with_cleanup(policy, program, args).map(|(argv, _)| argv)
 }
 
 /// Format the effective sandbox profile or command wrapper for `--print-profile`.
@@ -666,7 +792,18 @@ pub fn format_profile(policy: &SandboxPolicy) -> String {
     if which("sandbox-exec").is_some() || cfg!(target_os = "macos") {
         macos_profile(policy)
     } else {
-        bwrap_command(policy, "<program>", &["..."]).join(" ")
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+        let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+        bwrap_command_with(
+            policy,
+            "<program>",
+            &["..."],
+            home.as_deref(),
+            cargo_home.as_deref(),
+            rustup_home.as_deref(),
+        )
+        .join(" ")
     }
 }
 
@@ -1048,12 +1185,13 @@ pub fn run_with_denial_logging(
     args: &[&str],
     cwd: Option<&Path>,
 ) -> std::io::Result<(std::process::Output, Vec<SandboxDenial>)> {
-    let wrapped = wrap_command(policy, program, args).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "no sandbox backend available (sandbox-exec / bwrap)",
-        )
-    })?;
+    let (wrapped, mut _mount_guard) =
+        wrap_command_with_cleanup(policy, program, args).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no sandbox backend available (sandbox-exec / bwrap)",
+            )
+        })?;
     let (wprog, wargs) = wrapped.split_first().expect("non-empty wrapped command");
     let mut cmd = std::process::Command::new(wprog);
     cmd.args(wargs);
@@ -1067,6 +1205,7 @@ pub fn run_with_denial_logging(
         .spawn()?;
     let pid = child.id();
     let output = child.wait_with_output()?;
+    _mount_guard.cleanup();
 
     let mut denials = Vec::new();
     if !output.status.success()
@@ -1905,6 +2044,85 @@ mod tests {
             "missing .freedas must still be shielded read-only: {argv_mixed:?}"
         );
         assert!(!ws_canon.join(".freedas").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthetic_mount_guard_cleans_only_newly_created_empty_dirs() {
+        let dir =
+            std::env::temp_dir().join(format!("freedas-bwrap-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw_ws = dir.join("ws");
+        std::fs::create_dir_all(&raw_ws).unwrap();
+        let ws = raw_ws.canonicalize().unwrap();
+        let existing_empty = ws.join(".git");
+        let existing_nonempty = ws.join("keep");
+        let missing_freedas = ws.join(".freedas");
+        let missing_populated = ws.join("populated");
+        std::fs::create_dir_all(&existing_empty).unwrap();
+        std::fs::create_dir_all(&existing_nonempty).unwrap();
+        std::fs::write(existing_nonempty.join("marker.txt"), "keep").unwrap();
+
+        let pol = SandboxPolicy::for_mode("workspace-write", &ws, &[], "deny", 5000).unwrap();
+        let (_argv, missing_list) =
+            bwrap_command_with_mounts(&pol, "/bin/sh", &["-c", "true"], None, None, None, false);
+        assert!(missing_list.contains(&missing_freedas));
+        assert!(!missing_list.contains(&existing_empty));
+
+        // Guard 1 & concurrent Guard 2 overlap on missing_freedas; missing_populated
+        // simulates a mountpoint that got populated by host activity before exit.
+        let mut guard1 =
+            SyntheticMountGuard::acquire(vec![missing_freedas.clone(), missing_populated.clone()]);
+        let mut guard2 = SyntheticMountGuard::acquire(vec![missing_freedas.clone()]);
+
+        // Simulate bwrap creating empty mountpoints on host.
+        std::fs::create_dir_all(&missing_freedas).unwrap();
+        std::fs::create_dir_all(&missing_populated).unwrap();
+        std::fs::write(missing_populated.join("real.txt"), "do not delete").unwrap();
+
+        // First guard exits: refcount is still 1, so missing_freedas stays until guard2 exits.
+        guard1.cleanup();
+        assert!(missing_freedas.exists());
+        assert!(existing_empty.exists());
+        assert!(missing_populated.join("real.txt").exists());
+
+        // Second guard exits: empty synthetic dir is removed, pre-existing and non-empty stay.
+        guard2.cleanup();
+        assert!(
+            !missing_freedas.exists(),
+            "newly created empty dir must be removed"
+        );
+        assert!(
+            existing_empty.exists(),
+            "pre-existing empty dir must never be removed"
+        );
+        assert!(existing_nonempty.join("marker.txt").exists());
+        assert!(missing_populated.join("real.txt").exists());
+
+        // Live bwrap execution check on Linux when available.
+        if bwrap_works() {
+            let live_ws = dir.join("live-ws");
+            std::fs::create_dir_all(&live_ws).unwrap();
+            let live_pol =
+                SandboxPolicy::for_mode("workspace-write", &live_ws, &[], "deny", 5000).unwrap();
+            let (out, _) = run_with_denial_logging(
+                &live_pol,
+                "/bin/sh",
+                &["-c", "touch .freedas/evil 2>/dev/null || echo blocked"],
+                Some(&live_ws),
+            )
+            .unwrap();
+            assert!(out.status.success());
+            assert!(
+                !live_ws.join(".git").exists(),
+                ".git synthetic mountpoint leaked on host"
+            );
+            assert!(
+                !live_ws.join(".freedas").exists(),
+                ".freedas synthetic mountpoint leaked on host"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

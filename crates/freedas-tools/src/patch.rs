@@ -433,56 +433,60 @@ async fn apply_via_patch_bin(
     // Confine `patch` to allowed writable roots with network denied; the
     // permission gate already refused to upgrade `ask` when no backend exists,
     // so the direct fallback below runs only after an explicit approval.
-    let wrap = |args: &[String]| -> Result<Vec<String>> {
-        let opted_out = freedas_sandbox::opted_out();
-        let full_access = matches!(
-            ctx.config.sandbox.policy.as_str(),
-            "full-access" | "danger-full-access"
-        );
-        if !ctx.sandbox || opted_out || full_access {
-            // `!ctx.sandbox` while sandboxing was configured means no working
-            // backend; refuse headless rather than run bare.
-            if !ctx.sandbox
-                && !opted_out
-                && ctx.config.sandbox.mode != "off"
-                && !full_access
-                && ctx.approver.is_none()
-            {
-                return Err(FreedasError::SandboxUnavailable(
-                    "no sandbox backend; refusing to run external patch unsandboxed".into(),
-                ));
+    let wrap =
+        |args: &[String]| -> Result<(Vec<String>, Option<freedas_sandbox::SyntheticMountGuard>)> {
+            let opted_out = freedas_sandbox::opted_out();
+            let full_access = matches!(
+                ctx.config.sandbox.policy.as_str(),
+                "full-access" | "danger-full-access"
+            );
+            if !ctx.sandbox || opted_out || full_access {
+                // `!ctx.sandbox` while sandboxing was configured means no working
+                // backend; refuse headless rather than run bare.
+                if !ctx.sandbox
+                    && !opted_out
+                    && ctx.config.sandbox.mode != "off"
+                    && !full_access
+                    && ctx.approver.is_none()
+                {
+                    return Err(FreedasError::SandboxUnavailable(
+                        "no sandbox backend; refusing to run external patch unsandboxed".into(),
+                    ));
+                }
+                return Ok((args.to_vec(), None));
             }
-            return Ok(args.to_vec());
-        }
-        let policy = crate::build_sandbox_policy(ctx, &inv.work_dir, "deny", 60_000, false, &[]);
-        let prog = args[0].clone();
-        let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
-        match freedas_sandbox::wrap_command(&policy, &prog, &rest) {
-            Some(wrapped) => Ok(wrapped),
-            None if ctx.config.sandbox.mode == "on" || ctx.approver.is_none() => {
-                Err(FreedasError::SandboxUnavailable(
-                    "no sandbox backend; refusing to run external patch unsandboxed".into(),
-                ))
+            let policy =
+                crate::build_sandbox_policy(ctx, &inv.work_dir, "deny", 60_000, false, &[]);
+            let prog = args[0].clone();
+            let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
+            match freedas_sandbox::wrap_command_with_cleanup(&policy, &prog, &rest) {
+                Some((wrapped, guard)) => Ok((wrapped, Some(guard))),
+                None if ctx.config.sandbox.mode == "on" || ctx.approver.is_none() => {
+                    Err(FreedasError::SandboxUnavailable(
+                        "no sandbox backend; refusing to run external patch unsandboxed".into(),
+                    ))
+                }
+                None => {
+                    eprintln!(
+                        "freedas: sandbox: no backend available; running patch without OS sandbox"
+                    );
+                    Ok((args.to_vec(), None))
+                }
             }
-            None => {
-                eprintln!(
-                    "freedas: sandbox: no backend available; running patch without OS sandbox"
-                );
-                Ok(args.to_vec())
-            }
-        }
-    };
+        };
     let mut dry = base.clone();
     dry.insert(1, "--dry-run".to_string());
-    let dry = wrap(&dry)?;
+    let (dry, dry_guard) = wrap(&dry)?;
     let (ok, stdout, stderr) = run_patch(ctx, &dry, inv.diff.as_ref()).await?;
+    drop(dry_guard);
     if !ok {
         return Err(FreedasError::Tool(format!(
             "patch rejected (dry-run):\n{stdout}{stderr}"
         )));
     }
-    let base = wrap(&base)?;
+    let (base, apply_guard) = wrap(&base)?;
     let (ok, stdout, stderr) = run_patch(ctx, &base, inv.diff.as_ref()).await?;
+    drop(apply_guard);
     if !ok {
         return Err(FreedasError::Tool(format!(
             "patch failed:\n{stdout}{stderr}"

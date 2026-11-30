@@ -2616,7 +2616,10 @@ impl Bash {
             ]
         };
         let mut sandboxed = false;
-        let wrapped = if sandbox_off {
+        let (wrapped, mut _mount_guard): (
+            Vec<String>,
+            Option<freedas_sandbox::SyntheticMountGuard>,
+        ) = if sandbox_off {
             // `!ctx.sandbox` while sandboxing was configured (not mode="off",
             // not the env opt-out) means no working backend. With nobody to
             // warn, refuse instead of running bare.
@@ -2628,19 +2631,19 @@ impl Bash {
             {
                 return Err(no_backend_err(ctx));
             }
-            direct()
+            (direct(), None)
         } else {
             // Single-check containment: the wrap result below is what actually
             // runs, so a backend that vanishes between the permission check
             // and spawn fails closed instead of silently running unsandboxed.
-            match freedas_sandbox::wrap_command(
+            match freedas_sandbox::wrap_command_with_cleanup(
                 &policy,
                 "/bin/bash",
                 &["--noprofile", "--norc", "-c", command],
             ) {
-                Some(wrapped) => {
+                Some((wrapped, guard)) => {
                     sandboxed = true;
-                    wrapped
+                    (wrapped, Some(guard))
                 }
                 None if ctx.config.sandbox.mode == "on" || ctx.approver.is_none() => {
                     return Err(no_backend_err(ctx));
@@ -2649,7 +2652,7 @@ impl Bash {
                     eprintln!(
                         "freedas: sandbox: no backend available; running bash without OS sandbox"
                     );
-                    direct()
+                    (direct(), None)
                 }
             }
         };
@@ -2678,8 +2681,15 @@ impl Bash {
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(bg::DEFAULT_YIELD_MS);
-            let poll =
-                bg::spawn_background(&ctx.session_id, command, cmd, private_tmp, yield_ms).await?;
+            let poll = bg::spawn_background(
+                &ctx.session_id,
+                command,
+                cmd,
+                private_tmp,
+                _mount_guard.take(),
+                yield_ms,
+            )
+            .await?;
             let status_line = if poll.running {
                 format!("session_id={} status=running", poll.id)
             } else {
@@ -2808,6 +2818,7 @@ impl Bash {
         if let Some(t) = &private_tmp {
             let _ = std::fs::remove_dir_all(t);
         }
+        drop(_mount_guard);
         let (out, t1) = truncate_text(&stdout, MAX_OUTPUT);
         let (err, t2) = truncate_text(&stderr, MAX_OUTPUT);
         let mut content = String::new();

@@ -246,6 +246,17 @@ fn ensure_acc<'a>(map: &'a mut BTreeMap<String, ProviderAcc>, id: &str) -> &'a m
     map.entry(id.to_string()).or_default()
 }
 
+fn custom_env_key_value(custom: &freedas_core::config::CustomProviderConfig) -> Option<String> {
+    custom
+        .env_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|var| std::env::var(var).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// Single-read snapshot of `credentials.json` and `oauth.json` from `data_dir`.
 ///
 /// Construct once per startup or refresh cycle and reuse across status checks,
@@ -301,6 +312,23 @@ impl AuthSnapshot {
     pub fn has_credential_for(&self, provider: &str) -> bool {
         self.credential_key_for(provider)
             .is_some_and(|k| !k.trim().is_empty())
+    }
+
+    /// True if a custom `config.providers.<id>` entry has a valid endpoint URL
+    /// and (when `env_key` is declared on a non-loopback endpoint) an active
+    /// key in env or stored credential in this snapshot.
+    pub fn is_custom_provider_usable(
+        &self,
+        provider_id: &str,
+        custom: &freedas_core::config::CustomProviderConfig,
+    ) -> bool {
+        if custom.base_url.trim().is_empty() || !endpoint_url_ok(&custom.base_url) {
+            return false;
+        }
+        if crate::is_loopback_url(&custom.base_url) || custom.env_key.is_none() {
+            return true;
+        }
+        custom_env_key_value(custom).is_some() || self.has_credential_for(provider_id)
     }
 
     /// Stored OAuth `account_id` for `provider` without re-reading `oauth.json`.
@@ -495,26 +523,33 @@ fn active_auth_status_from_maps(
             if custom.base_url.trim().is_empty() || !endpoint_url_ok(&custom.base_url) {
                 continue;
             }
+            let env_val = custom_env_key_value(custom);
             let acc = ensure_acc(&mut by_provider, id);
             acc.sources.push(AuthSource::CustomConfig);
-            if let Some(var) = custom.env_key.as_deref().filter(|v| !v.trim().is_empty())
-                && let Ok(val) = std::env::var(var)
-                && !val.trim().is_empty()
-            {
-                let preview = masked_key_preview(&val);
+            if let Some(val) = env_val.as_deref() {
+                let preview = masked_key_preview(val);
                 if acc.masked_preview.is_none() && !preview.is_empty() {
                     acc.masked_preview = Some(preview);
                 }
             }
             acc.details
                 .push(format!("custom ({}, {})", custom.wire_api, custom.base_url));
-            acc.usable = true;
+            let has_custom_auth = crate::is_loopback_url(&custom.base_url)
+                || custom.env_key.is_none()
+                || env_val.is_some()
+                || acc.usable;
+            if has_custom_auth {
+                acc.usable = true;
+            }
         }
     }
 
     let providers: Vec<ProviderAuthStatus> = by_provider
         .into_iter()
         .filter_map(|(provider, acc)| {
+            if !acc.usable && !acc.expired {
+                return None;
+            }
             let primary = acc.sources.first()?.clone();
             let enabled = config.is_none_or(|c| c.provider_enabled(&provider));
             let supports_chat = is_chat_provider(&provider)
@@ -1640,6 +1675,76 @@ mod tests {
         assert!(freedas_catalog::get_model(&catalog, "anthropic/claude-sonnet-4-5").is_some());
         assert!(freedas_catalog::get_model(&catalog, "openai-codex/gpt-5.3-codex").is_some());
         assert!(catalog.iter().any(|m| m.provider == "google"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_provider_with_unset_env_key_requires_credential_on_non_loopback() {
+        let _lock = crate::test_env::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env = crate::test_env::EnvGuard::clear(&[
+            "FREEDAS_TEST_PROVIDER",
+            "FREEDAS_CUSTOM_TEST_KEY",
+            "FREEDAS_CUSTOM_LOOPBACK_KEY",
+        ]);
+        let dir = temp_dir("custom-env-key");
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "remote_env".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "https://api.example.com/v1".into(),
+                wire_api: "chat".into(),
+                env_key: Some("FREEDAS_CUSTOM_TEST_KEY".into()),
+                headers: BTreeMap::new(),
+                models: vec!["m-remote".into()],
+                model_context_window: None,
+            },
+        );
+        cfg.providers.insert(
+            "loopback_env".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "http://127.0.0.1:18099/v1".into(),
+                wire_api: "chat".into(),
+                env_key: Some("FREEDAS_CUSTOM_LOOPBACK_KEY".into()),
+                headers: BTreeMap::new(),
+                models: vec!["m-local".into()],
+                model_context_window: None,
+            },
+        );
+
+        // 1. Unset env_key on non-loopback -> unusable; loopback remains usable without key.
+        let status = active_auth_status(&dir, Some(&cfg));
+        assert!(!is_provider_configured(&dir, Some(&cfg), "remote_env"));
+        assert!(is_provider_configured(&dir, Some(&cfg), "loopback_env"));
+        let cat = configured_catalog(&dir, Some(&cfg));
+        assert!(freedas_catalog::get_model(&cat, "remote_env/m-remote").is_none());
+        assert!(freedas_catalog::get_model(&cat, "loopback_env/m-local").is_some());
+        assert!(
+            !status.providers.iter().any(|p| p.provider == "remote_env"),
+            "unset non-loopback custom provider must not appear usable"
+        );
+
+        // 2. Setting env_key makes remote_env usable.
+        env.set("FREEDAS_CUSTOM_TEST_KEY", "sk-custom-env-1234");
+        assert!(is_provider_configured(&dir, Some(&cfg), "remote_env"));
+        let status_env = active_auth_status(&dir, Some(&cfg));
+        let remote_status = status_env
+            .providers
+            .iter()
+            .find(|p| p.provider == "remote_env")
+            .expect("remote_env should be configured when env_key is set");
+        assert_eq!(remote_status.masked_preview.as_deref(), Some("sk-***1234"));
+        let cat_env = configured_catalog(&dir, Some(&cfg));
+        assert!(freedas_catalog::get_model(&cat_env, "remote_env/m-remote").is_some());
+
+        // 3. Clearing env_key again, storing credential in credentials.json also satisfies auth.
+        env.set("FREEDAS_CUSTOM_TEST_KEY", "");
+        assert!(!is_provider_configured(&dir, Some(&cfg), "remote_env"));
+        save_api_key(&dir, "remote_env", "sk-stored-9876").unwrap();
+        assert!(is_provider_configured(&dir, Some(&cfg), "remote_env"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

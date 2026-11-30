@@ -625,13 +625,7 @@ pub fn run_sandbox(
     };
 
     if print_profile {
-        if cfg!(target_os = "macos") {
-            println!("{}", freedas_sandbox::macos_profile(&policy));
-        } else {
-            let preview = freedas_sandbox::wrap_command(&policy, "/bin/sh", &["-c", "true"])
-                .unwrap_or_default();
-            println!("{}", preview.join(" "));
-        }
+        println!("{}", freedas_sandbox::format_profile(&policy));
         return Ok(0);
     }
 
@@ -639,7 +633,9 @@ pub fn run_sandbox(
         .split_first()
         .ok_or("freedas sandbox: command required after `--`")?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Some(wrapped) = freedas_sandbox::wrap_command(&policy, prog, &arg_refs) else {
+    let Some((wrapped, _mount_guard)) =
+        freedas_sandbox::wrap_command_with_cleanup(&policy, prog, &arg_refs)
+    else {
         eprintln!("freedas: no sandbox backend available (sandbox-exec / bwrap)");
         return Ok(5);
     };

@@ -184,22 +184,26 @@ async fn run_gate_with_budget(
             cwd: Some(project_root.to_path_buf()),
             allow_all_reads: false,
         };
-        let argv = match freedas_sandbox::wrap_command(&policy, "/bin/bash", &["-lc", cmd]) {
-            Some(wrapped) => wrapped,
-            None if sandbox_required => {
-                // sandbox.mode = "on": never run gate commands unsandboxed.
-                failures.push(format!(
-                    "`{cmd}` not run: sandbox required but no backend is installed"
-                ));
-                break;
-            }
-            None => {
-                eprintln!(
-                    "freedas: sandbox: no backend available; running gate without OS sandbox"
-                );
-                vec!["/bin/bash".to_string(), "-lc".to_string(), cmd.clone()]
-            }
-        };
+        let (argv, _mount_guard) =
+            match freedas_sandbox::wrap_command_with_cleanup(&policy, "/bin/bash", &["-lc", cmd]) {
+                Some((wrapped, guard)) => (wrapped, Some(guard)),
+                None if sandbox_required => {
+                    // sandbox.mode = "on": never run gate commands unsandboxed.
+                    failures.push(format!(
+                        "`{cmd}` not run: sandbox required but no backend is installed"
+                    ));
+                    break;
+                }
+                None => {
+                    eprintln!(
+                        "freedas: sandbox: no backend available; running gate without OS sandbox"
+                    );
+                    (
+                        vec!["/bin/bash".to_string(), "-lc".to_string(), cmd.clone()],
+                        None,
+                    )
+                }
+            };
         let (program, argv_args) = argv.split_first().expect("non-empty sandbox argv");
         let mut gate_cmd = Command::new(program);
         gate_cmd

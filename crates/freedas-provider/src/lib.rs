@@ -1017,6 +1017,59 @@ pub(crate) fn has_header_ignore_ascii_case<'a>(
     names.into_iter().any(|k| k.eq_ignore_ascii_case(target))
 }
 
+/// True for OpenAI reasoning and GPT-5 family models on Chat Completions
+/// (`o1*`, `o3*`, `o4*`, `gpt-5*`), which require `max_completion_tokens`
+/// instead of `max_tokens` and reject `temperature`.
+pub(crate) fn is_openai_reasoning_chat_model(model_id: &str) -> bool {
+    let trimmed = model_id.trim();
+    let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let base = short.split(':').next().unwrap_or(short);
+    let lower = base.to_ascii_lowercase();
+    lower.starts_with("gpt-5")
+        || lower == "o1"
+        || lower.starts_with("o1-")
+        || lower == "o3"
+        || lower.starts_with("o3-")
+        || lower == "o4"
+        || lower.starts_with("o4-")
+}
+
+/// Populate Chat Completions `temperature` and token-limit parameters,
+/// switching `o1*`/`o3*`/`o4*`/`gpt-5*` models to `max_completion_tokens`
+/// and omitting unsupported `temperature`.
+pub(crate) fn apply_chat_completions_limits(
+    body: &mut serde_json::Map<String, serde_json::Value>,
+    model_id: &str,
+    temperature: Option<serde_json::Value>,
+    max_tokens: Option<u32>,
+    max_tokens_field_override: Option<&str>,
+) {
+    let reasoning_model = is_openai_reasoning_chat_model(model_id);
+    if !reasoning_model && let Some(temp) = temperature {
+        body.insert("temperature".into(), temp);
+    }
+    if let Some(max) = max_tokens {
+        let field = if reasoning_model {
+            "max_completion_tokens"
+        } else {
+            max_tokens_field_override.unwrap_or("max_tokens")
+        };
+        body.insert(field.into(), serde_json::json!(max));
+    }
+}
+
+/// Shared variant-to-thinking-budget mapping used by Anthropic and Gemini.
+pub(crate) fn variant_thinking_budget(variant: &str) -> Option<u32> {
+    match variant.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(1024),
+        "low" => Some(2048),
+        "medium" | "med" => Some(8192),
+        "high" => Some(16384),
+        "xhigh" | "max" => Some(32768),
+        _ => None,
+    }
+}
+
 /// Incremental SSE parser for one provider stream.
 pub(crate) trait SseHandler: Send {
     fn event(&mut self, data: &str) -> Vec<Result<ChatEvent, ProviderError>>;
@@ -1456,6 +1509,7 @@ pub mod openai_compatible {
         model: ModelRef,
         estimated_input: u64,
         calls: BTreeMap<u64, CallAcc>,
+        reasoning_buf: String,
         output_bytes: u64,
         usage_emitted: bool,
         finished: bool,
@@ -1537,6 +1591,13 @@ pub mod openai_compatible {
         fn finish(&mut self, out: &mut Vec<Result<ChatEvent, ProviderError>>, reason: &str) {
             if self.finished {
                 return;
+            }
+            if !self.reasoning_buf.is_empty() {
+                let text = std::mem::take(&mut self.reasoning_buf);
+                out.push(Ok(ChatEvent::ReasoningItem(serde_json::json!({
+                    "type": "openai_reasoning_content",
+                    "text": text,
+                }))));
             }
             self.flush_calls(out);
             out.push(Ok(ChatEvent::Finish {
@@ -1641,10 +1702,19 @@ pub mod openai_compatible {
                     self.output_bytes += content.len() as u64;
                     out.push(Ok(ChatEvent::TextDelta(content.to_string())));
                 }
-                if let Some(reasoning) = delta.get("reasoning_content").and_then(|c| c.as_str())
-                    && !reasoning.is_empty()
+                if let Some(reasoning) = delta
+                    .get("reasoning_content")
+                    .and_then(|c| c.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        delta
+                            .get("reasoning")
+                            .and_then(|c| c.as_str())
+                            .filter(|s| !s.is_empty())
+                    })
                 {
                     self.output_bytes += reasoning.len() as u64;
+                    self.reasoning_buf.push_str(reasoning);
                     out.push(Ok(ChatEvent::ReasoningDelta(reasoning.to_string())));
                 }
                 if let Some(list) = delta.get("tool_calls").and_then(|c| c.as_array()) {
@@ -1694,9 +1764,9 @@ pub mod openai_compatible {
                         }
                     }
                 }
-                if let Some(finish) = choice.get("finish_reason").and_then(|f| f.as_str()) {
-                    self.finish(&mut out, finish);
-                }
+            }
+            if let Some(finish) = choice.get("finish_reason").and_then(|f| f.as_str()) {
+                self.finish(&mut out, finish);
             }
             out
         }
@@ -1723,6 +1793,18 @@ pub mod openai_compatible {
             self.emit_estimated_usage(&mut out);
             out
         }
+    }
+
+    fn extract_openai_reasoning_content(items: &[serde_json::Value]) -> Option<String> {
+        let mut out = String::new();
+        for item in items {
+            if item.get("type").and_then(|t| t.as_str()) == Some("openai_reasoning_content")
+                && let Some(text) = item.get("text").and_then(|t| t.as_str())
+            {
+                out.push_str(text);
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     #[async_trait]
@@ -1783,11 +1865,14 @@ pub mod openai_compatible {
                     } else {
                         serde_json::json!(m.content)
                     };
-                    messages.push(serde_json::json!({
-                        "role": "assistant",
-                        "content": content,
-                        "tool_calls": calls,
-                    }));
+                    let mut msg = serde_json::Map::new();
+                    msg.insert("role".into(), serde_json::json!("assistant"));
+                    msg.insert("content".into(), content);
+                    msg.insert("tool_calls".into(), serde_json::json!(calls));
+                    if let Some(rc) = extract_openai_reasoning_content(&m.reasoning_items) {
+                        msg.insert("reasoning_content".into(), serde_json::json!(rc));
+                    }
+                    messages.push(serde_json::Value::Object(msg));
                 } else if let Some(call_id) = &m.tool_call_id {
                     messages.push(serde_json::json!({
                         "role": "tool",
@@ -1816,11 +1901,9 @@ pub mod openai_compatible {
             }
             // Built as a map so `None` optionals are omitted, not serialized as
             // `null` (several providers reject that).
+            let resolved_model = self.model_id(&request.model.id);
             let mut body = serde_json::Map::new();
-            body.insert(
-                "model".into(),
-                serde_json::json!(self.model_id(&request.model.id)),
-            );
+            body.insert("model".into(), serde_json::json!(resolved_model));
             body.insert("messages".into(), serde_json::json!(messages));
             body.insert("stream".into(), serde_json::json!(true));
             body.insert(
@@ -1852,16 +1935,18 @@ pub mod openai_compatible {
                     }),
                 );
             }
-            if let Some(temperature) = request.temperature {
-                body.insert("temperature".into(), serde_json::json!(temperature));
-            }
-            if let Some(max_tokens) = request.max_tokens {
-                body.insert("max_tokens".into(), serde_json::json!(max_tokens));
-            }
+            apply_chat_completions_limits(
+                &mut body,
+                resolved_model,
+                request.temperature.map(|t| serde_json::json!(t)),
+                request.max_tokens,
+                None,
+            );
             let handler = OpenAiHandler {
                 model: request.model.clone(),
                 estimated_input: estimate_input_tokens(&request),
                 calls: BTreeMap::new(),
+                reasoning_buf: String::new(),
                 output_bytes: 0,
                 usage_emitted: false,
                 finished: false,
@@ -1964,17 +2049,6 @@ pub mod anthropic {
                     ]))));
                 }
             }
-        }
-    }
-
-    fn anthropic_thinking_budget(variant: &str) -> Option<u32> {
-        match variant.trim().to_ascii_lowercase().as_str() {
-            "minimal" => Some(1024),
-            "low" => Some(2048),
-            "medium" | "med" => Some(8192),
-            "high" => Some(16384),
-            "xhigh" | "max" => Some(32768),
-            _ => None,
         }
     }
 
@@ -2490,7 +2564,7 @@ pub mod anthropic {
             .model
             .variant
             .as_deref()
-            .and_then(anthropic_thinking_budget);
+            .and_then(super::variant_thinking_budget);
         let mut max_tokens = request.max_tokens.unwrap_or(8000);
         let mut body = serde_json::Map::new();
         body.insert("model".into(), request.model.id.as_str().into());
@@ -3016,6 +3090,54 @@ pub mod gemini {
         }
     }
 
+    fn is_gemini_3_or_newer(model_id: &str) -> bool {
+        let lower = model_id.trim().to_ascii_lowercase();
+        let short = lower.rsplit('/').next().unwrap_or(&lower);
+        if let Some(rest) = short.strip_prefix("gemini-")
+            && let Some(major) = rest
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|d| d.parse::<u32>().ok())
+        {
+            return major >= 3;
+        }
+        false
+    }
+
+    fn gemini_thinking_config(
+        model_id: &str,
+        variant: &str,
+    ) -> Option<(serde_json::Value, Option<u32>)> {
+        let norm = variant.trim().to_ascii_lowercase();
+        if is_gemini_3_or_newer(model_id) {
+            let level = match norm.as_str() {
+                "minimal" => "MINIMAL",
+                "low" => "LOW",
+                "medium" | "med" => "MEDIUM",
+                "high" | "xhigh" | "max" => "HIGH",
+                _ => return None,
+            };
+            return Some((
+                serde_json::json!({
+                    "thinkingLevel": level,
+                    "includeThoughts": true,
+                }),
+                None,
+            ));
+        }
+        let mut budget = super::variant_thinking_budget(&norm)?;
+        if model_id.to_ascii_lowercase().contains("flash") {
+            budget = budget.min(24576);
+        }
+        Some((
+            serde_json::json!({
+                "thinkingBudget": budget,
+                "includeThoughts": true,
+            }),
+            Some(budget),
+        ))
+    }
+
     fn build_gemini_body(request: &ChatRequest) -> serde_json::Map<String, serde_json::Value> {
         let mut system: Vec<String> = request.system.clone();
         let mut tool_names: std::collections::HashMap<&str, &str> =
@@ -3170,10 +3292,20 @@ pub mod gemini {
                 "parameters": schema,
             }));
         }
+        let mut max_output_tokens = request.max_tokens.unwrap_or(8000);
         let mut generation = serde_json::Map::new();
+        if let Some(variant) = request.model.variant.as_deref()
+            && let Some((thinking_cfg, min_budget)) =
+                gemini_thinking_config(&request.model.id, variant)
+        {
+            if let Some(budget) = min_budget {
+                max_output_tokens = max_output_tokens.max(budget.saturating_add(4096));
+            }
+            generation.insert("thinkingConfig".into(), thinking_cfg);
+        }
         generation.insert(
             "maxOutputTokens".into(),
-            serde_json::json!(request.max_tokens.unwrap_or(8000)),
+            serde_json::json!(max_output_tokens),
         );
         if let Some(temperature) = request.temperature {
             generation.insert("temperature".into(), serde_json::json!(temperature));
@@ -5820,5 +5952,261 @@ mod tests {
         assert!(b3.get("thinking").is_none());
         assert_eq!(b3["max_tokens"], 8000);
         assert!(b3.get("temperature").is_some());
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_uses_max_completion_tokens_and_omits_temperature_for_reasoning_models()
+     {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+            .mount(&server)
+            .await;
+
+        let provider =
+            openai_compatible::OpenAiCompatible::new(&format!("{}/v1", server.uri()), None);
+
+        for model_id in [
+            "gpt-5.4",
+            "gpt-5",
+            "o1",
+            "o1-mini",
+            "o3",
+            "o3-mini",
+            "o4-mini",
+            "openai/gpt-5.4",
+        ] {
+            let mut req = request("openai", model_id);
+            req.temperature = Some(0.5);
+            req.max_tokens = Some(8000);
+            let mut s = provider
+                .stream(req, CancellationToken::new())
+                .await
+                .unwrap();
+            while s.next().await.is_some() {}
+        }
+
+        let mut req_4o = request("openai", "gpt-4o");
+        req_4o.temperature = Some(0.5);
+        req_4o.max_tokens = Some(4000);
+        let mut s_4o = provider
+            .stream(req_4o, CancellationToken::new())
+            .await
+            .unwrap();
+        while s_4o.next().await.is_some() {}
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 9);
+        for req in &received[..8] {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(b["max_completion_tokens"], 8000, "body: {b}");
+            assert!(b.get("max_tokens").is_none(), "unexpected max_tokens: {b}");
+            assert!(
+                b.get("temperature").is_none(),
+                "unexpected temperature: {b}"
+            );
+        }
+        let b_4o: Value = serde_json::from_slice(&received[8].body).unwrap();
+        assert_eq!(b_4o["max_tokens"], 4000);
+        assert!(b_4o.get("max_completion_tokens").is_none());
+        assert!(b_4o.get("temperature").is_some());
+
+        // Shared helper also applies to oauth validation overrides (e.g. Inception max_completion_tokens).
+        let mut val_body = serde_json::Map::new();
+        apply_chat_completions_limits(
+            &mut val_body,
+            "mercury-3",
+            Some(serde_json::json!(0)),
+            Some(1),
+            Some("max_completion_tokens"),
+        );
+        assert_eq!(
+            val_body.get("max_completion_tokens"),
+            Some(&serde_json::json!(1))
+        );
+        assert_eq!(val_body.get("temperature"), Some(&serde_json::json!(0)));
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_captures_and_replays_reasoning_content_on_tool_turns() {
+        let server = MockServer::start().await;
+        let step1_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hard\",\"tool_calls\":[{\"index\":0,\"id\":\"call_rc_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let step2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(step1_sse))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(step2_sse))
+            .mount(&server)
+            .await;
+
+        let provider = openai_compatible::OpenAiCompatible::new(
+            &format!("{}/v1", server.uri()),
+            Some("sk-ds".into()),
+        );
+        let mut req1 = request("deepseek", "deepseek-reasoner");
+        req1.messages = vec![ChatMessage::new("user", "read a.txt")];
+        let mut s1 = provider
+            .stream(req1, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut reasoning = String::new();
+        let mut reasoning_items = Vec::new();
+        let mut calls = Vec::new();
+        while let Some(ev) = s1.next().await {
+            match ev.unwrap() {
+                ChatEvent::ReasoningDelta(t) => reasoning.push_str(&t),
+                ChatEvent::ReasoningItem(item) => reasoning_items.push(item),
+                ChatEvent::ToolCallStart { id, name } => calls.push((id, name, String::new())),
+                ChatEvent::ToolCallEnd { id, args } => {
+                    if let Some(slot) = calls.iter_mut().find(|(cid, _, _)| *cid == id) {
+                        slot.2 = args.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "think hard");
+        assert_eq!(reasoning_items.len(), 1);
+        assert_eq!(reasoning_items[0]["type"], "openai_reasoning_content");
+        assert_eq!(reasoning_items[0]["text"], "think hard");
+
+        let mut req2 = request("deepseek", "deepseek-reasoner");
+        req2.messages = vec![
+            ChatMessage::new("user", "read a.txt"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: calls
+                    .into_iter()
+                    .map(|(id, name, arguments)| ToolCallRef {
+                        id,
+                        name,
+                        arguments,
+                    })
+                    .collect(),
+                reasoning_items,
+                ..Default::default()
+            },
+            ChatMessage {
+                tool_call_id: Some("call_rc_1".into()),
+                ..ChatMessage::new("tool", "file body")
+            },
+        ];
+        let mut s2 = provider
+            .stream(req2, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut out2 = String::new();
+        while let Some(ev) = s2.next().await {
+            if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                out2.push_str(&t);
+            }
+        }
+        assert_eq!(out2, "done");
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        let b2: Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert_eq!(b2["messages"][1]["role"], "assistant");
+        assert_eq!(b2["messages"][1]["reasoning_content"], "think hard");
+        assert_eq!(b2["messages"][1]["tool_calls"][0]["id"], "call_rc_1");
+    }
+
+    #[tokio::test]
+    async fn gemini_variant_maps_to_thinking_config_for_2_5_and_3_plus() {
+        let server = MockServer::start().await;
+        let sse_ok = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        Mock::given(method("POST"))
+            .respond_with(sse(sse_ok))
+            .mount(&server)
+            .await;
+
+        let provider = gemini::Gemini::with_base_url(
+            &format!("{}/v1beta", server.uri()),
+            Some("AIza-test".into()),
+        );
+
+        let variants_25 = [
+            ("minimal", 1024u64),
+            ("low", 2048),
+            ("medium", 8192),
+            ("high", 16384),
+            ("xhigh", 32768),
+            ("max", 32768),
+        ];
+        for (variant, _) in variants_25 {
+            let mut req = request("google", "gemini-2.5-pro");
+            req.model.variant = Some(variant.into());
+            let mut s = provider
+                .stream(req, CancellationToken::new())
+                .await
+                .unwrap();
+            while s.next().await.is_some() {}
+        }
+
+        let mut req_flash = request("google", "gemini-2.5-flash");
+        req_flash.model.variant = Some("max".into());
+        let mut sf = provider
+            .stream(req_flash, CancellationToken::new())
+            .await
+            .unwrap();
+        while sf.next().await.is_some() {}
+
+        let variants_3 = [
+            ("minimal", "MINIMAL"),
+            ("low", "LOW"),
+            ("medium", "MEDIUM"),
+            ("high", "HIGH"),
+            ("xhigh", "HIGH"),
+            ("max", "HIGH"),
+        ];
+        for (variant, _) in variants_3 {
+            let mut req = request("google", "gemini-3.1-pro");
+            req.model.variant = Some(variant.into());
+            let mut s = provider
+                .stream(req, CancellationToken::new())
+                .await
+                .unwrap();
+            while s.next().await.is_some() {}
+        }
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 13);
+        for (idx, (_, expected_budget)) in variants_25.iter().enumerate() {
+            let b: Value = serde_json::from_slice(&received[idx].body).unwrap();
+            let tc = &b["generationConfig"]["thinkingConfig"];
+            assert_eq!(tc["thinkingBudget"], *expected_budget);
+            assert_eq!(tc["includeThoughts"], true);
+            assert!(tc.get("thinkingLevel").is_none());
+            assert!(
+                b["generationConfig"]["maxOutputTokens"].as_u64().unwrap()
+                    >= *expected_budget + 4096
+            );
+        }
+
+        let bf: Value = serde_json::from_slice(&received[6].body).unwrap();
+        assert_eq!(
+            bf["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            24576
+        );
+
+        for (offset, (_, expected_level)) in variants_3.iter().enumerate() {
+            let b: Value = serde_json::from_slice(&received[7 + offset].body).unwrap();
+            let tc = &b["generationConfig"]["thinkingConfig"];
+            assert_eq!(tc["thinkingLevel"], *expected_level);
+            assert_eq!(tc["includeThoughts"], true);
+            assert!(tc.get("thinkingBudget").is_none());
+        }
     }
 }

@@ -1767,18 +1767,26 @@ async fn validate_chat_completions(
     max_tokens_field: &str,
     tolerate_model_denied: bool,
 ) -> Result<(), String> {
+    let mut body = serde_json::Map::new();
+    body.insert("model".into(), serde_json::json!(model));
+    body.insert(
+        "messages".into(),
+        serde_json::json!([{ "role": "user", "content": "ping" }]),
+    );
+    crate::apply_chat_completions_limits(
+        &mut body,
+        model,
+        Some(serde_json::json!(0)),
+        Some(1),
+        Some(max_tokens_field),
+    );
     let send = crate::http_client()
         .post(format!(
             "{}/chat/completions",
             base_url.trim_end_matches('/')
         ))
         .bearer_auth(api_key)
-        .json(&serde_json::json!({
-            "model": model,
-            "messages": [{ "role": "user", "content": "ping" }],
-            max_tokens_field: 1,
-            "temperature": 0,
-        }))
+        .json(&body)
         .send();
     let resp = tokio::time::timeout(VALIDATION_TIMEOUT, send)
         .await

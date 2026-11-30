@@ -84,9 +84,16 @@ struct BgEntry {
     output: Arc<Mutex<OutputRing>>,
     exit_code: Arc<Mutex<Option<i32>>>,
     private_tmp: Option<PathBuf>,
+    mount_guard: Mutex<Option<freedas_sandbox::SyntheticMountGuard>>,
 }
 
 impl BgEntry {
+    fn release_mounts(&self) {
+        if let Ok(mut guard) = self.mount_guard.lock() {
+            guard.take();
+        }
+    }
+
     async fn refresh_exit(&self) -> Option<i32> {
         if let Ok(guard) = self.exit_code.lock()
             && guard.is_some()
@@ -102,6 +109,7 @@ impl BgEntry {
             if let Some(tmp) = &self.private_tmp {
                 let _ = std::fs::remove_dir_all(tmp);
             }
+            self.release_mounts();
             return Some(code);
         }
         None
@@ -155,6 +163,7 @@ impl BgEntry {
         if let Some(tmp) = &self.private_tmp {
             let _ = std::fs::remove_dir_all(tmp);
         }
+        self.release_mounts();
     }
 }
 
@@ -182,6 +191,7 @@ pub async fn spawn_background(
     command_display: &str,
     mut cmd: tokio::process::Command,
     private_tmp: Option<PathBuf>,
+    mount_guard: Option<freedas_sandbox::SyntheticMountGuard>,
     yield_ms: u64,
 ) -> Result<BgPoll> {
     // Reap completed entries before checking the live process cap.
@@ -230,6 +240,7 @@ pub async fn spawn_background(
         output: ring,
         exit_code: Arc::new(Mutex::new(None)),
         private_tmp,
+        mount_guard: Mutex::new(mount_guard),
     });
 
     let wait = Duration::from_millis(yield_ms.clamp(50, 30_000));
@@ -441,7 +452,7 @@ mod tests {
         cmd.args(["-c", "echo ready; read line; echo got:$line; sleep 30"]);
         #[cfg(unix)]
         cmd.process_group(0);
-        let poll = spawn_background("ses_bg_test", "interactive sh", cmd, None, 250)
+        let poll = spawn_background("ses_bg_test", "interactive sh", cmd, None, None, 250)
             .await
             .unwrap();
         assert!(poll.running, "process should stay running");
@@ -479,7 +490,7 @@ mod tests {
         cmd.args(["-c", "sleep 30"]);
         #[cfg(unix)]
         cmd.process_group(0);
-        let poll = spawn_background("ses_owner", "sleep", cmd, None, 100)
+        let poll = spawn_background("ses_owner", "sleep", cmd, None, None, 100)
             .await
             .unwrap();
         assert!(poll.running);

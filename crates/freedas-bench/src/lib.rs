@@ -251,8 +251,10 @@ pub async fn run_task_tests_verified(repo: &Path, task_dir: &Path) -> TaskOutcom
         allow_all_reads: false,
     };
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (argv, verified) = match freedas_sandbox::wrap_command(&policy, &program, &arg_refs) {
-        Some(wrapped) => (wrapped, true),
+    let (argv, verified, _mount_guard) = match freedas_sandbox::wrap_command_with_cleanup(
+        &policy, &program, &arg_refs,
+    ) {
+        Some((wrapped, guard)) => (wrapped, true, Some(guard)),
         None => {
             // Untrusted test code without a sandbox is a fail, not a pass —
             // opt in explicitly for trusted suites on bare-metal machines.
@@ -265,7 +267,7 @@ pub async fn run_task_tests_verified(repo: &Path, task_dir: &Path) -> TaskOutcom
             eprintln!("freedas: sandbox: no backend available; running bench without OS sandbox");
             let mut v = vec![program.clone()];
             v.extend(args.clone());
-            (v, false)
+            (v, false, None)
         }
     };
     let (prog, rest) = argv.split_first().expect("non-empty sandbox argv");

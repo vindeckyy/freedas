@@ -2330,6 +2330,15 @@ impl Runner {
                     );
                 }};
             }
+            let post_dispatch = ToolPostDispatch {
+                db: &self.db,
+                plugins: &plugins,
+                hook_reg: &hook_reg,
+                progress: &progress,
+                events: &events,
+                session_id: &session_id,
+                project_root: &project_root,
+            };
             let mut pending_images: Vec<freedas_provider::ImageInput> = Vec::new();
             let mut omitted_images = 0usize;
             let mut call_idx = 0usize;
@@ -2486,40 +2495,20 @@ impl Runner {
                                 format_tool_error(&e)
                             }
                         };
-                        let _ = self.db.record_tool_usage(&session_id, &name, elapsed_ms);
-                        for plugin in &plugins {
-                            let _ = plugin.plugin.hook(
-                                "tool.after",
-                                &serde_json::json!({"tool": name, "output": result_text})
-                                    .to_string(),
-                            );
-                        }
-                        let post = hook_reg
-                            .run(
-                                "PostToolUse",
-                                Some(&name),
-                                &session_id,
-                                &project_root,
-                                serde_json::json!({"tool_name": name, "ok": ok, "output": result_text}),
-                            )
+                        let final_out = post_dispatch
+                            .finish(ToolFinishOutcome {
+                                call_id: &call_id,
+                                name: &name,
+                                args: &cur_args,
+                                ok,
+                                result_text,
+                                event_meta: None,
+                                diff: diff.as_deref(),
+                                duration_ms: Some(elapsed_ms.max(0) as u64),
+                                used_sandbox: false,
+                                record_usage: true,
+                            })
                             .await;
-                        let mut final_out = result_text;
-                        if !post.additional_context.is_empty() {
-                            final_out.push_str("\n[hook]\n");
-                            final_out.push_str(&post.additional_context.join("\n"));
-                        }
-                        let ev = build_tool_event(
-                            &call_id,
-                            &name,
-                            &cur_args,
-                            ok,
-                            &final_out,
-                            None,
-                            diff.as_deref(),
-                            Some(elapsed_ms.max(0) as u64),
-                            false,
-                        );
-                        let final_out = report_tool_result(&progress, &events, ev, final_out);
                         persist_result!(&call_id, &name, final_out, diff.as_deref());
                     }
                     continue 'tool;
@@ -2661,34 +2650,41 @@ impl Runner {
                 }
                 // Subagent spawn: recurse one level with its own session.
                 if name == "task" {
+                    let t0 = std::time::Instant::now();
                     // The permission resource is the subagent being spawned, so a
                     // remembered rule can allow one agent and ask for another.
                     let sub_agent = args
                         .get("agent")
                         .and_then(|v| v.as_str())
                         .unwrap_or("general");
-                    let result_text = if let Err(e) =
+                    let (ok, result_text) = if let Err(e) =
                         freedas_tools::check_perm(&tool_ctx, "task", Some(sub_agent))
                     {
-                        match e {
-                            FreedasError::PermissionDenied { action, resource }
-                            | FreedasError::PermissionAsked { action, resource } => {
-                                blocked.push(format!("{action}: {resource}"));
-                                for plugin in &plugins {
-                                    let _ = plugin.plugin.hook(
-                                        "permission.ask",
-                                        &serde_json::json!({"action": action, "resource": resource})
-                                            .to_string(),
-                                    );
+                        (
+                            false,
+                            match e {
+                                FreedasError::PermissionDenied { action, resource }
+                                | FreedasError::PermissionAsked { action, resource } => {
+                                    blocked.push(format!("{action}: {resource}"));
+                                    for plugin in &plugins {
+                                        let _ = plugin.plugin.hook(
+                                            "permission.ask",
+                                            &serde_json::json!({"action": action, "resource": resource})
+                                                .to_string(),
+                                        );
+                                    }
+                                    format!("permission denied: {action}: {resource}")
                                 }
-                                format!("permission denied: {action}: {resource}")
-                            }
-                            other => format!("permission error: {other}"),
-                        }
+                                other => format!("permission error: {other}"),
+                            },
+                        )
                     } else if depth >= self.config.subagent_depth {
-                        format!(
-                            "subagent limit reached (depth {})",
-                            self.config.subagent_depth
+                        (
+                            false,
+                            format!(
+                                "subagent limit reached (depth {})",
+                                self.config.subagent_depth
+                            ),
                         )
                     } else {
                         let sub_prompt = args["prompt"].as_str().unwrap_or("");
@@ -2697,7 +2693,7 @@ impl Runner {
                         // read-only explore/general agents would become
                         // unrestricted. Refuse instead.
                         if !agents.iter().any(|a| a.id == sub_agent) {
-                            format!("unknown subagent: {sub_agent}")
+                            (false, format!("unknown subagent: {sub_agent}"))
                         } else {
                             let sub_model = if agents
                                 .iter()
@@ -2742,27 +2738,26 @@ impl Runner {
                             ))
                             .await
                             {
-                                Ok(r) => format!("subagent {sub_agent} done: {}", r.text),
-                                Err(e) => format!("subagent error: {e}"),
+                                Ok(r) => (true, format!("subagent {sub_agent} done: {}", r.text)),
+                                Err(e) => (false, format!("subagent error: {e}")),
                             }
                         }
                     };
-                    let result_text = report_tool_result(
-                        &progress,
-                        &events,
-                        build_tool_event(
+                    let duration_ms = Some(t0.elapsed().as_millis() as u64);
+                    let result_text = post_dispatch
+                        .finish(ToolFinishOutcome {
                             call_id,
                             name,
-                            &args,
-                            result_text.starts_with("subagent ") && result_text.contains(" done: "),
-                            &result_text,
-                            None,
-                            None,
-                            None,
-                            false,
-                        ),
-                        result_text,
-                    );
+                            args: &args,
+                            ok,
+                            result_text,
+                            event_meta: None,
+                            diff: None,
+                            duration_ms,
+                            used_sandbox: false,
+                            record_usage: true,
+                        })
+                        .await;
                     persist_result!(call_id, name, result_text);
                     continue;
                 }
@@ -2906,18 +2901,20 @@ impl Runner {
 {capped}
 [end of mcp output]"
                     );
-                    let ev = build_tool_event(
-                        call_id,
-                        name,
-                        &args,
-                        ok,
-                        &result_text,
-                        None,
-                        None,
-                        Some(t0.elapsed().as_millis() as u64),
-                        false,
-                    );
-                    let result_text = report_tool_result(&progress, &events, ev, result_text);
+                    let result_text = post_dispatch
+                        .finish(ToolFinishOutcome {
+                            call_id,
+                            name,
+                            args: &args,
+                            ok,
+                            result_text,
+                            event_meta: None,
+                            diff: None,
+                            duration_ms: Some(t0.elapsed().as_millis() as u64),
+                            used_sandbox: false,
+                            record_usage: true,
+                        })
+                        .await;
                     persist_result!(call_id, name, result_text);
                     continue;
                 }
@@ -2990,29 +2987,32 @@ impl Runner {
                             (false, format!("mcp error: {e}"))
                         }
                     };
-                    let ev = build_tool_event(
-                        call_id,
-                        name,
-                        &args,
-                        ok,
-                        &result_text,
-                        None,
-                        None,
-                        Some(t0.elapsed().as_millis() as u64),
-                        false,
-                    );
-                    let result_text = report_tool_result(&progress, &events, ev, result_text);
+                    let result_text = post_dispatch
+                        .finish(ToolFinishOutcome {
+                            call_id,
+                            name,
+                            args: &args,
+                            ok,
+                            result_text,
+                            event_meta: None,
+                            diff: None,
+                            duration_ms: Some(t0.elapsed().as_millis() as u64),
+                            used_sandbox: false,
+                            record_usage: true,
+                        })
+                        .await;
                     persist_result!(call_id, name, result_text);
                     continue;
                 }
                 let tool = registry.iter().find(|t| t.name() == *name);
-                let mut result_text: String;
+                let result_text: String;
                 let mut ok = false;
                 let mut diff: Option<String> = None;
                 // Structured-event fields lifted from the tool's metadata.
                 let mut event_meta: Option<serde_json::Value> = None;
                 let mut duration_ms: Option<u64> = None;
                 let mut used_sandbox = call_ctx.sandbox;
+                let dispatched_builtin = tool.is_some();
                 match tool {
                     Some(t) => {
                         // Filesystem mutations run under the project lock so a
@@ -3197,49 +3197,27 @@ impl Runner {
                                 }
                             }
                         }
-                        let _ = self.db.record_tool_usage(
-                            &session_id,
-                            name,
-                            t0.elapsed().as_millis() as i64,
-                        );
                     }
                     None => {
                         result_text = format!("unknown tool: {name}");
                     }
                 }
-                for plugin in &plugins {
-                    let _ = plugin.plugin.hook(
-                        "tool.after",
-                        &serde_json::json!({"tool": name, "output": result_text}).to_string(),
-                    );
-                }
-                let post_hook = hook_reg
-                    .run(
-                        "PostToolUse",
-                        Some(name),
-                        &session_id,
-                        &project_root,
-                        serde_json::json!({"tool_name": name, "ok": ok, "output": result_text}),
-                    )
-                    .await;
-                if !post_hook.additional_context.is_empty() {
-                    result_text.push_str("\n[hook]\n");
-                    result_text.push_str(&post_hook.additional_context.join("\n"));
-                }
                 // Persist the result so resume and export keep tool outputs;
                 // without this a continued session loses all tool context.
-                let ev = build_tool_event(
-                    call_id,
-                    name,
-                    &args,
-                    ok,
-                    &result_text,
-                    event_meta.as_ref(),
-                    diff.as_deref(),
-                    duration_ms,
-                    used_sandbox,
-                );
-                let result_text = report_tool_result(&progress, &events, ev, result_text);
+                let result_text = post_dispatch
+                    .finish(ToolFinishOutcome {
+                        call_id,
+                        name,
+                        args: &args,
+                        ok,
+                        result_text,
+                        event_meta: event_meta.as_ref(),
+                        diff: diff.as_deref(),
+                        duration_ms,
+                        used_sandbox,
+                        record_usage: dispatched_builtin,
+                    })
+                    .await;
                 persist_result!(call_id, name, result_text, diff.as_deref());
                 // Only a change that landed counts toward the gate: a denied
                 // or failed edit left the tree alone, and gating it would
@@ -3963,7 +3941,6 @@ fn usable_catalog_with_snapshot(
             }
             let usable = config.provider_enabled(prov)
                 && (fake
-                    || config.providers.contains_key(prov)
                     || matches!(prov, "ollama" | "lmstudio")
                     || has_loopback_env_base(prov)
                     || {
@@ -3973,7 +3950,11 @@ fn usable_catalog_with_snapshot(
                                 freedas_provider::AuthSnapshot::load(&paths.data_dir)
                             }),
                         };
-                        snap.has_credential_for(prov)
+                        if let Some(custom) = config.providers.get(prov) {
+                            snap.is_custom_provider_usable(prov, custom)
+                        } else {
+                            snap.has_credential_for(prov)
+                        }
                     });
             memo.insert(prov.to_string(), usable);
             usable
@@ -6107,6 +6088,73 @@ fn report_tool_result(
     }
     interactive::emit(events, RunEvent::ToolCompleted(ev));
     text
+}
+
+struct ToolFinishOutcome<'a> {
+    call_id: &'a str,
+    name: &'a str,
+    args: &'a serde_json::Value,
+    ok: bool,
+    result_text: String,
+    event_meta: Option<&'a serde_json::Value>,
+    diff: Option<&'a str>,
+    duration_ms: Option<u64>,
+    used_sandbox: bool,
+    record_usage: bool,
+}
+
+struct ToolPostDispatch<'a> {
+    db: &'a Db,
+    plugins: &'a [freedas_plugin::ConfiguredPlugin],
+    hook_reg: &'a hooks::HookRegistry,
+    progress: &'a Option<ProgressSink>,
+    events: &'a Option<RunEventSink>,
+    session_id: &'a str,
+    project_root: &'a Path,
+}
+
+impl ToolPostDispatch<'_> {
+    async fn finish(&self, out: ToolFinishOutcome<'_>) -> String {
+        if out.record_usage {
+            let elapsed_ms = out.duration_ms.unwrap_or(0).min(i64::MAX as u64) as i64;
+            let _ = self
+                .db
+                .record_tool_usage(self.session_id, out.name, elapsed_ms);
+        }
+        for plugin in self.plugins {
+            let _ = plugin.plugin.hook(
+                "tool.after",
+                &serde_json::json!({"tool": out.name, "output": out.result_text}).to_string(),
+            );
+        }
+        let post = self
+            .hook_reg
+            .run(
+                "PostToolUse",
+                Some(out.name),
+                self.session_id,
+                self.project_root,
+                serde_json::json!({"tool_name": out.name, "ok": out.ok, "output": out.result_text}),
+            )
+            .await;
+        let mut final_out = out.result_text;
+        if !post.additional_context.is_empty() {
+            final_out.push_str("\n[hook]\n");
+            final_out.push_str(&post.additional_context.join("\n"));
+        }
+        let ev = build_tool_event(
+            out.call_id,
+            out.name,
+            out.args,
+            out.ok,
+            &final_out,
+            out.event_meta,
+            out.diff,
+            out.duration_ms,
+            out.used_sandbox,
+        );
+        report_tool_result(self.progress, self.events, ev, final_out)
+    }
 }
 
 /// Announce a tool call on both channels before dispatch.
@@ -11298,5 +11346,423 @@ for line in sys.stdin:
         assert_eq!(totals[0].model, "resolved-mini");
         assert_eq!(totals[0].input, 100);
         assert_eq!(totals[0].output, 25);
+    }
+
+    #[tokio::test]
+    async fn post_tool_use_and_record_tool_usage_execute_for_task_and_mcp_calls() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mcp_script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": "post-mock", "version": "1.0"},
+        }
+    elif method == "tools/list":
+        result = {
+            "tools": [{
+                "name": "ping",
+                "description": "Ping",
+                "inputSchema": {"type": "object"},
+            }]
+        }
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "pong"}], "isError": False}
+    elif method == "resources/list":
+        result = {"resources": [{"uri": "mem://doc", "name": "doc"}]}
+    else:
+        if ident is None:
+            continue
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+"#;
+
+        let mcp_tool = bridge_name("post_srv", "ping");
+        let mcp_tool_srv = mcp_tool.clone();
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_srv = step.clone();
+        let seen_hook_ctx = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_hook_srv = seen_hook_ctx.clone();
+        let (base, _log) = start_mock_http(move |req| {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.body)
+                && let Some(msgs) = v["messages"].as_array()
+            {
+                let tool_msgs: Vec<String> = msgs
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                    .filter_map(|m| m["content"].as_str().map(str::to_string))
+                    .collect();
+                *seen_hook_srv.lock().unwrap() = tool_msgs;
+            }
+            let n = step_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let tool_call = |id: &str, name: &str, args: serde_json::Value| {
+                let chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": args.to_string(),
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                (200, "text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            };
+            match n {
+                0 => tool_call(
+                    "call_task_1",
+                    "task",
+                    serde_json::json!({"agent": "general", "prompt": "subcheck"}),
+                ),
+                1 => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"sub-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                ),
+                2 => tool_call("call_mcp_1", &mcp_tool_srv, serde_json::json!({})),
+                3 => tool_call(
+                    "call_res_1",
+                    "list_mcp_resources",
+                    serde_json::json!({"server": "post_srv"}),
+                ),
+                _ => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"all-post-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                ),
+            }
+        })
+        .await;
+
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("cfg");
+        paths.data_dir = dir.path().join("data");
+        paths.cache_dir = dir.path().join("cache");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-post-test").unwrap();
+
+        let hook_log = dir.path().join("post_tool_use.log");
+        let hook_cmd = format!(
+            "python3 -c 'import json,sys; d=json.load(sys.stdin); open({:?},\"a\").write(d[\"tool_name\"]+\"\\n\"); print(json.dumps({{\"additionalContext\":\"post-hook-ran\"}}))'",
+            hook_log.to_string_lossy()
+        );
+        std::fs::write(
+            paths.config_dir.join("hooks.json"),
+            serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [{
+                        "matcher": "*",
+                        "hooks": [{
+                            "type": "command",
+                            "command": hook_cmd,
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "post_srv".into(),
+            freedas_core::config::McpServerConfig {
+                command: Some(vec![
+                    "python3".into(),
+                    "-c".into(),
+                    mcp_script.trim().into(),
+                ]),
+                timeout_ms: 10_000,
+                ..Default::default()
+            },
+        );
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            serde_json::json!({ "mcp": cfg.mcp }).to_string(),
+        )
+        .unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(
+            db.clone(),
+            paths.clone(),
+            cfg,
+            freedas_catalog::builtin_catalog(),
+        );
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-1".into()),
+                    prompt: "exercise task and mcp post hooks".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+        assert_eq!(res.text, "all-post-ok");
+
+        let logged: Vec<String> = std::fs::read_to_string(&hook_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(logged.contains(&"task".to_string()), "hook log: {logged:?}");
+        assert!(logged.contains(&mcp_tool), "hook log: {logged:?}");
+        assert!(
+            logged.contains(&"list_mcp_resources".to_string()),
+            "hook log: {logged:?}"
+        );
+
+        let tool_msgs = seen_hook_ctx.lock().unwrap().clone();
+        assert_eq!(tool_msgs.len(), 3, "tool msgs: {tool_msgs:?}");
+        assert!(
+            tool_msgs.iter().all(|m| m.contains("post-hook-ran")),
+            "additionalContext missing from tool output: {tool_msgs:?}"
+        );
+
+        let usage = db.tool_usage_totals(None, None).unwrap();
+        let recorded_tools: Vec<&str> = usage.iter().map(|u| u.tool.as_str()).collect();
+        assert!(
+            recorded_tools.contains(&"task"),
+            "usage: {recorded_tools:?}"
+        );
+        assert!(
+            recorded_tools.contains(&mcp_tool.as_str()),
+            "usage: {recorded_tools:?}"
+        );
+        assert!(
+            recorded_tools.contains(&"list_mcp_resources"),
+            "usage: {recorded_tools:?}"
+        );
+
+        freedas_mcp::evict_cached(&paths, "post_srv");
+    }
+
+    #[tokio::test]
+    async fn usable_catalog_requires_env_key_for_non_loopback_custom_provider() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_TEST_PROVIDER", None),
+            ("FREEDAS_SESS_CUSTOM_KEY", None),
+            ("FREEDAS_SESS_LOCAL_KEY", None),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::resolve(dir.path().to_path_buf());
+        paths.data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "remote_prov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "https://api.example.com/v1".into(),
+                wire_api: "chat".into(),
+                env_key: Some("FREEDAS_SESS_CUSTOM_KEY".into()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            "local_prov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "http://127.0.0.1:18088/v1".into(),
+                wire_api: "chat".into(),
+                env_key: Some("FREEDAS_SESS_LOCAL_KEY".into()),
+                ..Default::default()
+            },
+        );
+
+        let mut remote_m = freedas_catalog::builtin()[0].clone();
+        remote_m.provider = "remote_prov".into();
+        let mut local_m = freedas_catalog::builtin()[0].clone();
+        local_m.provider = "local_prov".into();
+        let cat = vec![remote_m, local_m];
+
+        let unset = usable_catalog(Cow::Owned(cat.clone()), &paths, &cfg);
+        assert_eq!(unset.len(), 1);
+        assert_eq!(unset[0].provider, "local_prov");
+
+        let _set_env = ScopedEnv::set(&[("FREEDAS_SESS_CUSTOM_KEY", Some("sk-remote-1"))]);
+        let with_env = usable_catalog(Cow::Owned(cat.clone()), &paths, &cfg);
+        assert_eq!(with_env.len(), 2);
+
+        drop(_set_env);
+        freedas_provider::credentials::save_api_key(&paths.data_dir, "remote_prov", "sk-stored-1")
+            .unwrap();
+        let with_cred = usable_catalog(Cow::Owned(cat), &paths, &cfg);
+        assert_eq!(with_cred.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn session_run_without_memory_writes_keeps_memories_fts_uncreated() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", Some("fake"))]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("cfg");
+        paths.data_dir = dir.path().join("data");
+        paths.cache_dir = dir.path().join("cache");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let db_path = paths.db_path();
+        let db = Arc::new(Db::open(&db_path).unwrap());
+        let runner = Runner::with_builtin_catalog(db.clone(), paths, Config::default());
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("fake/fake-1".into()),
+                    prompt: "ECHO:hello".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+
+        assert_eq!(
+            db.memories_fts_object_count().unwrap(),
+            0,
+            "run without memory writes must not create memories_fts or triggers"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_openai_auto_gpt54_uses_max_completion_tokens_and_replays_reasoning_content() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_srv = step.clone();
+        let (base, log) = start_mock_http(move |_req| {
+            let n = step_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match n {
+                0 => (
+                    200,
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan step\",\"tool_calls\":[{\"index\":0,\"id\":\"call_gpt5_1\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*\\\"}\"}}]}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )
+                    .to_string(),
+                ),
+                _ => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"gpt54-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                ),
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("cfg");
+        paths.data_dir = dir.path().join("data");
+        paths.cache_dir = dir.path().join("cache");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_TEST_PROVIDER", None),
+            ("FREEDAS_OPENAI_WIRE_API", None),
+            ("OPENAI_API_KEY", None),
+            ("ANTHROPIC_API_KEY", None),
+            ("GEMINI_API_KEY", None),
+            ("GOOGLE_API_KEY", None),
+            ("OPENAI_BASE_URL", Some(&base)),
+        ]);
+
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::with_configured_catalog(db, paths, Config::default());
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: None,
+                    prompt: "list files".into(),
+                    auto: true,
+                    ephemeral: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+        assert_eq!(res.text, "gpt54-ok");
+
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let b0: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(b0["model"], "gpt-5.4");
+        assert!(b0["max_completion_tokens"].as_u64().is_some());
+        assert!(b0.get("max_tokens").is_none());
+        assert!(b0.get("temperature").is_none());
+
+        let b1: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+        let assistant_msg = b1["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("assistant tool call message");
+        assert_eq!(assistant_msg["reasoning_content"], "plan step");
     }
 }

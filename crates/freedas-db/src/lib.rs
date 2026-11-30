@@ -376,6 +376,15 @@ impl Db {
         let _ = self.lock().execute_batch("PRAGMA shrink_memory;");
     }
 
+    /// Count `memories_fts*` tables/shadow tables and sync triggers in `sqlite_master`.
+    pub fn memories_fts_object_count(&self) -> Result<i64> {
+        Ok(self.lock().query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'memories_fts%' OR name IN ('memories_ai', 'memories_ad', 'memories_au')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("db mutex")
     }
@@ -1225,7 +1234,17 @@ impl Db {
         limit: usize,
         fallback: bool,
     ) -> Result<Vec<(String, String)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let conn = self.lock();
+        let has_memories: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)", [], |r| {
+                r.get(0)
+            })?;
+        if !has_memories {
+            return Ok(Vec::new());
+        }
         self.ensure_memories_fts_schema(&conn)?;
         let (scope_clause, limit_param) = match project_id {
             Some(_) => ("AND (m.project_id = ?2 OR m.scope = 'user')", "?3"),
@@ -1355,6 +1374,13 @@ impl Db {
     /// Forgetting does not scrub existing transcripts or exports.
     pub fn delete_memory(&self, id: &str) -> Result<bool> {
         let conn = self.lock();
+        let has_memories: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)", [], |r| {
+                r.get(0)
+            })?;
+        if !has_memories {
+            return Ok(false);
+        }
         self.ensure_memories_fts_schema(&conn)?;
         if let Ok(text) = conn.query_row(
             "SELECT text FROM memories WHERE id = ?1",
@@ -3445,6 +3471,41 @@ mod tests {
         let legacy_hits = legacy_db.recall_memory_fts(None, "preexisting", 5).unwrap();
         assert_eq!(legacy_hits.len(), 1);
         assert_eq!(legacy_hits[0].1, "preexisting row");
+    }
+
+    #[test]
+    fn recall_memory_fts_does_not_create_fts_tables_until_memory_inserted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lazy-fts-empty.db");
+        let db = Db::open(&path).unwrap();
+
+        assert!(
+            db.recall_memory_fts(None, "graphql schema", 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.recall_memory_fts_with(Some("prj_1"), "rust", 5, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!db.delete_memory("mem_missing").unwrap());
+
+        assert_eq!(
+            db.memories_fts_object_count().unwrap(),
+            0,
+            "memories_fts, triggers, and shadow tables must not be created while memories is empty"
+        );
+
+        db.add_memory("user", None, "fact", "prefers cargo nextest", 0.9)
+            .unwrap();
+        assert!(
+            db.memories_fts_object_count().unwrap() >= 4,
+            "inserting a memory must initialize memories_fts and its triggers"
+        );
+        let hits = db.recall_memory_fts(None, "nextest", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "prefers cargo nextest");
     }
 
     #[test]
