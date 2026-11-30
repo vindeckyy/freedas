@@ -254,7 +254,17 @@ impl Runner {
         config: Config,
         catalog: impl Into<Cow<'static, [ModelInfo]>>,
     ) -> Self {
-        let catalog = usable_catalog(catalog.into(), &paths, &config);
+        Self::new_with_snapshot(db, paths, config, catalog.into(), None)
+    }
+
+    fn new_with_snapshot(
+        db: Arc<Db>,
+        paths: Paths,
+        config: Config,
+        catalog: Cow<'static, [ModelInfo]>,
+        snapshot: Option<&freedas_provider::AuthSnapshot>,
+    ) -> Self {
+        let catalog = usable_catalog_with_snapshot(catalog, &paths, &config, snapshot);
         Self {
             db,
             paths,
@@ -273,12 +283,20 @@ impl Runner {
     /// the auth-status view of configured providers plus installed local
     /// models. Synchronous and network-free.
     pub fn with_configured_catalog(db: Arc<Db>, paths: Paths, config: Config) -> Self {
-        let catalog = freedas_provider::configured_catalog_with_home(
-            &paths.data_dir,
-            Some(&paths.home),
-            Some(&config),
-        );
-        Self::new(db, paths, config, catalog)
+        let snapshot = freedas_provider::AuthSnapshot::load(&paths.data_dir);
+        Self::with_auth_snapshot(db, paths, config, &snapshot)
+    }
+
+    /// Construct a `Runner` using a pre-loaded [`freedas_provider::AuthSnapshot`]
+    /// so startup callers avoid re-opening `credentials.json` and `oauth.json`.
+    pub fn with_auth_snapshot(
+        db: Arc<Db>,
+        paths: Paths,
+        config: Config,
+        snapshot: &freedas_provider::AuthSnapshot,
+    ) -> Self {
+        let catalog = snapshot.configured_catalog_with_home(Some(&paths.home), Some(&config));
+        Self::new_with_snapshot(db, paths, config, catalog.into(), Some(snapshot))
     }
 
     /// Refresh an expiring OAuth grant before a provider is constructed.
@@ -561,6 +579,17 @@ impl Runner {
     /// Summarize the stored transcript and persist a compaction part that
     /// replaces the earlier turns on the next run.
     pub async fn compact(&self, session_id: &str) -> Result<String> {
+        self.compact_with_focus(session_id, None).await
+    }
+
+    /// Summarize the stored transcript with optional `focus` instructions and
+    /// persist a compaction part that replaces the earlier turns on the next run.
+    pub async fn compact_with_focus(
+        &self,
+        session_id: &str,
+        focus: Option<&str>,
+    ) -> Result<String> {
+        let clean_focus = focus.map(str::trim).filter(|s| !s.is_empty());
         let msgs = self.db.list_messages(session_id)?;
         // Tool results carry most of the context, so include them under a
         // shared character budget instead of dropping them.
@@ -605,13 +634,20 @@ impl Runner {
             self.config.trust_project_code,
             self.config.hooks_enabled,
         );
+        let mut pre_payload = serde_json::json!({
+            "trigger": "manual",
+            "message_count": msgs.len(),
+        });
+        if let Some(f) = clean_focus {
+            pre_payload["focus"] = serde_json::json!(f);
+        }
         let pre_compact = hook_reg
             .run(
                 "PreCompact",
                 Some("manual"),
                 session_id,
                 &self.paths.project_root,
-                serde_json::json!({"trigger": "manual", "message_count": msgs.len()}),
+                pre_payload,
             )
             .await;
         if pre_compact.blocked || pre_compact.stop {
@@ -625,8 +661,14 @@ impl Runner {
             .db
             .session_full(session_id)?
             .and_then(|s| Some(format!("{}/{}", s.model_provider?, s.model_id?)));
-        let (summary, usage) =
-            summarize_messages(&chat, model.as_deref(), &self.config, &self.paths.data_dir).await;
+        let (summary, usage) = summarize_messages_with_focus(
+            &chat,
+            model.as_deref(),
+            &self.config,
+            &self.paths.data_dir,
+            clean_focus,
+        )
+        .await;
         if summary.trim().is_empty() {
             return Err(FreedasError::Other("compaction produced no summary".into()));
         }
@@ -652,20 +694,26 @@ impl Runner {
             "system",
             &serde_json::json!({"compaction": true}),
         )?;
-        self.db.add_part(
-            session_id,
-            &mid,
-            0,
-            "compaction",
-            &serde_json::json!({"summary": summary, "replaced": msgs.len()}),
-        )?;
+        let mut part_payload = serde_json::json!({"summary": summary, "replaced": msgs.len()});
+        if let Some(f) = clean_focus {
+            part_payload["focus"] = serde_json::json!(f);
+        }
+        self.db
+            .add_part(session_id, &mid, 0, "compaction", &part_payload)?;
+        let mut post_payload = serde_json::json!({
+            "trigger": "manual",
+            "replaced": msgs.len(),
+        });
+        if let Some(f) = clean_focus {
+            post_payload["focus"] = serde_json::json!(f);
+        }
         let _ = hook_reg
             .run(
                 "PostCompact",
                 Some("manual"),
                 session_id,
                 &self.paths.project_root,
-                serde_json::json!({"trigger": "manual", "replaced": msgs.len()}),
+                post_payload,
             )
             .await;
         Ok(summary)
@@ -2611,12 +2659,13 @@ impl Runner {
                     continue;
                 }
                 let tool = registry.iter().find(|t| t.name() == *name);
-                let result_text: String;
+                let mut result_text: String;
                 let mut ok = false;
                 let mut diff: Option<String> = None;
                 // Structured-event fields lifted from the tool's metadata.
                 let mut event_meta: Option<serde_json::Value> = None;
                 let mut duration_ms: Option<u64> = None;
+                let mut used_sandbox = call_ctx.sandbox;
                 match tool {
                     Some(t) => {
                         // Filesystem mutations run under the project lock so a
@@ -2655,16 +2704,66 @@ impl Runner {
                             None
                         };
                         let t0 = std::time::Instant::now();
-                        let executed = tokio::select! {
+                        let mut executed = match tokio::select! {
                             result = t.execute(&args, &call_ctx) => Some(result),
                             _ = cancel.cancelled() => None,
+                        } {
+                            Some(res) => res,
+                            None => {
+                                run_error = Some(FreedasError::Cancelled);
+                                break 'run;
+                            }
                         };
-                        let Some(executed) = executed else {
-                            run_error = Some(FreedasError::Cancelled);
-                            break 'run;
-                        };
+                        let mut retry_denied = false;
+                        if let Ok(ref out) = executed {
+                            match check_sandbox_retry_approval(
+                                name,
+                                &args,
+                                &call_ctx,
+                                plan_posture,
+                                out,
+                            ) {
+                                SandboxRetryDecision::NotApplicable => {}
+                                SandboxRetryDecision::Approved(retry_ctx) => {
+                                    used_sandbox = false;
+                                    executed = match tokio::select! {
+                                        result = t.execute(&args, &retry_ctx) => Some(result),
+                                        _ = cancel.cancelled() => None,
+                                    } {
+                                        Some(res) => res,
+                                        None => {
+                                            run_error = Some(FreedasError::Cancelled);
+                                            break 'run;
+                                        }
+                                    };
+                                }
+                                SandboxRetryDecision::Denied => {
+                                    retry_denied = true;
+                                }
+                            }
+                        }
                         duration_ms = Some(t0.elapsed().as_millis() as u64);
                         match executed {
+                            Ok(out) if retry_denied => {
+                                let cmd =
+                                    args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                                blocked.push(format!("bash_unsandboxed: {cmd}"));
+                                last_error = Some(format!(
+                                    "bash: sandbox denial (unsandboxed retry denied): {cmd}"
+                                ));
+                                failure_count += 1;
+                                step_failed = true;
+                                event_meta = Some(serde_json::json!({
+                                    "command": out.metadata.get("command"),
+                                    "exit": out.metadata.get("exit"),
+                                    "kind": out.metadata.get("kind"),
+                                    "files": out.metadata.get("files"),
+                                }));
+                                result_text = format!(
+                                    "{}\npermission denied: unsandboxed retry declined for `{cmd}`",
+                                    out.content
+                                );
+                            }
                             Ok(out) => {
                                 ok = true;
                                 diff = out
@@ -2776,7 +2875,6 @@ impl Runner {
                         serde_json::json!({"tool_name": name, "ok": ok, "output": result_text}),
                     )
                     .await;
-                let mut result_text = result_text;
                 if !post_hook.additional_context.is_empty() {
                     result_text.push_str("\n[hook]\n");
                     result_text.push_str(&post_hook.additional_context.join("\n"));
@@ -2792,7 +2890,7 @@ impl Runner {
                     event_meta.as_ref(),
                     diff.as_deref(),
                     duration_ms,
-                    call_ctx.sandbox,
+                    used_sandbox,
                 );
                 let result_text = report_tool_result(&progress, &events, ev, result_text);
                 persist_result!(call_id, name, result_text, diff.as_deref());
@@ -3449,12 +3547,23 @@ impl Runner {
 /// Credential lookups read files, so they are memoized per provider instead
 /// of repeated for every model row; a catalog that needs no filtering is
 /// returned as-is (a borrowed builtin slice stays borrowed).
+#[cfg(test)]
 fn usable_catalog(
     catalog: Cow<'static, [ModelInfo]>,
     paths: &Paths,
     config: &Config,
 ) -> Cow<'static, [ModelInfo]> {
+    usable_catalog_with_snapshot(catalog, paths, config, None)
+}
+
+fn usable_catalog_with_snapshot(
+    catalog: Cow<'static, [ModelInfo]>,
+    paths: &Paths,
+    config: &Config,
+    snapshot: Option<&freedas_provider::AuthSnapshot>,
+) -> Cow<'static, [ModelInfo]> {
     let fake = std::env::var("FREEDAS_TEST_PROVIDER").as_deref() == Ok("fake");
+    let mut loaded_snapshot: Option<freedas_provider::AuthSnapshot> = None;
     let mut memo: HashMap<String, bool> = HashMap::new();
     let keep: Vec<bool> = catalog
         .iter()
@@ -3466,8 +3575,15 @@ fn usable_catalog(
                 && (fake
                     || config.providers.contains_key(&m.provider)
                     || matches!(m.provider.as_str(), "ollama" | "lmstudio")
-                    || freedas_provider::oauth::credential_key_for(&paths.data_dir, &m.provider)
-                        .is_some_and(|key| !key.trim().is_empty()));
+                    || {
+                        let snap = match snapshot {
+                            Some(s) => s,
+                            None => loaded_snapshot.get_or_insert_with(|| {
+                                freedas_provider::AuthSnapshot::load(&paths.data_dir)
+                            }),
+                        };
+                        snap.has_credential_for(&m.provider)
+                    });
             memo.insert(m.provider.clone(), usable);
             usable
         })
@@ -4099,6 +4215,47 @@ async fn summarize_messages(
     config: &Config,
     data_dir: &std::path::Path,
 ) -> (String, UsageTotals) {
+    summarize_messages_with_focus(messages, model, config, data_dir, None).await
+}
+
+fn offline_focused_summary(transcript: &str, focus: &str) -> String {
+    let keywords: Vec<String> = focus
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/')
+        .map(|w| w.trim().to_ascii_lowercase())
+        .filter(|w| w.len() >= 2)
+        .collect();
+    let mut prioritized = Vec::new();
+    let mut rest = Vec::new();
+    for line in transcript.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !keywords.is_empty() && keywords.iter().any(|kw| lower.contains(kw)) {
+            prioritized.push(line);
+        } else {
+            rest.push(line);
+        }
+    }
+    let mut out = format!("Summary of earlier turns (focus: {focus}):\n");
+    if !prioritized.is_empty() {
+        out.push_str("Focused context:\n");
+        out.push_str(&prioritized.join("\n"));
+        if !rest.is_empty() {
+            out.push_str("\n\nOther turns:\n");
+            out.push_str(&rest.join("\n"));
+        }
+    } else {
+        out.push_str(transcript);
+    }
+    out
+}
+
+async fn summarize_messages_with_focus(
+    messages: &[ChatMessage],
+    model: Option<&str>,
+    config: &Config,
+    data_dir: &std::path::Path,
+    focus: Option<&str>,
+) -> (String, UsageTotals) {
+    let clean_focus = focus.map(str::trim).filter(|s| !s.is_empty());
     // Include tool results under a shared budget: they carry most of the
     // context a summary must preserve.
     let mut budget = 80_000usize;
@@ -4128,16 +4285,21 @@ async fn summarize_messages(
     let small = model
         .or(config.small_model.as_deref())
         .unwrap_or("freedas/auto-cheap");
-    if small != "freedas/auto-cheap"
-        && let Some((sum, usage)) =
-            summarize_with_provider(&transcript, small, config, data_dir).await
-    {
-        return (sum, usage);
+    if small != "freedas/auto-cheap" {
+        let (provider_id, _) = split_model(small);
+        if provider_id != "fake"
+            && config.provider_enabled(&provider_id)
+            && let Some((sum, usage)) =
+                summarize_with_provider(&transcript, small, config, data_dir, clean_focus).await
+        {
+            return (sum, usage);
+        }
     }
-    (
-        format!("Summary of earlier turns:\n{transcript}"),
-        UsageTotals::default(),
-    )
+    let fallback = match clean_focus {
+        Some(f) => offline_focused_summary(&transcript, f),
+        None => format!("Summary of earlier turns:\n{transcript}"),
+    };
+    (fallback, UsageTotals::default())
 }
 
 /// Bridges synchronous `PermissionApprover` asks to async `PermissionRequest`
@@ -4240,8 +4402,19 @@ async fn summarize_with_provider(
     model: &str,
     config: &Config,
     data_dir: &std::path::Path,
+    focus: Option<&str>,
 ) -> Option<(String, UsageTotals)> {
     let (provider_id, model_id) = split_model(model);
+    if provider_id == "fake" || !config.provider_enabled(&provider_id) {
+        return None;
+    }
+    let is_custom = config.providers.contains_key(&provider_id);
+    if !is_custom
+        && matches!(provider_id.as_str(), "ollama" | "lmstudio")
+        && !freedas_provider::is_provider_configured(data_dir, Some(config), &provider_id)
+    {
+        return None;
+    }
     let key = freedas_provider::oauth::access_token_for(data_dir, &provider_id).await;
     let provider: Arc<dyn freedas_provider::Provider> =
         if let Some(custom) = config.providers.get(&provider_id) {
@@ -4265,14 +4438,25 @@ async fn summarize_with_provider(
     } else {
         model_id
     };
+    let (system_prompt, user_prompt) = match focus {
+        Some(f) => (
+            "You summarize transcripts. Keep goals, decisions, files, and errors. Prioritize details relevant to the requested focus directive."
+                .to_string(),
+            format!("Focus instructions: {f}\n\nTranscript:\n{transcript}"),
+        ),
+        None => (
+            "You summarize transcripts. Keep goals, decisions, files, and errors.".to_string(),
+            transcript.to_string(),
+        ),
+    };
     let request = freedas_provider::ChatRequest {
         model: freedas_provider::ModelRef {
             provider: provider_id,
             id: model_id,
             variant: None,
         },
-        system: vec!["You summarize transcripts. Keep goals, decisions, files, and errors.".into()],
-        messages: vec![freedas_provider::ChatMessage::new("user", transcript)],
+        system: vec![system_prompt],
+        messages: vec![freedas_provider::ChatMessage::new("user", user_prompt)],
         tools: Vec::new(),
         temperature: None,
         max_tokens: Some(1000),
@@ -4574,6 +4758,75 @@ fn changed_files_from(
     }
     files.truncate(50);
     files
+}
+
+fn detect_sandbox_denial_for_retry(out: &freedas_tools::ToolOutput) -> Option<String> {
+    if out.metadata.get("kind").and_then(|v| v.as_str()) == Some("file_change") {
+        return None;
+    }
+    let exit_code = out
+        .metadata
+        .get("exit")
+        .and_then(|v| v.as_i64())
+        .map(|c| c as i32);
+    let failed = out.metadata.get("success").and_then(|v| v.as_bool()) == Some(false)
+        || exit_code.is_some_and(|c| c != 0);
+    if !failed || exit_code == Some(0) {
+        return None;
+    }
+    if let Some(diag) = freedas_sandbox::diagnose_sandbox_denial(&out.content, exit_code) {
+        return Some(diag);
+    }
+    out.content
+        .lines()
+        .find(|l| {
+            l.starts_with("hint: sandbox blocked") || l.starts_with("hint: OS sandbox blocked")
+        })
+        .map(str::to_string)
+}
+
+#[derive(Debug)]
+enum SandboxRetryDecision {
+    NotApplicable,
+    Approved(Box<ToolContext>),
+    Denied,
+}
+
+fn check_sandbox_retry_approval(
+    name: &str,
+    args: &serde_json::Value,
+    call_ctx: &ToolContext,
+    plan_posture: bool,
+    out: &freedas_tools::ToolOutput,
+) -> SandboxRetryDecision {
+    if name != "bash"
+        || args.get("session_id").is_some()
+        || !call_ctx.sandbox
+        || freedas_sandbox::opted_out()
+        || call_ctx.config.sandbox.policy == "full-access"
+        || call_ctx.config.sandbox.mode == "on"
+        || plan_posture
+    {
+        return SandboxRetryDecision::NotApplicable;
+    }
+    let Some(approver) = call_ctx.approver.as_ref() else {
+        return SandboxRetryDecision::NotApplicable;
+    };
+    let Some(reason) = detect_sandbox_denial_for_retry(out) else {
+        return SandboxRetryDecision::NotApplicable;
+    };
+    let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+    let preview = format!("Retry unsandboxed?\n{reason}");
+    match approver.ask_preview("bash_unsandboxed", cmd, Some(&preview)) {
+        freedas_tools::PermissionReply::Once | freedas_tools::PermissionReply::Always => {
+            let mut retry_ctx = call_ctx.clone();
+            retry_ctx.sandbox = false;
+            retry_ctx.auto = true;
+            retry_ctx.manual = false;
+            SandboxRetryDecision::Approved(Box::new(retry_ctx))
+        }
+        freedas_tools::PermissionReply::Reject => SandboxRetryDecision::Denied,
+    }
 }
 
 /// Structured event for one finished tool call. `metadata` is the tool's
@@ -6118,5 +6371,378 @@ mod tests {
             e,
             RunEvent::PermissionResolved { persisted_prefix: Some(p), .. } if *p == prefix
         )));
+    }
+
+    #[tokio::test]
+    async fn compact_with_focus_prioritizes_focus_offline_and_via_provider() {
+        // 1. Offline deterministic focus prioritization
+        let (_dir, root, runner) = temp_runner(Config::default());
+        let res = runner
+            .run_task(
+                root.clone(),
+                "build",
+                Some("fake/fake-1".into()),
+                "investigate auth token refresh in server",
+                true,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let pid = runner.db.ensure_project(&root).unwrap();
+        let _ = pid;
+        let m2 = runner
+            .db
+            .add_message(&res.session_id, "user", &serde_json::json!({}))
+            .unwrap();
+        runner
+            .db
+            .add_part(
+                &res.session_id,
+                &m2,
+                0,
+                "text",
+                &serde_json::json!({"text": "also check CSS layout spacing"}),
+            )
+            .unwrap();
+
+        let focused = runner
+            .compact_with_focus(&res.session_id, Some("auth token"))
+            .await
+            .unwrap();
+        assert!(focused.contains("focus: auth token"), "{focused}");
+        let focused_pos = focused.find("Focused context:").unwrap();
+        let other_pos = focused.find("Other turns:").unwrap();
+        let auth_line_pos = focused.find("auth token refresh").unwrap();
+        let css_line_pos = focused.find("CSS layout spacing").unwrap();
+        assert!(focused_pos < auth_line_pos && auth_line_pos < other_pos);
+        assert!(other_pos < css_line_pos);
+
+        // Stored compaction part preserves focus metadata.
+        let stored = runner
+            .db
+            .latest_compaction(&res.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.1, focused);
+
+        // 2. Provider-backed focused summarization via local custom mock server.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_body = Arc::new(Mutex::new(String::new()));
+        let captured_clone = captured_body.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16_384];
+                let mut total = Vec::new();
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = total.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&total[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.split_once(':').and_then(|(k, v)| {
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                            })
+                            .unwrap_or(0);
+                        if total.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&total).to_string();
+                *captured_clone.lock().unwrap() = raw;
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Focused summary: kept auth details.\"}}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = Config {
+            small_model: Some("mock/mock-1".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "mock".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("http://{addr}/v1"),
+                wire_api: "chat".into(),
+                env_key: None,
+                headers: Default::default(),
+            },
+        );
+        let (_dir2, root2, runner2) = temp_runner(cfg);
+        let pid2 = runner2.db.ensure_project(&root2).unwrap();
+        let sid2 = runner2
+            .db
+            .create_session(&pid2, "build", "t", None)
+            .unwrap();
+        let um = runner2
+            .db
+            .add_message(&sid2, "user", &serde_json::json!({}))
+            .unwrap();
+        runner2
+            .db
+            .add_part(
+                &sid2,
+                &um,
+                0,
+                "text",
+                &serde_json::json!({"text": "keep migration rollback steps"}),
+            )
+            .unwrap();
+
+        let provider_sum = runner2
+            .compact_with_focus(&sid2, Some("rollback steps"))
+            .await
+            .unwrap();
+        assert_eq!(provider_sum, "Focused summary: kept auth details.");
+        let req_raw = captured_body.lock().unwrap().clone();
+        assert!(req_raw.contains("rollback steps"), "{req_raw}");
+    }
+
+    #[tokio::test]
+    async fn sandbox_retry_approval_handles_approve_deny_and_non_sandbox_errors() {
+        #[derive(Debug)]
+        struct FixedApprover {
+            reply: freedas_tools::PermissionReply,
+            calls: Mutex<Vec<(String, String, Option<String>)>>,
+        }
+        impl freedas_tools::PermissionApprover for FixedApprover {
+            fn ask(&self, action: &str, resource: &str) -> freedas_tools::PermissionReply {
+                self.ask_preview(action, resource, None)
+            }
+            fn ask_preview(
+                &self,
+                action: &str,
+                resource: &str,
+                preview: Option<&str>,
+            ) -> freedas_tools::PermissionReply {
+                self.calls.lock().unwrap().push((
+                    action.to_string(),
+                    resource.to_string(),
+                    preview.map(str::to_string),
+                ));
+                self.reply
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let approver_once = Arc::new(FixedApprover {
+            reply: freedas_tools::PermissionReply::Once,
+            calls: Mutex::new(Vec::new()),
+        });
+        let base_ctx = ToolContext {
+            session_id: "ses_test".into(),
+            project_root: root.clone(),
+            cwd: root.clone(),
+            config: Config::default(),
+            agent_rules: Vec::new(),
+            auto: false,
+            manual: false,
+            read_hashes: Default::default(),
+            sandbox: true,
+            session_rules: Default::default(),
+            bypass: false,
+            plans_dir: None,
+            approver: Some(approver_once.clone()),
+            db: None,
+            project_id: None,
+            prefetch: None,
+        };
+        let args = serde_json::json!({"command": "touch /opt/blocked.txt"});
+        let denied_out = freedas_tools::ToolOutput {
+            content: "touch: /opt/blocked.txt: Operation not permitted\nexit=1".into(),
+            metadata: serde_json::json!({"command": "touch /opt/blocked.txt", "exit": 1, "success": false}),
+            truncated: false,
+        };
+
+        // 1. Sandbox denial + approve once -> returns Approved(retry_ctx) with sandbox=false.
+        match check_sandbox_retry_approval("bash", &args, &base_ctx, false, &denied_out) {
+            SandboxRetryDecision::Approved(retry_ctx) => {
+                assert!(!retry_ctx.sandbox);
+                assert!(retry_ctx.auto);
+                assert!(!retry_ctx.manual);
+            }
+            other => panic!("expected Approved, got {other:?}"),
+        }
+        {
+            let calls = approver_once.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "bash_unsandboxed");
+            assert_eq!(calls[0].1, "touch /opt/blocked.txt");
+            assert!(
+                calls[0]
+                    .2
+                    .as_deref()
+                    .unwrap()
+                    .contains("Retry unsandboxed?")
+            );
+        }
+
+        // 2. Non-sandbox failure never triggers Approver.
+        let compile_err_out = freedas_tools::ToolOutput {
+            content: "error[E0308]: mismatched types\nexit=1".into(),
+            metadata: serde_json::json!({"command": "cargo check", "exit": 1, "success": false}),
+            truncated: false,
+        };
+        assert!(matches!(
+            check_sandbox_retry_approval("bash", &args, &base_ctx, false, &compile_err_out),
+            SandboxRetryDecision::NotApplicable
+        ));
+        assert_eq!(approver_once.calls.lock().unwrap().len(), 1);
+
+        // 3. Already unsandboxed / mode=on / plan_posture / no approver -> NotApplicable.
+        let mut unsandboxed = base_ctx.clone();
+        unsandboxed.sandbox = false;
+        assert!(matches!(
+            check_sandbox_retry_approval("bash", &args, &unsandboxed, false, &denied_out),
+            SandboxRetryDecision::NotApplicable
+        ));
+        let mut strict = base_ctx.clone();
+        strict.config.sandbox.mode = "on".into();
+        assert!(matches!(
+            check_sandbox_retry_approval("bash", &args, &strict, false, &denied_out),
+            SandboxRetryDecision::NotApplicable
+        ));
+        assert!(matches!(
+            check_sandbox_retry_approval("bash", &args, &base_ctx, true, &denied_out),
+            SandboxRetryDecision::NotApplicable
+        ));
+        let mut no_human = base_ctx.clone();
+        no_human.approver = None;
+        assert!(matches!(
+            check_sandbox_retry_approval("bash", &args, &no_human, false, &denied_out),
+            SandboxRetryDecision::NotApplicable
+        ));
+
+        // 4. Reject returns Denied.
+        let approver_reject = Arc::new(FixedApprover {
+            reply: freedas_tools::PermissionReply::Reject,
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut reject_ctx = base_ctx.clone();
+        reject_ctx.approver = Some(approver_reject.clone());
+        assert!(matches!(
+            check_sandbox_retry_approval("bash", &args, &reject_ctx, false, &denied_out),
+            SandboxRetryDecision::Denied
+        ));
+
+        // 5. End-to-end Runner test when OS sandbox backend is active.
+        #[cfg(target_os = "macos")]
+        if sandbox_backend_available() && !freedas_sandbox::opted_out() {
+            struct CleanupFile(PathBuf);
+            impl Drop for CleanupFile {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+
+            #[derive(Debug)]
+            struct InteractiveUnsandboxApprover {
+                allow: bool,
+                asked: Mutex<Vec<PermissionRequest>>,
+            }
+            impl InteractiveApprover for InteractiveUnsandboxApprover {
+                fn ask_permission(&self, request: &PermissionRequest) -> ApprovalDecision {
+                    self.asked.lock().unwrap().push(request.clone());
+                    if self.allow {
+                        ApprovalDecision::Once
+                    } else {
+                        ApprovalDecision::Reject
+                    }
+                }
+            }
+
+            let pid = std::process::id();
+            let blocked_target = PathBuf::from(format!("/private/tmp/freedas-retry-ok-{pid}.txt"));
+            let _ = std::fs::remove_file(&blocked_target);
+            let _cleanup_ok = CleanupFile(blocked_target.clone());
+
+            let (_d1, r1, runner1) = temp_runner(Config::default());
+            let allow_app = Arc::new(InteractiveUnsandboxApprover {
+                allow: true,
+                asked: Mutex::new(Vec::new()),
+            });
+            let res_ok = runner1
+                .run_task_opts(
+                    RunOpts {
+                        project_root: r1,
+                        agent: "build".into(),
+                        model: Some("fake/fake-1".into()),
+                        prompt: format!("RUN:touch {}", blocked_target.display()),
+                        auto: true,
+                        interactive: Some(allow_app.clone()),
+                        ..Default::default()
+                    },
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(res_ok.completed, "{:?}", res_ok.blocked);
+            assert!(
+                blocked_target.exists(),
+                "expected approved retry to write outside sandbox"
+            );
+            assert_eq!(allow_app.asked.lock().unwrap().len(), 1);
+            assert_eq!(
+                allow_app.asked.lock().unwrap()[0].action,
+                "bash_unsandboxed"
+            );
+
+            let denied_target =
+                PathBuf::from(format!("/private/tmp/freedas-retry-denied-{pid}.txt"));
+            let _ = std::fs::remove_file(&denied_target);
+            let _cleanup_deny = CleanupFile(denied_target.clone());
+
+            let (_d2, r2, runner2) = temp_runner(Config::default());
+            let deny_app = Arc::new(InteractiveUnsandboxApprover {
+                allow: false,
+                asked: Mutex::new(Vec::new()),
+            });
+            let res_deny = runner2
+                .run_task_opts(
+                    RunOpts {
+                        project_root: r2,
+                        agent: "build".into(),
+                        model: Some("fake/fake-1".into()),
+                        prompt: format!("RUN:touch {}", denied_target.display()),
+                        auto: true,
+                        interactive: Some(deny_app.clone()),
+                        ..Default::default()
+                    },
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !denied_target.exists(),
+                "denied retry must not write outside sandbox"
+            );
+            assert!(
+                res_deny
+                    .blocked
+                    .iter()
+                    .any(|b| b.starts_with("bash_unsandboxed:")),
+                "{:?}",
+                res_deny.blocked
+            );
+            assert_eq!(deny_app.asked.lock().unwrap().len(), 1);
+        }
     }
 }

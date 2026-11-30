@@ -4383,7 +4383,7 @@ pub fn remove_oauth(data_dir: &std::path::Path, provider: &str) -> std::io::Resu
     write_oauth(data_dir, &map)
 }
 
-fn lookup_oauth_entry<'a>(
+pub(crate) fn lookup_oauth_entry<'a>(
     map: &'a BTreeMap<String, OAuthCredentials>,
     provider: &str,
 ) -> Option<(&'a str, &'a OAuthCredentials)> {
@@ -4404,6 +4404,17 @@ fn lookup_oauth_entry<'a>(
     None
 }
 
+pub(crate) fn credential_key_from_map(
+    map: &BTreeMap<String, OAuthCredentials>,
+    provider: &str,
+) -> Option<String> {
+    let (_, c) = lookup_oauth_entry(map, provider)?;
+    if c.access.is_empty() || now_ms() >= c.expires {
+        return None;
+    }
+    Some(c.access.clone())
+}
+
 /// Sync read of a stored credential: plain API key first, then an unexpired
 /// OAuth grant. Expired grants return `None`; use [`access_token_for`] to
 /// refresh them instead of sending a dead token.
@@ -4412,14 +4423,7 @@ pub fn credential_key_for(data_dir: &std::path::Path, provider: &str) -> Option<
         return Some(k);
     }
     let map = load_oauth(data_dir).ok()?;
-    let (_, c) = lookup_oauth_entry(&map, provider)?;
-    if c.access.is_empty() {
-        return None;
-    }
-    if now_ms() >= c.expires {
-        return None;
-    }
-    Some(c.access.clone())
+    credential_key_from_map(&map, provider)
 }
 
 /// Access token for a provider, refreshing an OAuth grant that is within

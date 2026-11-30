@@ -33,8 +33,8 @@ impl Tool for PatchTool {
         json!({
             "type": "object",
             "properties": {
-                "diff": {"type": "string", "description": "unified diff text"},
-                "path": {"type": "string", "description": "single target file (optional; restricts the diff to it)"}
+                "diff": {"type": "string"},
+                "path": {"type": "string", "description": "target file"}
             },
             "required": ["diff"],
             "additionalProperties": false
@@ -134,7 +134,7 @@ impl Tool for ApplyPatchTool {
         json!({
             "type": "object",
             "properties": {
-                "patch": {"type": "string", "description": "Codex patch text (*** Begin Patch ... *** End Patch)"}
+                "patch": {"type": "string", "description": "*** Begin Patch ... *** End Patch"}
             },
             "required": ["patch"],
             "additionalProperties": false

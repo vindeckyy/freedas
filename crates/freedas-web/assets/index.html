@@ -300,6 +300,42 @@
     margin-top: 8px;
     background: var(--ink);
   }
+  .skip-link {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+  .skip-link:focus {
+    position: fixed;
+    top: 8px;
+    left: 12px;
+    z-index: 100;
+    width: auto;
+    height: auto;
+    margin: 0;
+    padding: 6px 12px;
+    overflow: visible;
+    clip-path: none;
+    background: var(--panel);
+    color: var(--text);
+    border: 2px solid var(--accent);
+    border-radius: var(--radius);
+    text-decoration: none;
+    font: 600 12px var(--mono);
+  }
+  .main-shell {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  #main-content:focus:not(:focus-visible),
   #diff-panel:focus:not(:focus-visible),
   #perm-dialog:focus:not(:focus-visible) {
     outline: none;
@@ -433,7 +469,7 @@
   dialog h2 { color: var(--text); font-size: 15px; margin-bottom: 10px; }
   dialog p { color: var(--muted); margin: 0 0 12px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
   dialog label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
-  dialog select, dialog input[type="text"], dialog textarea {
+  dialog select, dialog input[type="text"], dialog input[type="password"], dialog textarea {
     width: 100%;
     padding: 7px 9px;
     background: var(--ink);
@@ -485,6 +521,35 @@
     border-top-color: var(--accent);
   }
   .composer label.field { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .slash-hints {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 4px 0 6px;
+    padding: 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--ink);
+  }
+  .slash-hint {
+    min-height: 24px;
+    padding: 2px 8px;
+    font: 12px/1.4 var(--mono);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    color: var(--text);
+    text-align: left;
+  }
+  .slash-hint:hover,
+  .slash-hint[aria-selected="true"] {
+    border-color: var(--accent);
+    background: var(--panel-2);
+  }
+  .slash-hint .cmd-desc {
+    color: var(--muted);
+    margin-left: 6px;
+  }
   .composer textarea {
     width: 100%;
     min-height: 68px;
@@ -638,6 +703,7 @@
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <header class="top">
   <h1>freedas</h1>
   <nav class="routes" aria-label="Freedas pages">
@@ -664,7 +730,8 @@
   </div>
 </header>
 
-<main class="workspace" id="workspace">
+<main id="main-content" class="main-shell" tabindex="-1">
+<div class="workspace" id="workspace">
   <aside class="rail" aria-label="Sessions">
     <div class="rail-head">
       <h2 id="rail-title">Sessions</h2>
@@ -720,7 +787,8 @@
 
     <form class="composer" id="composer" hidden data-mode="send">
       <label class="field" id="prompt-label" for="prompt">Message</label>
-      <textarea id="prompt" name="prompt" rows="3" placeholder="Describe the change, ask about the repo, or type /diff." required></textarea>
+      <div class="slash-hints" id="slash-hints" role="listbox" aria-label="Slash command suggestions" hidden></div>
+      <textarea id="prompt" name="prompt" rows="3" placeholder="Describe the change, ask about the repo, or type /diff." aria-autocomplete="list" aria-controls="slash-hints" required></textarea>
       <div class="composer-controls">
         <span class="picker-group">
           <label for="model-select">Model</label>
@@ -748,9 +816,10 @@
       </div>
     </form>
   </section>
-</main>
+</div>
 
-<main class="page" id="page" hidden></main>
+<div class="page" id="page" hidden></div>
+</main>
 
 <dialog id="new-dialog" aria-labelledby="new-title">
   <form method="dialog" id="new-form">
@@ -806,6 +875,20 @@
   </form>
 </dialog>
 
+<dialog id="auth-dialog" aria-labelledby="auth-title" aria-describedby="auth-desc">
+  <form id="auth-form">
+    <h2 id="auth-title">Server authentication required</h2>
+    <p id="auth-desc">This server requires a Bearer token (FREEDAS_SERVER_TOKEN). The token is stored in sessionStorage for this browser tab.</p>
+    <label for="auth-token-input">Bearer token</label>
+    <input type="password" id="auth-token-input" name="token" autocomplete="off" placeholder="Paste server Bearer token">
+    <p id="auth-error" class="banner error" role="alert" hidden></p>
+    <div class="row">
+      <button type="button" id="auth-cancel">Cancel</button>
+      <button type="submit" class="primary" id="auth-connect">Connect</button>
+    </div>
+  </form>
+</dialog>
+
 <script>
 const $ = (id) => document.getElementById(id);
 function loadSessionModels() {
@@ -852,6 +935,8 @@ const state = {
   hasMessages: false,
   hasEvents: false,
   orgSlug: "",
+  commands: [],
+  authRequired: false,
 };
 
 const THEME_MODES = ["auto", "dark", "light"];
@@ -944,12 +1029,61 @@ function safeDecode(value) {
   }
 }
 
-function controlToken() {
+function readSessionToken() {
   try {
-    return localStorage.getItem("freedas.token") || "";
+    return typeof sessionStorage !== "undefined" ? (sessionStorage.getItem("freedas.token") || "") : "";
   } catch (err) {
     return "";
   }
+}
+
+function writeSessionToken(token) {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      if (token) sessionStorage.setItem("freedas.token", token);
+      else sessionStorage.removeItem("freedas.token");
+    }
+  } catch (err) {
+    // Storage may be unavailable in private or stubbed contexts.
+  }
+}
+
+function controlToken() {
+  const sessionTok = readSessionToken();
+  if (sessionTok) return sessionTok;
+  try {
+    return typeof localStorage !== "undefined" ? (localStorage.getItem("freedas.token") || "") : "";
+  } catch (err) {
+    return "";
+  }
+}
+
+function promptForAuth(message) {
+  state.authRequired = true;
+  setConn("auth required");
+  const dlg = $("auth-dialog");
+  const errEl = $("auth-error");
+  if (message) {
+    errEl.textContent = message;
+    errEl.hidden = false;
+  } else {
+    errEl.textContent = "";
+    errEl.hidden = true;
+  }
+  if (dlg && !dlg.open) {
+    dlg.showModal();
+    const input = $("auth-token-input");
+    if (input) input.focus();
+  }
+}
+
+function handleUnauthorized() {
+  const hadToken = Boolean(controlToken());
+  promptForAuth(
+    hadToken
+      ? "Bearer token rejected (401). Enter a valid FREEDAS_SERVER_TOKEN."
+      : ""
+  );
 }
 
 function authHeaders(extra = {}) {
@@ -963,6 +1097,9 @@ async function api(path, options = {}) {
   const headers = authHeaders({ "content-type": "application/json" });
   const res = await fetch(path, { ...options, headers: { ...headers, ...(options.headers || {}) } });
   if (!res.ok) {
+    if (res.status === 401) {
+      handleUnauthorized();
+    }
     const body = await res.text();
     const error = new Error(res.status + " " + (body || res.statusText));
     error.status = res.status;
@@ -1072,6 +1209,7 @@ function tokenBar(root) {
       route();
     } }),
     el("button", { type: "button", text: "Sign out", onclick: () => {
+      writeSessionToken("");
       try {
         localStorage.removeItem("freedas.token");
         localStorage.removeItem("freedas.repo");
@@ -1259,7 +1397,11 @@ async function loadSessions() {
   } catch (err) {
     state.sessionsError = err.message;
     renderSessions();
-    banner("error", "Could not load sessions: " + err.message, "Retry", loadSessions);
+    if (err.status === 401) {
+      banner("error", "Authentication required to load sessions.", "Enter token", () => promptForAuth(""));
+    } else {
+      banner("error", "Could not load sessions: " + err.message, "Retry", loadSessions);
+    }
   }
 }
 
@@ -1690,6 +1832,7 @@ function handleModelCommand(text, isRunning) {
 
 async function sendPrompt(event) {
   event.preventDefault();
+  hideSlashHints();
   const text = $("prompt").value.trim();
   if (!text) return;
   await submitPrompt(text);
@@ -2010,10 +2153,17 @@ async function probeEvents() {
       method: "GET",
       headers: authHeaders({ accept: "text/event-stream" }),
     });
+    if (res.status === 401) {
+      state.hasEvents = false;
+      handleUnauthorized();
+      return false;
+    }
     state.hasEvents = res.ok && (res.headers.get("content-type") || "").includes("text/event-stream");
     if (state.hasEvents) res.body?.cancel();
+    return state.hasEvents;
   } catch (err) {
     state.hasEvents = false;
+    return false;
   }
 }
 
@@ -2194,6 +2344,11 @@ async function pumpFetchEvents(seq) {
         signal: controller ? controller.signal : undefined,
       });
       if (seq !== eventStreamSeq) return;
+      if (res.status === 401) {
+        closeEventStream();
+        handleUnauthorized();
+        return;
+      }
       const contentType = (res.headers && res.headers.get("content-type")) || "";
       if (!res.ok || !contentType.includes("text/event-stream") || !res.body || typeof res.body.getReader !== "function") {
         throw new Error("SSE stream unavailable (" + (res ? res.status : 0) + ")");
@@ -2307,12 +2462,183 @@ function connect() {
   es.onmessage = (msg) => handleSseMessage(msg.data);
 }
 
+const BUILTIN_SLASH_HINTS = [
+  { name: "diff", desc: "open session diff", arg: "" },
+  { name: "undo", desc: "revert last turn", arg: "" },
+  { name: "redo", desc: "restore reverted files", arg: "" },
+  { name: "new", desc: "start a new session", arg: "" },
+  { name: "model", desc: "switch model", arg: "<provider/model>" },
+  { name: "models", desc: "switch model", arg: "<provider/model>" },
+  { name: "stop", desc: "stop active run", arg: "" },
+];
+let slashMatches = [];
+let slashActiveIndex = -1;
+
+async function loadSlashCommands() {
+  try {
+    const rows = await api("/command");
+    state.commands = Array.isArray(rows) ? rows : [];
+  } catch {
+    state.commands = [];
+  }
+}
+
+function allSlashCandidates() {
+  const seen = new Set();
+  const out = [];
+  for (const item of BUILTIN_SLASH_HINTS) {
+    seen.add(item.name);
+    out.push(item);
+  }
+  for (const cmd of state.commands || []) {
+    const name = cmd && typeof cmd.name === "string" ? cmd.name.trim() : "";
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({
+      name,
+      desc: typeof cmd.description === "string" ? cmd.description.trim() : "",
+      arg: "",
+    });
+  }
+  return out;
+}
+
+function hideSlashHints() {
+  slashMatches = [];
+  slashActiveIndex = -1;
+  const box = $("slash-hints");
+  if (box) {
+    box.hidden = true;
+    box.replaceChildren();
+  }
+}
+
+function applySlashHint(entry) {
+  if (!entry) return;
+  const suffix = entry.arg ? " " : "";
+  $("prompt").value = "/" + entry.name + suffix;
+  hideSlashHints();
+  $("prompt").focus();
+}
+
+function renderSlashHints() {
+  const box = $("slash-hints");
+  if (!box) return;
+  if (!slashMatches.length) {
+    hideSlashHints();
+    return;
+  }
+  box.replaceChildren();
+  slashMatches.forEach((entry, idx) => {
+    const btn = el("button", {
+      type: "button",
+      class: "slash-hint",
+      role: "option",
+      "aria-selected": idx === slashActiveIndex ? "true" : "false",
+      onclick: () => applySlashHint(entry),
+    },
+    "/" + entry.name + (entry.arg ? " " + entry.arg : ""),
+    entry.desc ? el("span", { class: "cmd-desc", text: entry.desc }) : null);
+    box.append(btn);
+  });
+  box.hidden = false;
+}
+
+function updateSlashHints() {
+  const val = $("prompt").value || "";
+  if (val.includes("\n")) {
+    hideSlashHints();
+    return;
+  }
+  const m = val.match(/^\/([^\s]*)$/);
+  if (!m) {
+    hideSlashHints();
+    return;
+  }
+  const q = m[1].toLowerCase();
+  slashMatches = allSlashCandidates()
+    .filter((item) => !q || item.name.toLowerCase().startsWith(q))
+    .slice(0, 8);
+  slashActiveIndex = -1;
+  renderSlashHints();
+}
+
 $("composer").addEventListener("submit", sendPrompt);
+$("prompt").addEventListener("input", updateSlashHints);
 $("prompt").addEventListener("keydown", (e) => {
+  if (!$("slash-hints").hidden && slashMatches.length) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      slashActiveIndex = (slashActiveIndex + 1) % slashMatches.length;
+      renderSlashHints();
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      slashActiveIndex = slashActiveIndex <= 0 ? slashMatches.length - 1 : slashActiveIndex - 1;
+      renderSlashHints();
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const idx = slashActiveIndex >= 0 ? slashActiveIndex : 0;
+      applySlashHint(slashMatches[idx]);
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      hideSlashHints();
+      return;
+    }
+    if (e.key === "Enter" && slashActiveIndex >= 0 && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      applySlashHint(slashMatches[slashActiveIndex]);
+      return;
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
     $("composer").requestSubmit();
   }
+});
+$("auth-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const raw = $("auth-token-input").value.trim();
+  const token = raw.replace(/^Bearer\s+/i, "").trim();
+  if (!token) {
+    $("auth-error").textContent = "Enter a Bearer token.";
+    $("auth-error").hidden = false;
+    $("auth-token-input").focus();
+    return;
+  }
+  writeSessionToken(token);
+  state.authRequired = false;
+  $("auth-error").hidden = true;
+  $("auth-connect").disabled = true;
+  try {
+    await refreshAll();
+  } finally {
+    $("auth-connect").disabled = false;
+  }
+  if (!state.authRequired) {
+    $("auth-token-input").value = "";
+    if ($("auth-dialog").open) $("auth-dialog").close();
+  }
+});
+$("auth-cancel").addEventListener("click", () => {
+  if ($("auth-dialog").open) $("auth-dialog").close();
+  clearBanners();
+  banner(
+    "error",
+    "Bearer token required to load sessions and live events.",
+    "Enter token",
+    () => promptForAuth("")
+  );
+});
+$("auth-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  $("auth-cancel").click();
 });
 $("stop").addEventListener("click", stopRun);
 $("new-session").addEventListener("click", openNewDialog);
@@ -2328,7 +2654,7 @@ $("new-model-select").addEventListener("change", () => {
 });
 $("diff-scope").addEventListener("change", loadDiff);
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("diff-panel").hidden && !$("perm-dialog").open && !$("question-dialog").open && !$("new-dialog").open) {
+  if (e.key === "Escape" && !$("diff-panel").hidden && !$("perm-dialog").open && !$("question-dialog").open && !$("new-dialog").open && !$("auth-dialog").open) {
     closeDiff();
   }
 });
@@ -3974,14 +4300,21 @@ window.addEventListener("pagehide", () => {
   closeEventStream();
 });
 
+async function refreshAll() {
+  clearBanners();
+  state.authRequired = false;
+  await Promise.all([loadAgents(), loadModels(), loadSessions(), loadSlashCommands()]);
+  await route();
+  await probeEvents();
+  connect();
+}
+
 (async function init() {
   try {
     const health = await api("/global/health");
     $("version").textContent = "v" + health.version;
   } catch { /* version is optional */ }
-  await Promise.all([loadAgents(), loadModels(), loadSessions()]);
-  await route();
-  probeEvents().then(connect);
+  await refreshAll();
 })();
 </script>
 </body>

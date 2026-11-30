@@ -300,12 +300,20 @@ fn host_allowed(headers: &HeaderMap) -> bool {
     is_loopback_host(host)
 }
 
+fn is_public_spa_route(method: &axum::http::Method, path: &str) -> bool {
+    matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && matches!(path, "/" | "/index.html" | "/favicon.ico")
+}
+
 async fn authorize(
     auth: Auth,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if req.uri().path() != "/global/health" {
+    let path = req.uri().path();
+    let is_health = path == "/global/health";
+    let is_spa_shell = is_public_spa_route(req.method(), path);
+    if !is_health {
         if auth.loopback_only && !host_allowed(req.headers()) {
             return (
                 StatusCode::FORBIDDEN,
@@ -313,7 +321,7 @@ async fn authorize(
             )
                 .into_response();
         }
-        if auth.enabled() && !auth.authorized(req.headers()) {
+        if !is_spa_shell && auth.enabled() && !auth.authorized(req.headers()) {
             auth_failure_backoff().await;
             let mut response = (
                 StatusCode::UNAUTHORIZED,
@@ -778,6 +786,17 @@ async fn spa(headers: HeaderMap) -> axum::response::Response {
     }
 }
 
+async fn favicon() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\" rx=\"3\" fill=\"#0f1110\"/><path d=\"M5 4h6v2H7v1.5h3v2H7V12H5V4z\" fill=\"#8fbf8a\"/></svg>",
+    )
+}
+
 pub fn app_with_auth(db: Arc<Db>, paths: Paths, auth: Auth) -> Router {
     router(AppState::new(db, paths), auth)
 }
@@ -785,6 +804,8 @@ pub fn app_with_auth(db: Arc<Db>, paths: Paths, auth: Auth) -> Router {
 fn router(state: AppState, auth: Auth) -> Router {
     Router::new()
         .route("/", get(spa))
+        .route("/index.html", get(spa))
+        .route("/favicon.ico", get(favicon))
         .route("/global/health", get(health))
         .route("/doc", get(openapi_doc))
         .route("/project", get(list_projects))

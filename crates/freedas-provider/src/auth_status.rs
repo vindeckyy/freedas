@@ -228,10 +228,102 @@ fn ensure_acc<'a>(map: &'a mut BTreeMap<String, ProviderAcc>, id: &str) -> &'a m
     map.entry(id.to_string()).or_default()
 }
 
-pub fn active_auth_status(data_dir: &Path, config: Option<&Config>) -> ActiveAuthStatus {
-    let creds = load_credentials(data_dir).unwrap_or_default();
-    let oauth_map = load_oauth(data_dir).unwrap_or_default();
+/// Single-read snapshot of `credentials.json` and `oauth.json` from `data_dir`.
+///
+/// Construct once per startup or refresh cycle and reuse across status checks,
+/// catalog filtering, and credential lookups so auth files are opened and parsed
+/// at most once instead of once per provider.
+#[derive(Debug, Clone, Default)]
+pub struct AuthSnapshot {
+    creds: BTreeMap<String, String>,
+    oauth: BTreeMap<String, crate::oauth::OAuthCredentials>,
+}
 
+impl AuthSnapshot {
+    /// Load `credentials.json` and `oauth.json` once from `data_dir`.
+    pub fn load(data_dir: &Path) -> Self {
+        Self {
+            creds: load_credentials(data_dir).unwrap_or_default(),
+            oauth: load_oauth(data_dir).unwrap_or_default(),
+        }
+    }
+
+    /// Construct a snapshot from pre-loaded maps.
+    pub fn from_maps(
+        creds: BTreeMap<String, String>,
+        oauth: BTreeMap<String, crate::oauth::OAuthCredentials>,
+    ) -> Self {
+        Self { creds, oauth }
+    }
+
+    /// Raw parsed `credentials.json` entries.
+    pub fn credentials(&self) -> &BTreeMap<String, String> {
+        &self.creds
+    }
+
+    /// Raw parsed `oauth.json` grants.
+    pub fn oauth_grants(&self) -> &BTreeMap<String, crate::oauth::OAuthCredentials> {
+        &self.oauth
+    }
+
+    /// Resolve a plain API key for `provider` (ambient env var first, then snapshot).
+    pub fn api_key_for(&self, provider: &str) -> Option<String> {
+        crate::credentials::api_key_from_map(&self.creds, provider)
+    }
+
+    /// Resolve an active credential (API key or unexpired OAuth token) for `provider`.
+    pub fn credential_key_for(&self, provider: &str) -> Option<String> {
+        if let Some(k) = self.api_key_for(provider) {
+            return Some(k);
+        }
+        crate::oauth::credential_key_from_map(&self.oauth, provider)
+    }
+
+    /// True if `provider` has a non-empty API key or unexpired OAuth token in this snapshot.
+    pub fn has_credential_for(&self, provider: &str) -> bool {
+        self.credential_key_for(provider)
+            .is_some_and(|k| !k.trim().is_empty())
+    }
+
+    /// Stored OAuth `account_id` for `provider` without re-reading `oauth.json`.
+    pub fn oauth_account_id(&self, provider: &str) -> Option<String> {
+        crate::oauth::lookup_oauth_entry(&self.oauth, provider)
+            .and_then(|(_, grant)| grant.account_id.clone())
+    }
+
+    /// Compute [`ActiveAuthStatus`] from this snapshot without re-reading disk.
+    pub fn active_status(&self, config: Option<&Config>) -> ActiveAuthStatus {
+        active_auth_status_from_maps(&self.creds, &self.oauth, config)
+    }
+
+    /// True when `provider` is enabled and has an active configuration/credential in this snapshot.
+    pub fn is_provider_configured(&self, config: Option<&Config>, provider: &str) -> bool {
+        let canonical = normalize_provider_id(provider);
+        self.active_status(config)
+            .providers
+            .iter()
+            .any(|p| p.provider == canonical && p.enabled && !p.expired)
+    }
+
+    /// Build the configured model catalog from this snapshot without re-reading disk.
+    pub fn configured_catalog_with_home(
+        &self,
+        home: Option<&Path>,
+        config: Option<&Config>,
+    ) -> Vec<ModelInfo> {
+        configured_catalog_from_status(&self.active_status(config), home, config)
+    }
+}
+
+pub fn active_auth_status(data_dir: &Path, config: Option<&Config>) -> ActiveAuthStatus {
+    AuthSnapshot::load(data_dir).active_status(config)
+}
+
+fn active_auth_status_from_maps(
+    creds: &BTreeMap<String, String>,
+    oauth_map: &BTreeMap<String, crate::oauth::OAuthCredentials>,
+    config: Option<&Config>,
+) -> ActiveAuthStatus {
     let mut by_provider: BTreeMap<String, ProviderAcc> = BTreeMap::new();
 
     #[cfg(debug_assertions)]
@@ -293,7 +385,7 @@ pub fn active_auth_status(data_dir: &Path, config: Option<&Config>) -> ActiveAut
     }
 
     // 2. Stored credentials.json entries.
-    for (raw_key, val) in &creds {
+    for (raw_key, val) in creds {
         let custom_has = config.is_some_and(|c| c.providers.contains_key(raw_key));
         if !custom_has && is_auxiliary_credential_key(raw_key) {
             continue;
@@ -330,7 +422,7 @@ pub fn active_auth_status(data_dir: &Path, config: Option<&Config>) -> ActiveAut
 
     // 3. Stored oauth.json grants.
     let now = now_ms();
-    for (raw_key, grant) in &oauth_map {
+    for (raw_key, grant) in oauth_map {
         if grant.access.trim().is_empty() && grant.refresh.trim().is_empty() {
             continue;
         }
@@ -549,7 +641,14 @@ pub fn configured_catalog_with_home(
     home: Option<&Path>,
     config: Option<&Config>,
 ) -> Vec<ModelInfo> {
-    let status = active_auth_status(data_dir, config);
+    AuthSnapshot::load(data_dir).configured_catalog_with_home(home, config)
+}
+
+fn configured_catalog_from_status(
+    status: &ActiveAuthStatus,
+    home: Option<&Path>,
+    config: Option<&Config>,
+) -> Vec<ModelInfo> {
     #[cfg(debug_assertions)]
     if status
         .providers
@@ -900,5 +999,52 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind, "config");
+    }
+
+    #[test]
+    fn auth_snapshot_serves_multiple_providers_without_rereading_disk() {
+        let _lock = crate::test_env::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::EnvGuard::clear(TEST_ENV_VARS);
+        let dir = temp_dir("snapshot-once");
+
+        save_api_key(&dir, "openai", "sk-openai-snap-1234").unwrap();
+        save_api_key(&dir, "anthropic", "sk-ant-snap-5678").unwrap();
+        store_oauth(
+            &dir,
+            "openai-codex",
+            &OAuthCredentials {
+                access: "codex-tok-9999".into(),
+                refresh: "rt-1".into(),
+                expires: now_ms() + 3_600_000,
+                account_id: Some("acct_snap".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let snap = AuthSnapshot::load(&dir);
+        // Remove the backing files after loading: every subsequent query must use the snapshot.
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(snap.has_credential_for("openai"));
+        assert!(snap.has_credential_for("anthropic"));
+        assert!(snap.has_credential_for("openai-codex"));
+        assert!(!snap.has_credential_for("google"));
+        assert_eq!(
+            snap.oauth_account_id("openai-codex").as_deref(),
+            Some("acct_snap")
+        );
+        let status = snap.active_status(None);
+        assert!(status.signed_in);
+        assert!(snap.is_provider_configured(None, "openai"));
+        assert!(snap.is_provider_configured(None, "anthropic"));
+        let cat = snap.configured_catalog_with_home(None, None);
+        assert!(freedas_catalog::get_model(&cat, "openai/gpt-4o").is_some());
+        assert!(
+            snap.provider_for_auth("openai", None, "https://freedas.dev", None)
+                .is_some()
+        );
     }
 }

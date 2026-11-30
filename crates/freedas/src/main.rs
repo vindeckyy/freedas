@@ -910,6 +910,12 @@ pub(crate) fn resolve_project_and_prompt(
 
 const STATIC_VERSION: &str = concat!("freedas ", env!("CARGO_PKG_VERSION"), "\n");
 
+const STATIC_COMPLETION_BASH: &str = include_str!("../completions/freedas.bash");
+const STATIC_COMPLETION_ZSH: &str = include_str!("../completions/freedas.zsh");
+const STATIC_COMPLETION_FISH: &str = include_str!("../completions/freedas.fish");
+const STATIC_COMPLETION_POWERSHELL: &str = include_str!("../completions/freedas.ps1");
+const STATIC_COMPLETION_ELVISH: &str = include_str!("../completions/freedas.elv");
+
 const STATIC_ROOT_HELP_SHORT: &str = "\
 Freedas - open-source coding agent
 
@@ -1178,17 +1184,40 @@ enum FastPath {
     Fallback,
 }
 
+fn static_completion_for(shell: &str) -> Option<&'static str> {
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "bash" => Some(STATIC_COMPLETION_BASH),
+        "zsh" => Some(STATIC_COMPLETION_ZSH),
+        "fish" => Some(STATIC_COMPLETION_FISH),
+        "powershell" | "pwsh" => Some(STATIC_COMPLETION_POWERSHELL),
+        "elvish" => Some(STATIC_COMPLETION_ELVISH),
+        _ => None,
+    }
+}
+
 fn try_fast_path(mut args: impl Iterator<Item = std::ffi::OsString>) -> FastPath {
     let _prog = args.next();
     let Some(arg1) = args.next() else {
         return FastPath::Cli(Box::default());
     };
-    if args.next().is_some() {
-        return FastPath::Fallback;
-    }
     let Some(s) = arg1.to_str() else {
         return FastPath::Fallback;
     };
+    if s == "completion" {
+        let Some(arg2) = args.next() else {
+            return FastPath::Print(STATIC_COMPLETION_BASH);
+        };
+        if args.next().is_some() {
+            return FastPath::Fallback;
+        }
+        return match arg2.to_str().and_then(static_completion_for) {
+            Some(script) => FastPath::Print(script),
+            None => FastPath::Fallback,
+        };
+    }
+    if args.next().is_some() {
+        return FastPath::Fallback;
+    }
     match s {
         "--version" | "-V" => FastPath::Print(STATIC_VERSION),
         "-h" | "help" => FastPath::Print(STATIC_ROOT_HELP_SHORT),
@@ -1241,7 +1270,12 @@ fn main() {
         }
     }
 
-    tracing_subscriber::fmt::try_init().ok();
+    if std::env::var_os("RUST_LOG").is_some_and(|v| !v.is_empty()) {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init()
+            .ok();
+    }
     let (project_root, root_prompt) = match resolve_project_and_prompt(&cli) {
         Ok(pair) => pair,
         Err((code, msg)) => {
@@ -1425,6 +1459,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn completion_fast_path_matches_dynamic_output() {
+        let cmd = Cli::command();
+        for (shell, static_script) in [
+            ("bash", STATIC_COMPLETION_BASH),
+            ("zsh", STATIC_COMPLETION_ZSH),
+            ("fish", STATIC_COMPLETION_FISH),
+            ("powershell", STATIC_COMPLETION_POWERSHELL),
+            ("pwsh", STATIC_COMPLETION_POWERSHELL),
+            ("elvish", STATIC_COMPLETION_ELVISH),
+        ] {
+            let dynamic = completion::generate(&cmd, shell, &["freedas"])
+                .unwrap_or_else(|e| panic!("generate {shell}: {e}"));
+            assert_eq!(
+                static_script, dynamic,
+                "static completion snapshot for {shell} drifted from Cli::command()"
+            );
+            assert!(matches!(
+                try_fast_path(
+                    ["freedas", "completion", shell]
+                        .into_iter()
+                        .map(std::ffi::OsString::from)
+                ),
+                FastPath::Print(text) if text == static_script
+            ));
+        }
+        assert!(matches!(
+            try_fast_path(
+                ["freedas", "completion"]
+                    .into_iter()
+                    .map(std::ffi::OsString::from)
+            ),
+            FastPath::Print(text) if text == STATIC_COMPLETION_BASH
+        ));
+        assert!(matches!(
+            try_fast_path(
+                ["freedas", "completion", "zsh", "--bin-name", "fd"]
+                    .into_iter()
+                    .map(std::ffi::OsString::from)
+            ),
+            FastPath::Fallback
+        ));
+        assert!(matches!(
+            try_fast_path(
+                ["freedas", "completion", "--help"]
+                    .into_iter()
+                    .map(std::ffi::OsString::from)
+            ),
+            FastPath::Fallback
+        ));
     }
 
     #[test]

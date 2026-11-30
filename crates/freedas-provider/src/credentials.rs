@@ -306,27 +306,34 @@ pub fn env_api_key_for(provider: &str) -> Option<(String, String)> {
     None
 }
 
+/// Look up an API key for `provider` from ambient env vars first, then from a
+/// pre-loaded `credentials.json` map (checking canonical id and legacy aliases).
+pub fn api_key_from_map(all: &BTreeMap<String, String>, provider: &str) -> Option<String> {
+    if let Some((_, value)) = env_api_key_for(provider) {
+        return Some(value);
+    }
+    let canonical = normalize_provider_id(provider);
+    for key_name in std::iter::once(provider)
+        .chain(std::iter::once(canonical))
+        .chain(legacy_provider_aliases(canonical).iter().copied())
+    {
+        if let Some(val) = all
+            .get(key_name)
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 pub fn api_key_for(data_dir: &Path, provider: &str) -> Option<String> {
     if let Some((_, value)) = env_api_key_for(provider) {
         return Some(value);
     }
     match load(data_dir) {
-        Ok(all) => {
-            let canonical = normalize_provider_id(provider);
-            for key_name in std::iter::once(provider)
-                .chain(std::iter::once(canonical))
-                .chain(legacy_provider_aliases(canonical).iter().copied())
-            {
-                if let Some(val) = all
-                    .get(key_name)
-                    .map(|k| k.trim().to_string())
-                    .filter(|k| !k.is_empty())
-                {
-                    return Some(val);
-                }
-            }
-            None
-        }
+        Ok(all) => api_key_from_map(&all, provider),
         Err(e) => {
             eprintln!(
                 "warning: corrupt credentials file {}: {e}",

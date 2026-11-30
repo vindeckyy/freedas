@@ -894,7 +894,7 @@ pub async fn run(
             json,
             color,
             output_last_message,
-            ephemeral: _,
+            ephemeral,
             model,
             variant,
             auto,
@@ -915,6 +915,7 @@ pub async fn run(
                 format: effective_format,
                 color: &color,
                 output_last_message,
+                ephemeral,
                 image: Vec::new(),
                 output_schema: None,
                 title: None,
@@ -989,6 +990,7 @@ pub async fn run(
                         format: effective_format,
                         color: &color,
                         output_last_message,
+                        ephemeral,
                         image,
                         output_schema,
                         title,
@@ -3452,6 +3454,7 @@ struct ReviewRunParams<'a> {
     format: &'a str,
     color: &'a str,
     output_last_message: Option<String>,
+    ephemeral: bool,
     image: Vec<String>,
     output_schema: Option<String>,
     title: Option<String>,
@@ -3473,6 +3476,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
         format,
         color,
         output_last_message,
+        ephemeral,
         image,
         output_schema,
         title,
@@ -3570,9 +3574,14 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
         .or_else(|| cli.variant.clone())
         .or_else(|| cfg.variant.clone());
 
-    let pid = d.ensure_project(project_root)?;
+    let review_db: Arc<Db> = if ephemeral {
+        Arc::new(Db::memory()?)
+    } else {
+        d.clone()
+    };
+    let pid = review_db.ensure_project(project_root)?;
     let cwd_display = project_root.display().to_string();
-    let created = d.create_session_with(
+    let created = review_db.create_session_with(
         &pid,
         &agent_name,
         &session_title,
@@ -3593,7 +3602,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
     }
 
     let use_color = should_color(color, std::io::IsTerminal::is_terminal(&std::io::stderr()));
-    let runner_inst = runner(p, d.clone(), cfg.clone(), use_configured_catalog)?;
+    let runner_inst = runner(p, review_db.clone(), cfg.clone(), use_configured_catalog)?;
     let res = runner_inst
         .run_task_opts(
             freedas_session::RunOpts {
@@ -3643,7 +3652,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
         std::fs::write(out_path, &r.text)?;
     }
     if format == "json" {
-        emit_json_review_completion(d, &r);
+        emit_json_review_completion(&review_db, &r);
     } else {
         println!("{}", r.text);
     }
@@ -6064,6 +6073,7 @@ mod tests {
                 format: "json",
                 color: "never",
                 output_last_message: None,
+                ephemeral: false,
                 image: missing_run.image.clone(),
                 output_schema: None,
                 title: None,
@@ -6190,6 +6200,118 @@ mod tests {
             .unwrap();
         let code = rt.block_on(run_mcp_debug(&p, &cfg, "broken")).unwrap();
         assert_eq!(code, 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn review_ephemeral_flag_parses_and_skips_persistent_db() {
+        let parsed = Cli::parse_from(["freedas", "review", "--ephemeral", "--uncommitted"]);
+        let Some(Commands::Review {
+            target, ephemeral, ..
+        }) = parsed.command.clone()
+        else {
+            panic!("expected Commands::Review");
+        };
+        assert!(ephemeral);
+
+        let dir = temp_dir("review-ephemeral");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "t@t.t"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let d = Arc::new(Db::open(&p.db_path()).unwrap());
+        let pid = d.ensure_project(&root).unwrap();
+        let mut cfg = config::Config::default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Ephemeral review must never persist a session row into the on-disk Db.
+        let _ = rt.block_on(execute_review(ReviewRunParams {
+            cli: &parsed,
+            p: &p,
+            d: &d,
+            cfg: &mut cfg,
+            project_root: &root,
+            target: target.clone(),
+            format: "text",
+            color: "never",
+            output_last_message: None,
+            ephemeral: true,
+            image: Vec::new(),
+            output_schema: None,
+            title: None,
+            agent: None,
+            model: Some("missing_provider/m".into()),
+            variant: None,
+            auto: true,
+            manual: false,
+        }));
+        assert!(
+            d.list_sessions_filtered(&pid, 50, true, false)
+                .unwrap()
+                .is_empty(),
+            "ephemeral review must not write to persistent Db"
+        );
+
+        // Non-ephemeral review records its session in the persistent Db.
+        let _ = rt.block_on(execute_review(ReviewRunParams {
+            cli: &parsed,
+            p: &p,
+            d: &d,
+            cfg: &mut cfg,
+            project_root: &root,
+            target,
+            format: "text",
+            color: "never",
+            output_last_message: None,
+            ephemeral: false,
+            image: Vec::new(),
+            output_schema: None,
+            title: None,
+            agent: None,
+            model: Some("missing_provider/m".into()),
+            variant: None,
+            auto: true,
+            manual: false,
+        }));
+        assert_eq!(
+            d.list_sessions_filtered(&pid, 50, true, false)
+                .unwrap()
+                .len(),
+            1,
+            "non-ephemeral review should persist its session"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

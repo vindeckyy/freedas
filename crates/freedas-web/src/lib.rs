@@ -68,6 +68,20 @@ mod tests {
         assert!(INDEX_HTML.contains("prefers-reduced-motion: reduce"));
         assert!(INDEX_HTML.contains(":focus-visible"));
         assert!(INDEX_HTML.contains("cursor: pointer"));
+        assert_eq!(
+            INDEX_HTML.matches("<main").count(),
+            1,
+            "expected exactly one <main> landmark in DOM"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("</main>").count(),
+            1,
+            "expected exactly one </main> closing tag"
+        );
+        assert!(
+            INDEX_HTML.contains("Skip to main content"),
+            "missing skip link"
+        );
         // Parity widgets
         for id in [
             "diff-panel",
@@ -76,10 +90,15 @@ mod tests {
             "variant-select",
             "perm-prefix",
             "question-dialog",
+            "auth-dialog",
+            "auth-token-input",
+            "slash-hints",
             "theme-toggle",
         ] {
             assert!(INDEX_HTML.contains(id), "missing widget id {id}");
         }
+        assert!(INDEX_HTML.contains("sessionStorage"));
+        assert!(INDEX_HTML.contains("refreshAll"));
         // Strict antislop check
         assert!(!INDEX_HTML.contains('\u{2014}'), "em dash forbidden");
         assert!(!INDEX_HTML.contains("linear-gradient"));
@@ -105,6 +124,7 @@ mod tests {
         let harness = r##"
 const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
 const storage = new Map();
+const sessionMap = new Map();
 const elements = new Map();
 let activeId = null;
 
@@ -197,12 +217,18 @@ globalThis.localStorage = {
   setItem: (k, v) => storage.set(k, String(v)),
   removeItem: (k) => storage.delete(k),
 };
+globalThis.sessionStorage = {
+  getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+  setItem: (k, v) => sessionMap.set(k, String(v)),
+  removeItem: (k) => sessionMap.delete(k),
+};
 globalThis.location = { hash: "#/", pathname: "/" };
 globalThis.window = {
   addEventListener() {},
   removeEventListener() {},
   location: globalThis.location,
   localStorage: globalThis.localStorage,
+  sessionStorage: globalThis.sessionStorage,
 };
 
 const apiCalls = [];
@@ -230,7 +256,8 @@ function runSpa() {
     globalThis.__testSpa = {
       state, connect, closeEventStream, probeEvents, loadDiff, submitPrompt, route, PAGES,
       syncComposerModelForSession, renderToolPart, loadSessionModels,
-      selectSession, revertLastTurn, redoLastTurn, askQuestion, setStatus
+      selectSession, revertLastTurn, redoLastTurn, askQuestion, setStatus,
+      refreshAll, controlToken
     };`)();
   return globalThis.__testSpa;
 }
@@ -495,6 +522,81 @@ function runSpa() {
   globalThis.setTimeout = origSetTimeout;
   globalThis.EventSource = origEventSource;
   storage.delete("freedas.token");
+  sessionMap.delete("freedas.token");
+
+  // 14. 401 API/SSE opens auth dialog; connect saves token to sessionStorage, retries refreshAll(), and opens SSE.
+  let sseOpenedAfterAuth = false;
+  globalThis.setTimeout = () => 1;
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    const auth = (options.headers && options.headers.authorization) || "";
+    if (u === "/global/health") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({ healthy: true, version: "0.1.0" }),
+      };
+    }
+    if (auth !== "Bearer tok_session_999") {
+      return {
+        ok: false, status: 401, statusText: "Unauthorized",
+        headers: { get: () => "application/json" },
+        text: async () => "{\"error\":\"unauthorized\"}",
+        json: async () => ({ error: "unauthorized" }),
+      };
+    }
+    if (u === "/event") {
+      sseOpenedAfterAuth = true;
+      return {
+        ok: true, status: 200,
+        headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/event-stream" : null) },
+        body: {
+          getReader() { return { async read() { return { value: undefined, done: true }; }, cancel() {} }; },
+          cancel() {},
+        },
+      };
+    }
+    if (u.startsWith("/session")) {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [],
+      };
+    }
+    return {
+      ok: true, status: 200, headers: { get: () => "application/json" },
+      json: async () => [],
+    };
+  };
+  element("auth-dialog").open = false;
+  const authFlowSpa = runSpa();
+  await flush();
+  assert(element("auth-dialog").open === true, "expected 401 on init to open auth-dialog");
+  assert(element("conn").textContent === "auth required", "expected conn='auth required'");
+  element("auth-token-input").value = "tok_session_999";
+  await new Promise((r) => origSetTimeout(r, 5));
+  element("auth-form").dispatchEvent("submit", { preventDefault() {} });
+  await new Promise((r) => origSetTimeout(r, 25));
+  authFlowSpa.closeEventStream();
+  assert(sessionMap.get("freedas.token") === "tok_session_999", "expected token saved to sessionStorage");
+  assert(!storage.has("freedas.token"), "server token should save to sessionStorage, not localStorage");
+  assert(element("auth-dialog").open === false, "expected auth-dialog to close after refreshAll succeeds");
+  assert(sseOpenedAfterAuth === true, "expected authenticated /event SSE connection after login");
+  sessionMap.delete("freedas.token");
+  globalThis.fetch = origFetch;
+  globalThis.setTimeout = origSetTimeout;
+
+  // 15. Slash-command autocomplete hints in #prompt.
+  const promptEl = element("prompt");
+  const hintsEl = element("slash-hints");
+  promptEl.value = "/mo";
+  promptEl.dispatchEvent("input", {});
+  assert(hintsEl.hidden === false, "expected slash-hints visible when typing /mo");
+  assert(hintsEl.children.length >= 2, "expected /model and /models suggestions");
+  promptEl.dispatchEvent("keydown", { key: "Tab", preventDefault() {} });
+  assert(promptEl.value === "/model ", "expected Tab to complete '/model ', got " + promptEl.value);
+  assert(hintsEl.hidden === true, "expected slash-hints hidden after Tab completion");
+  promptEl.value = "plain message";
+  promptEl.dispatchEvent("input", {});
+  assert(hintsEl.hidden === true, "expected slash-hints hidden for non-slash input");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

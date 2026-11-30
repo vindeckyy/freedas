@@ -351,7 +351,7 @@ pub fn provider_for_model_config(
 }
 
 /// Resolve credentials (env, `credentials.json`, `oauth.json`, and custom config)
-/// and construct a [`Provider`] in one step.
+/// and construct a [`Provider`] in one step (single-read snapshot).
 pub fn provider_for_auth(
     data_dir: &std::path::Path,
     provider_id: &str,
@@ -359,19 +359,37 @@ pub fn provider_for_auth(
     gateway_base: &str,
     custom: Option<&freedas_core::config::CustomProviderConfig>,
 ) -> Option<std::sync::Arc<dyn Provider>> {
-    let canonical = credentials::normalize_provider_id(provider_id);
-    let mut key = oauth::credential_key_for(data_dir, provider_id);
-    if key.is_none() && canonical == "openai-codex" {
-        key = credentials::api_key_for(data_dir, "openai");
+    AuthSnapshot::load(data_dir).provider_for_auth(provider_id, model_id, gateway_base, custom)
+}
+
+impl AuthSnapshot {
+    /// Construct a [`Provider`] from this snapshot without re-reading credential files.
+    pub fn provider_for_auth(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        gateway_base: &str,
+        custom: Option<&freedas_core::config::CustomProviderConfig>,
+    ) -> Option<std::sync::Arc<dyn Provider>> {
+        let canonical = credentials::normalize_provider_id(provider_id);
+        let mut key = self.credential_key_for(provider_id);
+        if key.is_none() && canonical == "openai-codex" {
+            key = self.api_key_for("openai");
+        }
+        let account_id = if canonical == "openai-codex" {
+            self.oauth_account_id("openai-codex")
+        } else {
+            None
+        };
+        provider_for_model_config_inner(
+            provider_id,
+            model_id,
+            key,
+            account_id,
+            gateway_base,
+            custom,
+        )
     }
-    let account_id = if canonical == "openai-codex" {
-        oauth::load_oauth(data_dir)
-            .ok()
-            .and_then(|map| map.get("openai-codex").and_then(|c| c.account_id.clone()))
-    } else {
-        None
-    };
-    provider_for_model_config_inner(provider_id, model_id, key, account_id, gateway_base, custom)
 }
 
 fn provider_for_model_config_inner(
@@ -2488,9 +2506,10 @@ pub mod oauth;
 pub mod responses;
 
 pub use auth_status::{
-    ActiveAuthStatus, AuthSource, LoginMethodInfo, LoginMethodKind, ProviderAuthStatus,
-    active_auth_status, configured_catalog, configured_catalog_with_home, configured_providers,
-    discover_local_models, is_provider_configured, known_provider_ids, provider_login_methods,
+    ActiveAuthStatus, AuthSnapshot, AuthSource, LoginMethodInfo, LoginMethodKind,
+    ProviderAuthStatus, active_auth_status, configured_catalog, configured_catalog_with_home,
+    configured_providers, discover_local_models, is_provider_configured, known_provider_ids,
+    provider_login_methods,
 };
 pub use credentials::{
     SaveKeyOutcome, masked_key_preview, normalize_provider_id, save_api_key,

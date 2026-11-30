@@ -16,7 +16,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/archive` - Archive the current session.
 - `/unarchive [id]` - Restore an archived session (defaults to the active session id).
 - `/delete [id]` - Delete the current or specified session.
-- `/compact` - Compact the conversation. Alias: `/summarize`.
+- `/compact [focus]` - Compact the conversation (with optional focus instructions). Alias: `/summarize`.
 - `/recap` - Summarize the current session without mutating history.
 - `/btw <question>` - Ask an ephemeral side question without mutating history. Alias: `/side`.
 - `/goal [text|clear]` - Set, view, or clear the persistent session goal.
@@ -48,7 +48,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 
 ## Model, sandbox, and permissions
 
-- `/model` - Open the model picker (`Tab`/`Shift+Tab` cycles reasoning variants).
+- `/model` - Open the model picker (`Tab`/`Shift+Tab` cycles reasoning variants). Alias: `/models`.
 - `/variants` - Switch the model variant.
 - `/permissions` - Choose how tool permissions ask: `bypass`, `auto`, or `ask`; the choice is saved to the global config.
 - `/sandbox [read-only|workspace-write|full-access]` - Inspect or change the session sandbox policy.
@@ -102,5 +102,5 @@ definitions or skills with the same name are ignored: `new`, `clear`,
 `logout`, `credits`, `usage`, `workspace`, `billing`, `org`, `orgs`,
 `switch-org`, `remote`, `rc`, `update`, `code-standards`, `ui-standards`,
 `review`, `standards-review`, `standards-audit`, `ui-review`, `ui-audit`,
-`quick-plan`, `plan-quick`, `deep-plan`, `plan-deep` (`statusline` and
-`models` are reserved in the namespace without dedicated TUI handlers).
+`quick-plan`, `plan-quick`, `deep-plan`, `plan-deep` (`statusline` is reserved in
+the namespace without a dedicated TUI handler).
