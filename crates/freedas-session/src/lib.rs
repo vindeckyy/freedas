@@ -4580,19 +4580,17 @@ fn explicit_preference(prompt: &str) -> Option<String> {
     (text.chars().count() >= 12).then(|| text.chars().take(500).collect())
 }
 
-/// Existing files the prompt names (as `@path`, `path`, or `'path'`): the
-/// model almost always reads them first, so they are prefetched while it
-/// streams. Canonicalized so they key-match `resolve_path` inside `read`.
+/// Existing files the prompt names (as `@"path with spaces"`, `@path`, `path`,
+/// or `'path'`): the model almost always reads them first, so they are
+/// prefetched while it streams. Canonicalized so they key-match `resolve_path`
+/// inside `read`.
 fn prefetch_candidates(prompt: &str, root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
-    for token in prompt
-        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '@' | '~')))
-    {
-        let t = token.trim_start_matches('@');
-        if t.len() < 2 || t.len() > 256 {
-            continue;
+    let mut push_candidate = |raw: &str| {
+        if raw.len() < 2 || raw.len() > 256 || out.len() >= freedas_tools::PREFETCH_MAX_FILES {
+            return;
         }
-        let p = std::path::Path::new(t);
+        let p = std::path::Path::new(raw);
         let abs = if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -4604,6 +4602,57 @@ fn prefetch_candidates(prompt: &str, root: &std::path::Path) -> Vec<std::path::P
         {
             out.push(canon);
         }
+    };
+
+    // Scan quoted `@"..."` mentions first so paths with spaces are preserved intact.
+    let mut rest = prompt;
+    while let Some(pos) = rest.find("@\"") {
+        let prefix_ok = pos == 0
+            || rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        let after = &rest[pos + 2..];
+        if !prefix_ok {
+            rest = after;
+            continue;
+        }
+        let mut unquoted = String::new();
+        let mut chars = after.char_indices();
+        let mut end_idx = None;
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\n' {
+                end_idx = Some(idx);
+                break;
+            }
+            if ch == '\\'
+                && let Some((_, next)) = chars.next()
+            {
+                if next == '"' {
+                    unquoted.push('"');
+                } else {
+                    unquoted.push('\\');
+                    unquoted.push(next);
+                }
+                continue;
+            }
+            if ch == '"' {
+                push_candidate(&unquoted);
+                end_idx = Some(idx + 1);
+                break;
+            }
+            unquoted.push(ch);
+        }
+        rest = match end_idx {
+            Some(idx) => &after[idx..],
+            None => "",
+        };
+    }
+
+    for token in prompt
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '@' | '~')))
+    {
+        push_candidate(token.trim_start_matches('@'));
     }
     out.truncate(freedas_tools::PREFETCH_MAX_FILES);
     out
@@ -5759,8 +5808,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("a.txt"), "x").unwrap();
-        let hits = prefetch_candidates("explain @a.txt and missing.rs please", root);
-        assert_eq!(hits, vec![root.join("a.txt").canonicalize().unwrap()]);
+        std::fs::write(root.join("my notes.md"), "y").unwrap();
+        let hits = prefetch_candidates(
+            "explain @a.txt and @\"my notes.md\" and missing.rs please",
+            root,
+        );
+        assert_eq!(
+            hits,
+            vec![
+                root.join("my notes.md").canonicalize().unwrap(),
+                root.join("a.txt").canonicalize().unwrap(),
+            ]
+        );
         assert!(prefetch_candidates("no files here", root).is_empty());
     }
 

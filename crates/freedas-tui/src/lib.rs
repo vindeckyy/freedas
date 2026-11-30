@@ -745,19 +745,39 @@ fn usage_of(db: &Db, project_id: &str) -> (i64, i64, f64) {
 /// Percentage of the session model's context the last request used, when the
 /// model is in the bundled catalog. Unknown models hide the indicator.
 fn context_used_pct(db: &Db, session: Option<&str>) -> Option<u8> {
-    let session = session?;
-    let (provider, id) = {
-        let row = db.session_full(session).ok().flatten()?;
-        (row.model_provider?, row.model_id?)
+    context_usage_detail(db, session, None).0
+}
+
+/// Returns `(used_pct, used_tokens, context_limit)` for the active session/model.
+fn context_usage_detail(
+    db: &Db,
+    session: Option<&str>,
+    model_override: Option<&str>,
+) -> (Option<u8>, Option<u64>, Option<u64>) {
+    let session_model = session
+        .and_then(|sid| db.session_full(sid).ok().flatten())
+        .and_then(|row| Some((row.model_provider?, row.model_id?)));
+    let (provider, id) = if let Some(pair) = session_model {
+        pair
+    } else if let Some((p, i)) = model_override.and_then(|m| m.split_once('/')) {
+        (p.to_string(), i.to_string())
+    } else {
+        return (None, None, None);
     };
-    let context = freedas_catalog::builtin()
+    let Some(context) = freedas_catalog::builtin()
         .iter()
         .find(|m| m.provider == provider && m.id == id)
-        .map(|m| m.context)?;
-    if context == 0 {
-        return None;
-    }
-    let msgs = db.list_messages(session).ok()?;
+        .map(|m| m.context)
+        .filter(|&c| c > 0)
+    else {
+        return (None, None, None);
+    };
+    let Some(sid) = session else {
+        return (None, None, Some(context));
+    };
+    let Ok(msgs) = db.list_messages(sid) else {
+        return (None, None, Some(context));
+    };
     let comp_idx = msgs
         .iter()
         .rposition(|m| m.role == "system" && m.metadata.contains("\"compaction\":true"));
@@ -768,19 +788,155 @@ fn context_used_pct(db: &Db, session: Option<&str>) -> Option<u8> {
             .and_then(|u| serde_json::from_str::<serde_json::Value>(u).ok())
             .and_then(|v| v["input"].as_u64())
     }) {
-        return Some((input.saturating_mul(100) / context).min(100) as u8);
+        let pct = (input.saturating_mul(100) / context).min(100) as u8;
+        return (Some(pct), Some(input), Some(context));
     }
     if comp_idx.is_some()
-        && let Ok(Some((_, raw_data))) = db.latest_compaction(session)
+        && let Ok(Some((_, raw_data))) = db.latest_compaction(sid)
     {
         let summary = serde_json::from_str::<serde_json::Value>(&raw_data)
             .ok()
             .and_then(|v| v["summary"].as_str().map(str::to_string))
             .unwrap_or(raw_data);
         let est_tokens = (summary.len() as u64).div_ceil(4);
-        return Some((est_tokens.saturating_mul(100) / context).min(100) as u8);
+        let pct = (est_tokens.saturating_mul(100) / context).min(100) as u8;
+        return (Some(pct), Some(est_tokens), Some(context));
     }
-    None
+    (None, None, Some(context))
+}
+
+fn format_context_bar(pct: Option<u8>, width: usize) -> String {
+    let width = width.max(4);
+    match pct {
+        Some(p) => {
+            let clamped = p.min(100);
+            let filled = ((clamped as usize) * width + 50) / 100;
+            let empty = width.saturating_sub(filled);
+            format!("[{}{}] {clamped}%", "█".repeat(filled), "░".repeat(empty))
+        }
+        None => format!("[{}] --%", "░".repeat(width)),
+    }
+}
+
+struct StatusSummaryInput<'a> {
+    session: Option<&'a str>,
+    project_root: &'a std::path::Path,
+    branch: &'a str,
+    agent: &'a str,
+    collab_mode: &'a str,
+    model: Option<&'a str>,
+    variant: Option<&'a str>,
+    auth_providers: &'a [freedas_provider::ProviderAuthStatus],
+    context_pct: Option<u8>,
+    context_used_tokens: Option<u64>,
+    context_limit: Option<u64>,
+    usage: (i64, i64, f64),
+    permission_mode: &'a str,
+    trust_project_code: bool,
+    cfg: &'a Config,
+    mcp_statuses: &'a [freedas_mcp::ServerStatus],
+    disabled_mcps: &'a [String],
+    relay_running: bool,
+    bg_jobs_count: usize,
+}
+
+fn format_status_lines(input: &StatusSummaryInput<'_>) -> Vec<String> {
+    let active_provs: Vec<String> = input
+        .auth_providers
+        .iter()
+        .filter(|p| p.enabled && !p.expired)
+        .map(|p| format!("{} ({})", p.provider, p.detail))
+        .collect();
+    let auth_text = if active_provs.is_empty() {
+        "none (run /login)".to_string()
+    } else {
+        active_provs.join(", ")
+    };
+
+    let ctx_bar = format_context_bar(input.context_pct, 12);
+    let ctx_tokens = match (input.context_used_tokens, input.context_limit) {
+        (Some(used), Some(limit)) => format!(
+            " ({}/{})",
+            view::short_tokens(used as i64),
+            view::short_tokens(limit as i64)
+        ),
+        (None, Some(limit)) => format!(" (0/{})", view::short_tokens(limit as i64)),
+        _ => String::new(),
+    };
+    let (tok_in, tok_out, cost) = input.usage;
+    let tok_total = tok_in.saturating_add(tok_out);
+
+    let workspace = input.cfg.workspace.as_deref().unwrap_or("personal");
+    let roots = if input.cfg.sandbox.writable_roots.is_empty() {
+        "project root only".to_string()
+    } else {
+        input.cfg.sandbox.writable_roots.join(", ")
+    };
+
+    let mcp_summary = if input.mcp_statuses.is_empty() {
+        "0 configured".to_string()
+    } else {
+        let mut enabled_count = 0usize;
+        let mut off_count = 0usize;
+        let details: Vec<String> = input
+            .mcp_statuses
+            .iter()
+            .map(|s| {
+                let off = s.state == "disabled" || input.disabled_mcps.iter().any(|d| d == &s.name);
+                if off {
+                    off_count += 1;
+                    format!("{} (off)", s.name)
+                } else {
+                    enabled_count += 1;
+                    format!("{} ({})", s.name, mcp_state_label(&s.state))
+                }
+            })
+            .collect();
+        format!(
+            "{} configured ({enabled_count} on, {off_count} off): {}",
+            input.mcp_statuses.len(),
+            details.join(", ")
+        )
+    };
+
+    vec![
+        "── Status ──".into(),
+        format!(
+            "  session     : {} | agent={} | mode={} | project={} ({})",
+            input.session.unwrap_or("new"),
+            input.agent,
+            input.collab_mode,
+            input.project_root.display(),
+            input.branch,
+        ),
+        format!(
+            "  model       : {} | auth={auth_text}",
+            view::model_label(input.model, input.variant),
+        ),
+        format!(
+            "  context     : {ctx_bar}{ctx_tokens} | tokens: in={tok_in} out={tok_out} total={tok_total} cost=${cost:.4}",
+        ),
+        format!(
+            "  permissions : {} | trust={} | sandbox={}/{} (net={})",
+            input.permission_mode,
+            if input.trust_project_code {
+                "trusted"
+            } else {
+                "untrusted"
+            },
+            input.cfg.sandbox.mode,
+            input.cfg.sandbox.policy,
+            input.cfg.sandbox.network,
+        ),
+        format!("  workspace   : {workspace} | writable_roots={roots}"),
+        format!("  mcp         : {mcp_summary}"),
+        format!(
+            "  runtime     : relay={} | snapshots={} | bg_jobs={}",
+            if input.relay_running { "on" } else { "off" },
+            if input.cfg.snapshots { "on" } else { "off" },
+            input.bg_jobs_count,
+        ),
+    ]
 }
 
 /// Most recent submitted prompts matching `query`, newest first.
@@ -1133,6 +1289,7 @@ pub fn run_with_ready_extra(
 
 /// One slash command, resolved from built-ins, `.freedas/commands/*.md`,
 /// skills, and MCP prompts.
+#[derive(Clone)]
 struct SlashCommand {
     name: String,
     description: String,
@@ -1250,7 +1407,10 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("archive", "archive the current session"),
         ("unarchive", "unarchive a session"),
         ("delete", "delete the current or specified session"),
-        ("compact", "summarize older messages (alias: summarize)"),
+        (
+            "compact",
+            "summarize older messages with optional focus (alias: summarize)",
+        ),
         (
             "recap",
             "summarize current session without mutating history",
@@ -1609,6 +1769,7 @@ fn mcp_state_label(state: &str) -> &str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_picker(
     kind: popup::Kind,
     paths: &Paths,
@@ -1617,14 +1778,11 @@ fn open_picker(
     disabled: &[String],
     active_agent: &str,
     active_model: Option<&str>,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
 ) -> popup::Picker {
     match kind {
         popup::Kind::Models => {
-            let models = freedas_provider::configured_catalog_with_home(
-                &paths.data_dir,
-                Some(&paths.home),
-                Some(cfg),
-            );
+            let models = auth_snapshot.configured_catalog_with_home(Some(&paths.home), Some(cfg));
             let mut picker = popup::Picker::new(
                 kind,
                 "Models",
@@ -1935,6 +2093,121 @@ fn init_section(root: &std::path::Path) -> String {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InitOutcome {
+    AlreadyExists {
+        path: std::path::PathBuf,
+        lines: usize,
+    },
+    RefusedSymlink {
+        path: std::path::PathBuf,
+    },
+    RunAgent {
+        prompt: String,
+    },
+    WroteScaffold {
+        lines: usize,
+        section: String,
+    },
+    Error(String),
+}
+
+fn init_agent_prompt(
+    root: &std::path::Path,
+    existing: Option<&str>,
+    extra_instructions: Option<&str>,
+) -> String {
+    let mut prompt = format!(
+        "Generate a concise, accurate AGENTS.md file at `{}` for this repository.\n\
+         First inspect the repository layout, manifests (such as Cargo.toml, package.json, \
+         pyproject.toml, go.mod, Makefile), scripts, and docs using read-only tools.\n\
+         Include only verified facts from files you read: project layout/architecture, exact \
+         build/test/lint/format commands, and key coding or safety conventions.\n\
+         Keep AGENTS.md focused, practical, and free of filler.",
+        root.join("AGENTS.md").display()
+    );
+    if let Some(cur) = existing
+        && !cur.trim().is_empty()
+    {
+        prompt.push_str(
+            "\n\nAn existing AGENTS.md is already present. Read it first, preserve accurate \
+             user-authored rules/notes, and update or expand sections to match the current codebase.",
+        );
+    }
+    if let Some(extra) = extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!("\n\nAdditional focus: {extra}"));
+    }
+    prompt
+}
+
+fn merge_init_scaffold(existing: &str, section: &str) -> String {
+    match (
+        existing.find("<!-- freedas:init:begin -->"),
+        existing.find("<!-- freedas:init:end -->"),
+    ) {
+        (Some(a), Some(b)) if a < b => {
+            let end = b + "<!-- freedas:init:end -->".len();
+            format!("{}{}", &existing[..a], section) + &existing[end..]
+        }
+        _ if existing.is_empty() => section.to_string(),
+        _ => format!("{existing}\n\n{section}"),
+    }
+}
+
+fn resolve_init_action(project_root: &std::path::Path, args: &str, signed_in: bool) -> InitOutcome {
+    let agents_md = project_root.join("AGENTS.md");
+    let mut force = false;
+    let mut extra_tokens = Vec::new();
+    for tok in args.split_whitespace() {
+        if matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "--force" | "-f" | "force" | "overwrite" | "update"
+        ) {
+            force = true;
+        } else {
+            extra_tokens.push(tok);
+        }
+    }
+    let extra = (!extra_tokens.is_empty()).then(|| extra_tokens.join(" "));
+
+    let existing = match std::fs::symlink_metadata(&agents_md) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return InitOutcome::RefusedSymlink { path: agents_md };
+        }
+        Ok(_) => match std::fs::read_to_string(&agents_md) {
+            Ok(body) => Some(body),
+            Err(e) => return InitOutcome::Error(e.to_string()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return InitOutcome::Error(e.to_string()),
+    };
+
+    if let Some(ref body) = existing
+        && !force
+    {
+        return InitOutcome::AlreadyExists {
+            path: agents_md,
+            lines: body.lines().count(),
+        };
+    }
+
+    if signed_in {
+        return InitOutcome::RunAgent {
+            prompt: init_agent_prompt(project_root, existing.as_deref(), extra.as_deref()),
+        };
+    }
+
+    let section = init_section(project_root);
+    let merged = merge_init_scaffold(existing.as_deref().unwrap_or(""), &section);
+    match std::fs::write(&agents_md, &merged) {
+        Ok(()) => InitOutcome::WroteScaffold {
+            lines: merged.lines().count(),
+            section,
+        },
+        Err(e) => InitOutcome::Error(e.to_string()),
+    }
+}
+
 /// Render a session as Markdown for `/export`.
 fn markdown_export(db: &Db, session_id: &str) -> String {
     let mut out = format!("# Session {session_id}\n\n");
@@ -2017,24 +2290,82 @@ fn save_setting(paths: &Paths, path: &str, value: serde_json::Value) -> Result<C
     save_setting_with(paths, &Default::default(), path, value).map(|(cfg, _)| cfg)
 }
 
+fn ensure_commands<'a>(
+    slot: &'a mut Option<Vec<SlashCommand>>,
+    project_root: &std::path::Path,
+    paths: &Paths,
+    extra_skill_dirs: &[String],
+    trust_project: bool,
+) -> &'a [SlashCommand] {
+    slot.get_or_insert_with(|| {
+        discover_commands(project_root, paths, extra_skill_dirs, trust_project)
+    })
+}
+
+fn ensure_runner(
+    slot: &mut Option<Arc<freedas_session::Runner>>,
+    db: &Arc<Db>,
+    paths: &Paths,
+    cfg: &Config,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
+) -> Arc<freedas_session::Runner> {
+    slot.get_or_insert_with(|| {
+        Arc::new(freedas_session::Runner::with_auth_snapshot(
+            db.clone(),
+            paths.clone(),
+            cfg.clone(),
+            auth_snapshot,
+        ))
+    })
+    .clone()
+}
+
+fn refresh_auth_state(
+    paths: &Paths,
+    cfg: &Config,
+    db: &Arc<Db>,
+    auth_snapshot: &mut freedas_provider::AuthSnapshot,
+    auth_status: &mut freedas_provider::ActiveAuthStatus,
+    runner: &mut Option<Arc<freedas_session::Runner>>,
+    slash_arg_cache: &mut SlashArgCache,
+) -> bool {
+    *auth_snapshot = freedas_provider::AuthSnapshot::load(&paths.data_dir);
+    *auth_status = auth_snapshot.active_status(Some(cfg));
+    if runner.is_some() {
+        *runner = Some(Arc::new(freedas_session::Runner::with_auth_snapshot(
+            db.clone(),
+            paths.clone(),
+            cfg.clone(),
+            auth_snapshot,
+        )));
+    }
+    slash_arg_cache.invalidate();
+    auth_status.signed_in
+}
+
 /// Adopt a reloaded config in the UI and the runner; callers keep the old one
 /// when `save_setting_with` fails.
+#[allow(clippy::too_many_arguments)]
 fn reload_into(
     cfg: &mut Config,
     layers: &mut Vec<freedas_core::config::ConfigLayerInfo>,
-    runner: &mut Arc<freedas_session::Runner>,
+    runner: &mut Option<Arc<freedas_session::Runner>>,
     paths: &Paths,
     db: &Arc<Db>,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
     next: Config,
     next_layers: Vec<freedas_core::config::ConfigLayerInfo>,
 ) {
     *cfg = next;
     *layers = next_layers;
-    *runner = Arc::new(freedas_session::Runner::with_builtin_catalog(
-        db.clone(),
-        paths.clone(),
-        cfg.clone(),
-    ));
+    if runner.is_some() {
+        *runner = Some(Arc::new(freedas_session::Runner::with_auth_snapshot(
+            db.clone(),
+            paths.clone(),
+            cfg.clone(),
+            auth_snapshot,
+        )));
+    }
 }
 
 /// Persist a setting and hand the reloaded config to the UI and the runner.
@@ -2043,7 +2374,8 @@ fn reload_into(
 fn apply_setting(
     cfg: &mut Config,
     layers: &mut Vec<freedas_core::config::ConfigLayerInfo>,
-    runner: &mut Arc<freedas_session::Runner>,
+    runner: &mut Option<Arc<freedas_session::Runner>>,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
     panel: &mut config_panel::Panel,
     paths: &Paths,
     load_opts: &freedas_core::config::LoadOptions,
@@ -2053,7 +2385,16 @@ fn apply_setting(
 ) -> bool {
     match save_setting_with(paths, load_opts, path, value) {
         Ok((next, next_layers)) => {
-            reload_into(cfg, layers, runner, paths, db, next, next_layers);
+            reload_into(
+                cfg,
+                layers,
+                runner,
+                paths,
+                db,
+                auth_snapshot,
+                next,
+                next_layers,
+            );
             panel.editing = None;
             panel.reload(cfg);
             panel.notice = Some((format!("saved {path}"), Instant::now()));
@@ -2062,6 +2403,98 @@ fn apply_setting(
         Err(e) => {
             panel.notice = Some((format!("not saved: {e}"), Instant::now()));
             false
+        }
+    }
+}
+
+fn model_supports_variant(
+    catalog: &[freedas_catalog::ModelInfo],
+    model_id: &str,
+    variant: &str,
+) -> bool {
+    freedas_catalog::get_model(catalog, model_id)
+        .or_else(|| freedas_catalog::get_model(freedas_catalog::builtin(), model_id))
+        .is_some_and(|m| m.variants.iter().any(|v| v == variant))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_model_command(
+    arg: &str,
+    catalog: &[freedas_catalog::ModelInfo],
+    paths: &Paths,
+    load_opts: &freedas_core::config::LoadOptions,
+    db: &Arc<Db>,
+    cfg: &mut Config,
+    layers: &mut Vec<freedas_core::config::ConfigLayerInfo>,
+    runner: &mut Option<Arc<freedas_session::Runner>>,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
+    model: &mut Option<String>,
+    variant: &mut Option<String>,
+    transcript: &mut Transcript,
+) {
+    if let Err(e) = freedas_core::config::check_model(arg) {
+        transcript.push(format!("invalid model: {e}"));
+        return;
+    }
+    let state_unsupported = variant
+        .as_deref()
+        .is_some_and(|v| !model_supports_variant(catalog, arg, v));
+    let config_unsupported = cfg
+        .variant
+        .as_deref()
+        .is_some_and(|v| !model_supports_variant(catalog, arg, v));
+
+    match save_setting_with(paths, load_opts, "model", serde_json::json!(arg)) {
+        Ok((next, next_layers)) => {
+            reload_into(
+                cfg,
+                layers,
+                runner,
+                paths,
+                db,
+                auth_snapshot,
+                next,
+                next_layers,
+            );
+            *model = Some(arg.to_string());
+            let mut cleared = false;
+            if state_unsupported {
+                *variant = None;
+                cleared = true;
+            }
+            if state_unsupported || config_unsupported {
+                match save_setting_with(paths, load_opts, "variant", serde_json::Value::Null) {
+                    Ok((next2, next_layers2)) => {
+                        reload_into(
+                            cfg,
+                            layers,
+                            runner,
+                            paths,
+                            db,
+                            auth_snapshot,
+                            next2,
+                            next_layers2,
+                        );
+                    }
+                    Err(e) => transcript.push(format!("variant not cleared: {e}")),
+                }
+            }
+            if cleared {
+                transcript.push(format!("model -> {arg} (variant cleared)"));
+            } else {
+                transcript.push(format!("model -> {arg}"));
+            }
+        }
+        Err(e) => {
+            *model = Some(arg.to_string());
+            if state_unsupported {
+                *variant = None;
+                transcript.push(format!(
+                    "model -> {arg} (session only: {e}; variant cleared)"
+                ));
+            } else {
+                transcript.push(format!("model -> {arg} (session only: {e})"));
+            }
         }
     }
 }
@@ -2135,7 +2568,7 @@ fn attach_images_to_composer(
 }
 
 /// Insert pasted text into `composer`, extracting local image paths as `[Image #N]`
-/// chips and collapsing >=1000-char pastes into `[Pasted Content N chars]` placeholders.
+/// chips and collapsing >=10-line or >=1000-char pastes into placeholders.
 fn apply_pasted_text(
     raw: &str,
     composer: &mut Composer,
@@ -2271,13 +2704,17 @@ fn slash_arg_rows(
     cfg: &Config,
     db: &Db,
     project_id: &str,
+    auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
 ) -> Vec<popup::Row> {
     match canonical_slash_arg_cmd(cmd) {
-        "model" => freedas_provider::configured_catalog_with_home(
-            &paths.data_dir,
-            Some(&paths.home),
-            Some(cfg),
-        )
+        "model" => match auth_snapshot {
+            Some(snap) => snap.configured_catalog_with_home(Some(&paths.home), Some(cfg)),
+            None => freedas_provider::configured_catalog_with_home(
+                &paths.data_dir,
+                Some(&paths.home),
+                Some(cfg),
+            ),
+        }
         .into_iter()
         .map(|m| {
             popup::detailed_row(
@@ -2451,14 +2888,58 @@ fn is_newline_enter(key: crossterm::event::KeyEvent) -> bool {
 
 fn clear_composer_draft(
     composer: &mut Composer,
+    paste_burst: &mut paste::PasteBurst,
     large_pastes: &mut paste::LargePasteStore,
     attached_images: &mut Vec<std::path::PathBuf>,
     shell_mode: &mut bool,
 ) {
     composer.clear();
+    paste_burst.reset();
     large_pastes.clear();
     attached_images.clear();
     *shell_mode = false;
+}
+
+fn composer_backspace(
+    composer: &mut Composer,
+    large_pastes: &mut paste::LargePasteStore,
+    shell_mode: &mut bool,
+) {
+    if *shell_mode && composer.cursor() == 0 {
+        if composer.text().starts_with('!') {
+            let rest = composer.text().trim_start_matches('!').to_string();
+            composer.set(rest);
+            composer.home();
+        }
+        *shell_mode = composer.text().starts_with('!');
+        large_pastes.prune_missing(composer.text());
+        return;
+    }
+    if composer.cursor() > 0
+        && let Some((start, end)) =
+            large_pastes.placeholder_span_at(composer.text(), composer.cursor() - 1)
+    {
+        composer.delete_range(start, end);
+    } else {
+        composer.backspace();
+    }
+    large_pastes.prune_missing(composer.text());
+    *shell_mode = composer.text().starts_with('!');
+}
+
+fn composer_delete(
+    composer: &mut Composer,
+    large_pastes: &mut paste::LargePasteStore,
+    shell_mode: &mut bool,
+) {
+    if let Some((start, end)) = large_pastes.placeholder_span_at(composer.text(), composer.cursor())
+    {
+        composer.delete_range(start, end);
+    } else {
+        composer.delete();
+    }
+    large_pastes.prune_missing(composer.text());
+    *shell_mode = composer.text().starts_with('!');
 }
 
 fn restore_queued_prompt(
@@ -2586,6 +3067,7 @@ fn handle_ctrl_c_main(
     review_cancel: &Option<tokio_util::sync::CancellationToken>,
     activity: &mut String,
     composer: &mut Composer,
+    paste_burst: &mut paste::PasteBurst,
     large_pastes: &mut paste::LargePasteStore,
     attached_images: &mut Vec<std::path::PathBuf>,
     shell_mode: &mut bool,
@@ -2611,11 +3093,18 @@ fn handle_ctrl_c_main(
         transcript.push("cancelling review…".into());
         CtrlCAction::CancelledReview
     } else if !composer.is_empty()
+        || paste_burst.is_active()
         || *shell_mode
         || !attached_images.is_empty()
         || !large_pastes.is_empty()
     {
-        clear_composer_draft(composer, large_pastes, attached_images, shell_mode);
+        clear_composer_draft(
+            composer,
+            paste_burst,
+            large_pastes,
+            attached_images,
+            shell_mode,
+        );
         *quit_armed = None;
         CtrlCAction::ClearedDraft
     } else if armed {
@@ -2815,7 +3304,11 @@ where
             } else if let Some(picks) = file {
                 let pick = picks[popup::clamp(&picks, *file_selected)];
                 if let Some((start, end, _)) = popup::at_token(&draft, composer.cursor()) {
-                    composer.replace_range(start, end, &format!("@{} ", file_items[pick].value));
+                    composer.replace_range(
+                        start,
+                        end,
+                        &format!("{} ", popup::format_at_mention(&file_items[pick].value)),
+                    );
                 }
             } else if let Some(picks) = skill {
                 let pick = picks[popup::clamp(&picks, *skill_selected)];
@@ -2848,7 +3341,11 @@ where
             } else if let Some(picks) = file {
                 let pick = picks[popup::clamp(&picks, *file_selected)];
                 if let Some((start, end, _)) = popup::at_token(&draft, composer.cursor()) {
-                    composer.replace_range(start, end, &format!("@{} ", file_items[pick].value));
+                    composer.replace_range(
+                        start,
+                        end,
+                        &format!("{} ", popup::format_at_mention(&file_items[pick].value)),
+                    );
                 }
                 CompletionKeyAction::Consumed
             } else if let Some(picks) = skill {
@@ -3140,8 +3637,9 @@ fn handle_cwd_mismatch_cancel(exit_on_cancel: &mut bool) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn sync_startup_onboarding(
-    paths: &Paths,
     cfg: &Config,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
+    startup_auth_status: &mut Option<freedas_provider::ActiveAuthStatus>,
     signed_in: &mut bool,
     pending_login_onboarding: &mut bool,
     trust_prompt: &Option<onboarding::TrustPromptState>,
@@ -3157,9 +3655,15 @@ fn sync_startup_onboarding(
     shell_mode: &mut bool,
 ) -> bool {
     sync_startup_onboarding_with(
-        paths,
-        cfg,
-        || freedas_provider::active_auth_status(&paths.data_dir, Some(cfg)).signed_in,
+        || {
+            let status = startup_auth_status
+                .take()
+                .unwrap_or_else(|| auth_snapshot.active_status(Some(cfg)));
+            let is_signed_in = status.signed_in;
+            let picker = (!is_signed_in)
+                .then(|| onboarding::LoginPickerState::from_auth_status(&status, Some(cfg), true));
+            (is_signed_in, picker)
+        },
         signed_in,
         pending_login_onboarding,
         trust_prompt,
@@ -3178,9 +3682,7 @@ fn sync_startup_onboarding(
 
 #[allow(clippy::too_many_arguments)]
 fn sync_startup_onboarding_with<F>(
-    paths: &Paths,
-    cfg: &Config,
-    mut check_signed_in: F,
+    mut resolve_login: F,
     signed_in: &mut bool,
     pending_login_onboarding: &mut bool,
     trust_prompt: &Option<onboarding::TrustPromptState>,
@@ -3196,7 +3698,7 @@ fn sync_startup_onboarding_with<F>(
     shell_mode: &mut bool,
 ) -> bool
 where
-    F: FnMut() -> bool,
+    F: FnMut() -> (bool, Option<onboarding::LoginPickerState>),
 {
     let mut changed = false;
     if trust_prompt.is_none()
@@ -3205,12 +3707,10 @@ where
         && login_picker.is_none()
         && *pending_login_onboarding
     {
-        *signed_in = check_signed_in();
-        if !*signed_in {
-            *login_picker = Some(onboarding::LoginPickerState::load_onboarding(
-                &paths.data_dir,
-                Some(cfg),
-            ));
+        let (is_signed_in, picker) = resolve_login();
+        *signed_in = is_signed_in;
+        if !*signed_in && let Some(lp) = picker {
+            *login_picker = Some(lp);
             changed = true;
         }
         *pending_login_onboarding = false;
@@ -3259,11 +3759,17 @@ fn event_loop(
         profile: opts.profile.clone(),
         overrides: opts.config_overrides.clone(),
     };
-    let mut runner = Arc::new(freedas_session::Runner::with_builtin_catalog(
-        db.clone(),
-        paths.clone(),
-        cfg.clone(),
-    ));
+    let timing = std::env::var_os("FREEDAS_TUI_TIMING").is_some();
+    let t0 = Instant::now();
+    // Single-read auth snapshot shared across onboarding, status checks,
+    // model pickers, and lazy Runner initialization.
+    let mut auth_snapshot = freedas_provider::AuthSnapshot::load(&paths.data_dir);
+    let mut auth_status = auth_snapshot.active_status(Some(&cfg));
+    let mut startup_auth_status = Some(auth_status.clone());
+    if timing {
+        eprintln!("auth_snapshot: {:?}", t0.elapsed());
+    }
+    let mut runner: Option<Arc<freedas_session::Runner>> = None;
     // Rich interactive approvals (permission w/ suggested_prefix & danger_reason,
     // structured QuestionTool, MCP Elicitation) via ChannelApprover.
     let (interactive_approver, approval_rx) = freedas_session::interactive::channel_approver();
@@ -3397,13 +3903,7 @@ fn event_loop(
         cfg.permission_mode
     };
     let (mut auto, mut manual) = permission_mode.flags();
-    let timing = std::env::var_os("FREEDAS_TUI_TIMING").is_some();
-    let t0 = Instant::now();
-    let mut commands =
-        discover_commands(&project_root, &paths, &cfg.skills, cfg.trust_project_code);
-    if timing {
-        eprintln!("discover_commands: {:?}", t0.elapsed());
-    }
+    let mut commands: Option<Vec<SlashCommand>> = None;
     let mut project_id = project_id;
     let mut transcript = Transcript::new();
     let mut branch = branch_of(&project_root).unwrap_or_else(|| "no git".to_string());
@@ -3463,11 +3963,11 @@ fn event_loop(
     let mut slash_dismissed: Option<String> = None;
     let mut file_dismissed: Option<String> = None;
     let mut skill_dismissed: Option<String> = None;
-    let mut relay_on = relay_state(&paths)["running"].as_bool().unwrap_or(false);
-    let mut relay_checked = Instant::now();
+    let mut relay_on = false;
+    let mut relay_checked: Option<Instant> = None;
+    let mut post_frame1_done = false;
     const ARMED: Duration = Duration::from_secs(3);
-    // Check all auth sources (credentials.json, oauth.json, env vars, local endpoints).
-    let mut signed_in = freedas_provider::active_auth_status(&paths.data_dir, Some(&cfg)).signed_in;
+    let mut signed_in = auth_status.signed_in;
     let mut pending_login_onboarding = !signed_in;
     let at_home = project_root == paths.home;
 
@@ -3643,7 +4143,7 @@ fn event_loop(
                     }),
                     ..Default::default()
                 };
-                let runner = runner.clone();
+                let runner = ensure_runner(&mut runner, &db, &paths, &cfg, &auth_snapshot);
                 let (tx, rx) = mpsc::channel();
                 let token = tokio_util::sync::CancellationToken::new();
                 let run_token = token.clone();
@@ -3847,18 +4347,19 @@ fn event_loop(
             panel.notice = None;
             redraw.mark_dirty();
         }
-        if relay_checked.elapsed() > Duration::from_secs(2) {
+        if post_frame1_done && relay_checked.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
             let next_relay = relay_state(&paths)["running"].as_bool().unwrap_or(false);
             if next_relay != relay_on {
                 relay_on = next_relay;
                 redraw.mark_dirty();
             }
-            relay_checked = now;
+            relay_checked = Some(now);
         }
         redraw.sync_run(run_started, stream_dirty.swap(false, Ordering::AcqRel), now);
         if sync_startup_onboarding(
-            &paths,
             &cfg,
+            &auth_snapshot,
+            &mut startup_auth_status,
             &mut signed_in,
             &mut pending_login_onboarding,
             &trust_prompt,
@@ -3913,6 +4414,29 @@ fn event_loop(
             || settings.is_some();
         sync_inline_viewport(terminal, *alt_screen, modal_open, &mut redraw);
         if redraw.take_redraw() {
+            let draft_now = composer.text();
+            let completions_now = pending_login.is_none()
+                && pending_sync.is_none()
+                && trust_prompt.is_none()
+                && cwd_mismatch.is_none()
+                && login_picker.is_none()
+                && sessions_picker.is_none();
+            let needs_commands = help_open
+                || (completions_now
+                    && (popup::slash_query(draft_now).is_some()
+                        || (!shell_mode
+                            && !draft_now.trim_start().starts_with('/')
+                            && popup::dollar_token(draft_now, composer.cursor()).is_some())));
+            if needs_commands {
+                let _ = ensure_commands(
+                    &mut commands,
+                    &project_root,
+                    &paths,
+                    &cfg.skills,
+                    cfg.trust_project_code,
+                );
+            }
+            let cmds_slice = commands.as_deref().unwrap_or(&[]);
             let unseen = if scroll > 0 {
                 transcript.len().saturating_sub(tail_mark)
             } else {
@@ -4069,7 +4593,15 @@ fn event_loop(
                     .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
                     .and_then(|(cmd, arg, _, _)| {
                         let (rows, picks) = slash_arg_cache.rank_for(cmd, arg, |c| {
-                            slash_arg_rows(c, &paths, &project_root, &cfg, &db, &project_id)
+                            slash_arg_rows(
+                                c,
+                                &paths,
+                                &project_root,
+                                &cfg,
+                                &db,
+                                &project_id,
+                                Some(&auth_snapshot),
+                            )
                         });
                         (!rows.is_empty() && !picks.is_empty()).then_some(())
                     })
@@ -4077,7 +4609,7 @@ fn event_loop(
                 let slash_picks = popup::slash_query(draft)
                     .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
                     .and_then(|query| {
-                        let items = ensure_slash_rows(&mut slash_items, &commands);
+                        let items = ensure_slash_rows(&mut slash_items, cmds_slice);
                         let picks = popup::rank(query, items, popup::MENU_ROWS);
                         (!picks.is_empty()).then_some(picks)
                     });
@@ -4092,7 +4624,7 @@ fn event_loop(
                 .then(|| popup::dollar_token(draft, composer.cursor()))
                 .flatten()
                 .and_then(|(_, _, query)| {
-                    let items = ensure_skill_rows(&mut skill_items, &commands);
+                    let items = ensure_skill_rows(&mut skill_items, cmds_slice);
                     if items.is_empty() {
                         None
                     } else {
@@ -4130,7 +4662,7 @@ fn event_loop(
                     };
                 file_loading_visible = file_loading && completion_visible;
                 if let Some(picks) = &slash_picks {
-                    let items = ensure_slash_rows(&mut slash_items, &commands);
+                    let items = ensure_slash_rows(&mut slash_items, cmds_slice);
                     popup::draw_completion(f, chunks[4], items, picks, slash_selected);
                 } else if slash_arg_active {
                     popup::draw_completion(
@@ -4143,7 +4675,7 @@ fn event_loop(
                 } else if let Some(picks) = &file_picks {
                     popup::draw_completion(f, chunks[4], &file_items, picks, file_selected);
                 } else if let Some(picks) = &skill_picks {
-                    let items = ensure_skill_rows(&mut skill_items, &commands);
+                    let items = ensure_skill_rows(&mut skill_items, cmds_slice);
                     popup::draw_completion(f, chunks[4], items, picks, skill_selected);
                 } else if file_loading {
                     popup::draw_completion_loading(f, chunks[4]);
@@ -4260,7 +4792,7 @@ fn event_loop(
                     shortcuts_scroll = shortcuts_scroll.min(max);
                 }
                 if help_open {
-                    let lines = ensure_help_lines(&mut help_text, &commands);
+                    let lines = ensure_help_lines(&mut help_text, cmds_slice);
                     let max = view::draw_help(f, area, lines, help_scroll);
                     help_scroll = help_scroll.min(max);
                 }
@@ -4302,6 +4834,16 @@ fn event_loop(
                     config_max_scroll = view::draw_config(f, area, panel);
                 }
             })?;
+            if !post_frame1_done {
+                post_frame1_done = true;
+                // Defer non-Frame-1 probes (such as relay status) until after the initial draw.
+                let next_relay = relay_state(&paths)["running"].as_bool().unwrap_or(false);
+                relay_checked = Some(Instant::now());
+                if next_relay != relay_on {
+                    relay_on = next_relay;
+                    redraw.mark_dirty();
+                }
+            }
         }
 
         // Interactive requests from `ChannelApprover` (permissions, QuestionTool, MCP Elicitation).
@@ -4412,11 +4954,16 @@ fn event_loop(
                         }
                         match result {
                             Ok(()) => {
-                                signed_in = freedas_provider::active_auth_status(
-                                    &paths.data_dir,
-                                    Some(&cfg),
-                                )
-                                .signed_in;
+                                signed_in = refresh_auth_state(
+                                    &paths,
+                                    &cfg,
+                                    &db,
+                                    &mut auth_snapshot,
+                                    &mut auth_status,
+                                    &mut runner,
+                                    &mut slash_arg_cache,
+                                );
+                                startup_auth_status = None;
                                 transcript.push(format!("stored credential for {provider}"));
                             }
                             Err(e) => {
@@ -4594,7 +5141,18 @@ fn event_loop(
                     next.text.clone()
                 };
                 transcript.push_user(user_display);
-                let expanded = expand_skill_mentions(&next.text, &commands);
+                let cmds_slice = if next.text.contains('$') {
+                    ensure_commands(
+                        &mut commands,
+                        &project_root,
+                        &paths,
+                        &cfg.skills,
+                        cfg.trust_project_code,
+                    )
+                } else {
+                    commands.as_deref().unwrap_or(&[])
+                };
+                let expanded = expand_skill_mentions(&next.text, cmds_slice);
                 run_prompt!(expanded, auto, next.images);
             }
         }
@@ -4787,6 +5345,7 @@ fn event_loop(
                                                 &mut runner,
                                                 &paths,
                                                 &db,
+                                                &auth_snapshot,
                                                 next_cfg,
                                                 next_layers,
                                             );
@@ -4795,23 +5354,12 @@ fn event_loop(
                                             }
                                             vim_mode = cfg.vim_mode;
                                         } else {
-                                            runner = Arc::new(
-                                                freedas_session::Runner::with_builtin_catalog(
-                                                    db.clone(),
-                                                    paths.clone(),
-                                                    cfg.clone(),
-                                                ),
-                                            );
+                                            runner = None;
                                         }
                                         branch = branch_of(&project_root)
                                             .unwrap_or_else(|| "no git".into());
                                         freedas_skill::invalidate_discovery_cache();
-                                        commands = discover_commands(
-                                            &project_root,
-                                            &paths,
-                                            &cfg.skills,
-                                            cfg.trust_project_code,
-                                        );
+                                        commands = None;
                                         slash_items = None;
                                         skill_items = None;
                                         slash_arg_cache.invalidate();
@@ -4859,8 +5407,9 @@ fn event_loop(
             }
         }
         if sync_startup_onboarding(
-            &paths,
             &cfg,
+            &auth_snapshot,
+            &mut startup_auth_status,
             &mut signed_in,
             &mut pending_login_onboarding,
             &trust_prompt,
@@ -5050,9 +5599,7 @@ fn event_loop(
                             if composer.is_empty() {
                                 break;
                             }
-                            composer.delete();
-                            large_pastes.prune_missing(composer.text());
-                            shell_mode = composer.text().starts_with('!');
+                            composer_delete(&mut composer, &mut large_pastes, &mut shell_mode);
                             continue;
                         }
                     }
@@ -5079,17 +5626,16 @@ fn event_loop(
                                             &mut runner,
                                             &paths,
                                             &db,
+                                            &auth_snapshot,
                                             next_cfg,
                                             next_layers,
                                         );
+                                        auth_status = auth_snapshot.active_status(Some(&cfg));
+                                        signed_in = auth_status.signed_in;
+                                        startup_auth_status = Some(auth_status.clone());
                                     }
                                     freedas_skill::invalidate_discovery_cache();
-                                    commands = discover_commands(
-                                        &project_root,
-                                        &paths,
-                                        &cfg.skills,
-                                        cfg.trust_project_code,
-                                    );
+                                    commands = None;
                                     slash_items = None;
                                     skill_items = None;
                                     slash_arg_cache.invalidate();
@@ -5148,6 +5694,7 @@ fn event_loop(
                                                     &mut runner,
                                                     &paths,
                                                     &db,
+                                                    &auth_snapshot,
                                                     next_cfg,
                                                     next_layers,
                                                 );
@@ -5156,12 +5703,7 @@ fn event_loop(
                                                 .unwrap_or_else(|| "no git".into());
                                             usage = usage_of(&db, &project_id);
                                             freedas_skill::invalidate_discovery_cache();
-                                            commands = discover_commands(
-                                                &project_root,
-                                                &paths,
-                                                &cfg.skills,
-                                                cfg.trust_project_code,
-                                            );
+                                            commands = None;
                                             slash_items = None;
                                             skill_items = None;
                                             slash_arg_cache.invalidate();
@@ -5280,11 +5822,16 @@ fn event_loop(
                                 onboarding::LoginPickerAction::Selected { provider, method } => {
                                     match plan_login_method_dispatch(&method) {
                                         LoginMethodDispatch::LocalNoAuth => {
-                                            signed_in = freedas_provider::active_auth_status(
-                                                &paths.data_dir,
-                                                Some(&cfg),
-                                            )
-                                            .signed_in;
+                                            signed_in = refresh_auth_state(
+                                                &paths,
+                                                &cfg,
+                                                &db,
+                                                &mut auth_snapshot,
+                                                &mut auth_status,
+                                                &mut runner,
+                                                &mut slash_arg_cache,
+                                            );
+                                            startup_auth_status = None;
                                             transcript.push(format!(
                                                 "{provider} uses local endpoint ({}) - no API key needed",
                                                 method.label
@@ -5301,12 +5848,16 @@ fn event_loop(
                                                 &value,
                                             ) {
                                                 Ok(()) => {
-                                                    signed_in =
-                                                        freedas_provider::active_auth_status(
-                                                            &paths.data_dir,
-                                                            Some(&cfg),
-                                                        )
-                                                        .signed_in;
+                                                    signed_in = refresh_auth_state(
+                                                        &paths,
+                                                        &cfg,
+                                                        &db,
+                                                        &mut auth_snapshot,
+                                                        &mut auth_status,
+                                                        &mut runner,
+                                                        &mut slash_arg_cache,
+                                                    );
+                                                    startup_auth_status = None;
                                                     transcript.push(format!(
                                                         "stored credential for {provider} from {env_var}"
                                                     ));
@@ -5398,7 +5949,13 @@ fn event_loop(
                                     let sid2 = sid.clone();
                                     let mid2 = mid.clone();
                                     let root2 = project_root.clone();
-                                    let runner2 = runner.clone();
+                                    let runner2 = ensure_runner(
+                                        &mut runner,
+                                        &db,
+                                        &paths,
+                                        &cfg,
+                                        &auth_snapshot,
+                                    );
                                     let (tx, rx) = mpsc::channel();
                                     let handle = std::thread::spawn(move || {
                                         let rt2 =
@@ -5556,6 +6113,7 @@ fn event_loop(
                                     &mut cfg,
                                     &mut layers,
                                     &mut runner,
+                                    &auth_snapshot,
                                     $panel,
                                     &paths,
                                     &load_opts,
@@ -5563,6 +6121,8 @@ fn event_loop(
                                     $path,
                                     $value,
                                 ) {
+                                    auth_status = auth_snapshot.active_status(Some(&cfg));
+                                    signed_in = auth_status.signed_in;
                                     if let Some(theme) = cfg.theme.as_deref() {
                                         let _ = style::set_theme(theme);
                                     }
@@ -5572,12 +6132,7 @@ fn event_loop(
                                         vim_pending_d = false;
                                     }
                                     freedas_skill::invalidate_discovery_cache();
-                                    commands = discover_commands(
-                                        &project_root,
-                                        &paths,
-                                        &cfg.skills,
-                                        cfg.trust_project_code,
-                                    );
+                                    commands = None;
                                     slash_items = None;
                                     skill_items = None;
                                     slash_arg_cache.invalidate();
@@ -5997,6 +6552,7 @@ fn event_loop(
                                                     &mut runner,
                                                     &paths,
                                                     &db,
+                                                    &auth_snapshot,
                                                     next,
                                                     next_layers,
                                                 );
@@ -6022,6 +6578,7 @@ fn event_loop(
                                                             &mut runner,
                                                             &paths,
                                                             &db,
+                                                            &auth_snapshot,
                                                             next,
                                                             next_layers,
                                                         );
@@ -6048,6 +6605,7 @@ fn event_loop(
                                                             &mut runner,
                                                             &paths,
                                                             &db,
+                                                            &auth_snapshot,
                                                             next,
                                                             next_layers,
                                                         );
@@ -6095,6 +6653,7 @@ fn event_loop(
                                                         &mut runner,
                                                         &paths,
                                                         &db,
+                                                        &auth_snapshot,
                                                         next,
                                                         next_layers,
                                                     );
@@ -6150,6 +6709,7 @@ fn event_loop(
                             &review_cancel,
                             &mut activity,
                             &mut composer,
+                            &mut paste_burst,
                             &mut large_pastes,
                             &mut attached_images,
                             &mut shell_mode,
@@ -6259,13 +6819,32 @@ fn event_loop(
                         && pending_sync.is_none()
                         && matches!(
                             {
-                                let _ = ensure_skill_rows(&mut skill_items, &commands);
+                                let needs_cmds = completion_visible
+                                    && (popup::slash_query(composer.text()).is_some()
+                                        || (!shell_mode
+                                            && !composer.text().trim_start().starts_with('/')
+                                            && popup::dollar_token(
+                                                composer.text(),
+                                                composer.cursor(),
+                                            )
+                                            .is_some()));
+                                if needs_cmds {
+                                    let _ = ensure_commands(
+                                        &mut commands,
+                                        &project_root,
+                                        &paths,
+                                        &cfg.skills,
+                                        cfg.trust_project_code,
+                                    );
+                                }
+                                let cmds_slice = commands.as_deref().unwrap_or(&[]);
+                                let _ = ensure_skill_rows(&mut skill_items, cmds_slice);
                                 let skills_slice = skill_items.as_deref().unwrap_or(&[]);
                                 handle_completion_key_with_skills(
                                     key,
                                     &mut composer,
                                     &mut slash_items,
-                                    &commands,
+                                    cmds_slice,
                                     |cmd| {
                                         slash_arg_cache
                                             .rows_for(cmd, |c| {
@@ -6276,6 +6855,7 @@ fn event_loop(
                                                     &cfg,
                                                     &db,
                                                     &project_id,
+                                                    Some(&auth_snapshot),
                                                 )
                                             })
                                             .to_vec()
@@ -6376,7 +6956,7 @@ fn event_loop(
                                 continue;
                             }
                             KeyCode::Char('x') => {
-                                composer.delete();
+                                composer_delete(&mut composer, &mut large_pastes, &mut shell_mode);
                                 vim_pending_d = false;
                                 continue;
                             }
@@ -6399,6 +6979,9 @@ fn event_loop(
                             KeyCode::Char('d') => {
                                 if vim_pending_d {
                                     composer.clear();
+                                    paste_burst.reset();
+                                    large_pastes.prune_missing(composer.text());
+                                    shell_mode = composer.text().starts_with('!');
                                     vim_pending_d = false;
                                 } else {
                                     vim_pending_d = true;
@@ -6503,11 +7086,16 @@ fn event_loop(
                                             &key,
                                         ) {
                                             Ok(outcome) => {
-                                                signed_in = freedas_provider::active_auth_status(
-                                                    &paths.data_dir,
-                                                    Some(&cfg),
-                                                )
-                                                .signed_in;
+                                                signed_in = refresh_auth_state(
+                                                    &paths,
+                                                    &cfg,
+                                                    &db,
+                                                    &mut auth_snapshot,
+                                                    &mut auth_status,
+                                                    &mut runner,
+                                                    &mut slash_arg_cache,
+                                                );
+                                                startup_auth_status = None;
                                                 transcript.push(format!(
                                                     "stored credential for {} ({})",
                                                     outcome.provider, outcome.masked_preview
@@ -6847,7 +7435,13 @@ fn event_loop(
                                         if let Some(sid) = &current_session {
                                             if args.trim().is_empty() {
                                                 let sid2 = sid.clone();
-                                                let runner2 = runner.clone();
+                                                let runner2 = ensure_runner(
+                                                    &mut runner,
+                                                    &db,
+                                                    &paths,
+                                                    &cfg,
+                                                    &auth_snapshot,
+                                                );
                                                 let (tx, rx) = mpsc::channel();
                                                 let handle = std::thread::spawn(move || {
                                                     let rt2 = match tokio::runtime::Builder::new_current_thread()
@@ -6942,7 +7536,16 @@ fn event_loop(
                                     "compact" | "summarize" => {
                                         if let Some(sid) = &current_session {
                                             let sid2 = sid.clone();
-                                            let runner2 = runner.clone();
+                                            let focus2 = (!args.trim().is_empty())
+                                                .then(|| args.trim().to_string());
+                                            let has_focus = focus2.is_some();
+                                            let runner2 = ensure_runner(
+                                                &mut runner,
+                                                &db,
+                                                &paths,
+                                                &cfg,
+                                                &auth_snapshot,
+                                            );
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
                                                 let rt2 = match tokio::runtime::Builder::new_current_thread()
@@ -6958,12 +7561,19 @@ fn event_loop(
                                                     }
                                                 };
                                                 let result = rt2
-                                                    .block_on(runner2.compact(&sid2))
+                                                    .block_on(runner2.compact_with_focus(
+                                                        &sid2,
+                                                        focus2.as_deref(),
+                                                    ))
                                                     .map_err(|e| e.to_string());
                                                 let _ = tx.send(BgDone::Compact(result));
                                             });
                                             spawn_bg!("compact", rx, handle);
-                                            transcript.push("compacting…".into());
+                                            transcript.push(if has_focus {
+                                                "compacting with focus...".into()
+                                            } else {
+                                                "compacting…".into()
+                                            });
                                         } else {
                                             transcript.push("no session".into());
                                         }
@@ -6975,7 +7585,13 @@ fn event_loop(
                                             let sid2 = sid.clone();
                                             let mid2 = mid.clone();
                                             let root2 = project_root.clone();
-                                            let runner2 = runner.clone();
+                                            let runner2 = ensure_runner(
+                                                &mut runner,
+                                                &db,
+                                                &paths,
+                                                &cfg,
+                                                &auth_snapshot,
+                                            );
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
                                                 let rt2 = match tokio::runtime::Builder::new_current_thread()
@@ -7005,7 +7621,13 @@ fn event_loop(
                                         if let Some(sid) = &current_session {
                                             let sid2 = sid.clone();
                                             let root2 = project_root.clone();
-                                            let runner2 = runner.clone();
+                                            let runner2 = ensure_runner(
+                                                &mut runner,
+                                                &db,
+                                                &paths,
+                                                &cfg,
+                                                &auth_snapshot,
+                                            );
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
                                                 let rt2 = match tokio::runtime::Builder::new_current_thread()
@@ -7105,87 +7727,85 @@ fn event_loop(
                                                 cost += t.cost;
                                             }
                                         }
-                                        let auth = freedas_provider::active_auth_status(
-                                            &paths.data_dir,
-                                            Some(&cfg),
+                                        signed_in = refresh_auth_state(
+                                            &paths,
+                                            &cfg,
+                                            &db,
+                                            &mut auth_snapshot,
+                                            &mut auth_status,
+                                            &mut runner,
+                                            &mut slash_arg_cache,
                                         );
-                                        let active_provs: Vec<String> = auth
-                                            .providers
-                                            .iter()
-                                            .filter(|p| p.enabled && !p.expired)
-                                            .map(|p| format!("{}({})", p.provider, p.detail))
-                                            .collect();
+                                        startup_auth_status = None;
+                                        let (live_ctx_pct, ctx_used_tokens, ctx_limit) =
+                                            context_usage_detail(
+                                                &db,
+                                                current_session.as_deref(),
+                                                model.as_deref(),
+                                            );
+                                        let mcp_statuses =
+                                            freedas_mcp::status_from_config_with_paths(
+                                                &paths, &cfg,
+                                            );
                                         let relay = relay_state(&paths);
-                                        transcript.push("── Status ──".into());
-                                        transcript.push(format!(
-                                            "  project : {} ({branch})",
-                                            project_root.display()
-                                        ));
-                                        transcript.push(format!(
-                                            "  session : {} | agent={agent} | mode={} | model={}",
-                                            current_session.as_deref().unwrap_or("new"),
-                                            collab_mode.label(),
-                                            view::model_label(model.as_deref(), variant.as_deref())
-                                        ));
-                                        transcript.push(format!(
-                                            "  policy  : permissions={permission_mode_str} | sandbox={}/{} | trust={}",
-                                            cfg.sandbox.mode,
-                                            cfg.sandbox.policy,
-                                            if cfg.trust_project_code { "trusted" } else { "untrusted" },
-                                            permission_mode_str = view::permission_mode_label(auto, manual)
-                                        ));
-                                        transcript.push(format!(
-                                            "  usage   : in={input} out={output} cost=${cost:.4}{}",
-                                            context_pct
-                                                .map(|p| format!(" | ctx={p}%"))
-                                                .unwrap_or_default()
-                                        ));
-                                        transcript.push(format!(
-                                            "  auth    : {}",
-                                            if active_provs.is_empty() {
-                                                "none (run /login)".to_string()
-                                            } else {
-                                                active_provs.join(", ")
-                                            }
-                                        ));
-                                        transcript.push(format!(
-                                            "  runtime : relay={} | snapshots={} | bg_jobs={}",
-                                            if relay["running"].as_bool().unwrap_or(false) {
-                                                "on"
-                                            } else {
-                                                "off"
-                                            },
-                                            if cfg.snapshots { "on" } else { "off" },
-                                            bg_jobs.len()
-                                        ));
+                                        let perm_mode = view::permission_mode_label(auto, manual);
+                                        for line in format_status_lines(&StatusSummaryInput {
+                                            session: current_session.as_deref(),
+                                            project_root: &project_root,
+                                            branch: &branch,
+                                            agent: &agent,
+                                            collab_mode: collab_mode.label(),
+                                            model: model.as_deref(),
+                                            variant: variant.as_deref(),
+                                            auth_providers: &auth_status.providers,
+                                            context_pct: context_pct.or(live_ctx_pct),
+                                            context_used_tokens: ctx_used_tokens,
+                                            context_limit: ctx_limit,
+                                            usage: (input, output, cost),
+                                            permission_mode: perm_mode,
+                                            trust_project_code: cfg.trust_project_code,
+                                            cfg: &cfg,
+                                            mcp_statuses: &mcp_statuses,
+                                            disabled_mcps: &disabled_mcps,
+                                            relay_running: relay["running"]
+                                                .as_bool()
+                                                .unwrap_or(false),
+                                            bg_jobs_count: bg_jobs.len(),
+                                        }) {
+                                            transcript.push(line);
+                                        }
                                     }
                                     "init" => {
-                                        let agents_md = project_root.join("AGENTS.md");
-                                        let section = init_section(&project_root);
-                                        let existing =
-                                            std::fs::read_to_string(&agents_md).unwrap_or_default();
-                                        let merged = match (
-                                            existing.find("<!-- freedas:init:begin -->"),
-                                            existing.find("<!-- freedas:init:end -->"),
-                                        ) {
-                                            (Some(a), Some(b)) if a < b => {
-                                                let end = b + "<!-- freedas:init:end -->".len();
-                                                format!("{}{}", &existing[..a], section)
-                                                    + &existing[end..]
-                                            }
-                                            _ if existing.is_empty() => section.clone(),
-                                            _ => format!("{existing}\n\n{section}"),
-                                        };
-                                        match std::fs::write(&agents_md, &merged) {
-                                            Ok(()) => {
+                                        match resolve_init_action(&project_root, args, signed_in) {
+                                            InitOutcome::AlreadyExists { path, lines } => {
                                                 transcript.push(format!(
-                                                    "AGENTS.md updated ({} lines)",
-                                                    merged.lines().count()
+                                                "{} already exists ({lines} lines). Run `/init --force` to update or regenerate it.",
+                                                path.display()
+                                            ));
+                                            }
+                                            InitOutcome::RefusedSymlink { path } => {
+                                                transcript.push(format!(
+                                                    "refusing to overwrite symlinked {}",
+                                                    path.display()
+                                                ));
+                                            }
+                                            InitOutcome::RunAgent { prompt } => {
+                                                transcript.push_user("/init".into());
+                                                transcript.push(
+                                                    "generating repo-aware AGENTS.md...".into(),
+                                                );
+                                                run_prompt!(prompt, auto);
+                                            }
+                                            InitOutcome::WroteScaffold { lines, section } => {
+                                                transcript.push(format!(
+                                                    "AGENTS.md updated ({lines} lines)"
                                                 ));
                                                 transcript.push(section);
                                             }
-                                            Err(e) => transcript
-                                                .push(format!("AGENTS.md write failed: {e}")),
+                                            InitOutcome::Error(e) => {
+                                                transcript
+                                                    .push(format!("AGENTS.md write failed: {e}"));
+                                            }
                                         }
                                     }
                                     "sync" | "adopt" => {
@@ -7234,6 +7854,7 @@ fn event_loop(
                                                 &disabled_mcps,
                                                 &agent,
                                                 model.as_deref(),
+                                                &auth_snapshot,
                                             ));
                                         } else if agents.iter().any(|a| a.id == args) {
                                             agent = args.to_string();
@@ -7252,44 +7873,30 @@ fn event_loop(
                                                 &disabled_mcps,
                                                 &agent,
                                                 model.as_deref(),
+                                                &auth_snapshot,
                                             );
                                             next.follow(variant.as_deref());
                                             picker = Some(next);
                                         } else {
-                                            match freedas_core::config::check_model(args) {
-                                                Ok(()) => {
-                                                    match save_setting_with(
-                                                        &paths,
-                                                        &load_opts,
-                                                        "model",
-                                                        serde_json::json!(args),
-                                                    ) {
-                                                        Ok((next, next_layers)) => {
-                                                            reload_into(
-                                                                &mut cfg,
-                                                                &mut layers,
-                                                                &mut runner,
-                                                                &paths,
-                                                                &db,
-                                                                next,
-                                                                next_layers,
-                                                            );
-                                                            model = Some(args.to_string());
-                                                            transcript
-                                                                .push(format!("model -> {args}"));
-                                                        }
-                                                        Err(e) => {
-                                                            model = Some(args.to_string());
-                                                            transcript.push(format!(
-                                                                "model -> {args} (session only: {e})"
-                                                            ));
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    transcript.push(format!("invalid model: {e}"))
-                                                }
-                                            }
+                                            let catalog = auth_snapshot
+                                                .configured_catalog_with_home(
+                                                    Some(&paths.home),
+                                                    Some(&cfg),
+                                                );
+                                            apply_model_command(
+                                                args,
+                                                &catalog,
+                                                &paths,
+                                                &load_opts,
+                                                &db,
+                                                &mut cfg,
+                                                &mut layers,
+                                                &mut runner,
+                                                &auth_snapshot,
+                                                &mut model,
+                                                &mut variant,
+                                                &mut transcript,
+                                            );
                                         }
                                     }
                                     "sandbox" => {
@@ -7324,6 +7931,7 @@ fn event_loop(
                                                                 &mut runner,
                                                                 &paths,
                                                                 &db,
+                                                                &auth_snapshot,
                                                                 next,
                                                                 next_layers,
                                                             );
@@ -7349,6 +7957,7 @@ fn event_loop(
                                             &disabled_mcps,
                                             &agent,
                                             model.as_deref(),
+                                            &auth_snapshot,
                                         ));
                                     }
                                     "variants" => {
@@ -7372,6 +7981,7 @@ fn event_loop(
                                                 &disabled_mcps,
                                                 &agent,
                                                 model.as_deref(),
+                                                &auth_snapshot,
                                             ));
                                         } else if cfg.mcp.contains_key(args) {
                                             if let Some(pos) =
@@ -7409,6 +8019,7 @@ fn event_loop(
                                                         &mut runner,
                                                         &paths,
                                                         &db,
+                                                        &auth_snapshot,
                                                         next,
                                                         next_layers,
                                                     );
@@ -7507,6 +8118,7 @@ fn event_loop(
                                         let agent2 = agent.clone();
                                         let model2 = model.clone();
                                         let variant2 = variant.clone();
+                                        let auth_snap2 = auth_snapshot.clone();
                                         let model_token = review_token.clone();
                                         let model_fn = move |prompt: &str| -> String {
                                             if model_token.is_cancelled() {
@@ -7519,6 +8131,7 @@ fn event_loop(
                                             let agent2 = agent2.clone();
                                             let model2 = model2.clone();
                                             let variant2 = variant2.clone();
+                                            let auth_snap2 = auth_snap2.clone();
                                             let prompt = prompt.to_string();
                                             let run_token = model_token.clone();
                                             std::thread::spawn(move || {
@@ -7529,10 +8142,11 @@ fn event_loop(
                                                     Ok(rt) => rt,
                                                     Err(_) => return String::new(),
                                                 };
-                                                let runner = freedas_session::Runner::with_builtin_catalog(
+                                                let runner = freedas_session::Runner::with_auth_snapshot(
                                                     db2,
                                                     paths2,
                                                     cfg2.clone(),
+                                                    &auth_snap2,
                                                 );
                                                 rt.block_on(runner.run_task_opts(
                                                     freedas_session::RunOpts {
@@ -7673,11 +8287,23 @@ fn event_loop(
                                     }
                                     "login" => {
                                         if args.is_empty() {
-                                            login_picker =
-                                                Some(onboarding::LoginPickerState::load(
-                                                    &paths.data_dir,
+                                            signed_in = refresh_auth_state(
+                                                &paths,
+                                                &cfg,
+                                                &db,
+                                                &mut auth_snapshot,
+                                                &mut auth_status,
+                                                &mut runner,
+                                                &mut slash_arg_cache,
+                                            );
+                                            startup_auth_status = None;
+                                            login_picker = Some(
+                                                onboarding::LoginPickerState::from_auth_status(
+                                                    &auth_status,
                                                     Some(&cfg),
-                                                ));
+                                                    false,
+                                                ),
+                                            );
                                         } else {
                                             let provider = args.to_string();
                                             let canonical =
@@ -7689,11 +8315,16 @@ fn event_loop(
                                                     == freedas_provider::LoginMethodKind::LocalNoAuth
                                             }) && methods.len() == 1
                                             {
-                                                signed_in = freedas_provider::active_auth_status(
-                                                    &paths.data_dir,
-                                                    Some(&cfg),
-                                                )
-                                                .signed_in;
+                                                signed_in = refresh_auth_state(
+                                                    &paths,
+                                                    &cfg,
+                                                    &db,
+                                                    &mut auth_snapshot,
+                                                    &mut auth_status,
+                                                    &mut runner,
+                                                    &mut slash_arg_cache,
+                                                );
+                                                startup_auth_status = None;
                                                 transcript.push(format!(
                                                     "{canonical} uses local endpoint ({}) - no API key needed",
                                                     m.label
@@ -7721,12 +8352,16 @@ fn event_loop(
                                                                     key.trim(),
                                                                 ) {
                                                                     Ok(()) => {
-                                                                        signed_in =
-                                                                            freedas_provider::active_auth_status(
-                                                                                &paths.data_dir,
-                                                                                Some(&cfg),
-                                                                            )
-                                                                            .signed_in;
+                                                                        signed_in = refresh_auth_state(
+                                                                            &paths,
+                                                                            &cfg,
+                                                                            &db,
+                                                                            &mut auth_snapshot,
+                                                                            &mut auth_status,
+                                                                            &mut runner,
+                                                                            &mut slash_arg_cache,
+                                                                        );
+                                                                        startup_auth_status = None;
                                                                         transcript.push(format!(
                                                                             "stored credential for {provider} from {env}"
                                                                         ));
@@ -7761,12 +8396,16 @@ fn event_loop(
                                                                 key.trim(),
                                                             ) {
                                                                 Ok(()) => {
-                                                                    signed_in =
-                                                                        freedas_provider::active_auth_status(
-                                                                            &paths.data_dir,
-                                                                            Some(&cfg),
-                                                                        )
-                                                                        .signed_in;
+                                                                    signed_in = refresh_auth_state(
+                                                                        &paths,
+                                                                        &cfg,
+                                                                        &db,
+                                                                        &mut auth_snapshot,
+                                                                        &mut auth_status,
+                                                                        &mut runner,
+                                                                        &mut slash_arg_cache,
+                                                                    );
+                                                                    startup_auth_status = None;
                                                                     transcript.push(format!(
                                                                         "stored credential for {canonical} from {env_key}"
                                                                     ));
@@ -7795,11 +8434,16 @@ fn event_loop(
                                     }
                                     "logout" => {
                                         if args.is_empty() {
-                                            let active = freedas_provider::active_auth_status(
-                                                &paths.data_dir,
-                                                Some(&cfg),
+                                            signed_in = refresh_auth_state(
+                                                &paths,
+                                                &cfg,
+                                                &db,
+                                                &mut auth_snapshot,
+                                                &mut auth_status,
+                                                &mut runner,
+                                                &mut slash_arg_cache,
                                             );
-                                            let removable: Vec<String> = active
+                                            let removable: Vec<String> = auth_status
                                                 .providers
                                                 .iter()
                                                 .filter(|p| {
@@ -7845,11 +8489,16 @@ fn event_loop(
                                                     k,
                                                 );
                                             }
-                                            signed_in = freedas_provider::active_auth_status(
-                                                &paths.data_dir,
-                                                Some(&cfg),
-                                            )
-                                            .signed_in;
+                                            signed_in = refresh_auth_state(
+                                                &paths,
+                                                &cfg,
+                                                &db,
+                                                &mut auth_snapshot,
+                                                &mut auth_status,
+                                                &mut runner,
+                                                &mut slash_arg_cache,
+                                            );
+                                            startup_auth_status = None;
                                             transcript.push(
                                                 "removed all stored provider credentials and OAuth tokens"
                                                     .into(),
@@ -7879,11 +8528,16 @@ fn event_loop(
                                                     cred_id,
                                                 );
                                             }
-                                            signed_in = freedas_provider::active_auth_status(
-                                                &paths.data_dir,
-                                                Some(&cfg),
-                                            )
-                                            .signed_in;
+                                            signed_in = refresh_auth_state(
+                                                &paths,
+                                                &cfg,
+                                                &db,
+                                                &mut auth_snapshot,
+                                                &mut auth_status,
+                                                &mut runner,
+                                                &mut slash_arg_cache,
+                                            );
+                                            startup_auth_status = None;
                                             transcript.push(format!("signed out of {target}"));
                                         }
                                     }
@@ -7950,6 +8604,7 @@ fn event_loop(
                                                         &mut runner,
                                                         &paths,
                                                         &db,
+                                                        &auth_snapshot,
                                                         next,
                                                         next_layers,
                                                     );
@@ -8065,17 +8720,12 @@ fn event_loop(
                                                                 &mut runner,
                                                                 &paths,
                                                                 &db,
+                                                                &auth_snapshot,
                                                                 next_cfg,
                                                                 next_layers,
                                                             );
                                                         } else {
-                                                            runner = Arc::new(
-                                                                freedas_session::Runner::with_builtin_catalog(
-                                                                    db.clone(),
-                                                                    paths.clone(),
-                                                                    cfg.clone(),
-                                                                ),
-                                                            );
+                                                            runner = None;
                                                         }
                                                         freedas_skill::invalidate_discovery_cache();
                                                         branch = branch_of(&project_root)
@@ -8156,7 +8806,13 @@ fn event_loop(
                                         if args.is_empty() {
                                             transcript.push("usage: /btw <question>".into());
                                         } else {
-                                            let runner2 = runner.clone();
+                                            let runner2 = ensure_runner(
+                                                &mut runner,
+                                                &db,
+                                                &paths,
+                                                &cfg,
+                                                &auth_snapshot,
+                                            );
                                             let sid2 = current_session.clone();
                                             let root2 = project_root.clone();
                                             let model2 = model.clone();
@@ -8194,7 +8850,13 @@ fn event_loop(
                                     }
                                     "recap" => {
                                         if let Some(sid) = current_session.clone() {
-                                            let runner2 = runner.clone();
+                                            let runner2 = ensure_runner(
+                                                &mut runner,
+                                                &db,
+                                                &paths,
+                                                &cfg,
+                                                &auth_snapshot,
+                                            );
                                             let model2 = model.clone();
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
@@ -8337,6 +8999,7 @@ fn event_loop(
                                                                     &mut runner,
                                                                     &paths,
                                                                     &db,
+                                                                    &auth_snapshot,
                                                                     next_cfg,
                                                                     next_layers,
                                                                 );
@@ -8347,13 +9010,7 @@ fn event_loop(
                                                                 }
                                                                 vim_mode = cfg.vim_mode;
                                                             } else {
-                                                                runner = Arc::new(
-                                                                    freedas_session::Runner::with_builtin_catalog(
-                                                                        db.clone(),
-                                                                        paths.clone(),
-                                                                        cfg.clone(),
-                                                                    ),
-                                                                );
+                                                                runner = None;
                                                             }
                                                             freedas_skill::invalidate_discovery_cache();
                                                             branch = branch_of(&project_root)
@@ -8506,6 +9163,7 @@ fn event_loop(
                                                         &mut runner,
                                                         &paths,
                                                         &db,
+                                                        &auth_snapshot,
                                                         next,
                                                         next_layers,
                                                     );
@@ -8540,6 +9198,7 @@ fn event_loop(
                                                     &mut runner,
                                                     &paths,
                                                     &db,
+                                                    &auth_snapshot,
                                                     next,
                                                     next_layers,
                                                 );
@@ -8611,7 +9270,17 @@ fn event_loop(
                                     }
                                     "exit" | "quit" | "q" => break,
                                     other => {
-                                        if let Some(c) = commands.iter().find(|c| c.name == other) {
+                                        let custom_cmd = ensure_commands(
+                                            &mut commands,
+                                            &project_root,
+                                            &paths,
+                                            &cfg.skills,
+                                            cfg.trust_project_code,
+                                        )
+                                        .iter()
+                                        .find(|c| c.name == other)
+                                        .cloned();
+                                        if let Some(c) = custom_cmd {
                                             let body = freedas_skill::expand_args(
                                                 &c.body.clone().unwrap_or_default(),
                                                 args,
@@ -8666,12 +9335,7 @@ fn event_loop(
                                         }
                                     }
                                 }
-                                commands = discover_commands(
-                                    &project_root,
-                                    &paths,
-                                    &cfg.skills,
-                                    cfg.trust_project_code,
-                                );
+                                commands = None;
                                 slash_items = None;
                                 skill_items = None;
                                 slash_arg_cache.invalidate();
@@ -8773,29 +9437,35 @@ fn event_loop(
                                 continue;
                             }
                             transcript.push_user(prompt.clone());
-                            let expanded = expand_skill_mentions(&prompt, &commands);
+                            let cmds_slice = if prompt.contains('$') {
+                                ensure_commands(
+                                    &mut commands,
+                                    &project_root,
+                                    &paths,
+                                    &cfg.skills,
+                                    cfg.trust_project_code,
+                                )
+                            } else {
+                                commands.as_deref().unwrap_or(&[])
+                            };
+                            let expanded = expand_skill_mentions(&prompt, cmds_slice);
                             run_prompt!(expanded, auto, pending_run_images);
                         }
                         KeyCode::Backspace => {
                             if alt {
                                 composer.delete_word();
-                            } else if shell_mode && composer.cursor() == 0 {
-                                if composer.text().starts_with('!') {
-                                    let rest = composer.text().trim_start_matches('!').to_string();
-                                    composer.set(rest);
-                                    composer.home();
-                                }
+                                large_pastes.prune_missing(composer.text());
                                 shell_mode = composer.text().starts_with('!');
                             } else {
-                                composer.backspace();
-                                shell_mode = composer.text().starts_with('!');
+                                composer_backspace(
+                                    &mut composer,
+                                    &mut large_pastes,
+                                    &mut shell_mode,
+                                );
                             }
-                            large_pastes.prune_missing(composer.text());
                         }
                         KeyCode::Delete => {
-                            composer.delete();
-                            large_pastes.prune_missing(composer.text());
-                            shell_mode = composer.text().starts_with('!');
+                            composer_delete(&mut composer, &mut large_pastes, &mut shell_mode);
                         }
                         KeyCode::Left if alt => composer.word_backward(),
                         KeyCode::Right if alt => composer.word_forward(),
@@ -8852,12 +9522,14 @@ fn event_loop(
                                 vim_normal = true;
                                 vim_pending_d = false;
                             } else if !composer.is_empty()
+                                || paste_burst.is_active()
                                 || shell_mode
                                 || !attached_images.is_empty()
                                 || !large_pastes.is_empty()
                             {
                                 clear_composer_draft(
                                     &mut composer,
+                                    &mut paste_burst,
                                     &mut large_pastes,
                                     &mut attached_images,
                                     &mut shell_mode,
@@ -8973,18 +9645,7 @@ fn event_loop(
                             help_scroll = 0;
                         }
                         KeyCode::Char('h') if ctrl => {
-                            if shell_mode && composer.cursor() == 0 {
-                                if composer.text().starts_with('!') {
-                                    let rest = composer.text().trim_start_matches('!').to_string();
-                                    composer.set(rest);
-                                    composer.home();
-                                }
-                                shell_mode = composer.text().starts_with('!');
-                            } else {
-                                composer.backspace();
-                                shell_mode = composer.text().starts_with('!');
-                            }
-                            large_pastes.prune_missing(composer.text());
+                            composer_backspace(&mut composer, &mut large_pastes, &mut shell_mode);
                         }
                         KeyCode::Char('a') if ctrl => composer.home(),
                         KeyCode::Char('e') if ctrl => composer.end(),
@@ -9033,6 +9694,7 @@ fn event_loop(
                                 &disabled_mcps,
                                 &agent,
                                 model.as_deref(),
+                                &auth_snapshot,
                             );
                             next.follow(variant.as_deref());
                             picker = Some(next);
@@ -9046,6 +9708,7 @@ fn event_loop(
                                 &disabled_mcps,
                                 &agent,
                                 model.as_deref(),
+                                &auth_snapshot,
                             ));
                         }
                         KeyCode::Char('m') if alt => {
@@ -9057,6 +9720,7 @@ fn event_loop(
                                 &disabled_mcps,
                                 &agent,
                                 model.as_deref(),
+                                &auth_snapshot,
                             ));
                         }
                         KeyCode::Char('v') if ctrl || alt => {
@@ -9507,11 +10171,21 @@ mod keymap_tests {
         let db = Db::open(&paths.db_path()).unwrap();
         let pid = db.ensure_project(&paths.project_root).unwrap();
         let cfg = Config::default();
-        let theme_rows = slash_arg_rows("theme", &paths, &paths.project_root, &cfg, &db, &pid);
+        let theme_rows =
+            slash_arg_rows("theme", &paths, &paths.project_root, &cfg, &db, &pid, None);
         assert!(theme_rows.iter().any(|r| r.value == "dark"));
-        let sandbox_rows = slash_arg_rows("sandbox", &paths, &paths.project_root, &cfg, &db, &pid);
+        let sandbox_rows = slash_arg_rows(
+            "sandbox",
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &db,
+            &pid,
+            None,
+        );
         assert!(sandbox_rows.iter().any(|r| r.value == "workspace-write"));
-        let agent_rows = slash_arg_rows("agent", &paths, &paths.project_root, &cfg, &db, &pid);
+        let agent_rows =
+            slash_arg_rows("agent", &paths, &paths.project_root, &cfg, &db, &pid, None);
         assert!(!agent_rows.is_empty());
         std::fs::remove_dir_all(&paths.project_root).ok();
     }
@@ -9573,7 +10247,7 @@ mod keymap_tests {
             &mut composer,
             &mut slash_items,
             &[],
-            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
             &file_items,
             &mut s_sel,
             &mut f_sel,
@@ -9594,7 +10268,7 @@ mod keymap_tests {
             &mut composer,
             &mut slash_items,
             &[],
-            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
             &file_items,
             &mut s_sel,
             &mut f_sel,
@@ -9615,7 +10289,7 @@ mod keymap_tests {
             &mut composer,
             &mut slash_items,
             &[],
-            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
             &file_items,
             &mut s_sel,
             &mut f_sel,
@@ -9637,7 +10311,7 @@ mod keymap_tests {
                 &mut composer,
                 &mut slash_items,
                 &[],
-                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
                 &file_items,
                 &mut s_sel,
                 &mut f_sel,
@@ -9656,7 +10330,7 @@ mod keymap_tests {
                 &mut composer,
                 &mut slash_items,
                 &[],
-                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
                 &file_items,
                 &mut s_sel,
                 &mut f_sel,
@@ -9680,7 +10354,7 @@ mod keymap_tests {
                 &mut composer,
                 &mut slash_items,
                 &[],
-                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
                 &file_items,
                 &mut s_sel,
                 &mut f_sel,
@@ -9704,7 +10378,7 @@ mod keymap_tests {
                 &mut composer,
                 &mut slash_items,
                 &[],
-                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
                 &file_items,
                 &mut s_sel,
                 &mut f_sel,
@@ -9726,7 +10400,7 @@ mod keymap_tests {
                 &mut composer,
                 &mut slash_items,
                 &[],
-                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
                 &file_items,
                 &mut s_sel,
                 &mut f_sel,
@@ -9805,7 +10479,7 @@ mod keymap_tests {
             &mut composer,
             &mut slash_items,
             &[],
-            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
             &file_items,
             &mut s_sel,
             &mut f_sel,
@@ -9887,7 +10561,15 @@ mod keymap_tests {
         let pid = db.ensure_project(&paths.project_root).unwrap();
         let cfg = Config::default();
 
-        let rows = slash_arg_rows("sandbox", &paths, &paths.project_root, &cfg, &db, &pid);
+        let rows = slash_arg_rows(
+            "sandbox",
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &db,
+            &pid,
+            None,
+        );
         let values: Vec<&str> = rows.iter().map(|r| r.value.as_str()).collect();
         assert_eq!(values, vec!["read-only", "workspace-write", "full-access"]);
         for val in &values {
@@ -10109,9 +10791,7 @@ mod keymap_tests {
 
         // While trust_prompt is open, neither login_picker nor initial_prompt opens.
         assert!(!sync_startup_onboarding_with(
-            &paths,
-            &cfg,
-            || false,
+            || (false, None),
             &mut signed_in,
             &mut pending_login_onboarding,
             &trust_prompt,
@@ -10134,9 +10814,15 @@ mod keymap_tests {
         // keeping initial_prompt deferred so the composer stays clean for any secret prompt.
         trust_prompt = None;
         assert!(sync_startup_onboarding_with(
-            &paths,
-            &cfg,
-            || false,
+            || {
+                (
+                    false,
+                    Some(onboarding::LoginPickerState::load_onboarding(
+                        &paths.data_dir,
+                        Some(&cfg),
+                    )),
+                )
+            },
             &mut signed_in,
             &mut pending_login_onboarding,
             &trust_prompt,
@@ -10160,9 +10846,7 @@ mod keymap_tests {
         login_picker = None;
         pending_login = Some("openai".into());
         assert!(!sync_startup_onboarding_with(
-            &paths,
-            &cfg,
-            || false,
+            || (false, None),
             &mut signed_in,
             &mut pending_login_onboarding,
             &trust_prompt,
@@ -10183,9 +10867,7 @@ mod keymap_tests {
         // Once login finishes (or login_picker is skipped via Esc), initial_prompt populates composer.
         pending_login = None;
         assert!(sync_startup_onboarding_with(
-            &paths,
-            &cfg,
-            || true,
+            || (true, None),
             &mut signed_in,
             &mut pending_login_onboarding,
             &trust_prompt,
@@ -10563,6 +11245,7 @@ mod keymap_tests {
         use ratatui::backend::TestBackend;
 
         let paths = temp_paths("pickers-polish");
+        let auth_snapshot = freedas_provider::AuthSnapshot::default();
         let mut cfg = Config::default();
 
         // Ctrl+O: only primary/all agents (never subagents explore/general), marks active.
@@ -10574,6 +11257,7 @@ mod keymap_tests {
             &[],
             "plan",
             None,
+            &auth_snapshot,
         );
         let values: Vec<&str> = agent_picker.rows.iter().map(|r| r.value.as_str()).collect();
         assert!(values.contains(&"build"), "{values:?}");
@@ -10604,6 +11288,7 @@ mod keymap_tests {
             &[],
             "build",
             None,
+            &auth_snapshot,
         );
         term.draw(|f| popup::draw_picker(f, f.area(), &empty_mcp))
             .unwrap();
@@ -10645,6 +11330,7 @@ mod keymap_tests {
             &[],
             "build",
             None,
+            &auth_snapshot,
         );
         term.draw(|f| popup::draw_picker(f, f.area(), &populated_mcp))
             .unwrap();
@@ -10692,6 +11378,7 @@ mod keymap_tests {
         let mut activity = "idle".to_string();
         let mut composer = Composer::default();
         composer.set("hello");
+        let mut paste_burst = paste::PasteBurst::new();
         let mut large_pastes = paste::LargePasteStore::default();
         let big = "p".repeat(1200);
         let ph = large_pastes.collapse_if_large(&big, "");
@@ -10709,6 +11396,7 @@ mod keymap_tests {
             &Some(review_tok.clone()),
             &mut activity,
             &mut composer,
+            &mut paste_burst,
             &mut large_pastes,
             &mut attached_images,
             &mut shell_mode,
@@ -10727,6 +11415,7 @@ mod keymap_tests {
             &Some(review_tok),
             &mut activity,
             &mut composer,
+            &mut paste_burst,
             &mut large_pastes,
             &mut attached_images,
             &mut shell_mode,
@@ -10748,6 +11437,7 @@ mod keymap_tests {
             &None,
             &mut activity,
             &mut composer,
+            &mut paste_burst,
             &mut large_pastes,
             &mut attached_images,
             &mut shell_mode,
@@ -10762,6 +11452,7 @@ mod keymap_tests {
             &None,
             &mut activity,
             &mut composer,
+            &mut paste_burst,
             &mut large_pastes,
             &mut attached_images,
             &mut shell_mode,
@@ -11166,7 +11857,7 @@ mod keymap_tests {
 
         let mut cache = SlashArgCache::default();
         let (rows1, picks1) = cache.rank_for("agents", "bu", |cmd| {
-            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid)
+            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None)
         });
         assert!(!rows1.is_empty());
         assert!(!picks1.is_empty());
@@ -11175,32 +11866,32 @@ mod keymap_tests {
 
         // Canonical alias ("agent" -> "agents") + same query hits both caches.
         let _ = cache.rank_for("agent", "bu", |cmd| {
-            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid)
+            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None)
         });
         assert_eq!(cache.row_builds, 1);
         assert_eq!(cache.pick_builds, 1);
 
         // Different query reuses cached rows without rebuilding rows.
         let _ = cache.rank_for("agents", "pl", |cmd| {
-            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid)
+            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None)
         });
         assert_eq!(cache.row_builds, 1);
         assert_eq!(cache.pick_builds, 2);
 
         cache.invalidate();
         let _ = cache.rank_for("agents", "pl", |cmd| {
-            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid)
+            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None)
         });
         assert_eq!(cache.row_builds, 2);
         assert_eq!(cache.pick_builds, 3);
 
         // Switching to "model" then alias "models" only builds once.
         let _ = cache.rank_for("model", "auto", |cmd| {
-            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid)
+            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None)
         });
         assert_eq!(cache.row_builds, 3);
         let _ = cache.rank_for("models", "auto", |cmd| {
-            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid)
+            slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None)
         });
         assert_eq!(cache.row_builds, 3);
 
@@ -11257,5 +11948,471 @@ mod keymap_tests {
         let arc_a = transcript.display_lines("", 60);
         let arc_b = transcript.display_lines("", 60);
         assert!(Arc::ptr_eq(&arc_a, &arc_b));
+    }
+
+    #[test]
+    fn model_command_clears_unsupported_variant_and_keeps_supported_variant() {
+        let paths = temp_paths("model-variant-reset");
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let db = Arc::new(Db::open(&paths.db_path()).unwrap());
+        let load_opts = freedas_core::config::LoadOptions {
+            disable_project: true,
+            ..Default::default()
+        };
+        let auth_snapshot = freedas_provider::AuthSnapshot::default();
+        let builtin = freedas_catalog::builtin();
+
+        let with_variant = builtin
+            .iter()
+            .find(|m| m.variants.iter().any(|v| v == "high"))
+            .expect("builtin model with high variant");
+        let second_with_variant = builtin
+            .iter()
+            .find(|m| {
+                m.full_id() != with_variant.full_id() && m.variants.iter().any(|v| v == "high")
+            })
+            .expect("second builtin model with high variant");
+        let without_variants = builtin
+            .iter()
+            .find(|m| m.variants.is_empty())
+            .expect("builtin model with empty variants");
+
+        save_setting_with(
+            &paths,
+            &load_opts,
+            "model",
+            serde_json::json!(with_variant.full_id()),
+        )
+        .unwrap();
+        let (mut cfg, mut layers) =
+            save_setting_with(&paths, &load_opts, "variant", serde_json::json!("high")).unwrap();
+        let mut runner = None;
+        let mut model = Some(with_variant.full_id());
+        let mut variant = Some("high".to_string());
+        let mut transcript = Transcript::new();
+
+        // Switching to a model with no variants clears both state and saved config.
+        let target_no_var = without_variants.full_id();
+        apply_model_command(
+            &target_no_var,
+            builtin,
+            &paths,
+            &load_opts,
+            &db,
+            &mut cfg,
+            &mut layers,
+            &mut runner,
+            &auth_snapshot,
+            &mut model,
+            &mut variant,
+            &mut transcript,
+        );
+        assert_eq!(model.as_deref(), Some(target_no_var.as_str()));
+        assert!(
+            variant.is_none(),
+            "unsupported variant must clear from state"
+        );
+        assert!(
+            cfg.variant.is_none(),
+            "unsupported variant must clear from cfg"
+        );
+        let (reloaded, _) = freedas_core::config::load_detailed(&paths, &load_opts).unwrap();
+        assert!(reloaded.variant.is_none());
+        assert!(transcript.text().contains("variant cleared"));
+
+        // Switching between two models that both support `high` preserves both state and config.
+        let (next_cfg, next_layers) =
+            save_setting_with(&paths, &load_opts, "variant", serde_json::json!("high")).unwrap();
+        cfg = next_cfg;
+        layers = next_layers;
+        variant = Some("high".to_string());
+        let target_with_var = second_with_variant.full_id();
+        apply_model_command(
+            &target_with_var,
+            builtin,
+            &paths,
+            &load_opts,
+            &db,
+            &mut cfg,
+            &mut layers,
+            &mut runner,
+            &auth_snapshot,
+            &mut model,
+            &mut variant,
+            &mut transcript,
+        );
+        assert_eq!(model.as_deref(), Some(target_with_var.as_str()));
+        assert_eq!(variant.as_deref(), Some("high"));
+        assert_eq!(cfg.variant.as_deref(), Some("high"));
+
+        // Custom catalog subset: active `max` on a model supporting only `["low", "high"]` clears.
+        let mut custom_target = second_with_variant.clone();
+        custom_target.variants = vec!["low".into(), "high".into()];
+        let custom_catalog = vec![custom_target.clone()];
+        let (next_cfg, next_layers) =
+            save_setting_with(&paths, &load_opts, "variant", serde_json::json!("max")).unwrap();
+        cfg = next_cfg;
+        layers = next_layers;
+        variant = Some("max".to_string());
+        apply_model_command(
+            &custom_target.full_id(),
+            &custom_catalog,
+            &paths,
+            &load_opts,
+            &db,
+            &mut cfg,
+            &mut layers,
+            &mut runner,
+            &auth_snapshot,
+            &mut model,
+            &mut variant,
+            &mut transcript,
+        );
+        assert!(variant.is_none());
+        assert!(cfg.variant.is_none());
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn ctrl_c_and_esc_draft_clear_reset_paste_burst() {
+        let t0 = Instant::now();
+        let mut activity = "idle".to_string();
+        let mut composer = Composer::default();
+        let mut paste_burst = paste::PasteBurst::new();
+        let mut large_pastes = paste::LargePasteStore::default();
+        let mut attached_images = Vec::new();
+        let mut shell_mode = false;
+        let mut quit_armed = None;
+        let mut transcript = Transcript::new();
+
+        // Buffer rapid chars into PasteBurst while composer itself is still empty.
+        let mut outcomes = Vec::new();
+        for (i, ch) in "abcd".chars().enumerate() {
+            outcomes.push(paste_burst.on_char(ch, t0 + Duration::from_millis(i as u64)));
+        }
+        assert!(matches!(
+            outcomes.last(),
+            Some(paste::BurstAction::Buffered)
+        ));
+        assert!(paste_burst.is_active());
+
+        // Ctrl+C must clear active burst and prevent leaked prefix on next keystroke.
+        let act = handle_ctrl_c_main(
+            false,
+            &None,
+            &None,
+            &mut activity,
+            &mut composer,
+            &mut paste_burst,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut shell_mode,
+            &mut quit_armed,
+            Duration::from_secs(2),
+            &mut transcript,
+        );
+        assert_eq!(act, CtrlCAction::ClearedDraft);
+        assert!(!paste_burst.is_active());
+        assert!(paste_burst.flush().is_none());
+        let after_clear = t0 + Duration::from_secs(1);
+        assert_eq!(
+            paste_burst.on_char('x', after_clear),
+            paste::BurstAction::EmitChar('x')
+        );
+
+        // Esc draft clear path (`clear_composer_draft`) also resets active PasteBurst.
+        composer.set("draft");
+        for (i, ch) in "yzab".chars().enumerate() {
+            let _ = paste_burst.on_char(ch, after_clear + Duration::from_millis(200 + i as u64));
+        }
+        assert!(paste_burst.is_active());
+        clear_composer_draft(
+            &mut composer,
+            &mut paste_burst,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut shell_mode,
+        );
+        assert!(composer.is_empty());
+        assert!(!paste_burst.is_active());
+        assert!(paste_burst.flush().is_none());
+    }
+
+    #[test]
+    fn init_command_warns_before_overwriting_and_launches_agent_when_signed_in() {
+        let paths = temp_paths("init-action");
+        let root = paths.project_root.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        // Offline with no AGENTS.md writes the scaffold cleanly.
+        match resolve_init_action(&root, "", false) {
+            InitOutcome::WroteScaffold { .. } => {}
+            other => panic!("expected WroteScaffold, got {other:?}"),
+        }
+        let first_body = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+        assert!(first_body.contains("cargo test"));
+
+        // Running `/init` again without `--force` warns instead of overwriting.
+        match resolve_init_action(&root, "", false) {
+            InitOutcome::AlreadyExists { lines, .. } => assert!(lines > 0),
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+            first_body
+        );
+
+        // Signed-in `--force` launches a repo-aware agent prompt.
+        match resolve_init_action(&root, "--force keep concise", true) {
+            InitOutcome::RunAgent { prompt } => {
+                assert!(prompt.contains("AGENTS.md"));
+                assert!(prompt.contains("keep concise"));
+            }
+            other => panic!("expected RunAgent, got {other:?}"),
+        }
+
+        // Offline `--force` updates scaffold.
+        match resolve_init_action(&root, "--force", false) {
+            InitOutcome::WroteScaffold { .. } => {}
+            other => panic!("expected WroteScaffold on offline --force, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn at_completion_quotes_paths_containing_spaces_for_tab_and_enter() {
+        let file_items = vec![popup::row(
+            "docs/my spec.md",
+            "docs/my spec.md",
+            "docs/my spec.md",
+        )];
+        let key_ev = |code: KeyCode| {
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+        };
+
+        let mut composer = Composer::default();
+        composer.set("see @docs/my");
+        let mut slash_items = None;
+        let (mut s_sel, mut f_sel, mut nav) = (0usize, 0usize, false);
+        let mut last = String::new();
+        let (mut s_dis, mut f_dis) = (None, None);
+
+        let tab_act = handle_completion_key(
+            key_ev(KeyCode::Tab),
+            &mut composer,
+            &mut slash_items,
+            &[],
+            |_| Vec::new(),
+            &file_items,
+            &mut s_sel,
+            &mut f_sel,
+            &mut nav,
+            &mut last,
+            &mut s_dis,
+            &mut f_dis,
+            false,
+            true,
+        );
+        assert_eq!(tab_act, CompletionKeyAction::Consumed);
+        assert_eq!(composer.text(), "see @\"docs/my spec.md\" ");
+
+        composer.set("see @\"docs/my");
+        let enter_act = handle_completion_key(
+            key_ev(KeyCode::Enter),
+            &mut composer,
+            &mut slash_items,
+            &[],
+            |_| Vec::new(),
+            &file_items,
+            &mut s_sel,
+            &mut f_sel,
+            &mut nav,
+            &mut last,
+            &mut s_dis,
+            &mut f_dis,
+            false,
+            true,
+        );
+        assert_eq!(enter_act, CompletionKeyAction::Consumed);
+        assert_eq!(composer.text(), "see @\"docs/my spec.md\" ");
+    }
+
+    #[test]
+    fn composer_atomic_backspace_and_delete_for_multiline_and_long_pastes() {
+        let mut composer = Composer::default();
+        let mut large_pastes = paste::LargePasteStore::default();
+        let mut shell_mode = false;
+
+        let multiline = (1..=10)
+            .map(|i| format!("l{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ph_lines = large_pastes.collapse_if_large(&multiline, "");
+        assert_eq!(ph_lines, "[Pasted Content 10 lines]");
+
+        composer.set(format!("hi {ph_lines} end"));
+        let after_ph = "hi ".chars().count() + ph_lines.chars().count();
+        composer.home();
+        for _ in 0..after_ph {
+            composer.right();
+        }
+        composer_backspace(&mut composer, &mut large_pastes, &mut shell_mode);
+        assert_eq!(composer.text(), "hi  end");
+        assert!(large_pastes.is_empty());
+
+        let long_text = "z".repeat(1000);
+        let ph_chars = large_pastes.collapse_if_large(&long_text, "");
+        assert_eq!(ph_chars, "[Pasted Content 1000 chars]");
+        composer.set(format!("pre {ph_chars} post"));
+        composer.home();
+        for _ in 0.."pre ".chars().count() {
+            composer.right();
+        }
+        composer_delete(&mut composer, &mut large_pastes, &mut shell_mode);
+        assert_eq!(composer.text(), "pre  post");
+        assert!(large_pastes.is_empty());
+    }
+
+    #[test]
+    fn format_status_lines_includes_structured_sections() {
+        let mut cfg = Config {
+            workspace: Some("team-ws".into()),
+            ..Default::default()
+        };
+        cfg.sandbox.writable_roots = vec!["/tmp/extra".into()];
+        let auth_providers = vec![freedas_provider::ProviderAuthStatus {
+            provider: "openai".into(),
+            enabled: true,
+            source: freedas_provider::AuthSource::OAuthFile,
+            sources: vec![freedas_provider::AuthSource::OAuthFile],
+            masked_preview: None,
+            detail: "oauth".into(),
+            expired: false,
+            supports_chat: true,
+        }];
+        let mcp_statuses = vec![
+            freedas_mcp::ServerStatus {
+                name: "docs".into(),
+                state: "ready".into(),
+                tools: Some(4),
+                prompts: Some(1),
+                error: None,
+            },
+            freedas_mcp::ServerStatus {
+                name: "db".into(),
+                state: "disabled".into(),
+                tools: None,
+                prompts: None,
+                error: None,
+            },
+        ];
+        let lines = format_status_lines(&StatusSummaryInput {
+            session: Some("sess-123"),
+            project_root: std::path::Path::new("/repo"),
+            branch: "main",
+            agent: "build",
+            collab_mode: "Default",
+            model: Some("openai/gpt-5.4"),
+            variant: Some("high"),
+            auth_providers: &auth_providers,
+            context_pct: Some(25),
+            context_used_tokens: Some(50_000),
+            context_limit: Some(200_000),
+            usage: (1200, 300, 0.0125),
+            permission_mode: "auto",
+            trust_project_code: true,
+            cfg: &cfg,
+            mcp_statuses: &mcp_statuses,
+            disabled_mcps: &[],
+            relay_running: true,
+            bg_jobs_count: 1,
+        });
+        let joined = lines.join("\n");
+        assert!(joined.contains("session     : sess-123 | agent=build | mode=Default"));
+        assert!(
+            joined.contains("model       : openai/gpt-5.4 · high | auth=openai (oauth)"),
+            "{joined}"
+        );
+        assert!(joined.contains("25% (50.0k/200.0k)"), "{joined}");
+        assert!(joined.contains("in=1200 out=300 total=1500 cost=$0.0125"));
+        assert!(joined.contains("permissions : auto | trust=trusted"));
+        assert!(joined.contains("workspace   : team-ws | writable_roots=/tmp/extra"));
+        assert!(
+            joined.contains("mcp         : 2 configured (1 on, 1 off): docs (ready), db (off)"),
+            "{joined}"
+        );
+        assert!(!joined.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn startup_single_auth_snapshot_and_lazy_init_defer_before_frame_1() {
+        let paths = temp_paths("single-auth-lazy");
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let cfg = Config::default();
+        let db = Arc::new(Db::open(&paths.db_path()).unwrap());
+
+        let snapshot = freedas_provider::AuthSnapshot::load(&paths.data_dir);
+        let status = snapshot.active_status(Some(&cfg));
+        let mut startup_auth_status = Some(status.clone());
+        let mut signed_in = status.signed_in;
+        let mut pending_login_onboarding = !signed_in;
+        let mut login_picker = None;
+        let mut deferred_extra = None;
+        let mut composer = Composer::default();
+        let mut attached_images = Vec::new();
+        let mut shell_mode = false;
+
+        let changed = sync_startup_onboarding(
+            &cfg,
+            &snapshot,
+            &mut startup_auth_status,
+            &mut signed_in,
+            &mut pending_login_onboarding,
+            &None,
+            &None,
+            &None,
+            &mut login_picker,
+            &None,
+            false,
+            false,
+            &mut deferred_extra,
+            &mut composer,
+            &mut attached_images,
+            &mut shell_mode,
+        );
+        // Cached `startup_auth_status` was consumed directly for onboarding.
+        assert!(startup_auth_status.is_none());
+        if !signed_in {
+            assert!(changed);
+            assert!(login_picker.as_ref().is_some_and(|lp| lp.onboarding));
+        }
+
+        // Commands & runner stay uninitialized until explicitly needed.
+        let mut commands: Option<Vec<SlashCommand>> = None;
+        let mut runner: Option<Arc<freedas_session::Runner>> = None;
+        assert!(commands.is_none());
+        assert!(runner.is_none());
+
+        let cmds = ensure_commands(
+            &mut commands,
+            &paths.project_root,
+            &paths,
+            &cfg.skills,
+            cfg.trust_project_code,
+        );
+        assert!(!cmds.is_empty());
+        assert!(commands.is_some());
+
+        let _r = ensure_runner(&mut runner, &db, &paths, &cfg, &snapshot);
+        assert!(runner.is_some());
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
     }
 }

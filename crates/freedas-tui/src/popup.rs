@@ -274,9 +274,83 @@ pub(crate) fn slash_arg_query(draft: &str) -> Option<(&str, &str, usize, usize)>
     Some((cmd, arg, start_char, end_char))
 }
 
+/// Format a file path as an `@` mention, quoting paths containing whitespace.
+pub(crate) fn format_at_mention(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) || path.contains('"') {
+        format!("@\"{}\"", path.replace('"', "\\\""))
+    } else {
+        format!("@{path}")
+    }
+}
+
 /// The `@path` token around the cursor: `(start, end, query)` in chars.
+/// Supports both unquoted (`@src/main.rs`) and quoted (`@"docs/my notes.md"`) tokens.
 pub(crate) fn at_token(text: &str, cursor: usize) -> Option<(usize, usize, String)> {
-    prefixed_token(text, cursor, '@')
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = i;
+        if chars[start] == '@' {
+            if start + 1 < chars.len() && chars[start + 1] == '"' {
+                let mut j = start + 2;
+                let mut query = String::new();
+                let mut closed = false;
+                while j < chars.len() {
+                    if chars[j] == '\n' {
+                        break;
+                    }
+                    if chars[j] == '\\' && j + 1 < chars.len() && chars[j + 1] == '"' {
+                        query.push('"');
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == '"' {
+                        j += 1;
+                        closed = true;
+                        break;
+                    }
+                    query.push(chars[j]);
+                    j += 1;
+                }
+                let end = j;
+                let valid_after = !closed
+                    || end == chars.len()
+                    || chars[end].is_whitespace()
+                    || matches!(chars[end], ',' | '.' | ';' | ':' | ')' | ']' | '!' | '?');
+                if valid_after && cursor >= start && cursor <= end {
+                    return Some((start, end, query));
+                }
+                i = end;
+                if !valid_after {
+                    while i < chars.len() && !chars[i].is_whitespace() {
+                        i += 1;
+                    }
+                }
+            } else {
+                let mut end = start + 1;
+                while end < chars.len() && !chars[end].is_whitespace() {
+                    end += 1;
+                }
+                let query: String = chars[start + 1..end].iter().collect();
+                if !query.contains('"') && cursor >= start && cursor <= end {
+                    return Some((start, end, query));
+                }
+                i = end;
+            }
+        } else {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 /// The `$skill` token around the cursor: `(start, end, query)` in chars.
@@ -721,6 +795,49 @@ mod tests {
         assert_eq!(at_token("plain", 5), None);
         // Cursor inside the token still matches the whole token.
         assert_eq!(at_token("x @abc y", 5), Some((2, 6, "abc".to_string())));
+    }
+
+    #[test]
+    fn at_token_parses_and_validates_quoted_paths_with_spaces() {
+        assert_eq!(format_at_mention("src/main.rs"), "@src/main.rs");
+        assert_eq!(
+            format_at_mention("docs/my notes.md"),
+            "@\"docs/my notes.md\""
+        );
+
+        // Unclosed quoted query with spaces while typing.
+        let unclosed = "inspect @\"docs/my no";
+        assert_eq!(
+            at_token(unclosed, unclosed.chars().count()),
+            Some((8, 20, "docs/my no".to_string()))
+        );
+
+        // Closed quoted mention with cursor inside or at closing quote.
+        let closed = "read @\"docs/my notes.md\" next";
+        assert_eq!(
+            at_token(closed, 15),
+            Some((5, 24, "docs/my notes.md".to_string()))
+        );
+        assert_eq!(
+            at_token(closed, 24),
+            Some((5, 24, "docs/my notes.md".to_string()))
+        );
+        // After the trailing space or inside `next`, token is inactive.
+        assert_eq!(at_token(closed, 25), None);
+        assert_eq!(at_token(closed, 28), None);
+
+        // Invalid boundaries and stray unquoted quotes are rejected.
+        assert_eq!(at_token("email@\"my file.md\"", 18), None);
+        assert_eq!(at_token("@\"a b\"junk", 4), None);
+        assert_eq!(at_token("@foo\"bar", 8), None);
+
+        // Unclosed quote does not bleed across newline onto a second `@` token.
+        let multi = "@\"unclosed\n@src/lib.rs";
+        assert_eq!(at_token(multi, 5), Some((0, 10, "unclosed".to_string())));
+        assert_eq!(
+            at_token(multi, multi.chars().count()),
+            Some((11, 22, "src/lib.rs".to_string()))
+        );
     }
 
     #[test]

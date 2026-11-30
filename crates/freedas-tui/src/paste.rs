@@ -12,6 +12,8 @@ pub(crate) const PASTE_BURST_CHAR_INTERVAL: Duration = Duration::from_millis(10)
 pub(crate) const PASTE_BURST_FLUSH_TIMEOUT: Duration = Duration::from_millis(120);
 /// Character count at or above which pasted text collapses to a placeholder.
 pub(crate) const LARGE_PASTE_CHAR_THRESHOLD: usize = 1000;
+/// Line count at or above which pasted text collapses to a placeholder.
+pub(crate) const LARGE_PASTE_LINE_THRESHOLD: usize = 10;
 
 /// Outcome of feeding a character into [`PasteBurst::on_char`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,19 +219,21 @@ pub(crate) struct PendingPaste {
     pub(crate) char_count: usize,
 }
 
-/// Tracks large pastes represented by `[Pasted Content {n} chars]` placeholders
-/// inside the composer draft.
+/// Tracks large pastes represented by `[Pasted Content {n} lines]` or
+/// `[Pasted Content {n} chars]` placeholders inside the composer draft.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct LargePasteStore {
     entries: Vec<PendingPaste>,
 }
 
 impl LargePasteStore {
-    /// Collapse `text` into a unique placeholder when its character count meets
-    /// or exceeds [`LARGE_PASTE_CHAR_THRESHOLD`]; otherwise return `text` as-is.
+    /// Collapse `text` into a unique placeholder when its line count meets or
+    /// exceeds [`LARGE_PASTE_LINE_THRESHOLD`] OR its character count meets or
+    /// exceeds [`LARGE_PASTE_CHAR_THRESHOLD`]; otherwise return `text` as-is.
     pub(crate) fn collapse_if_large(&mut self, text: &str, existing_draft: &str) -> String {
+        let line_count = text.lines().count();
         let char_count = text.chars().count();
-        if char_count < LARGE_PASTE_CHAR_THRESHOLD {
+        if line_count < LARGE_PASTE_LINE_THRESHOLD && char_count < LARGE_PASTE_CHAR_THRESHOLD {
             return text.to_string();
         }
         self.record(text.to_string(), existing_draft)
@@ -238,13 +242,19 @@ impl LargePasteStore {
     /// Store `content` and return a disambiguated placeholder string that does
     /// not collide with existing entries or text already in `existing_draft`.
     pub(crate) fn record(&mut self, content: String, existing_draft: &str) -> String {
+        let line_count = content.lines().count();
         let char_count = content.chars().count();
+        let metric = if line_count >= LARGE_PASTE_LINE_THRESHOLD {
+            format!("{line_count} lines")
+        } else {
+            format!("{char_count} chars")
+        };
         let mut idx = 1usize;
         let placeholder = loop {
             let candidate = if idx == 1 {
-                format!("[Pasted Content {char_count} chars]")
+                format!("[Pasted Content {metric}]")
             } else {
-                format!("[Pasted Content {char_count} chars #{idx}]")
+                format!("[Pasted Content {metric} #{idx}]")
             };
             let collides = self.entries.iter().any(|e| e.placeholder == candidate)
                 || existing_draft.contains(&candidate);
@@ -279,7 +289,6 @@ impl LargePasteStore {
 
     /// If `char_idx` falls within a stored placeholder in `draft`, return its
     /// `(start_char, end_char)` range so callers can support atomic edits.
-    #[cfg(test)]
     pub(crate) fn placeholder_span_at(
         &self,
         draft: &str,
@@ -855,6 +864,31 @@ mod tests {
             Some((3, 3 + ph.len()))
         );
         assert_eq!(store.placeholder_span_at(&draft, 3 + ph.len()), None);
+    }
+
+    #[test]
+    fn multiline_paste_collapses_at_ten_lines_even_under_char_threshold() {
+        let mut store = LargePasteStore::default();
+        let nine_lines = (1..=9)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(store.collapse_if_large(&nine_lines, ""), nine_lines);
+        assert!(store.is_empty());
+
+        let ten_lines = (1..=10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(ten_lines.chars().count() < LARGE_PASTE_CHAR_THRESHOLD);
+        let p1 = store.collapse_if_large(&ten_lines, "");
+        assert_eq!(p1, "[Pasted Content 10 lines]");
+        let p2 = store.collapse_if_large(&ten_lines, &p1);
+        assert_eq!(p2, "[Pasted Content 10 lines #2]");
+        assert_eq!(
+            store.expand(&format!("{p1} / {p2}")),
+            format!("{ten_lines} / {ten_lines}")
+        );
     }
 
     #[test]

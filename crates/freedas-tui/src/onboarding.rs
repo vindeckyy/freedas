@@ -7,8 +7,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use freedas_core::config::{Config, is_project_trust_decided, set_project_trusted};
 use freedas_core::paths::Paths;
 use freedas_provider::{
-    LoginMethodInfo, LoginMethodKind, ProviderAuthStatus, active_auth_status, known_provider_ids,
-    provider_login_methods,
+    ActiveAuthStatus, LoginMethodInfo, LoginMethodKind, ProviderAuthStatus, active_auth_status,
+    known_provider_ids, provider_login_methods,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -717,16 +717,21 @@ pub(crate) struct LoginPickerState {
 }
 
 impl LoginPickerState {
+    #[allow(dead_code)]
     pub(crate) fn load(data_dir: &Path, cfg: Option<&Config>) -> Self {
         Self::load_with_onboarding(data_dir, cfg, false)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn load_onboarding(data_dir: &Path, cfg: Option<&Config>) -> Self {
         Self::load_with_onboarding(data_dir, cfg, true)
     }
 
-    fn load_with_onboarding(data_dir: &Path, cfg: Option<&Config>, onboarding: bool) -> Self {
-        let status = active_auth_status(data_dir, cfg);
+    pub(crate) fn from_auth_status(
+        status: &ActiveAuthStatus,
+        cfg: Option<&Config>,
+        onboarding: bool,
+    ) -> Self {
         let mut entries = Vec::new();
         let mut seen = BTreeSet::new();
 
@@ -771,6 +776,11 @@ impl LoginPickerState {
             step: LoginStep::SelectProvider,
             onboarding,
         }
+    }
+
+    fn load_with_onboarding(data_dir: &Path, cfg: Option<&Config>, onboarding: bool) -> Self {
+        let status = active_auth_status(data_dir, cfg);
+        Self::from_auth_status(&status, cfg, onboarding)
     }
 
     pub(crate) fn filtered_indices(&self) -> Vec<usize> {

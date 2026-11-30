@@ -833,13 +833,19 @@ impl ApprovalState {
                 if ctrl {
                     return None;
                 }
+                let is_unsandboxed = req.action == "bash_unsandboxed";
                 let decision = match key.code {
                     KeyCode::Char('a') | KeyCode::Char('1') => Some(ApprovalDecision::Once),
-                    KeyCode::Char('A') | KeyCode::Char('2') => Some(ApprovalDecision::Always),
-                    KeyCode::Char('p') | KeyCode::Char('3') if req.can_allow_prefix() => req
-                        .suggested_prefix
-                        .clone()
-                        .map(ApprovalDecision::AllowPrefix),
+                    KeyCode::Char('A') | KeyCode::Char('2') if !is_unsandboxed => {
+                        Some(ApprovalDecision::Always)
+                    }
+                    KeyCode::Char('p') | KeyCode::Char('3')
+                        if !is_unsandboxed && req.can_allow_prefix() =>
+                    {
+                        req.suggested_prefix
+                            .clone()
+                            .map(ApprovalDecision::AllowPrefix)
+                    }
                     KeyCode::Char('d') | KeyCode::Char('4') => Some(ApprovalDecision::Reject),
                     _ => None,
                 };
@@ -853,7 +859,9 @@ impl ApprovalState {
     pub(crate) fn footer_hint(&self) -> &'static str {
         match self {
             Self::Permission(req) => {
-                if !req.can_remember() {
+                if req.action == "bash_unsandboxed" {
+                    "a/1 retry unsandboxed · d/4/Esc deny"
+                } else if !req.can_remember() {
                     "a/1 allow once · d/4/Esc deny"
                 } else if req.can_allow_prefix() {
                     "a/1 allow once · A/2 always · p/3 allow prefix · d/4/Esc deny"
@@ -1068,6 +1076,24 @@ fn summarize_resolution(req: &ApprovalRequest, resp: &ApprovalResponse) -> Resol
         (ApprovalRequest::Permission(p), ApprovalResponse::Permission(d)) => {
             let action = sanitize_text(&p.action);
             let resource = sanitize_text(&p.resource);
+            if p.action == "bash_unsandboxed" {
+                return match d {
+                    ApprovalDecision::Reject => ResolvedSummary {
+                        summary: format!("denied unsandboxed retry: {resource}"),
+                        cancel_run: false,
+                        rejected: true,
+                        remember: None,
+                    },
+                    ApprovalDecision::Once
+                    | ApprovalDecision::Always
+                    | ApprovalDecision::AllowPrefix(_) => ResolvedSummary {
+                        summary: format!("retrying unsandboxed: {resource}"),
+                        cancel_run: false,
+                        rejected: false,
+                        remember: None,
+                    },
+                };
+            }
             match d {
                 ApprovalDecision::Once => ResolvedSummary {
                     summary: format!("allowed once: {action} {resource}"),
@@ -1219,6 +1245,7 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
     if area.width < 4 || area.height < 4 {
         return;
     }
+    let is_unsandboxed = req.action == "bash_unsandboxed";
     let has_preview = req.preview.is_some();
     let has_danger = req.danger_reason.is_some();
     let prefix_display = req
@@ -1229,8 +1256,12 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
     let prefix_action_len = prefix_display
         .as_ref()
         .map_or(0, |w| format!("   [p] Allow prefix ({w})").len());
-    let min_consent_w = ("[a] Allow once   [A] Always   [d] Deny".len() + prefix_action_len + 4)
-        .min(area.width as usize);
+    let min_consent_w = if is_unsandboxed {
+        ("[a] Retry unsandboxed   [d] Deny".len() + 4).min(area.width as usize)
+    } else {
+        ("[a] Allow once   [A] Always   [d] Deny".len() + prefix_action_len + 4)
+            .min(area.width as usize)
+    };
     let base_w = if has_preview || has_danger { 84 } else { 72 };
     let width = (base_w.max(min_consent_w) as u16).min(area.width);
     let content_width = width.saturating_sub(2).max(1) as usize;
@@ -1244,15 +1275,44 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         lines.push(Line::raw(""));
     }
 
-    for row in wrap_words(&format!("{action}: {resource}"), content_width) {
-        lines.push(Line::styled(row, style::bold()));
+    if is_unsandboxed {
+        for row in wrap_words("Sandbox blocked command: retry unsandboxed?", content_width) {
+            lines.push(Line::styled(
+                row,
+                style::warning().add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::raw(""));
+        for row in wrap_words(&format!("Command: {resource}"), content_width) {
+            lines.push(Line::styled(row, style::bold()));
+        }
+    } else {
+        for row in wrap_words(&format!("{action}: {resource}"), content_width) {
+            lines.push(Line::styled(row, style::bold()));
+        }
     }
 
     if let Some(preview) = req.preview.as_deref() {
         let safe_preview = sanitize_text(preview);
-        let rows: Vec<&str> = safe_preview.lines().collect();
+        let stripped_preview = if is_unsandboxed {
+            let rest = safe_preview
+                .strip_prefix("Retry unsandboxed?")
+                .map(|s| s.trim_start_matches(['\r', '\n']).trim())
+                .unwrap_or(safe_preview.as_str());
+            if rest.is_empty() {
+                safe_preview.as_str()
+            } else {
+                rest
+            }
+        } else {
+            safe_preview.as_str()
+        };
+        let rows: Vec<&str> = stripped_preview.lines().collect();
         lines.push(Line::raw(""));
-        lines.push(Line::styled("Preview", style::accent()));
+        lines.push(Line::styled(
+            if is_unsandboxed { "Details" } else { "Preview" },
+            style::accent(),
+        ));
         const HEAD: usize = 6;
         const TAIL: usize = 5;
         if rows.len() <= HEAD + TAIL + 1 {
@@ -1318,67 +1378,89 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         + "   [d] Deny".len();
 
     let mut consent: Vec<Line> = Vec::new();
-    if single_line_actions_len <= content_width {
-        let mut action_spans = vec![
-            Span::styled(
-                "[a] Allow once",
-                style::success().add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(always_label, always_style),
-        ];
-        if let Some(prefix_words) = &prefix_display {
-            action_spans.push(Span::raw("   "));
-            action_spans.push(Span::styled(
-                format!("[p] Allow prefix ({prefix_words})"),
-                style::accent().add_modifier(Modifier::BOLD),
-            ));
-        }
-        action_spans.push(Span::raw("   "));
-        action_spans.push(Span::styled(
-            "[d] Deny",
-            style::error().add_modifier(Modifier::BOLD),
-        ));
-        consent.push(Line::from(action_spans));
-    } else {
+    if is_unsandboxed {
         consent.push(Line::from(vec![
             Span::styled(
-                "[a] Allow once",
+                "[a] Retry unsandboxed",
                 style::success().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("   "),
-            Span::styled(always_label, always_style),
             Span::raw("   "),
             Span::styled("[d] Deny", style::error().add_modifier(Modifier::BOLD)),
         ]));
-        if let Some(prefix_words) = &prefix_display {
-            consent.push(Line::styled(
-                truncate_display(&format!("[p] Allow prefix ({prefix_words})"), content_width),
-                style::accent().add_modifier(Modifier::BOLD),
+        consent.push(Line::styled(
+            truncate_display("1 retry unsandboxed · 4/Esc deny", content_width),
+            style::dim(),
+        ));
+        consent.push(Line::styled(
+            truncate_display(
+                "retries this single command outside the sandbox",
+                content_width,
+            ),
+            style::dim(),
+        ));
+    } else {
+        if single_line_actions_len <= content_width {
+            let mut action_spans = vec![
+                Span::styled(
+                    "[a] Allow once",
+                    style::success().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("   "),
+                Span::styled(always_label, always_style),
+            ];
+            if let Some(prefix_words) = &prefix_display {
+                action_spans.push(Span::raw("   "));
+                action_spans.push(Span::styled(
+                    format!("[p] Allow prefix ({prefix_words})"),
+                    style::accent().add_modifier(Modifier::BOLD),
+                ));
+            }
+            action_spans.push(Span::raw("   "));
+            action_spans.push(Span::styled(
+                "[d] Deny",
+                style::error().add_modifier(Modifier::BOLD),
             ));
+            consent.push(Line::from(action_spans));
+        } else {
+            consent.push(Line::from(vec![
+                Span::styled(
+                    "[a] Allow once",
+                    style::success().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("   "),
+                Span::styled(always_label, always_style),
+                Span::raw("   "),
+                Span::styled("[d] Deny", style::error().add_modifier(Modifier::BOLD)),
+            ]));
+            if let Some(prefix_words) = &prefix_display {
+                consent.push(Line::styled(
+                    truncate_display(&format!("[p] Allow prefix ({prefix_words})"), content_width),
+                    style::accent().add_modifier(Modifier::BOLD),
+                ));
+            }
         }
-    }
 
-    let key_hint = if !req.can_remember() {
-        "1 allow once · 4/Esc deny"
-    } else if req.can_allow_prefix() {
-        "1 allow once · 2 always · 3 allow prefix · 4/Esc deny"
-    } else {
-        "1 allow once · 2 always · 4/Esc deny"
-    };
-    let note_line = if req.can_remember() {
-        "always saves this exact rule; edit global config to revoke"
-    } else {
-        "destructive commands are approved one call at a time"
-    };
-    consent.push(Line::styled(
-        truncate_display(key_hint, content_width),
-        style::dim(),
-    ));
-    consent.push(Line::styled(
-        truncate_display(note_line, content_width),
-        style::dim(),
-    ));
+        let key_hint = if !req.can_remember() {
+            "1 allow once · 4/Esc deny"
+        } else if req.can_allow_prefix() {
+            "1 allow once · 2 always · 3 allow prefix · 4/Esc deny"
+        } else {
+            "1 allow once · 2 always · 4/Esc deny"
+        };
+        let note_line = if req.can_remember() {
+            "always saves this exact rule; edit global config to revoke"
+        } else {
+            "destructive commands are approved one call at a time"
+        };
+        consent.push(Line::styled(
+            truncate_display(key_hint, content_width),
+            style::dim(),
+        ));
+        consent.push(Line::styled(
+            truncate_display(note_line, content_width),
+            style::dim(),
+        ));
+    }
 
     let consent_h = consent.len() as u16;
     let desired_h = (lines.len() as u16)
@@ -1391,6 +1473,8 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
             .borders(Borders::ALL)
             .title(" Permission (Danger) ")
             .border_style(style::error())
+    } else if is_unsandboxed {
+        overlay_block("Sandbox Retry")
     } else {
         overlay_block("Permission")
     };
@@ -2208,5 +2292,83 @@ mod tests {
             handle.join().unwrap(),
             ApprovalDecision::AllowPrefix(_)
         ));
+    }
+
+    #[test]
+    fn bash_unsandboxed_modal_displays_prompt_and_retries_once_or_denies() {
+        let (approver, rx) = channel_approver();
+        let handle = std::thread::spawn(move || {
+            let req = PermissionRequest::new(
+                "bash_unsandboxed",
+                "npm test",
+                Some("Retry unsandboxed?\nhint: OS sandbox blocked operation"),
+            );
+            approver.ask_permission(&req)
+        });
+        let mut modal = ApprovalModal::new();
+        let t0 = Instant::now();
+        modal.enqueue_at(rx.recv().unwrap(), t0);
+
+        let hint = modal.footer_hint().unwrap();
+        assert_eq!(hint, "a/1 retry unsandboxed · d/4/Esc deny");
+
+        let rendered = render_modal(&modal, 90, 24);
+        assert!(rendered.contains("Sandbox Retry"), "{rendered}");
+        assert!(
+            rendered.contains("Sandbox blocked command: retry unsandboxed?"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Command: npm test"), "{rendered}");
+        assert!(
+            rendered.contains("hint: OS sandbox blocked operation"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[a] Retry unsandboxed"), "{rendered}");
+        assert!(rendered.contains("[d] Deny"), "{rendered}");
+        assert!(!rendered.contains("[A] Always"), "{rendered}");
+
+        let past = t0 + Duration::from_millis(350);
+        // 'A' / '2' and 'p' / '3' are disabled on one-shot unsandboxed retries.
+        assert!(
+            modal
+                .handle_key_at(key(KeyCode::Char('A')), past)
+                .outcome
+                .is_none()
+        );
+        assert!(
+            modal
+                .handle_key_at(key(KeyCode::Char('2')), past)
+                .outcome
+                .is_none()
+        );
+        assert!(modal.is_open());
+
+        let res = modal.handle_key_at(key(KeyCode::Char('1')), past);
+        let outcome = res.outcome.unwrap();
+        assert_eq!(outcome.summary, "retrying unsandboxed: npm test");
+        assert!(!outcome.rejected);
+        assert!(outcome.remember.is_none());
+        assert_eq!(handle.join().unwrap(), ApprovalDecision::Once);
+
+        // Esc / 'd' denies cleanly.
+        let (approver2, rx2) = channel_approver();
+        let handle2 = std::thread::spawn(move || {
+            let req = PermissionRequest::new(
+                "bash_unsandboxed",
+                "curl https://example.com",
+                Some("Retry unsandboxed?\nhint: network blocked"),
+            );
+            approver2.ask_permission(&req)
+        });
+        let mut modal2 = ApprovalModal::new();
+        modal2.enqueue_at(rx2.recv().unwrap(), t0);
+        let deny_res = modal2.handle_key_at(key(KeyCode::Esc), past);
+        let deny_outcome = deny_res.outcome.unwrap();
+        assert!(deny_outcome.rejected);
+        assert_eq!(
+            deny_outcome.summary,
+            "denied unsandboxed retry: curl https://example.com"
+        );
+        assert_eq!(handle2.join().unwrap(), ApprovalDecision::Reject);
     }
 }

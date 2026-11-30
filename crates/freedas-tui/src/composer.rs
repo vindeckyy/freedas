@@ -136,6 +136,20 @@ impl Composer {
         self.cursor = start + text.chars().count();
     }
 
+    /// Delete the char range `start..end` as one undoable edit, placing cursor at `start`.
+    pub(crate) fn delete_range(&mut self, start: usize, end: usize) {
+        let total = self.char_count();
+        let start = start.min(total);
+        let end = end.clamp(start, total);
+        if start == end {
+            return;
+        }
+        self.snapshot();
+        let (from, to) = (self.byte_idx(start), self.byte_idx(end));
+        self.text.replace_range(from..to, "");
+        self.cursor = start;
+    }
+
     pub(crate) fn take_trimmed(&mut self) -> String {
         let out = self.text.trim().to_string();
         self.clear();

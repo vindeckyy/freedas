@@ -234,11 +234,11 @@ fn on_off(on: bool) -> &'static str {
 /// Shared permission mode label used across both the status footer and `/status`.
 pub(crate) fn permission_mode_label(auto: bool, manual: bool) -> &'static str {
     if auto {
-        "auto"
+        "bypass"
     } else if manual {
-        "manual"
-    } else {
         "ask"
+    } else {
+        "auto"
     }
 }
 
@@ -2174,11 +2174,15 @@ mod tests {
     fn status_right_shows_mode_and_toggles() {
         assert_eq!(
             status_right(Some("ses_0123456789"), true, false, true, false, None, 80),
-            "…456789 · auto · sandbox on · relay off"
+            "…456789 · bypass · sandbox on · relay off"
         );
         assert_eq!(
             status_right(None, false, true, false, true, None, 80),
-            "new · manual · sandbox off · relay on"
+            "new · ask · sandbox off · relay on"
+        );
+        assert_eq!(
+            status_right(None, false, false, true, false, None, 80),
+            "new · auto · sandbox on · relay off"
         );
     }
 
@@ -2277,9 +2281,9 @@ mod tests {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        assert_eq!(permission_mode_label(false, false), "ask");
-        assert_eq!(permission_mode_label(true, false), "auto");
-        assert_eq!(permission_mode_label(false, true), "manual");
+        assert_eq!(permission_mode_label(false, false), "auto");
+        assert_eq!(permission_mode_label(true, false), "bypass");
+        assert_eq!(permission_mode_label(false, true), "ask");
 
         assert!(
             footer_hint(&FooterState {
@@ -2402,7 +2406,7 @@ mod tests {
             context_pct: Some(42),
         };
         let default_status = status_right_with_config(None, &data, 120);
-        assert!(default_status.contains("plan · auto · sandbox on · relay on · ctx 42%"));
+        assert!(default_status.contains("plan · bypass · sandbox on · relay on · ctx 42%"));
 
         let empty: Vec<String> = Vec::new();
         assert_eq!(status_right_with_config(Some(&empty), &data, 120), "");
