@@ -773,12 +773,12 @@ pub async fn run_hooks_cmd(
     }
 }
 
-/// Generate shell completion scripts dynamically from Clap's command tree.
-pub fn run_completion(
+/// Resolve a shell completion script, decompressing pre-built gzip bytes for
+/// the default `freedas` binary name and generating dynamically otherwise.
+pub(crate) fn resolve_completion_script(
     shell: &str,
     bin_names: &[String],
-) -> Result<i32, Box<dyn std::error::Error>> {
-    let cmd = crate::Cli::command();
+) -> Result<String, String> {
     let custom: Vec<&str> = bin_names
         .iter()
         .map(String::as_str)
@@ -790,7 +790,22 @@ pub fn run_completion(
     } else {
         custom
     };
-    match crate::completion::generate(&cmd, shell, &bins) {
+    if bins.as_slice() == ["freedas"]
+        && let Some(script) = crate::static_completion_for(shell)
+    {
+        return Ok(script);
+    }
+    let cmd = crate::Cli::command();
+    crate::completion::generate(&cmd, shell, &bins)
+}
+
+/// Generate shell completion scripts (using static gzipped scripts for default
+/// `freedas` and dynamic Clap introspection for custom `--bin-name` values).
+pub fn run_completion(
+    shell: &str,
+    bin_names: &[String],
+) -> Result<i32, Box<dyn std::error::Error>> {
+    match resolve_completion_script(shell, bin_names) {
         Ok(script) => {
             print!("{script}");
             Ok(0)

@@ -12400,6 +12400,10 @@ mod keymap_tests {
         assert!(commands.is_none());
         assert!(runner.is_none());
 
+        let cmd_dir = paths.config_dir.join("commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(cmd_dir.join("ping.md"), "Reply pong.\n").unwrap();
+
         let cmds = ensure_commands(
             &mut commands,
             &paths.project_root,
@@ -12407,7 +12411,7 @@ mod keymap_tests {
             &cfg.skills,
             cfg.trust_project_code,
         );
-        assert!(!cmds.is_empty());
+        assert!(cmds.iter().any(|c| c.name == "ping"));
         assert!(commands.is_some());
 
         let _r = ensure_runner(&mut runner, &db, &paths, &cfg, &snapshot);

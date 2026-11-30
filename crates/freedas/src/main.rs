@@ -2,6 +2,7 @@ mod cmd;
 mod codex_cmds;
 mod completion;
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -910,11 +911,15 @@ pub(crate) fn resolve_project_and_prompt(
 
 const STATIC_VERSION: &str = concat!("freedas ", env!("CARGO_PKG_VERSION"), "\n");
 
-const STATIC_COMPLETION_BASH: &str = include_str!("../completions/freedas.bash");
-const STATIC_COMPLETION_ZSH: &str = include_str!("../completions/freedas.zsh");
-const STATIC_COMPLETION_FISH: &str = include_str!("../completions/freedas.fish");
-const STATIC_COMPLETION_POWERSHELL: &str = include_str!("../completions/freedas.ps1");
-const STATIC_COMPLETION_ELVISH: &str = include_str!("../completions/freedas.elv");
+const STATIC_COMPLETION_BASH_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/freedas.bash.gz"));
+const STATIC_COMPLETION_ZSH_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/freedas.zsh.gz"));
+const STATIC_COMPLETION_FISH_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/freedas.fish.gz"));
+const STATIC_COMPLETION_POWERSHELL_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/freedas.ps1.gz"));
+const STATIC_COMPLETION_ELVISH_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/freedas.elv.gz"));
 
 const STATIC_ROOT_HELP_SHORT: &str = "\
 Freedas - open-source coding agent
@@ -1179,20 +1184,34 @@ const ROOT_SUBCOMMANDS: &[&str] = &[
 ];
 
 enum FastPath {
-    Print(&'static str),
+    Print(Cow<'static, str>),
     Cli(Box<Cli>),
     Fallback,
 }
 
-fn static_completion_for(shell: &str) -> Option<&'static str> {
+fn decompress_static_completion(gz: &[u8]) -> String {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(gz);
+    let mut out = String::new();
+    decoder
+        .read_to_string(&mut out)
+        .expect("embedded completion .gz is valid gzipped UTF-8");
+    out
+}
+
+fn static_completion_gz_for(shell: &str) -> Option<&'static [u8]> {
     match shell.trim().to_ascii_lowercase().as_str() {
-        "bash" => Some(STATIC_COMPLETION_BASH),
-        "zsh" => Some(STATIC_COMPLETION_ZSH),
-        "fish" => Some(STATIC_COMPLETION_FISH),
-        "powershell" | "pwsh" => Some(STATIC_COMPLETION_POWERSHELL),
-        "elvish" => Some(STATIC_COMPLETION_ELVISH),
+        "bash" => Some(STATIC_COMPLETION_BASH_GZ),
+        "zsh" => Some(STATIC_COMPLETION_ZSH_GZ),
+        "fish" => Some(STATIC_COMPLETION_FISH_GZ),
+        "powershell" | "pwsh" => Some(STATIC_COMPLETION_POWERSHELL_GZ),
+        "elvish" => Some(STATIC_COMPLETION_ELVISH_GZ),
         _ => None,
     }
+}
+
+pub(crate) fn static_completion_for(shell: &str) -> Option<String> {
+    static_completion_gz_for(shell).map(decompress_static_completion)
 }
 
 fn try_fast_path(mut args: impl Iterator<Item = std::ffi::OsString>) -> FastPath {
@@ -1205,13 +1224,15 @@ fn try_fast_path(mut args: impl Iterator<Item = std::ffi::OsString>) -> FastPath
     };
     if s == "completion" {
         let Some(arg2) = args.next() else {
-            return FastPath::Print(STATIC_COMPLETION_BASH);
+            return FastPath::Print(Cow::Owned(decompress_static_completion(
+                STATIC_COMPLETION_BASH_GZ,
+            )));
         };
         if args.next().is_some() {
             return FastPath::Fallback;
         }
         return match arg2.to_str().and_then(static_completion_for) {
-            Some(script) => FastPath::Print(script),
+            Some(script) => FastPath::Print(Cow::Owned(script)),
             None => FastPath::Fallback,
         };
     }
@@ -1219,9 +1240,9 @@ fn try_fast_path(mut args: impl Iterator<Item = std::ffi::OsString>) -> FastPath
         return FastPath::Fallback;
     }
     match s {
-        "--version" | "-V" => FastPath::Print(STATIC_VERSION),
-        "-h" | "help" => FastPath::Print(STATIC_ROOT_HELP_SHORT),
-        "--help" => FastPath::Print(STATIC_ROOT_HELP_LONG),
+        "--version" | "-V" => FastPath::Print(Cow::Borrowed(STATIC_VERSION)),
+        "-h" | "help" => FastPath::Print(Cow::Borrowed(STATIC_ROOT_HELP_SHORT)),
+        "--help" => FastPath::Print(Cow::Borrowed(STATIC_ROOT_HELP_LONG)),
         "-" => FastPath::Cli(Box::new(Cli {
             project: Some("-".to_string()),
             ..Cli::default()
@@ -1464,16 +1485,24 @@ mod tests {
     #[test]
     fn completion_fast_path_matches_dynamic_output() {
         let cmd = Cli::command();
-        for (shell, static_script) in [
-            ("bash", STATIC_COMPLETION_BASH),
-            ("zsh", STATIC_COMPLETION_ZSH),
-            ("fish", STATIC_COMPLETION_FISH),
-            ("powershell", STATIC_COMPLETION_POWERSHELL),
-            ("pwsh", STATIC_COMPLETION_POWERSHELL),
-            ("elvish", STATIC_COMPLETION_ELVISH),
+        for (shell, gz_bytes) in [
+            ("bash", STATIC_COMPLETION_BASH_GZ),
+            ("zsh", STATIC_COMPLETION_ZSH_GZ),
+            ("fish", STATIC_COMPLETION_FISH_GZ),
+            ("powershell", STATIC_COMPLETION_POWERSHELL_GZ),
+            ("pwsh", STATIC_COMPLETION_POWERSHELL_GZ),
+            ("elvish", STATIC_COMPLETION_ELVISH_GZ),
         ] {
             let dynamic = completion::generate(&cmd, shell, &["freedas"])
                 .unwrap_or_else(|e| panic!("generate {shell}: {e}"));
+            assert!(
+                gz_bytes.len() * 2 < dynamic.len(),
+                "expected gzipped completion for {shell} ({}) to be under half of raw ({})",
+                gz_bytes.len(),
+                dynamic.len()
+            );
+            let static_script = static_completion_for(shell)
+                .unwrap_or_else(|| panic!("missing static completion for {shell}"));
             assert_eq!(
                 static_script, dynamic,
                 "static completion snapshot for {shell} drifted from Cli::command()"
@@ -1486,15 +1515,24 @@ mod tests {
                 ),
                 FastPath::Print(text) if text == static_script
             ));
+            assert_eq!(
+                codex_cmds::resolve_completion_script(shell, &[]).unwrap(),
+                static_script
+            );
         }
+        let bash_static = decompress_static_completion(STATIC_COMPLETION_BASH_GZ);
         assert!(matches!(
             try_fast_path(
                 ["freedas", "completion"]
                     .into_iter()
                     .map(std::ffi::OsString::from)
             ),
-            FastPath::Print(text) if text == STATIC_COMPLETION_BASH
+            FastPath::Print(text) if text == bash_static
         ));
+        assert_eq!(
+            codex_cmds::resolve_completion_script("zsh", &["freedas".to_string()]).unwrap(),
+            decompress_static_completion(STATIC_COMPLETION_ZSH_GZ)
+        );
         assert!(matches!(
             try_fast_path(
                 ["freedas", "completion", "zsh", "--bin-name", "fd"]
