@@ -12,6 +12,7 @@ use freedas_core::Result;
 pub struct Db {
     conn: Mutex<Connection>,
     prompt_history_ready: AtomicBool,
+    memories_fts_ready: AtomicBool,
 }
 
 /// (scope, kind, text, confidence, project_id) columns of one memory row.
@@ -23,8 +24,8 @@ impl std::fmt::Debug for Db {
     }
 }
 
-/// Full v4 base schema for brand-new databases (excluding `prompt_history`,
-/// which is initialized lazily on first prompt-history access).
+/// Full v4 base schema for brand-new databases (excluding `prompt_history` and
+/// `memories_fts`, which are initialized lazily on first access).
 const BASE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, root TEXT NOT NULL, canonical TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, parent_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, title TEXT NOT NULL, agent TEXT NOT NULL, model_provider TEXT, model_id TEXT, model_variant TEXT, workspace_id TEXT, status TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, cwd TEXT, interactive INTEGER NOT NULL DEFAULT 1, metadata TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -45,10 +46,6 @@ CREATE INDEX IF NOT EXISTS usage_session ON usage(session_id);
 CREATE TABLE IF NOT EXISTS tool_usage (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, tool TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 1, duration_ms INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS tool_usage_session_created ON tool_usage(session_id, created_at);
 CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, scope TEXT NOT NULL, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, text TEXT NOT NULL, source_session TEXT, confidence REAL NOT NULL DEFAULT 0.8, embedding BLOB, created_at INTEGER NOT NULL, last_used_at INTEGER);
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, content='memories', content_rowid='rowid');
-CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text); END;
-CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.rowid, old.text); END;
-CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.rowid, old.text); INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text); END;
 CREATE TABLE IF NOT EXISTS router_stats (task_class TEXT NOT NULL, model TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, total_cost_usd REAL NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(task_class, model));
 CREATE TABLE IF NOT EXISTS redo_stack (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, message_id TEXT NOT NULL, commit_sha TEXT NOT NULL, messages_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS redo_stack_session ON redo_stack(session_id);
@@ -73,10 +70,6 @@ CREATE INDEX IF NOT EXISTS usage_session ON usage(session_id);
 CREATE TABLE IF NOT EXISTS tool_usage (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, tool TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 1, duration_ms INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS tool_usage_session_created ON tool_usage(session_id, created_at);
 CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, scope TEXT NOT NULL, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, text TEXT NOT NULL, source_session TEXT, confidence REAL NOT NULL DEFAULT 0.8, embedding BLOB, created_at INTEGER NOT NULL, last_used_at INTEGER);
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, content='memories', content_rowid='rowid');
-CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text); END;
-CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.rowid, old.text); END;
-CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.rowid, old.text); INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text); END;
 CREATE TABLE IF NOT EXISTS router_stats (task_class TEXT NOT NULL, model TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, total_cost_usd REAL NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(task_class, model));
 CREATE TABLE IF NOT EXISTS redo_stack (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, message_id TEXT NOT NULL, commit_sha TEXT NOT NULL, messages_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS redo_stack_session ON redo_stack(session_id);
@@ -113,12 +106,55 @@ CREATE INDEX IF NOT EXISTS prompt_history_project_created ON prompt_history(proj
 CREATE INDEX IF NOT EXISTS prompt_history_cwd_created ON prompt_history(cwd, created_at DESC, id DESC);
 ";
 
+/// Lazy FTS5 index and sync triggers for `memories`, created on first memory
+/// write or FTS query so cold DB open pays no FTS5 initialization cost.
+const MEMORIES_FTS_SCHEMA: &str = "
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, content='memories', content_rowid='rowid');
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text); END;
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.rowid, old.text); END;
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.rowid, old.text); INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text); END;
+";
+
 /// Legacy v3 -> v4 session index backfill; columns `cwd` and `interactive`
 /// are checked and added via `ALTER TABLE` during migration.
 const SCHEMA_V4_SESSIONS: &str = "
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_parts_session_msg ON parts(session_id, message_id, idx);
 ";
+
+fn ensure_memories_fts_conn(conn: &Connection) -> Result<()> {
+    let had_fts = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    let triggers: i64 = if had_fts {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('memories_ai', 'memories_ad', 'memories_au')",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    if !had_fts || triggers < 3 {
+        conn.execute_batch(MEMORIES_FTS_SCHEMA)?;
+        let has_rows = conn
+            .query_row("SELECT 1 FROM memories LIMIT 1", [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if has_rows {
+            conn.execute(
+                "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
 
 fn ensure_parts_session_msg_index(conn: &Connection) -> Result<()> {
     let has_idx: bool = conn
@@ -173,38 +209,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
     }
     if version < 1 {
-        let had_fts = conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'",
-                [],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
         conn.execute_batch(SCHEMA_V1)?;
         conn.pragma_update(None, "user_version", 1)?;
-        if !had_fts {
-            // Rows that predate the FTS table are not indexed by the triggers.
-            conn.execute(
-                "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
-                [],
-            )?;
-        } else {
-            // A database that has the FTS table but lost its triggers (a
-            // half-applied migration) indexes nothing: rebuild so the rows
-            // are findable again.
-            let triggers: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('memories_ai', 'memories_ad', 'memories_au')",
-                [],
-                |r| r.get(0),
-            )?;
-            if triggers < 3 {
-                conn.execute(
-                    "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
-                    [],
-                )?;
-            }
-        }
+        ensure_memories_fts_conn(conn)?;
     }
     if version < 2 {
         conn.execute_batch(SCHEMA_V2)?;
@@ -345,6 +352,7 @@ impl Db {
         Ok(Self {
             conn: Mutex::new(conn),
             prompt_history_ready: AtomicBool::new(false),
+            memories_fts_ready: AtomicBool::new(false),
         })
     }
 
@@ -359,6 +367,7 @@ impl Db {
         Ok(Self {
             conn: Mutex::new(conn),
             prompt_history_ready: AtomicBool::new(false),
+            memories_fts_ready: AtomicBool::new(false),
         })
     }
 
@@ -376,6 +385,16 @@ impl Db {
         if !self.prompt_history_ready.load(Ordering::Acquire) {
             conn.execute_batch(PROMPT_HISTORY_SCHEMA)?;
             self.prompt_history_ready.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Lazily create `memories_fts` and its sync triggers once per `Db` handle,
+    /// rebuilding if rows pre-existed without an index or triggers.
+    pub(crate) fn ensure_memories_fts_schema(&self, conn: &Connection) -> Result<()> {
+        if !self.memories_fts_ready.load(Ordering::Acquire) {
+            ensure_memories_fts_conn(conn)?;
+            self.memories_fts_ready.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -1119,14 +1138,18 @@ impl Db {
     ) -> Result<String> {
         let id = format!("mem_{}", ulid::Ulid::new());
         let now = freedas_core::paths::now_ms();
-        self.lock().execute("INSERT INTO memories (id, scope, project_id, kind, text, confidence, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        let conn = self.lock();
+        self.ensure_memories_fts_schema(&conn)?;
+        conn.execute("INSERT INTO memories (id, scope, project_id, kind, text, confidence, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![id, scope, project_id, kind, text, confidence, now])?;
         Ok(id)
     }
 
     /// Backdate an imported memory row to its source date.
     pub fn set_memory_created_at(&self, id: &str, created_at: i64) -> Result<bool> {
-        let n = self.lock().execute(
+        let conn = self.lock();
+        self.ensure_memories_fts_schema(&conn)?;
+        let n = conn.execute(
             "UPDATE memories SET created_at = ?1 WHERE id = ?2",
             params![created_at, id],
         )?;
@@ -1203,6 +1226,7 @@ impl Db {
         fallback: bool,
     ) -> Result<Vec<(String, String)>> {
         let conn = self.lock();
+        self.ensure_memories_fts_schema(&conn)?;
         let (scope_clause, limit_param) = match project_id {
             Some(_) => ("AND (m.project_id = ?2 OR m.scope = 'user')", "?3"),
             None => ("", "?2"),
@@ -1331,6 +1355,7 @@ impl Db {
     /// Forgetting does not scrub existing transcripts or exports.
     pub fn delete_memory(&self, id: &str) -> Result<bool> {
         let conn = self.lock();
+        self.ensure_memories_fts_schema(&conn)?;
         if let Ok(text) = conn.query_row(
             "SELECT text FROM memories WHERE id = ?1",
             params![id],
@@ -3362,6 +3387,19 @@ mod tests {
                 !has_prompt_history,
                 "prompt_history must be deferred lazily off Db::open"
             );
+            let has_memories_fts: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .unwrap()
+                .unwrap_or(false);
+            assert!(
+                !has_memories_fts,
+                "memories_fts must be deferred lazily off Db::open"
+            );
         }
 
         // First prompt-history read initializes the table cleanly and returns empty.
@@ -3383,6 +3421,30 @@ mod tests {
         let rows = db2.search_prompt_history("hello", 10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].prompt_text, "hello world");
+
+        // First memory write/query lazily creates memories_fts and triggers.
+        db2.add_memory("user", None, "fact", "lazy fts5 memory", 0.9)
+            .unwrap();
+        let mem_rows = db2.recall_memory_fts(None, "fts5 memory", 5).unwrap();
+        assert_eq!(mem_rows.len(), 1);
+        assert_eq!(mem_rows[0].1, "lazy fts5 memory");
+
+        // Existing DB with pre-existing memory rows but no FTS index rebuilds on first query.
+        let legacy_path = dir.path().join("legacy-no-fts.db");
+        {
+            let conn = Connection::open(&legacy_path).unwrap();
+            conn.execute_batch(BASE_SCHEMA).unwrap();
+            conn.pragma_update(None, "user_version", 4).unwrap();
+            conn.execute(
+                "INSERT INTO memories (id, scope, kind, text, confidence, created_at) VALUES ('mem_old', 'user', 'fact', 'preexisting row', 0.9, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let legacy_db = Db::open(&legacy_path).unwrap();
+        let legacy_hits = legacy_db.recall_memory_fts(None, "preexisting", 5).unwrap();
+        assert_eq!(legacy_hits.len(), 1);
+        assert_eq!(legacy_hits[0].1, "preexisting row");
     }
 
     #[test]

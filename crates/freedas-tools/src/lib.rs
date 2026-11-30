@@ -4324,6 +4324,113 @@ impl reqwest::dns::Resolve for SsrfResolver {
     }
 }
 
+/// Validate an HTTP webhook target: explicit loopback endpoints may use `http`
+/// or `https`; all non-loopback targets require `https` and pass SSRF DNS/IP checks.
+pub async fn validate_webhook_url(raw_url: &str) -> std::result::Result<reqwest::Url, String> {
+    validate_webhook_url_inner(raw_url)
+        .await
+        .map(|(url, _)| url)
+}
+
+async fn validate_webhook_url_inner(
+    raw_url: &str,
+) -> std::result::Result<(reqwest::Url, bool), String> {
+    let trimmed = raw_url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("invalid hook URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("hook URL must not contain userinfo".into());
+    }
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return Err("hook URL must use http:// or https://".into());
+    }
+    let bare = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "hook URL missing host".to_string())?
+        .trim_matches(['[', ']']);
+    if bare.eq_ignore_ascii_case("localhost") {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let addrs = tokio::net::lookup_host((bare, port))
+            .await
+            .map_err(|e| format!("dns: {e}"))?;
+        let mut saw = false;
+        for a in addrs {
+            saw = true;
+            if !a.ip().is_loopback() {
+                return Err("localhost must resolve to loopback".into());
+            }
+        }
+        if !saw {
+            return Err("localhost resolved to no addresses".into());
+        }
+        return Ok((parsed, true));
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>()
+        && ip.is_loopback()
+    {
+        return Ok((parsed, true));
+    }
+    if scheme != "https" {
+        return Err("non-loopback HTTP hook URL must use https://".into());
+    }
+    check_ssrf_for("hook", trimmed)
+        .await
+        .map_err(|e| format!("hook URL blocked: {e}"))?;
+    Ok((parsed, false))
+}
+
+/// POST a JSON payload to a validated webhook URL with redirect blocking, timeout,
+/// and a capped response body.
+pub async fn post_webhook_json(
+    raw_url: &str,
+    headers: &[(String, String)],
+    body_json: &str,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> std::result::Result<(u16, String), String> {
+    let (url, is_loopback) = validate_webhook_url_inner(raw_url).await?;
+    let client = if is_loopback {
+        static LOOPBACK: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        LOOPBACK.get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("loopback webhook client")
+        })
+    } else {
+        ssrf_http_client()
+    };
+    let mut req = client
+        .post(url)
+        .timeout(timeout)
+        .header("content-type", "application/json")
+        .body(body_json.to_string());
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("content-type")
+        {
+            continue;
+        }
+        req = req.header(name.as_str(), value.as_str());
+    }
+    let map_err = |e: reqwest::Error| {
+        if e.is_timeout() {
+            "http hook timed out".to_string()
+        } else {
+            format!("http hook: {e}")
+        }
+    };
+    let mut resp = req.send().await.map_err(map_err)?;
+    let status = resp.status().as_u16();
+    let (buf, _) = read_response_capped(&mut resp, max_bytes)
+        .await
+        .map_err(|e| format!("http hook: {e}"))?;
+    Ok((status, String::from_utf8_lossy(&buf).into_owned()))
+}
+
 /// DNS-resolve the host and reject private/loopback/link-local addresses;
 /// literal IPs skip resolution. Every redirect hop re-runs this check.
 pub(crate) async fn check_ssrf(url: &str) -> Result<()> {
@@ -4371,7 +4478,8 @@ pub(crate) async fn check_ssrf_for(action: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_ssrf_ip(ip: std::net::IpAddr) -> bool {
+/// Returns true when `ip` is loopback, private, link-local, metadata, or otherwise non-public.
+pub fn is_ssrf_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -4426,7 +4534,8 @@ fn is_ssrf_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn is_ssrf_host(host: &str) -> bool {
+/// Returns true when `host` names localhost, cloud metadata endpoints, or private IP prefixes.
+pub fn is_ssrf_host(host: &str) -> bool {
     let host = host.to_lowercase();
     host == "localhost"
         || host == "169.254.169.254"

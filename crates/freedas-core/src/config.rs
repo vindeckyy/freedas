@@ -1988,8 +1988,9 @@ pub fn normalize_wire_api(provider: &str, wire: &str) -> Result<String, FreedasE
         "" | "chat" | "chat-completions" => Ok("chat".into()),
         "responses" => Ok("responses".into()),
         "anthropic" | "anthropic-messages" => Ok("anthropic".into()),
+        "gemini" => Ok("gemini".into()),
         other => Err(FreedasError::Config(format!(
-            "providers.{provider}.wire_api: `{other}` is not valid; use \"chat\", \"responses\", or \"anthropic\""
+            "providers.{provider}.wire_api: `{other}` is not valid; use \"chat\", \"responses\", \"anthropic\", or \"gemini\""
         ))),
     }
 }
@@ -3817,6 +3818,10 @@ mod tests {
                         "base_url": "http://127.0.0.1:8080/v1",
                         "wire_api": "chat",
                         "context_limit": 64000
+                    },
+                    "gem-proxy": {
+                        "base_url": "http://127.0.0.1:8081/v1beta",
+                        "wire_api": "Gemini"
                     }
                 }
             }"#,
@@ -3825,6 +3830,7 @@ mod tests {
         let (cfg, _) = load_detailed_strict(&paths, &LoadOptions::default()).unwrap();
         assert_eq!(cfg.model_context_window, Some(250_000));
         assert_eq!(cfg.providers["claude-proxy"].wire_api, "anthropic");
+        assert_eq!(cfg.providers["gem-proxy"].wire_api, "gemini");
         assert_eq!(
             cfg.providers["claude-proxy"].model_context_window,
             Some(300_000)

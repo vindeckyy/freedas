@@ -172,6 +172,23 @@ pub(crate) fn local_provider_env_url(provider: &str) -> Option<(String, &'static
     None
 }
 
+fn loopback_provider_env_url(provider: &str) -> Option<&'static str> {
+    let var = match normalize_provider_id(provider) {
+        "openai" | "openai-responses" => "OPENAI_BASE_URL",
+        "anthropic" => "ANTHROPIC_BASE_URL",
+        "openai-codex" => "OPENAI_CODEX_BASE_URL",
+        "google" => "GEMINI_BASE_URL",
+        _ => return None,
+    };
+    let raw = std::env::var(var).ok()?;
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && crate::is_loopback_url(trimmed) {
+        Some(var)
+    } else {
+        None
+    }
+}
+
 /// Resolve the effective `/v1` base URL for a local provider (env override, else loopback default).
 pub(crate) fn resolve_local_base_url(provider: &str) -> Option<String> {
     if let Some((url, _)) = local_provider_env_url(provider) {
@@ -391,6 +408,12 @@ fn active_auth_status_from_maps(
             acc.usable = true;
         }
         if let Some((_, var_name)) = local_provider_env_url(id) {
+            let acc = ensure_acc(&mut by_provider, id);
+            acc.sources.push(AuthSource::EnvVar(var_name.to_string()));
+            acc.details.push(format!("local ({var_name})"));
+            acc.usable = true;
+        }
+        if let Some(var_name) = loopback_provider_env_url(id) {
             let acc = ensure_acc(&mut by_provider, id);
             acc.sources.push(AuthSource::EnvVar(var_name.to_string()));
             acc.details.push(format!("local ({var_name})"));
@@ -852,6 +875,7 @@ async fn fetch_models_endpoint(
     let url = format!("{resolved_base}/models");
     let mut req = http_client().get(&url);
     let is_anthropic = wire_api == Some("anthropic");
+    let is_gemini = wire_api == Some("gemini");
     if is_anthropic && !has_header_ignore_ascii_case(extra_headers, "anthropic-version") {
         req = req.header("anthropic-version", "2023-06-01");
     }
@@ -868,6 +892,12 @@ async fn fetch_models_endpoint(
                 && !has_header_ignore_ascii_case(extra_headers, "authorization")
             {
                 req = req.header("x-api-key", key);
+            }
+        } else if is_gemini {
+            if !has_header_ignore_ascii_case(extra_headers, "x-goog-api-key")
+                && !has_header_ignore_ascii_case(extra_headers, "authorization")
+            {
+                req = req.header("x-goog-api-key", key);
             }
         } else if !has_header_ignore_ascii_case(extra_headers, "authorization") {
             req = req.bearer_auth(key);
@@ -1066,11 +1096,13 @@ mod tests {
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "OPENAI_CODEX_API_KEY",
+        "OPENAI_CODEX_BASE_URL",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_OAUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
+        "GEMINI_BASE_URL",
         "OPENROUTER_API_KEY",
         "DEEPSEEK_API_KEY",
         "META_MODEL_API_KEY",
@@ -1569,6 +1601,45 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].full_id(), "anthproxy/claude-proxy-sonnet");
         assert_eq!(found[0].context, 250_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_base_urls_configure_providers_without_api_keys() {
+        let _lock = crate::test_env::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env = crate::test_env::EnvGuard::clear(TEST_ENV_VARS);
+        let dir = temp_dir("loopback-env");
+
+        // Non-loopback URLs without an API key must NOT mark providers usable.
+        env.set("OPENAI_BASE_URL", "https://api.example.com/v1");
+        env.set("ANTHROPIC_BASE_URL", "http://example.com/v1");
+        env.set("OPENAI_CODEX_BASE_URL", "https://codex.example.com");
+        env.set("GEMINI_BASE_URL", "https://gemini.example.com/v1beta");
+        let non_loop = active_auth_status(&dir, None);
+        assert!(!non_loop.signed_in);
+        assert!(non_loop.providers.is_empty());
+
+        // Loopback URLs mark OpenAI, Anthropic, Codex, and Gemini usable without API keys.
+        env.set("OPENAI_BASE_URL", "http://127.0.0.1:4100/v1");
+        env.set("ANTHROPIC_BASE_URL", "http://localhost:4101/v1");
+        env.set("OPENAI_CODEX_BASE_URL", "http://127.0.0.1:4102");
+        env.set("GEMINI_BASE_URL", "http://[::1]:4103/v1beta");
+        let status = active_auth_status(&dir, None);
+        assert!(status.signed_in);
+        for prov in ["openai", "anthropic", "openai-codex", "google"] {
+            assert!(
+                is_provider_configured(&dir, None, prov),
+                "{prov} should be configured for loopback URL without API key"
+            );
+        }
+        let catalog = configured_catalog(&dir, None);
+        assert!(freedas_catalog::get_model(&catalog, "openai/gpt-4o").is_some());
+        assert!(freedas_catalog::get_model(&catalog, "anthropic/claude-sonnet-4-5").is_some());
+        assert!(freedas_catalog::get_model(&catalog, "openai-codex/gpt-5.3-codex").is_some());
+        assert!(catalog.iter().any(|m| m.provider == "google"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

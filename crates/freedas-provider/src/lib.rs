@@ -435,6 +435,12 @@ fn provider_for_model_config_inner(
             client.headers = extra_headers;
             return Some(std::sync::Arc::new(client));
         }
+        if cfg.wire_api == "gemini" {
+            let mut client = gemini::Gemini::with_base_url(&cfg.base_url, resolved_key)
+                .with_required_auth(false);
+            client.headers = extra_headers;
+            return Some(std::sync::Arc::new(client));
+        }
         let mut client = openai_compatible::OpenAiCompatible::new(&cfg.base_url, resolved_key);
         client.headers = extra_headers;
         return Some(std::sync::Arc::new(client));
@@ -449,7 +455,16 @@ fn provider_for_model_config_inner(
                 anthropic::Anthropic::with_base_url(&base, key).with_required_auth(require_key),
             ))
         }
-        "google" => Some(std::sync::Arc::new(gemini::Gemini::new(key))),
+        "google" => {
+            let base = resolve_env_compat_base(
+                "GEMINI_BASE_URL",
+                "https://generativelanguage.googleapis.com/v1beta",
+            )?;
+            let require_key = !is_loopback_url(&base);
+            Some(std::sync::Arc::new(
+                gemini::Gemini::with_base_url(&base, key).with_required_auth(require_key),
+            ))
+        }
         #[cfg(debug_assertions)]
         "fake" => Some(std::sync::Arc::new(fake::FakeProvider)),
         "opencode-go" => Some(std::sync::Arc::new(
@@ -943,10 +958,24 @@ fn has_explicit_version_path(url: &str) -> bool {
         return false;
     };
     let last = path.rsplit('/').next().unwrap_or("");
-    let Some(digits) = last.strip_prefix('v') else {
+    let Some(rest) = last.strip_prefix('v') else {
         return false;
     };
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    let digit_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digit_end == 0 {
+        return false;
+    }
+    let tail = &rest[digit_end..];
+    if tail.is_empty() {
+        return true;
+    }
+    let suffix = tail
+        .strip_prefix("alpha")
+        .or_else(|| tail.strip_prefix("beta"));
+    suffix.is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub(crate) fn normalize_openai_compat_base(url: &str) -> String {
@@ -1885,28 +1914,68 @@ pub mod anthropic {
         }
     }
 
-    struct ToolBlock {
-        id: String,
-        json: String,
-        tool: bool,
+    enum StreamBlock {
+        Tool { id: String, json: String },
+        Thinking { thinking: String, signature: String },
+        RedactedThinking { data: String },
     }
 
-    fn flush_tool_block(block: ToolBlock, out: &mut Vec<Result<ChatEvent, ProviderError>>) {
-        if !block.tool {
-            return;
+    fn json_obj(pairs: &mut [(&str, serde_json::Value)]) -> serde_json::Value {
+        let mut m = serde_json::Map::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            m.insert((*k).into(), std::mem::take(v));
         }
-        let trimmed = block.json.trim();
-        let args = if trimmed.is_empty() {
-            serde_json::json!({})
-        } else {
-            match serde_json::from_str::<serde_json::Value>(trimmed) {
-                Ok(args) => args,
-                // Pass raw partial/invalid JSON through so the session reports
-                // it as a tool argument error instead of aborting the turn.
-                Err(_) => serde_json::Value::String(trimmed.chars().take(2000).collect()),
+        serde_json::Value::Object(m)
+    }
+
+    fn flush_block(block: StreamBlock, out: &mut Vec<Result<ChatEvent, ProviderError>>) {
+        match block {
+            StreamBlock::Tool { id, json } => {
+                let trimmed = json.trim();
+                let args = if trimmed.is_empty() {
+                    serde_json::Value::Object(Default::default())
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(trimmed) {
+                        Ok(args) => args,
+                        // Pass raw partial/invalid JSON through so the session reports
+                        // it as a tool argument error instead of aborting the turn.
+                        Err(_) => serde_json::Value::String(trimmed.chars().take(2000).collect()),
+                    }
+                };
+                out.push(Ok(ChatEvent::ToolCallEnd { id, args }));
             }
-        };
-        out.push(Ok(ChatEvent::ToolCallEnd { id: block.id, args }));
+            StreamBlock::Thinking {
+                thinking,
+                signature,
+            } => {
+                if !signature.is_empty() {
+                    out.push(Ok(ChatEvent::ReasoningItem(json_obj(&mut [
+                        ("type", "thinking".into()),
+                        ("thinking", thinking.into()),
+                        ("signature", signature.into()),
+                    ]))));
+                }
+            }
+            StreamBlock::RedactedThinking { data } => {
+                if !data.is_empty() {
+                    out.push(Ok(ChatEvent::ReasoningItem(json_obj(&mut [
+                        ("type", "redacted_thinking".into()),
+                        ("data", data.into()),
+                    ]))));
+                }
+            }
+        }
+    }
+
+    fn anthropic_thinking_budget(variant: &str) -> Option<u32> {
+        match variant.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Some(1024),
+            "low" => Some(2048),
+            "medium" | "med" => Some(8192),
+            "high" => Some(16384),
+            "xhigh" | "max" => Some(32768),
+            _ => None,
+        }
     }
 
     fn is_volatile_system_block(s: &str) -> bool {
@@ -1956,7 +2025,7 @@ pub mod anthropic {
         errored: bool,
         model: ModelRef,
         estimated_input: u64,
-        blocks: BTreeMap<u64, ToolBlock>,
+        blocks: Vec<(u64, StreamBlock)>,
         input: u64,
         output: u64,
         cache_read: u64,
@@ -1998,9 +2067,34 @@ pub mod anthropic {
             self.usage_emitted = true;
         }
 
+        fn upsert_block(&mut self, index: u64, block: StreamBlock) {
+            if let Some(slot) = self.block_mut(index) {
+                *slot = block;
+            } else {
+                self.blocks.push((index, block));
+            }
+        }
+
+        fn block_mut(&mut self, index: u64) -> Option<&mut StreamBlock> {
+            self.blocks
+                .iter_mut()
+                .find(|(i, _)| *i == index)
+                .map(|(_, b)| b)
+        }
+
+        fn take_block(&mut self, index: u64) -> Option<StreamBlock> {
+            self.blocks
+                .iter()
+                .position(|(i, _)| *i == index)
+                .map(|pos| self.blocks.remove(pos).1)
+        }
+
         fn finish(&mut self, out: &mut Vec<Result<ChatEvent, ProviderError>>, reason: &str) {
             if self.finished {
                 return;
+            }
+            for (_, block) in std::mem::take(&mut self.blocks) {
+                flush_block(block, out);
             }
             out.push(Ok(ChatEvent::Finish {
                 reason: reason.to_string(),
@@ -2048,36 +2142,63 @@ pub mod anthropic {
                 Some("content_block_start") => {
                     let index = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
                     let block = &v["content_block"];
-                    let tool = block.get("type").and_then(|t| t.as_str()) == Some("tool_use");
-                    let id = if tool {
-                        block
-                            .get("id")
-                            .and_then(|i| i.as_str())
-                            .filter(|i| !i.is_empty())
-                            .unwrap_or("call")
-                            .to_string()
-                    } else {
-                        String::new()
-                    };
-                    if tool {
-                        let name = block
-                            .get("name")
-                            .and_then(|n| n.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        out.push(Ok(ChatEvent::ToolCallStart {
-                            id: id.clone(),
-                            name,
-                        }));
+                    match block.get("type").and_then(|t| t.as_str()) {
+                        Some("tool_use") => {
+                            let id = block
+                                .get("id")
+                                .and_then(|i| i.as_str())
+                                .filter(|i| !i.is_empty())
+                                .unwrap_or("call")
+                                .to_string();
+                            let name = block
+                                .get("name")
+                                .and_then(|n| n.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            out.push(Ok(ChatEvent::ToolCallStart {
+                                id: id.clone(),
+                                name,
+                            }));
+                            self.upsert_block(
+                                index,
+                                StreamBlock::Tool {
+                                    id,
+                                    json: String::new(),
+                                },
+                            );
+                        }
+                        Some("thinking") => {
+                            let thinking = block
+                                .get("thinking")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let signature = block
+                                .get("signature")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            if !thinking.is_empty() {
+                                out.push(Ok(ChatEvent::ReasoningDelta(thinking.clone())));
+                            }
+                            self.upsert_block(
+                                index,
+                                StreamBlock::Thinking {
+                                    thinking,
+                                    signature,
+                                },
+                            );
+                        }
+                        Some("redacted_thinking") => {
+                            let data = block
+                                .get("data")
+                                .and_then(|d| d.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            self.upsert_block(index, StreamBlock::RedactedThinking { data });
+                        }
+                        _ => {}
                     }
-                    self.blocks.insert(
-                        index,
-                        ToolBlock {
-                            id,
-                            json: String::new(),
-                            tool,
-                        },
-                    );
                 }
                 Some("content_block_delta") => {
                     let index = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
@@ -2099,7 +2220,23 @@ pub mod anthropic {
                                 .and_then(|t| t.as_str())
                                 .filter(|t| !t.is_empty())
                             {
+                                if let Some(StreamBlock::Thinking { thinking: buf, .. }) =
+                                    self.block_mut(index)
+                                {
+                                    buf.push_str(thinking);
+                                }
                                 out.push(Ok(ChatEvent::ReasoningDelta(thinking.to_string())));
+                            }
+                        }
+                        Some("signature_delta") => {
+                            if let Some(sig) = delta
+                                .get("signature")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                                && let Some(StreamBlock::Thinking { signature, .. }) =
+                                    self.block_mut(index)
+                            {
+                                signature.push_str(sig);
                             }
                         }
                         Some("input_json_delta") => {
@@ -2107,11 +2244,11 @@ pub mod anthropic {
                                 .get("partial_json")
                                 .and_then(|p| p.as_str())
                                 .filter(|p| !p.is_empty())
-                                && let Some(block) = self.blocks.get_mut(&index)
+                                && let Some(StreamBlock::Tool { id, json }) = self.block_mut(index)
                             {
-                                block.json.push_str(part);
+                                json.push_str(part);
                                 out.push(Ok(ChatEvent::ToolCallArgsDelta {
-                                    id: block.id.clone(),
+                                    id: id.clone(),
                                     delta: part.to_string(),
                                 }));
                             }
@@ -2121,8 +2258,8 @@ pub mod anthropic {
                 }
                 Some("content_block_stop") => {
                     let index = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
-                    if let Some(block) = self.blocks.remove(&index) {
-                        flush_tool_block(block, &mut out);
+                    if let Some(block) = self.take_block(index) {
+                        flush_block(block, &mut out);
                     }
                 }
                 Some("message_delta") => {
@@ -2189,12 +2326,219 @@ pub mod anthropic {
                 return out;
             }
             for (_, block) in std::mem::take(&mut self.blocks) {
-                flush_tool_block(block, &mut out);
+                flush_block(block, &mut out);
             }
             self.emit_usage(&mut out);
             self.finish(&mut out, "stop");
             out
         }
+    }
+
+    fn build_anthropic_body(request: &ChatRequest) -> serde_json::Map<String, serde_json::Value> {
+        let mut static_system: Vec<String> = Vec::new();
+        let mut volatile_system: Vec<String> = Vec::new();
+        for s in &request.system {
+            if s.is_empty() {
+                continue;
+            }
+            if is_volatile_system_block(s) {
+                volatile_system.push(s.clone());
+            } else {
+                static_system.push(s.clone());
+            }
+        }
+        let mut messages = Vec::new();
+        for m in &request.messages {
+            match m.role.as_str() {
+                "system" => {
+                    if !m.content.is_empty() {
+                        if is_volatile_system_block(&m.content) {
+                            volatile_system.push(m.content.clone());
+                        } else {
+                            static_system.push(m.content.clone());
+                        }
+                    }
+                }
+                "tool" => match m.tool_call_id.clone().filter(|id| !id.is_empty()) {
+                    Some(id) => push_anthropic_user_blocks(
+                        &mut messages,
+                        vec![json_obj(&mut [
+                            ("type", "tool_result".into()),
+                            ("tool_use_id", id.into()),
+                            ("content", m.content.as_str().into()),
+                        ])],
+                    ),
+                    None if !m.content.is_empty() => push_anthropic_user_blocks(
+                        &mut messages,
+                        vec![json_obj(&mut [
+                            ("type", "text".into()),
+                            ("text", m.content.as_str().into()),
+                        ])],
+                    ),
+                    None => {}
+                },
+                "assistant" => {
+                    let mut blocks: Vec<serde_json::Value> = Vec::new();
+                    for item in &m.reasoning_items {
+                        match item.get("type").and_then(|t| t.as_str()) {
+                            Some("thinking") => {
+                                let sig =
+                                    item.get("signature").and_then(|s| s.as_str()).unwrap_or("");
+                                if !sig.is_empty() {
+                                    let thinking =
+                                        item.get("thinking").and_then(|t| t.as_str()).unwrap_or("");
+                                    blocks.push(json_obj(&mut [
+                                        ("type", "thinking".into()),
+                                        ("thinking", thinking.into()),
+                                        ("signature", sig.into()),
+                                    ]));
+                                }
+                            }
+                            Some("redacted_thinking") => {
+                                if let Some(data) = item
+                                    .get("data")
+                                    .and_then(|d| d.as_str())
+                                    .filter(|d| !d.is_empty())
+                                {
+                                    blocks.push(json_obj(&mut [
+                                        ("type", "redacted_thinking".into()),
+                                        ("data", data.into()),
+                                    ]));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !m.content.is_empty() {
+                        blocks.push(json_obj(&mut [
+                            ("type", "text".into()),
+                            ("text", m.content.as_str().into()),
+                        ]));
+                    }
+                    for call in &m.tool_calls {
+                        let input = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+                        blocks.push(json_obj(&mut [
+                            ("type", "tool_use".into()),
+                            ("id", call.id.as_str().into()),
+                            ("name", call.name.as_str().into()),
+                            ("input", input),
+                        ]));
+                    }
+                    if !blocks.is_empty() {
+                        messages.push(json_obj(&mut [
+                            ("role", "assistant".into()),
+                            ("content", serde_json::Value::Array(blocks)),
+                        ]));
+                    }
+                }
+                _ => {
+                    let mut blocks: Vec<serde_json::Value> = Vec::new();
+                    for img in &m.images {
+                        blocks.push(json_obj(&mut [
+                            ("type", "image".into()),
+                            (
+                                "source",
+                                json_obj(&mut [
+                                    ("type", "base64".into()),
+                                    ("media_type", img.media_type.as_str().into()),
+                                    ("data", img.data_base64.as_str().into()),
+                                ]),
+                            ),
+                        ]));
+                    }
+                    if !m.content.is_empty() {
+                        blocks.push(json_obj(&mut [
+                            ("type", "text".into()),
+                            ("text", m.content.as_str().into()),
+                        ]));
+                    }
+                    if blocks.is_empty() {
+                        if messages
+                            .last()
+                            .and_then(|l| l.get("role").and_then(|r| r.as_str()))
+                            != Some("user")
+                        {
+                            messages.push(json_obj(&mut [
+                                ("role", "user".into()),
+                                ("content", "".into()),
+                            ]));
+                        }
+                    } else {
+                        push_anthropic_user_blocks(&mut messages, blocks);
+                    }
+                }
+            }
+        }
+        if let Some(schema) = &request.output_schema {
+            volatile_system.push(format!(
+                "Return ONLY valid JSON conforming to this JSON Schema (no markdown fences):\n{schema}"
+            ));
+        }
+        let mut tools: Vec<serde_json::Value> = request
+            .tools
+            .iter()
+            .map(|t| {
+                json_obj(&mut [
+                    ("name", t.name.as_str().into()),
+                    ("description", t.description.as_str().into()),
+                    ("input_schema", t.schema.clone()),
+                ])
+            })
+            .collect();
+        let thinking_budget = request
+            .model
+            .variant
+            .as_deref()
+            .and_then(anthropic_thinking_budget);
+        let mut max_tokens = request.max_tokens.unwrap_or(8000);
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), request.model.id.as_str().into());
+        if let Some(budget) = thinking_budget {
+            max_tokens = max_tokens.max(budget.saturating_add(4096));
+            body.insert(
+                "thinking".into(),
+                json_obj(&mut [("type", "enabled".into()), ("budget_tokens", budget.into())]),
+            );
+        }
+        body.insert("max_tokens".into(), max_tokens.into());
+        let mut sys_blocks = Vec::new();
+        if !static_system.is_empty() {
+            sys_blocks.push(json_obj(&mut [
+                ("type", "text".into()),
+                ("text", static_system.join("\n\n").into()),
+                (
+                    "cache_control",
+                    json_obj(&mut [("type", "ephemeral".into())]),
+                ),
+            ]));
+        }
+        if !volatile_system.is_empty() {
+            sys_blocks.push(json_obj(&mut [
+                ("type", "text".into()),
+                ("text", volatile_system.join("\n\n").into()),
+            ]));
+        }
+        if !sys_blocks.is_empty() {
+            body.insert("system".into(), serde_json::Value::Array(sys_blocks));
+        }
+        body.insert("messages".into(), serde_json::Value::Array(messages));
+        if !tools.is_empty() {
+            if let Some(last_tool) = tools.last_mut().and_then(|v| v.as_object_mut()) {
+                last_tool.insert(
+                    "cache_control".into(),
+                    json_obj(&mut [("type", "ephemeral".into())]),
+                );
+            }
+            body.insert("tools".into(), serde_json::Value::Array(tools));
+        }
+        body.insert("stream".into(), true.into());
+        if thinking_budget.is_none()
+            && let Some(temperature) = request.temperature
+        {
+            body.insert("temperature".into(), serde_json::json!(temperature));
+        }
+        body
     }
 
     #[async_trait]
@@ -2237,154 +2581,13 @@ pub mod anthropic {
                 });
             }
             let url = format!("{}/messages", self.base_url);
-            let mut static_system: Vec<String> = Vec::new();
-            let mut volatile_system: Vec<String> = Vec::new();
-            for s in &request.system {
-                if s.is_empty() {
-                    continue;
-                }
-                if is_volatile_system_block(s) {
-                    volatile_system.push(s.clone());
-                } else {
-                    static_system.push(s.clone());
-                }
-            }
-            let mut messages = Vec::new();
-            for m in &request.messages {
-                match m.role.as_str() {
-                    "system" => {
-                        if !m.content.is_empty() {
-                            if is_volatile_system_block(&m.content) {
-                                volatile_system.push(m.content.clone());
-                            } else {
-                                static_system.push(m.content.clone());
-                            }
-                        }
-                    }
-                    "tool" => match m.tool_call_id.clone().filter(|id| !id.is_empty()) {
-                        Some(id) => push_anthropic_user_blocks(
-                            &mut messages,
-                            vec![serde_json::json!({
-                                "type": "tool_result",
-                                "tool_use_id": id,
-                                "content": m.content,
-                            })],
-                        ),
-                        None if !m.content.is_empty() => push_anthropic_user_blocks(
-                            &mut messages,
-                            vec![serde_json::json!({
-                                "type": "text",
-                                "text": m.content,
-                            })],
-                        ),
-                        None => {}
-                    },
-                    "assistant" => {
-                        let mut blocks: Vec<serde_json::Value> = Vec::new();
-                        if !m.content.is_empty() {
-                            blocks.push(serde_json::json!({"type": "text", "text": m.content}));
-                        }
-                        for call in &m.tool_calls {
-                            let input = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                                .unwrap_or_else(|_| serde_json::json!({}));
-                            blocks.push(serde_json::json!({
-                                "type": "tool_use",
-                                "id": call.id,
-                                "name": call.name,
-                                "input": input,
-                            }));
-                        }
-                        if !blocks.is_empty() {
-                            messages.push(serde_json::json!({
-                                "role": "assistant",
-                                "content": blocks,
-                            }));
-                        }
-                    }
-                    _ => {
-                        let mut blocks: Vec<serde_json::Value> = Vec::new();
-                        for img in &m.images {
-                            blocks.push(serde_json::json!({
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": img.media_type,
-                                    "data": img.data_base64,
-                                },
-                            }));
-                        }
-                        if !m.content.is_empty() {
-                            blocks.push(serde_json::json!({"type": "text", "text": m.content}));
-                        }
-                        if blocks.is_empty() {
-                            if messages
-                                .last()
-                                .and_then(|l| l.get("role").and_then(|r| r.as_str()))
-                                != Some("user")
-                            {
-                                messages.push(serde_json::json!({
-                                    "role": "user",
-                                    "content": "",
-                                }));
-                            }
-                        } else {
-                            push_anthropic_user_blocks(&mut messages, blocks);
-                        }
-                    }
-                }
-            }
-            if let Some(schema) = &request.output_schema {
-                volatile_system.push(format!(
-                    "Return ONLY valid JSON conforming to this JSON Schema (no markdown fences):\n{schema}"
-                ));
-            }
-            let mut tools = Vec::new();
-            for t in &request.tools {
-                tools.push(serde_json::json!({"name": t.name, "description": t.description, "input_schema": t.schema}));
-            }
-            let mut body = serde_json::Map::new();
-            body.insert("model".into(), serde_json::json!(request.model.id));
-            body.insert(
-                "max_tokens".into(),
-                serde_json::json!(request.max_tokens.unwrap_or(8000)),
-            );
-            let mut sys_blocks = Vec::new();
-            if !static_system.is_empty() {
-                sys_blocks.push(serde_json::json!({
-                    "type": "text",
-                    "text": static_system.join("\n\n"),
-                    "cache_control": {"type": "ephemeral"},
-                }));
-            }
-            if !volatile_system.is_empty() {
-                sys_blocks.push(serde_json::json!({
-                    "type": "text",
-                    "text": volatile_system.join("\n\n"),
-                }));
-            }
-            if !sys_blocks.is_empty() {
-                body.insert("system".into(), serde_json::Value::Array(sys_blocks));
-            }
-            body.insert("messages".into(), serde_json::json!(messages));
-            if !tools.is_empty() {
-                if let Some(last_tool) = tools.last_mut().and_then(|v| v.as_object_mut()) {
-                    last_tool.insert(
-                        "cache_control".into(),
-                        serde_json::json!({"type": "ephemeral"}),
-                    );
-                }
-                body.insert("tools".into(), serde_json::json!(tools));
-            }
-            body.insert("stream".into(), serde_json::json!(true));
-            if let Some(temperature) = request.temperature {
-                body.insert("temperature".into(), serde_json::json!(temperature));
-            }
+            let body = build_anthropic_body(&request);
             let handler = AnthropicHandler {
                 errored: false,
                 output_exact: false,
                 model: request.model.clone(),
                 estimated_input: estimate_input_tokens(&request),
-                blocks: BTreeMap::new(),
+                blocks: Vec::new(),
                 input: 0,
                 output: 0,
                 cache_read: 0,
@@ -2450,6 +2653,8 @@ pub mod gemini {
         pub base_url: String,
         pub api_key: Option<String>,
         pub client: reqwest::Client,
+        pub headers: Vec<(String, String)>,
+        pub require_api_key: bool,
     }
 
     fn percent_encode_path(s: &str) -> String {
@@ -2466,11 +2671,22 @@ pub mod gemini {
 
     impl Gemini {
         pub fn new(api_key: Option<String>) -> Self {
+            Self::with_base_url("https://generativelanguage.googleapis.com/v1beta", api_key)
+        }
+
+        pub fn with_base_url(base_url: &str, api_key: Option<String>) -> Self {
             Self {
-                base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+                base_url: normalize_openai_compat_base(base_url),
                 api_key,
                 client: http_client(),
+                headers: Vec::new(),
+                require_api_key: true,
             }
+        }
+
+        pub fn with_required_auth(mut self, required: bool) -> Self {
+            self.require_api_key = required;
+            self
         }
     }
 
@@ -2510,6 +2726,33 @@ pub mod gemini {
             }));
             self.usage_emitted = true;
         }
+    }
+
+    fn make_gemini_item(
+        kind: &str,
+        thought: bool,
+        text: Option<&str>,
+        sig: Option<&str>,
+        call_id: Option<&str>,
+    ) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        m.insert("type".into(), serde_json::Value::String(kind.into()));
+        if thought {
+            m.insert("thought".into(), serde_json::Value::Bool(true));
+        }
+        if let Some(t) = text {
+            m.insert("text".into(), serde_json::Value::String(t.into()));
+        }
+        if let Some(s) = sig {
+            m.insert(
+                "thoughtSignature".into(),
+                serde_json::Value::String(s.into()),
+            );
+        }
+        if let Some(id) = call_id {
+            m.insert("call_id".into(), serde_json::Value::String(id.into()));
+        }
+        serde_json::Value::Object(m)
     }
 
     impl SseHandler for GeminiHandler {
@@ -2577,17 +2820,54 @@ pub mod gemini {
                     .and_then(|p| p.as_array())
                 {
                     for part in parts {
+                        let thought_sig = part
+                            .get("thoughtSignature")
+                            .and_then(|s| s.as_str())
+                            .filter(|s| !s.is_empty());
+                        let is_thought =
+                            part.get("thought").and_then(|t| t.as_bool()) == Some(true);
                         if let Some(text) = part
                             .get("text")
                             .and_then(|t| t.as_str())
                             .filter(|t| !t.is_empty())
                         {
-                            if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+                            if is_thought {
                                 out.push(Ok(ChatEvent::ReasoningDelta(text.to_string())));
+                                out.push(Ok(ChatEvent::ReasoningItem(make_gemini_item(
+                                    "gemini_thought",
+                                    true,
+                                    Some(text),
+                                    thought_sig,
+                                    None,
+                                ))));
                             } else {
                                 self.output_bytes += text.len() as u64;
                                 out.push(Ok(ChatEvent::TextDelta(text.to_string())));
+                                if let Some(sig) = thought_sig {
+                                    out.push(Ok(ChatEvent::ReasoningItem(make_gemini_item(
+                                        "gemini_text_signature",
+                                        false,
+                                        None,
+                                        Some(sig),
+                                        None,
+                                    ))));
+                                }
                             }
+                        } else if let Some(sig) = thought_sig
+                            && part.get("functionCall").is_none()
+                        {
+                            let kind = if is_thought {
+                                "gemini_thought"
+                            } else {
+                                "gemini_text_signature"
+                            };
+                            out.push(Ok(ChatEvent::ReasoningItem(make_gemini_item(
+                                kind,
+                                is_thought,
+                                None,
+                                Some(sig),
+                                None,
+                            ))));
                         }
                         if let Some(call) = part.get("functionCall") {
                             // Gemini has no call id of its own; mint a unique one
@@ -2602,7 +2882,21 @@ pub mod gemini {
                             let args = call
                                 .get("args")
                                 .cloned()
-                                .unwrap_or_else(|| serde_json::json!({}));
+                                .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+                            let call_sig = thought_sig.or_else(|| {
+                                call.get("thoughtSignature")
+                                    .and_then(|s| s.as_str())
+                                    .filter(|s| !s.is_empty())
+                            });
+                            if let Some(sig) = call_sig {
+                                out.push(Ok(ChatEvent::ReasoningItem(make_gemini_item(
+                                    "gemini_thought_signature",
+                                    false,
+                                    None,
+                                    Some(sig),
+                                    Some(&id),
+                                ))));
+                            }
                             out.push(Ok(ChatEvent::ToolCallStart {
                                 id: id.clone(),
                                 name,
@@ -2722,6 +3016,198 @@ pub mod gemini {
         }
     }
 
+    fn build_gemini_body(request: &ChatRequest) -> serde_json::Map<String, serde_json::Value> {
+        let mut system: Vec<String> = request.system.clone();
+        let mut tool_names: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for m in &request.messages {
+            for call in &m.tool_calls {
+                tool_names.insert(call.id.as_str(), call.name.as_str());
+            }
+        }
+        let mut contents = Vec::new();
+        for m in &request.messages {
+            if m.role == "system" {
+                if !m.content.is_empty() {
+                    system.push(m.content.clone());
+                }
+            } else if m.role == "tool" || m.tool_call_id.is_some() {
+                let id = m.tool_call_id.clone().unwrap_or_default();
+                let name = tool_names.get(id.as_str()).copied().unwrap_or(&id);
+                push_gemini_user_parts(
+                    &mut contents,
+                    vec![serde_json::json!({
+                        "functionResponse": {
+                            "name": name,
+                            "response": {"result": m.content},
+                        }
+                    })],
+                );
+            } else if m.role == "assistant" {
+                let mut parts: Vec<serde_json::Value> = Vec::new();
+                let mut text_sig: Option<&str> = None;
+                for item in &m.reasoning_items {
+                    match item.get("type").and_then(|t| t.as_str()) {
+                        Some("gemini_thought") => {
+                            let text = item.get("text").and_then(|t| t.as_str());
+                            let sig = item
+                                .get("thoughtSignature")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty());
+                            if sig.is_none()
+                                && let Some(t) = text
+                                && let Some(prev) = parts.last_mut().and_then(|p| p.as_object_mut())
+                                && prev.get("thought").and_then(|v| v.as_bool()) == Some(true)
+                                && !prev.contains_key("thoughtSignature")
+                                && let Some(prev_text) = prev.get("text").and_then(|v| v.as_str())
+                            {
+                                let mut combined = String::with_capacity(prev_text.len() + t.len());
+                                combined.push_str(prev_text);
+                                combined.push_str(t);
+                                prev.insert("text".into(), serde_json::Value::String(combined));
+                                continue;
+                            }
+                            let mut part = serde_json::Map::new();
+                            part.insert("thought".into(), serde_json::Value::Bool(true));
+                            if let Some(t) = text {
+                                part.insert("text".into(), serde_json::Value::String(t.into()));
+                            }
+                            if let Some(s) = sig {
+                                part.insert(
+                                    "thoughtSignature".into(),
+                                    serde_json::Value::String(s.into()),
+                                );
+                            }
+                            parts.push(serde_json::Value::Object(part));
+                        }
+                        Some("gemini_text_signature") => {
+                            if let Some(s) = item
+                                .get("thoughtSignature")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                text_sig = Some(s);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !m.content.is_empty() || text_sig.is_some() {
+                    let mut part = serde_json::Map::new();
+                    part.insert("text".into(), serde_json::Value::String(m.content.clone()));
+                    if let Some(sig) = text_sig {
+                        part.insert(
+                            "thoughtSignature".into(),
+                            serde_json::Value::String(sig.into()),
+                        );
+                    }
+                    parts.push(serde_json::Value::Object(part));
+                }
+                for call in &m.tool_calls {
+                    let args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                        .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+                    let mut part = serde_json::Map::new();
+                    part.insert(
+                        "functionCall".into(),
+                        serde_json::json!({"name": call.name, "args": args}),
+                    );
+                    if let Some(sig) = m.reasoning_items.iter().find_map(|item| {
+                        (item.get("type").and_then(|t| t.as_str())
+                            == Some("gemini_thought_signature")
+                            && item.get("call_id").and_then(|c| c.as_str())
+                                == Some(call.id.as_str()))
+                        .then(|| {
+                            item.get("thoughtSignature")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .flatten()
+                    }) {
+                        part.insert(
+                            "thoughtSignature".into(),
+                            serde_json::Value::String(sig.into()),
+                        );
+                    }
+                    parts.push(serde_json::Value::Object(part));
+                }
+                if !parts.is_empty() {
+                    contents.push(serde_json::json!({"role": "model", "parts": parts}));
+                }
+            } else {
+                let mut parts = Vec::new();
+                if !m.content.is_empty() {
+                    parts.push(serde_json::json!({"text": m.content}));
+                }
+                for img in &m.images {
+                    parts.push(serde_json::json!({
+                        "inlineData": {
+                            "mimeType": img.media_type,
+                            "data": img.data_base64,
+                        }
+                    }));
+                }
+                if parts.is_empty() {
+                    if contents
+                        .last()
+                        .and_then(|l| l.get("role").and_then(|r| r.as_str()))
+                        != Some("user")
+                    {
+                        contents.push(serde_json::json!({"role": "user", "parts": [{"text": ""}]}));
+                    }
+                } else {
+                    push_gemini_user_parts(&mut contents, parts);
+                }
+            }
+        }
+        let mut function_declarations = Vec::with_capacity(request.tools.len());
+        for t in &request.tools {
+            // Gemini rejects `additionalProperties` and other JSON-schema extensions.
+            let mut schema = t.schema.clone();
+            sanitize_gemini_schema(&mut schema);
+            function_declarations.push(serde_json::json!({
+                "name": t.name,
+                "description": t.description,
+                "parameters": schema,
+            }));
+        }
+        let mut generation = serde_json::Map::new();
+        generation.insert(
+            "maxOutputTokens".into(),
+            serde_json::json!(request.max_tokens.unwrap_or(8000)),
+        );
+        if let Some(temperature) = request.temperature {
+            generation.insert("temperature".into(), serde_json::json!(temperature));
+        }
+        if let Some(schema) = &request.output_schema {
+            let mut cleaned = schema.clone();
+            sanitize_gemini_schema(&mut cleaned);
+            generation.insert(
+                "responseMimeType".into(),
+                serde_json::Value::String("application/json".into()),
+            );
+            generation.insert("responseSchema".into(), cleaned);
+        }
+        let mut body = serde_json::Map::new();
+        if !system.is_empty() {
+            body.insert(
+                "systemInstruction".into(),
+                serde_json::json!({"parts": [{"text": system.join("\n\n")}]}),
+            );
+        }
+        body.insert("contents".into(), serde_json::Value::Array(contents));
+        if !function_declarations.is_empty() {
+            body.insert(
+                "tools".into(),
+                serde_json::json!([{"functionDeclarations": function_declarations}]),
+            );
+        }
+        body.insert(
+            "generationConfig".into(),
+            serde_json::Value::Object(generation),
+        );
+        body
+    }
+
     #[async_trait]
     impl super::Provider for Gemini {
         fn id(&self) -> &str {
@@ -2739,13 +3225,15 @@ pub mod gemini {
                 .api_key
                 .as_deref()
                 .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .ok_or_else(|| ProviderError {
+                .filter(|k| !k.is_empty());
+            if self.require_api_key && api_key.is_none() {
+                return Err(ProviderError {
                     kind: "auth".into(),
                     status: None,
                     message: missing_auth_message("google"),
                     retryable: false,
-                })?;
+                });
+            }
             // The key travels in a header: a URL would reach error messages.
             // Model ids are percent-encoded: a `/` or space must not split the path.
             let url = format!(
@@ -2753,122 +3241,7 @@ pub mod gemini {
                 self.base_url.trim_end_matches('/'),
                 percent_encode_path(&request.model.id)
             );
-            let mut system: Vec<String> = request.system.clone();
-            let mut tool_names: std::collections::HashMap<&str, &str> =
-                std::collections::HashMap::new();
-            for m in &request.messages {
-                for call in &m.tool_calls {
-                    tool_names.insert(call.id.as_str(), call.name.as_str());
-                }
-            }
-            let mut contents = Vec::new();
-            for m in &request.messages {
-                if m.role == "system" {
-                    if !m.content.is_empty() {
-                        system.push(m.content.clone());
-                    }
-                } else if m.role == "tool" || m.tool_call_id.is_some() {
-                    let id = m.tool_call_id.clone().unwrap_or_default();
-                    let name = tool_names.get(id.as_str()).copied().unwrap_or(&id);
-                    push_gemini_user_parts(
-                        &mut contents,
-                        vec![serde_json::json!({
-                            "functionResponse": {
-                                "name": name,
-                                "response": {"result": m.content},
-                            }
-                        })],
-                    );
-                } else if m.role == "assistant" {
-                    let mut parts = Vec::new();
-                    if !m.content.is_empty() {
-                        parts.push(serde_json::json!({"text": m.content}));
-                    }
-                    for call in &m.tool_calls {
-                        let args = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                            .unwrap_or_else(|_| serde_json::json!({}));
-                        parts.push(serde_json::json!({
-                            "functionCall": {"name": call.name, "args": args},
-                        }));
-                    }
-                    if !parts.is_empty() {
-                        contents.push(serde_json::json!({"role": "model", "parts": parts}));
-                    }
-                } else {
-                    let mut parts = Vec::new();
-                    if !m.content.is_empty() {
-                        parts.push(serde_json::json!({"text": m.content}));
-                    }
-                    for img in &m.images {
-                        parts.push(serde_json::json!({
-                            "inlineData": {
-                                "mimeType": img.media_type,
-                                "data": img.data_base64,
-                            }
-                        }));
-                    }
-                    if parts.is_empty() {
-                        if contents
-                            .last()
-                            .and_then(|l| l.get("role").and_then(|r| r.as_str()))
-                            != Some("user")
-                        {
-                            contents.push(serde_json::json!({
-                                "role": "user",
-                                "parts": [{"text": ""}],
-                            }));
-                        }
-                    } else {
-                        push_gemini_user_parts(&mut contents, parts);
-                    }
-                }
-            }
-            let mut function_declarations = Vec::with_capacity(request.tools.len());
-            for t in &request.tools {
-                // Gemini rejects `additionalProperties` and other JSON-schema extensions.
-                let mut schema = t.schema.clone();
-                sanitize_gemini_schema(&mut schema);
-                function_declarations.push(serde_json::json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": schema,
-                }));
-            }
-            let mut generation = serde_json::Map::new();
-            generation.insert(
-                "maxOutputTokens".into(),
-                serde_json::json!(request.max_tokens.unwrap_or(8000)),
-            );
-            if let Some(temperature) = request.temperature {
-                generation.insert("temperature".into(), serde_json::json!(temperature));
-            }
-            if let Some(schema) = &request.output_schema {
-                let mut cleaned = schema.clone();
-                sanitize_gemini_schema(&mut cleaned);
-                generation.insert(
-                    "responseMimeType".into(),
-                    serde_json::json!("application/json"),
-                );
-                generation.insert("responseSchema".into(), cleaned);
-            }
-            let mut body = serde_json::Map::new();
-            if !system.is_empty() {
-                body.insert(
-                    "systemInstruction".into(),
-                    serde_json::json!({"parts": [{"text": system.join("\n\n")}]}),
-                );
-            }
-            body.insert("contents".into(), serde_json::json!(contents));
-            if !function_declarations.is_empty() {
-                body.insert(
-                    "tools".into(),
-                    serde_json::json!([{"functionDeclarations": function_declarations}]),
-                );
-            }
-            body.insert(
-                "generationConfig".into(),
-                serde_json::Value::Object(generation),
-            );
+            let body = build_gemini_body(&request);
             let handler = GeminiHandler {
                 errored: false,
                 model: request.model.clone(),
@@ -2882,12 +3255,22 @@ pub mod gemini {
                 output_bytes: 0,
                 finished: false,
             };
+            let has_goog_key = has_header_ignore_ascii_case(
+                self.headers.iter().map(|(k, _)| k.as_str()),
+                "x-goog-api-key",
+            );
             let resp = send_with_retry_for(&cancel, Some("google"), || {
-                self.client
+                let mut req = self
+                    .client
                     .post(&url)
-                    .header("content-type", "application/json")
-                    .header("x-goog-api-key", api_key)
-                    .json(&body)
+                    .header("content-type", "application/json");
+                if !has_goog_key && let Some(k) = api_key {
+                    req = req.header("x-goog-api-key", k);
+                }
+                for (name, value) in &self.headers {
+                    req = req.header(name.as_str(), value.as_str());
+                }
+                req.json(&body)
             })
             .await?;
             Ok(sse_stream(resp, cancel, handler))
@@ -3494,11 +3877,10 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let provider = gemini::Gemini {
-            base_url: format!("{}/v1beta", server.uri()),
-            api_key: Some("secret-key".into()),
-            client: http_client(),
-        };
+        let provider = gemini::Gemini::with_base_url(
+            &format!("{}/v1beta", server.uri()),
+            Some("secret-key".into()),
+        );
         let mut stream = provider
             .stream(
                 request("google", "gemini-2.0-flash"),
@@ -3529,11 +3911,10 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let provider = gemini::Gemini {
-            base_url: format!("{}/v1beta", server.uri()),
-            api_key: Some("secret-key".into()),
-            client: http_client(),
-        };
+        let provider = gemini::Gemini::with_base_url(
+            &format!("{}/v1beta", server.uri()),
+            Some("secret-key".into()),
+        );
         let mut stream = provider
             .stream(
                 request("google", "gemini-2.0-flash"),
@@ -3565,11 +3946,7 @@ mod tests {
 
     #[tokio::test]
     async fn gemini_fails_early_without_key() {
-        let provider = gemini::Gemini {
-            base_url: "http://127.0.0.1:1".into(),
-            api_key: Some("  ".into()),
-            client: http_client(),
-        };
+        let provider = gemini::Gemini::with_base_url("http://127.0.0.1:1", Some("  ".into()));
         let error = match provider
             .stream(
                 request("google", "gemini-2.0-flash"),
@@ -4758,11 +5135,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = gemini::Gemini {
-            base_url: format!("{}/v1beta", server.uri()),
-            api_key: Some("secret-key".into()),
-            client: http_client(),
-        };
+        let provider = gemini::Gemini::with_base_url(
+            &format!("{}/v1beta", server.uri()),
+            Some("secret-key".into()),
+        );
         let mut req = request("google", "gemini-2.0-flash");
         req.tools = vec![
             ToolSchema {
@@ -4941,11 +5317,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = gemini::Gemini {
-            base_url: format!("{}/v1beta", server.uri()),
-            api_key: Some("secret-key".into()),
-            client: http_client(),
-        };
+        let provider = gemini::Gemini::with_base_url(
+            &format!("{}/v1beta", server.uri()),
+            Some("secret-key".into()),
+        );
         let mut s = provider
             .stream(
                 request("google", "gemini-2.0-flash"),
@@ -5155,5 +5530,295 @@ mod tests {
 
         let b3: Value = serde_json::from_slice(&received[2].body).unwrap();
         assert!(b3.get("include").is_none());
+    }
+
+    #[tokio::test]
+    async fn gemini_thought_signature_round_trip_and_base_url_override() {
+        let server = MockServer::start().await;
+        let step1_sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[",
+            "{\"text\":\"checking file\",\"thought\":true},",
+            "{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}},\"thoughtSignature\":\"sig_fc_1\"}",
+            "]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":8,\"candidatesTokenCount\":4}}\n\n",
+        );
+        let step2_sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gemini-done\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
+            .respond_with(sse(step1_sse))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
+            .respond_with(sse(step2_sse))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/models/gemini-2.5-pro:streamGenerateContent"))
+            .respond_with(sse(step2_sse))
+            .mount(&server)
+            .await;
+
+        let p_env = {
+            let _lock = crate::test_env::LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let env = crate::test_env::EnvGuard::clear(&["GEMINI_BASE_URL"]);
+            env.set("GEMINI_BASE_URL", "http://example.com/v1beta");
+            assert!(
+                provider_for_config(
+                    "google",
+                    Some("AIza-test".into()),
+                    "http://127.0.0.1:8081/v1",
+                    None,
+                )
+                .is_none(),
+                "insecure non-loopback GEMINI_BASE_URL must be rejected"
+            );
+            env.set("GEMINI_BASE_URL", &format!("{}/v1beta", server.uri()));
+            provider_for_config("google", None, "http://127.0.0.1:8081/v1", None)
+                .expect("loopback GEMINI_BASE_URL should work without key")
+        };
+
+        let mut req1 = request("google", "gemini-2.5-pro");
+        req1.messages = vec![ChatMessage::new("user", "read a.txt")];
+        let mut s1 = p_env.stream(req1, CancellationToken::new()).await.unwrap();
+        let mut reasoning = String::new();
+        let mut reasoning_items = Vec::new();
+        let mut calls = Vec::new();
+        while let Some(ev) = s1.next().await {
+            match ev.unwrap() {
+                ChatEvent::ReasoningDelta(t) => reasoning.push_str(&t),
+                ChatEvent::ReasoningItem(item) => reasoning_items.push(item),
+                ChatEvent::ToolCallStart { id, name } => calls.push((id, name, String::new())),
+                ChatEvent::ToolCallEnd { id, args } => {
+                    if let Some(slot) = calls.iter_mut().find(|(cid, _, _)| *cid == id) {
+                        slot.2 = args.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "checking file");
+        assert_eq!(calls.len(), 1);
+        assert!(reasoning_items.iter().any(|it| {
+            it["type"] == "gemini_thought_signature" && it["thoughtSignature"] == "sig_fc_1"
+        }));
+
+        let mut req2 = request("google", "gemini-2.5-pro");
+        req2.messages = vec![
+            ChatMessage::new("user", "read a.txt"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: calls
+                    .into_iter()
+                    .map(|(id, name, arguments)| ToolCallRef {
+                        id,
+                        name,
+                        arguments,
+                    })
+                    .collect(),
+                reasoning_items,
+                ..Default::default()
+            },
+            ChatMessage {
+                tool_call_id: Some("call_0".into()),
+                ..ChatMessage::new("tool", "contents")
+            },
+        ];
+        let mut s2 = p_env.stream(req2, CancellationToken::new()).await.unwrap();
+        let mut out2 = String::new();
+        while let Some(ev) = s2.next().await {
+            if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                out2.push_str(&t);
+            }
+        }
+        assert_eq!(out2, "gemini-done");
+
+        // Custom wire_api = "gemini" with bare host base_url normalizes to /v1 and skips auth key.
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("x-gemini-proxy".into(), "proxy-ok".into());
+        let custom_cfg = freedas_core::config::CustomProviderConfig {
+            base_url: server.uri(),
+            wire_api: "gemini".into(),
+            env_key: None,
+            headers,
+            models: vec!["gemini-2.5-pro".into()],
+            model_context_window: None,
+        };
+        let p_custom = provider_for_config(
+            "my-gemini",
+            None,
+            "http://127.0.0.1:8081/v1",
+            Some(&custom_cfg),
+        )
+        .unwrap();
+        let mut s3 = p_custom
+            .stream(
+                request("my-gemini", "gemini-2.5-pro"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        while s3.next().await.is_some() {}
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 3);
+        assert!(received[0].headers.get("x-goog-api-key").is_none());
+        let body2: Value = serde_json::from_slice(&received[1].body).unwrap();
+        let model_parts = body2["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(model_parts[0]["thought"], true);
+        assert_eq!(model_parts[0]["text"], "checking file");
+        assert_eq!(model_parts[1]["functionCall"]["name"], "read");
+        assert_eq!(model_parts[1]["thoughtSignature"], "sig_fc_1");
+        assert_eq!(
+            received[2]
+                .headers
+                .get("x-gemini-proxy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "proxy-ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_thinking_variant_signature_and_redacted_replay() {
+        let server = MockServer::start().await;
+        let step1_sse = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step \"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"one\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_part1_\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_part2\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"redacted_blob_99\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":10}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let step2_sse = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(step1_sse))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(step2_sse))
+            .mount(&server)
+            .await;
+
+        let provider = anthropic::Anthropic::with_base_url(
+            &format!("{}/v1", server.uri()),
+            Some("sk-ant-test".into()),
+        );
+        let mut req1 = request("anthropic", "claude-sonnet-4-5");
+        req1.model.variant = Some("high".into());
+        req1.temperature = Some(0.2);
+        req1.messages = vec![ChatMessage::new("user", "read a.txt")];
+
+        let mut s1 = provider
+            .stream(req1, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut reasoning = String::new();
+        let mut reasoning_items = Vec::new();
+        let mut calls = Vec::new();
+        while let Some(ev) = s1.next().await {
+            match ev.unwrap() {
+                ChatEvent::ReasoningDelta(t) => reasoning.push_str(&t),
+                ChatEvent::ReasoningItem(item) => reasoning_items.push(item),
+                ChatEvent::ToolCallStart { id, name } => calls.push((id, name, String::new())),
+                ChatEvent::ToolCallEnd { id, args } => {
+                    if let Some(slot) = calls.iter_mut().find(|(cid, _, _)| *cid == id) {
+                        slot.2 = args.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "step one");
+        assert_eq!(reasoning_items.len(), 2);
+        assert_eq!(reasoning_items[0]["type"], "thinking");
+        assert_eq!(reasoning_items[0]["thinking"], "step one");
+        assert_eq!(reasoning_items[0]["signature"], "sig_part1_sig_part2");
+        assert_eq!(reasoning_items[1]["type"], "redacted_thinking");
+        assert_eq!(reasoning_items[1]["data"], "redacted_blob_99");
+
+        let mut req2 = request("anthropic", "claude-sonnet-4-5");
+        req2.model.variant = Some("high".into());
+        req2.messages = vec![
+            ChatMessage::new("user", "read a.txt"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: calls
+                    .into_iter()
+                    .map(|(id, name, arguments)| ToolCallRef {
+                        id,
+                        name,
+                        arguments,
+                    })
+                    .collect(),
+                reasoning_items,
+                ..Default::default()
+            },
+            ChatMessage {
+                tool_call_id: Some("toolu_1".into()),
+                ..ChatMessage::new("tool", "body")
+            },
+        ];
+        let mut s2 = provider
+            .stream(req2, CancellationToken::new())
+            .await
+            .unwrap();
+        while s2.next().await.is_some() {}
+
+        // Non-thinking default (variant = None) omits `thinking` and preserves temperature.
+        let mut req3 = request("anthropic", "claude-sonnet-4-5");
+        req3.temperature = Some(0.3);
+        let mut s3 = provider
+            .stream(req3, CancellationToken::new())
+            .await
+            .unwrap();
+        while s3.next().await.is_some() {}
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 3);
+        let b1: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(b1["thinking"]["type"], "enabled");
+        assert_eq!(b1["thinking"]["budget_tokens"], 16384);
+        assert!(b1["max_tokens"].as_u64().unwrap() > 16384);
+        assert!(b1.get("temperature").is_none());
+
+        let b2: Value = serde_json::from_slice(&received[1].body).unwrap();
+        let blocks = b2["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["thinking"], "step one");
+        assert_eq!(blocks[0]["signature"], "sig_part1_sig_part2");
+        assert_eq!(blocks[1]["type"], "redacted_thinking");
+        assert_eq!(blocks[1]["data"], "redacted_blob_99");
+        assert_eq!(blocks[2]["type"], "tool_use");
+        assert_eq!(blocks[2]["id"], "toolu_1");
+
+        let b3: Value = serde_json::from_slice(&received[2].body).unwrap();
+        assert!(b3.get("thinking").is_none());
+        assert_eq!(b3["max_tokens"], 8000);
+        assert!(b3.get("temperature").is_some());
     }
 }

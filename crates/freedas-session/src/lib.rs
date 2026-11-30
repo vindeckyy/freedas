@@ -290,6 +290,7 @@ fn provider_base_url_env(provider_id: &str) -> Option<&'static str> {
         "anthropic" => Some("ANTHROPIC_BASE_URL"),
         "openai" | "openai-responses" => Some("OPENAI_BASE_URL"),
         "openai-codex" => Some("OPENAI_CODEX_BASE_URL"),
+        "google" => Some("GEMINI_BASE_URL"),
         _ => None,
     }
 }
@@ -2023,12 +2024,8 @@ impl Runner {
             );
             self.db.record_usage(
                 Some(&session_id),
-                if pinned.is_some() {
-                    &provider_id
-                } else {
-                    "freedas"
-                },
-                if pinned.is_some() { &_model_id } else { "auto" },
+                &provider_id,
+                &_model_id,
                 usage.input,
                 usage.output,
                 usage.cache_read,
@@ -2691,11 +2688,21 @@ impl Runner {
                         if !agents.iter().any(|a| a.id == sub_agent) {
                             format!("unknown subagent: {sub_agent}")
                         } else {
+                            let sub_model = if agents
+                                .iter()
+                                .find(|a| a.id == sub_agent)
+                                .and_then(|a| a.model.as_ref())
+                                .is_some()
+                            {
+                                None
+                            } else {
+                                model.clone()
+                            };
                             match Box::pin(self.run_task_opts(
                                 RunOpts {
                                     project_root: project_root.clone(),
                                     agent: sub_agent.to_string(),
-                                    model: None,
+                                    model: sub_model,
                                     prompt: sub_prompt.to_string(),
                                     auto,
                                     manual,
@@ -3947,6 +3954,7 @@ fn usable_catalog_with_snapshot(
                 && (fake
                     || config.providers.contains_key(prov)
                     || matches!(prov, "ollama" | "lmstudio")
+                    || has_loopback_env_base(prov)
                     || {
                         let snap = match snapshot {
                             Some(s) => s,
@@ -11077,5 +11085,207 @@ for line in sys.stdin:
         let paired = pair_tool_results(vec![ChatMessage::new("user", "hi"), msg]);
         assert_eq!(paired.len(), 2);
         assert_eq!(paired[1].reasoning_items, vec![item]);
+    }
+
+    #[tokio::test]
+    async fn subagent_inherits_parent_model_on_loopback_without_key_and_respects_pinned_agent() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_ref = step.clone();
+        let (base, log) = start_mock_http(move |_req| {
+            let n = step_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match n {
+                0 => {
+                    let args_json = r#"{"agent":"general","prompt":"check"}"#.replace('"', "\\\"");
+                    (
+                        200,
+                        "text/event-stream",
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_sub_1\",\"type\":\"function\",\"function\":{{\"name\":\"task\",\"arguments\":\"{args_json}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                        ),
+                    )
+                }
+                1 => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"general-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                ),
+                2 => {
+                    let args_json =
+                        r#"{"agent":"pinned-sub","prompt":"review"}"#.replace('"', "\\\"");
+                    (
+                        200,
+                        "text/event-stream",
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_sub_2\",\"type\":\"function\",\"function\":{{\"name\":\"task\",\"arguments\":\"{args_json}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                        ),
+                    )
+                }
+                3 => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"pinned-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                ),
+                _ => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"parent-done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                ),
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(paths.home.join(".config/freedas/agents")).unwrap();
+        std::fs::write(
+            paths.home.join(".config/freedas/agents/pinned-sub.md"),
+            "---\ndescription: Pinned subagent\nmode: subagent\nmodel: openai/gpt-4o-mini\n---\nReview carefully.",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let home_str = paths.home.to_string_lossy().into_owned();
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_TEST_PROVIDER", None),
+            ("FREEDAS_HOME", Some(&home_str)),
+            ("OPENAI_API_KEY", None),
+            ("ANTHROPIC_API_KEY", None),
+            ("GEMINI_API_KEY", None),
+            ("GOOGLE_API_KEY", None),
+            ("OPENAI_BASE_URL", Some(&base)),
+        ]);
+
+        let cfg = Config::default();
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::with_configured_catalog(db, paths, cfg);
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("openai/gpt-4o".into()),
+                    prompt: "delegate both".into(),
+                    auto: true,
+                    ephemeral: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+        assert_eq!(res.text, "parent-done");
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        let m0: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let m1: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+        let m3: serde_json::Value = serde_json::from_str(&reqs[3].body).unwrap();
+        assert_eq!(m0["model"], "gpt-4o");
+        assert_eq!(
+            m1["model"], "gpt-4o",
+            "general subagent must inherit parent -m model"
+        );
+        assert_eq!(
+            m3["model"], "gpt-4o-mini",
+            "explicit subagent frontmatter .model must override parent -m"
+        );
+    }
+
+    #[tokio::test]
+    async fn router_auto_mode_attributes_usage_to_resolved_provider_and_model() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        let (base, _log) = start_mock_http(|_req| {
+            (
+                200,
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"auto-ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_string(),
+            )
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config {
+            small_model: Some("fake/fake-1".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-usage-test").unwrap();
+
+        let cat = vec![ModelInfo {
+            provider: "mockprov".into(),
+            id: "resolved-mini".into(),
+            name: "resolved-mini".into(),
+            context: 128_000,
+            max_output: 8_000,
+            cost_input: 1.0,
+            cost_output: 2.0,
+            cost_cache_read: 0.0,
+            cost_cache_write: 0.0,
+            tools: true,
+            reasoning: false,
+            vision: false,
+            quality: 0.9,
+            tier: "cheap".into(),
+            variants: std::borrow::Cow::Borrowed(&[]),
+        }];
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(db.clone(), paths, cfg, cat);
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: None,
+                    prompt: "say ok".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+
+        let totals = db.usage_totals(None, None, None).unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].provider, "mockprov");
+        assert_eq!(totals[0].model, "resolved-mini");
+        assert_eq!(totals[0].input, 100);
+        assert_eq!(totals[0].output, 25);
     }
 }

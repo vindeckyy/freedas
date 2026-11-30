@@ -52,7 +52,12 @@ struct HookGroupRaw {
 struct HookHandlerRaw {
     #[serde(rename = "type", default = "default_type")]
     kind: String,
-    command: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: Option<serde_json::Map<String, Value>>,
     #[serde(default)]
     timeout: Option<u64>,
 }
@@ -65,7 +70,11 @@ fn default_type() -> String {
 pub struct HookEntry {
     pub event: String,
     pub matcher: Option<String>,
+    #[serde(default = "default_type")]
+    pub kind: String,
     pub command: String,
+    #[serde(default, skip_serializing)]
+    pub headers: Vec<(String, String)>,
     pub timeout_secs: u64,
     pub source: String,
     pub from_project: bool,
@@ -130,19 +139,37 @@ impl HookRegistry {
         project_root: &Path,
         payload: Value,
     ) -> HookOutcome {
-        let mut outcome = HookOutcome::default();
-        if self.entries.is_empty() {
-            return outcome;
+        if self.entries.is_empty()
+            || !self
+                .entries
+                .iter()
+                .any(|e| e.active && e.event == event && matcher_hits(e.matcher.as_deref(), target))
+        {
+            return HookOutcome::default();
         }
-        let matching: Vec<&HookEntry> = self
-            .entries
-            .iter()
-            .filter(|e| e.active && e.event == event && matcher_hits(e.matcher.as_deref(), target))
-            .collect();
-        if matching.is_empty() {
-            return outcome;
-        }
+        run_matching_boxed(
+            &self.entries,
+            event,
+            target,
+            session_id,
+            project_root,
+            payload,
+        )
+        .await
+    }
+}
 
+#[inline(never)]
+fn run_matching_boxed<'a>(
+    entries: &'a [HookEntry],
+    event: &'a str,
+    target: Option<&'a str>,
+    session_id: &'a str,
+    project_root: &'a Path,
+    payload: Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = HookOutcome> + Send + 'a>> {
+    Box::pin(async move {
+        let mut outcome = HookOutcome::default();
         let mut input = match payload {
             Value::Object(map) => map,
             other => {
@@ -156,7 +183,10 @@ impl HookRegistry {
         input.insert("cwd".into(), json!(project_root.to_string_lossy()));
         let stdin_json = Value::Object(input).to_string();
 
-        for entry in matching {
+        for entry in entries
+            .iter()
+            .filter(|e| e.active && e.event == event && matcher_hits(e.matcher.as_deref(), target))
+        {
             match run_one(entry, session_id, project_root, &stdin_json).await {
                 Ok((0, stdout, _stderr)) => {
                     apply_hook_stdout(&stdout, &mut outcome);
@@ -189,7 +219,7 @@ impl HookRegistry {
             }
         }
         outcome
-    }
+    })
 }
 
 fn load_file(path: &Path, from_project: bool, active: bool, out: &mut Vec<HookEntry>) {
@@ -219,13 +249,28 @@ fn load_file(path: &Path, from_project: bool, active: bool, out: &mut Vec<HookEn
         }
         for group in groups {
             for handler in group.hooks {
-                if handler.kind != "command" || handler.command.trim().is_empty() {
+                let kind = handler.kind.trim().to_ascii_lowercase();
+                let target = match kind.as_str() {
+                    "command" => handler.command.unwrap_or_default(),
+                    "http" => handler.url.or(handler.command).unwrap_or_default(),
+                    _ => continue,
+                };
+                if target.trim().is_empty() {
                     continue;
                 }
                 out.push(HookEntry {
                     event: event.clone(),
                     matcher: group.matcher.clone().filter(|m| !m.trim().is_empty()),
-                    command: handler.command,
+                    kind,
+                    command: target,
+                    headers: handler
+                        .headers
+                        .map(|m| {
+                            m.into_iter()
+                                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     timeout_secs: handler
                         .timeout
                         .unwrap_or(DEFAULT_TIMEOUT_SECS)
@@ -374,12 +419,34 @@ async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+async fn run_http(
+    entry: &HookEntry,
+    body_json: &str,
+) -> std::result::Result<(i32, String, String), String> {
+    let (status, body) = freedas_tools::post_webhook_json(
+        &entry.command,
+        &entry.headers,
+        body_json,
+        Duration::from_secs(entry.timeout_secs),
+        MAX_HOOK_OUTPUT,
+    )
+    .await?;
+    if (200..300).contains(&status) {
+        Ok((0, body, String::new()))
+    } else {
+        Ok((1, String::new(), format!("HTTP {status}: {}", body.trim())))
+    }
+}
+
 async fn run_one(
     entry: &HookEntry,
     session_id: &str,
     project_root: &Path,
     stdin_json: &str,
 ) -> std::result::Result<(i32, String, String), String> {
+    if entry.kind == "http" {
+        return run_http(entry, stdin_json).await;
+    }
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.args(["-c", &entry.command])
         .current_dir(project_root)
@@ -569,5 +636,183 @@ mod tests {
             !out.blocked && !out.stop,
             "noisy hook must complete: {out:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn http_hook_posts_payload_and_respects_ssrf_and_timeouts() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+        let seen_srv = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen_srv = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                        .to_string();
+                    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let event = parsed["hook_event_name"].as_str().unwrap_or("").to_string();
+                    let resp_body = match event.as_str() {
+                        "UserPromptSubmit" => "{\"additionalContext\":\"from-webhook\"}",
+                        "PreToolUse" => "{\"decision\":\"block\",\"reason\":\"denied by webhook\"}",
+                        _ => "{}",
+                    };
+                    seen_srv.lock().unwrap().push((head, body));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(proj.join(".freedas")).unwrap();
+        let hook_url = format!("http://{addr}/hook");
+        std::fs::write(
+            cfg.join("hooks.json"),
+            serde_json::json!({
+                "hooks": {
+                    "UserPromptSubmit": [{
+                        "hooks": [{
+                            "type": "http",
+                            "url": hook_url,
+                            "headers": {"X-Hook-Secret": "s3cr3t"},
+                            "timeout": 5
+                        }]
+                    }],
+                    "PreToolUse": [{
+                        "matcher": "bash",
+                        "hooks": [{
+                            "type": "http",
+                            "url": format!("http://{addr}/tool")
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Project HTTP hook must stay inactive when untrusted.
+        std::fs::write(
+            proj.join(".freedas/hooks.json"),
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "read",
+                        "hooks": [{ "type": "http", "url": format!("http://{addr}/proj") }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reg = HookRegistry::load(&cfg, &proj, false, true);
+        let prompt_out = reg
+            .run(
+                "UserPromptSubmit",
+                None,
+                "ses_http",
+                &proj,
+                json!({"prompt": "hi"}),
+            )
+            .await;
+        assert!(!prompt_out.blocked);
+        assert_eq!(
+            prompt_out.additional_context,
+            vec!["from-webhook".to_string()]
+        );
+
+        let read_out = reg
+            .run("PreToolUse", Some("read"), "ses_http", &proj, json!({}))
+            .await;
+        assert!(
+            !read_out.blocked,
+            "untrusted project http hook must not run"
+        );
+
+        let bash_out = reg
+            .run("PreToolUse", Some("bash"), "ses_http", &proj, json!({}))
+            .await;
+        assert!(bash_out.blocked);
+        assert_eq!(bash_out.reason.as_deref(), Some("denied by webhook"));
+
+        {
+            let captured = seen.lock().unwrap();
+            assert_eq!(captured.len(), 2);
+            assert!(
+                captured[0]
+                    .0
+                    .to_ascii_lowercase()
+                    .contains("x-hook-secret: s3cr3t"),
+                "missing custom hook header: {}",
+                captured[0].0
+            );
+            let p0: Value = serde_json::from_str(&captured[0].1).unwrap();
+            assert_eq!(p0["session_id"], "ses_http");
+            assert_eq!(p0["prompt"], "hi");
+        }
+
+        // SSRF & scheme safety bounds.
+        assert!(
+            freedas_tools::validate_webhook_url("http://127.0.0.1:8080/h")
+                .await
+                .is_ok()
+        );
+        assert!(
+            freedas_tools::validate_webhook_url("http://[::1]:8080/h")
+                .await
+                .is_ok()
+        );
+        for blocked in [
+            "http://example.com/hook",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/hook",
+            "https://10.0.0.1/hook",
+            "https://192.168.1.1/hook",
+            "https://metadata.google.internal/hook",
+            "https://user:pass@example.com/hook",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                freedas_tools::validate_webhook_url(blocked).await.is_err(),
+                "{blocked} must be rejected by SSRF/URL guard"
+            );
+        }
     }
 }

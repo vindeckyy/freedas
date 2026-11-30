@@ -603,11 +603,21 @@ fn bwrap_command_with(
     // Protect `.git` (including worktree gitdir/commondir) and `.freedas`
     // inside all writable roots after binding them so a later overlapping
     // writable root cannot re-expose an earlier protected directory.
+    // Non-existent subpaths still receive a read-only `555` tmpfs mount so a
+    // sandboxed command cannot create `.freedas/hooks.json` or `.git/hooks`.
     for prot in protected_write_subpaths(&policy.write) {
+        let prot_s = prot.to_string_lossy().to_string();
         if prot.exists() {
             out.push("--ro-bind".to_string());
-            out.push(prot.to_string_lossy().to_string());
-            out.push(prot.to_string_lossy().to_string());
+            out.push(prot_s.clone());
+            out.push(prot_s);
+        } else {
+            out.push("--perms".to_string());
+            out.push("555".to_string());
+            out.push("--tmpfs".to_string());
+            out.push(prot_s.clone());
+            out.push("--remount-ro".to_string());
+            out.push(prot_s);
         }
     }
     if let Some(cwd) = &policy.cwd {
@@ -1827,6 +1837,74 @@ mod tests {
         );
         assert_eq!(String::from_utf8_lossy(&out_bin.stdout).trim(), "ws_bin_ok");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bwrap_protects_missing_dot_git_and_dot_freedas_without_host_side_effects() {
+        let dir =
+            std::env::temp_dir().join(format!("freedas-bwrap-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("clean-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_canon = ws.canonicalize().unwrap();
+
+        let pol = SandboxPolicy::for_mode("workspace-write", &ws_canon, &[], "deny", 5000).unwrap();
+        let argv = bwrap_command_with(&pol, "/bin/sh", &["-c", "true"], None, None, None);
+
+        let ws_s = ws_canon.to_string_lossy().to_string();
+        let bind_pos = argv
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == ws_s && w[2] == ws_s)
+            .expect("missing workspace --bind");
+
+        for sub in [".git", ".freedas"] {
+            let prot = ws_canon.join(sub);
+            assert!(
+                !prot.exists(),
+                "bwrap_command_with must not create {sub} on host"
+            );
+            let prot_s = prot.to_string_lossy().to_string();
+            let ro_tmpfs_pos = argv
+                .windows(6)
+                .position(|w| {
+                    w[0] == "--perms"
+                        && w[1] == "555"
+                        && w[2] == "--tmpfs"
+                        && w[3] == prot_s
+                        && w[4] == "--remount-ro"
+                        && w[5] == prot_s
+                })
+                .unwrap_or_else(|| panic!("missing read-only tmpfs shield for {sub}: {argv:?}"));
+            assert!(
+                bind_pos < ro_tmpfs_pos,
+                "{sub} shield must follow workspace --bind: {argv:?}"
+            );
+        }
+
+        // Mixed workspace: existing .git uses --ro-bind while missing .freedas uses --tmpfs/--remount-ro.
+        std::fs::create_dir_all(ws_canon.join(".git")).unwrap();
+        let argv_mixed = bwrap_command_with(&pol, "/bin/sh", &["-c", "true"], None, None, None);
+        let git_s = ws_canon.join(".git").to_string_lossy().to_string();
+        let freedas_s = ws_canon.join(".freedas").to_string_lossy().to_string();
+        assert!(
+            argv_mixed
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == git_s && w[2] == git_s),
+            "existing .git must use --ro-bind: {argv_mixed:?}"
+        );
+        assert!(
+            argv_mixed.windows(6).any(|w| {
+                w[0] == "--perms"
+                    && w[1] == "555"
+                    && w[2] == "--tmpfs"
+                    && w[3] == freedas_s
+                    && w[4] == "--remount-ro"
+                    && w[5] == freedas_s
+            }),
+            "missing .freedas must still be shielded read-only: {argv_mixed:?}"
+        );
+        assert!(!ws_canon.join(".freedas").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
