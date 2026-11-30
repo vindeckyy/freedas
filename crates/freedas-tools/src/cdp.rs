@@ -203,14 +203,14 @@ async fn check_fetch_request_ssrf(url: &str, is_doc: bool) -> crate::Result<()> 
         return Ok(());
     }
     let parsed = reqwest::Url::parse(url).map_err(|_| FreedasError::PermissionDenied {
-        action: "webfetch".into(),
+        action: "browser".into(),
         resource: url.to_string(),
     })?;
     match parsed.scheme() {
-        "http" | "https" => crate::check_ssrf(url).await,
+        "http" | "https" => crate::check_ssrf_for("browser", url).await,
         "data" | "blob" if !is_doc => Ok(()),
         _ => Err(FreedasError::PermissionDenied {
-            action: "webfetch".into(),
+            action: "browser".into(),
             resource: url.to_string(),
         }),
     }
@@ -868,8 +868,12 @@ pub(crate) mod tests {
         let page = CdpPage::connect_new(&ws_url).await.unwrap();
         let err = page.navigate("https://8.8.8.8/start").await.unwrap_err();
         assert!(
-            matches!(err, FreedasError::PermissionDenied { ref resource, .. } if resource.contains("127.0.0.1:9000")),
-            "expected pre-connect PermissionDenied, got {err:?}"
+            matches!(
+                err,
+                FreedasError::PermissionDenied { ref action, ref resource }
+                    if action == "browser" && resource.contains("127.0.0.1:9000")
+            ),
+            "expected pre-connect PermissionDenied(browser), got {err:?}"
         );
         let recorded = log.lock().unwrap();
         let methods: Vec<&str> = recorded

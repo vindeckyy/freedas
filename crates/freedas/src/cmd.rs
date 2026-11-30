@@ -313,7 +313,16 @@ fn load_effective_config(
         overrides: effective_overrides.clone(),
     };
     let (mut cfg, layers) = config::load_detailed_with_strict(&cfg_paths, &load_opts, strict)
-        .map_err(|e| format!("config: {}", scrub_home(&e.to_string())))?;
+        .map_err(|e| {
+            let scrubbed = scrub_home(&e.to_string());
+            if matches!(e, freedas_core::FreedasError::Config(_))
+                || scrubbed.starts_with("config: ")
+            {
+                scrubbed
+            } else {
+                format!("config: {scrubbed}")
+            }
+        })?;
     if !cli.add_dir.is_empty() {
         let add_base = cli.cd.as_deref().map(Path::new).unwrap_or(&p.project_root);
         for dir in &cli.add_dir {
@@ -625,10 +634,13 @@ fn load_config_for_command(
                 &cli.command,
                 Some(Commands::Doctor { .. })
                     | Some(Commands::Completion { .. })
-                    | Some(Commands::Debug { .. })
                     | Some(Commands::Rules)
                     | Some(Commands::Upgrade { .. })
                     | Some(Commands::Uninstall { .. })
+            ) || matches!(
+                &cli.command,
+                Some(Commands::Debug { what, .. })
+                    if !matches!(what.as_deref(), Some("config" | "layers" | "prompt"))
             );
             if !diagnostic {
                 return Err(msg.into());
@@ -638,15 +650,22 @@ fn load_config_for_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_debug_cmd(
     cli: &Cli,
     p: &Paths,
     project_root: &Path,
     cfg: &config::Config,
     layers: &[config::ConfigLayerInfo],
+    config_err: Option<&str>,
     what: &str,
     prompt: Option<&str>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
+    if matches!(what, "config" | "layers" | "prompt")
+        && let Some(err) = config_err
+    {
+        return Err(err.into());
+    }
     if what == "layers" {
         println!(
             "{}",
@@ -846,6 +865,7 @@ fn dispatch_sync_subcommand(
                 project_root,
                 &cfg,
                 &layers,
+                config_err_msg.as_deref(),
                 what.as_deref().unwrap_or(""),
                 prompt.as_deref(),
             ),
@@ -1160,7 +1180,7 @@ pub async fn run(
                 image: Vec::new(),
                 output_schema: None,
                 title: None,
-                agent: None,
+                agent: cli.agent.clone(),
                 model,
                 variant,
                 auto: auto || dangerously_bypass_approvals_and_sandbox,
@@ -1206,7 +1226,6 @@ pub async fn run(
                 continue_,
                 session,
                 fork,
-                agent,
                 model,
                 variant,
                 auto,
@@ -1255,7 +1274,7 @@ pub async fn run(
                         image,
                         output_schema,
                         title,
-                        agent,
+                        agent: cli.agent.clone(),
                         model,
                         variant,
                         auto,
@@ -1293,7 +1312,7 @@ pub async fn run(
                         ignore_rules,
                         title,
                         worktree: run_worktree,
-                        agent,
+                        agent: cli.agent.clone(),
                         model,
                         variant,
                         auto,
@@ -1331,7 +1350,7 @@ pub async fn run(
                         ignore_rules,
                         title,
                         worktree: run_worktree,
-                        agent,
+                        agent: cli.agent.clone(),
                         model,
                         variant,
                         auto,
@@ -1363,7 +1382,7 @@ pub async fn run(
                         fork,
                         explicit_session_id: None,
                         fresh_override: None,
-                        agent,
+                        agent: cli.agent.clone(),
                         model,
                         variant,
                         auto,
@@ -4187,17 +4206,7 @@ fn handle_models(
     cfg: &config::Config,
     json: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    let mut cat =
-        freedas_provider::configured_catalog_with_home(&p.data_dir, Some(&p.home), Some(cfg));
-    // Include explicit custom-provider pinned model if not covered by built-in catalog.
-    if let Some(pinned) = cfg.model.as_deref()
-        && let Some((prov, model_id)) = pinned.split_once('/')
-        && cfg.providers.contains_key(prov)
-        && cfg.provider_enabled(prov)
-        && !cat.iter().any(|m| m.provider == prov && m.id == model_id)
-    {
-        cat.push(freedas_catalog::model_info_for_discovered(prov, model_id));
-    }
+    let cat = freedas_provider::configured_catalog_with_home(&p.data_dir, Some(&p.home), Some(cfg));
     if json {
         println!("{}", serde_json::to_string_pretty(&cat)?);
     } else {
@@ -6526,7 +6535,7 @@ mod tests {
         assert_eq!(run_args.output_schema.as_deref(), schema_file.to_str());
         assert_eq!(run_args.image, vec![img_file.to_str().unwrap()]);
         assert_eq!(run_args.title.as_deref(), Some("Security Review"));
-        assert_eq!(run_args.agent.as_deref(), Some("build"));
+        assert_eq!(cli.agent.as_deref(), Some("build"));
         assert!(matches!(run_args.command, Some(ExecCommands::Review(_))));
 
         // Review completion JSONL includes review.completed, session.completed, and result.
@@ -7067,6 +7076,116 @@ mod tests {
             effective_srv_cfg.small_model.as_deref(),
             Some("openai/gpt-4o-mini")
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn debug_surfaces_config_errors_for_config_layers_prompt_and_avoids_double_prefix() {
+        use clap::Parser;
+
+        let dir = temp_dir("debug-cfg-err");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+
+        // 1. No double "config: config:" prefix when FreedasError::Config surfaces.
+        let bad_budget_cli = Cli::parse_from([
+            "freedas",
+            "--config",
+            "router.budget_usd=-0.5",
+            "debug",
+            "config",
+        ]);
+        let err = load_effective_config(&bad_budget_cli, &p, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("config: router.budget_usd"), "{err}");
+        assert!(!err.contains("config: config:"), "{err}");
+
+        // 2. `debug config`, `debug layers`, and `debug prompt` fail when config is invalid
+        //    or `--strict-config` rejects an unknown key.
+        for args in [
+            vec![
+                "freedas",
+                "--config",
+                "router.budget_usd=-0.5",
+                "debug",
+                "config",
+            ],
+            vec![
+                "freedas",
+                "--strict-config",
+                "--config",
+                "tui.notifcations=false",
+                "debug",
+                "layers",
+            ],
+            vec![
+                "freedas",
+                "--config",
+                "router.budget_usd=-0.5",
+                "debug",
+                "prompt",
+            ],
+        ] {
+            let cli = Cli::parse_from(&args);
+            let res = load_config_for_command(&cli, &p);
+            assert!(res.is_err(), "expected config error for {args:?}");
+            let msg = res.unwrap_err().to_string();
+            assert!(!msg.contains("config: config:"), "{msg}");
+        }
+
+        // Also guard direct `dispatch_debug_cmd` calls when `config_err` is supplied.
+        let cfg = config::Config::default();
+        for what in ["config", "layers", "prompt"] {
+            let cli = Cli::parse_from(["freedas", "debug", what]);
+            let err = dispatch_debug_cmd(
+                &cli,
+                &p,
+                &root,
+                &cfg,
+                &[],
+                Some("config: invalid"),
+                what,
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(err, "config: invalid");
+        }
+
+        // 3. `debug paths` (and `debug` with no target) stay read-only resilient even when
+        //    global config has syntax/strict errors.
+        std::fs::write(p.global_config(), "{ broken jsonc").unwrap();
+        for args in [
+            vec!["freedas", "debug", "paths"],
+            vec!["freedas", "debug"],
+            vec!["freedas", "debug", "db"],
+        ] {
+            let cli = Cli::parse_from(&args);
+            let ((loaded_cfg, layers, _), cfg_err) = load_config_for_command(&cli, &p).unwrap();
+            assert!(cfg_err.is_some());
+            let what = match &cli.command {
+                Some(Commands::Debug { what, .. }) => what.as_deref().unwrap_or(""),
+                _ => "",
+            };
+            assert_eq!(
+                dispatch_debug_cmd(
+                    &cli,
+                    &p,
+                    &root,
+                    &loaded_cfg,
+                    &layers,
+                    cfg_err.as_deref(),
+                    what,
+                    None,
+                )
+                .unwrap(),
+                0
+            );
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }

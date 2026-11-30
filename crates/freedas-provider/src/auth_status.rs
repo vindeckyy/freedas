@@ -670,6 +670,37 @@ pub fn configured_catalog_with_home(
     AuthSnapshot::load(data_dir).configured_catalog_with_home(home, config)
 }
 
+fn append_configured_custom_models(
+    out: &mut Vec<ModelInfo>,
+    status: &ActiveAuthStatus,
+    config: Option<&Config>,
+) {
+    let Some(cfg) = config else {
+        return;
+    };
+    if cfg.providers.is_empty() {
+        return;
+    }
+    for candidate in [cfg.model.as_deref(), cfg.small_model.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let Some((prov, model_id)) = candidate.split_once('/') else {
+            continue;
+        };
+        if cfg.providers.contains_key(prov)
+            && cfg.provider_enabled(prov)
+            && status
+                .providers
+                .iter()
+                .any(|p| p.provider == prov && p.enabled && p.supports_chat && !p.expired)
+            && freedas_catalog::get_model_parts(out, prov, model_id).is_none()
+        {
+            out.push(freedas_catalog::model_info_for_discovered(prov, model_id));
+        }
+    }
+}
+
 fn configured_catalog_from_status(
     status: &ActiveAuthStatus,
     home: Option<&Path>,
@@ -681,11 +712,13 @@ fn configured_catalog_from_status(
         .iter()
         .any(|p| p.provider == "fake" && p.enabled)
     {
-        return freedas_catalog::builtin()
+        let mut out: Vec<ModelInfo> = freedas_catalog::builtin()
             .iter()
             .filter(|m| config.is_none_or(|c| c.provider_enabled(&m.provider)))
             .cloned()
             .collect();
+        append_configured_custom_models(&mut out, status, config);
+        return out;
     }
 
     let configured_ids: Vec<&str> = status
@@ -703,7 +736,9 @@ fn configured_catalog_from_status(
     } else {
         Vec::new()
     };
-    freedas_catalog::catalog_for_configured(&configured_ids, disabled, &extra)
+    let mut out = freedas_catalog::catalog_for_configured(&configured_ids, disabled, &extra);
+    append_configured_custom_models(&mut out, status, config);
+    out
 }
 
 /// On-demand async model discovery for a local OpenAI-compatible server
@@ -1072,5 +1107,71 @@ mod tests {
             snap.provider_for_auth("openai", None, "https://freedas.dev", None)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn synthesizes_custom_provider_pinned_and_small_models_in_configured_catalog() {
+        let _lock = crate::test_env::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::EnvGuard::clear(TEST_ENV_VARS);
+        let dir = temp_dir("custom-models");
+
+        let mut cfg = Config {
+            model: Some("mockprov/mock-1".into()),
+            small_model: Some("mockprov/mock-small".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "http://127.0.0.1:18080/v1".into(),
+                wire_api: "chat".into(),
+                env_key: None,
+                headers: Default::default(),
+            },
+        );
+        // Invalid non-loopback plain HTTP custom provider must not synthesize models.
+        cfg.providers.insert(
+            "insecureprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "http://example.com/v1".into(),
+                wire_api: "chat".into(),
+                env_key: None,
+                headers: Default::default(),
+            },
+        );
+
+        let cat = configured_catalog(&dir, Some(&cfg));
+        let main_m = freedas_catalog::get_model(&cat, "mockprov/mock-1")
+            .expect("custom pinned model synthesized");
+        assert!(main_m.routable());
+        assert_eq!(main_m.context, 128_000);
+        assert!(
+            freedas_catalog::get_model(&cat, "mockprov/mock-small").is_some(),
+            "custom small_model synthesized"
+        );
+
+        // Deduplicates when model == small_model and excludes disabled or invalid custom providers.
+        cfg.small_model = Some("mockprov/mock-1".into());
+        let dedup_cat = configured_catalog(&dir, Some(&cfg));
+        assert_eq!(
+            dedup_cat
+                .iter()
+                .filter(|m| m.provider == "mockprov" && m.id == "mock-1")
+                .count(),
+            1
+        );
+
+        cfg.model = Some("insecureprov/bad-1".into());
+        let bad_cat = configured_catalog(&dir, Some(&cfg));
+        assert!(freedas_catalog::get_model(&bad_cat, "insecureprov/bad-1").is_none());
+
+        cfg.model = Some("mockprov/mock-1".into());
+        cfg.disabled_providers.push("mockprov".into());
+        let disabled_cat = configured_catalog(&dir, Some(&cfg));
+        assert!(freedas_catalog::get_model(&disabled_cat, "mockprov/mock-1").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

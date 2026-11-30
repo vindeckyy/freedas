@@ -1868,30 +1868,13 @@ pub fn load_detailed_with_strict(
     let user_permission = merged.get("permission").is_some();
     let mut config: Config =
         serde_json::from_value(merged).map_err(|e| FreedasError::Config(format!("{e}")))?;
-    validate_router_budget(config.router.budget_usd)?;
-    for (key, value) in [
-        ("model", &config.model),
-        ("small_model", &config.small_model),
-    ] {
-        if let Some(m) = value.as_deref()
-            && check_model(m).is_err()
-        {
-            return Err(FreedasError::Config(format!(
-                "invalid `{key}` `{m}`: expected provider/model or freedas/auto"
-            )));
-        }
-    }
+    validate_and_normalize(&mut config)?;
     if user_permission {
         // A user `permission` block is parsed on its own, so re-attach the
         // built-in defaults ahead of it; last match wins.
         let mut rules = PermissionConfig::default().rules;
         rules.append(&mut config.permission.rules);
         config.permission.rules = rules;
-    }
-    config.sandbox.network = normalize_network(&config.sandbox.network)?;
-    config.sandbox.policy = normalize_sandbox_policy(&config.sandbox.policy)?;
-    for (name, prov) in &mut config.providers {
-        prov.wire_api = normalize_wire_api(name, &prov.wire_api)?;
     }
     // Cap the gate fix loop: attempts x GATE_TIMEOUT is unbounded otherwise.
     config.standards.max_attempts = config.standards.max_attempts.min(10);
@@ -1913,9 +1896,32 @@ pub fn load_detailed_with_strict(
     Ok((config, layers))
 }
 
+/// Validate and normalize semantic fields on a deserialized [`Config`].
+pub fn validate_and_normalize(config: &mut Config) -> Result<(), FreedasError> {
+    validate_router_budget(config.router.budget_usd)?;
+    for (key, value) in [
+        ("model", &config.model),
+        ("small_model", &config.small_model),
+    ] {
+        if let Some(m) = value.as_deref()
+            && check_model(m).is_err()
+        {
+            return Err(FreedasError::Config(format!(
+                "invalid `{key}` `{m}`: expected provider/model or freedas/auto"
+            )));
+        }
+    }
+    config.sandbox.network = normalize_sandbox_network(&config.sandbox.network)?;
+    config.sandbox.policy = normalize_sandbox_policy(&config.sandbox.policy)?;
+    for (name, prov) in &mut config.providers {
+        prov.wire_api = normalize_wire_api(name, &prov.wire_api)?;
+    }
+    Ok(())
+}
+
 /// Only the exact value `allow` opens the sandbox network; every other value
 /// is rejected so a typo cannot silently widen the sandbox.
-fn normalize_network(network: &str) -> Result<String, FreedasError> {
+pub fn normalize_sandbox_network(network: &str) -> Result<String, FreedasError> {
     match network.trim().to_ascii_lowercase().as_str() {
         "allow" => Ok("allow".into()),
         "deny" => Ok("deny".into()),
@@ -1937,7 +1943,8 @@ pub fn normalize_sandbox_policy(policy: &str) -> Result<String, FreedasError> {
     }
 }
 
-fn normalize_wire_api(provider: &str, wire: &str) -> Result<String, FreedasError> {
+/// Validate and normalize `providers.<name>.wire_api`.
+pub fn normalize_wire_api(provider: &str, wire: &str) -> Result<String, FreedasError> {
     match wire.trim().to_ascii_lowercase().as_str() {
         "" | "chat" | "chat-completions" => Ok("chat".into()),
         "responses" => Ok("responses".into()),
@@ -1969,7 +1976,7 @@ pub fn check_model(model: &str) -> Result<(), FreedasError> {
 
 /// The global config file that was actually loaded: `.jsonc` overlays `.json`,
 /// so write to whichever one exists, defaulting to `freedas.json`.
-fn loaded_global_config(paths: &crate::paths::Paths) -> PathBuf {
+pub fn loaded_global_config(paths: &crate::paths::Paths) -> PathBuf {
     let jsonc = paths.config_dir.join("freedas.jsonc");
     if jsonc.exists() {
         jsonc
@@ -2996,10 +3003,10 @@ mod tests {
 
     #[test]
     fn sandbox_network_is_validated_and_fail_closed() {
-        assert_eq!(normalize_network(" Allow ").unwrap(), "allow");
-        assert_eq!(normalize_network("deny").unwrap(), "deny");
-        assert!(normalize_network("none").is_err());
-        assert!(normalize_network("").is_err());
+        assert_eq!(normalize_sandbox_network(" Allow ").unwrap(), "allow");
+        assert_eq!(normalize_sandbox_network("deny").unwrap(), "deny");
+        assert!(normalize_sandbox_network("none").is_err());
+        assert!(normalize_sandbox_network("").is_err());
     }
 
     #[test]

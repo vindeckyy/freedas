@@ -331,6 +331,11 @@ impl Runner {
         Self::new_with_snapshot(db, paths, config, catalog.into(), Some(snapshot))
     }
 
+    /// Active model catalog filtered to usable providers for this runner.
+    pub fn catalog(&self) -> &[ModelInfo] {
+        &self.catalog
+    }
+
     /// Refresh an expiring OAuth grant before a provider is constructed.
     /// Surfaces refresh/revocation errors instead of falling through to a
     /// misleading missing-credential error.
@@ -8188,5 +8193,112 @@ mod tests {
         let title = runner_ok.generate_title(&sid).await.unwrap();
         assert_eq!(title, "Should Not Run");
         assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn browser_ssrf_block_labels_browser_action_in_session_result() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_srv = step.clone();
+        let (base, _log) = start_mock_http(move |_req| {
+            let n = step_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_browser_ssrf",
+                                "type": "function",
+                                "function": {
+                                    "name": "browser",
+                                    "arguments": "{\"operation\":\"navigate\",\"url\":\"http://169.254.169.254/latest\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                (
+                    200,
+                    "text/event-stream",
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            } else {
+                (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Blocked internal address.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                )
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-browser-test")
+            .unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(db.clone(), paths, cfg, freedas_catalog::builtin_catalog());
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-1".into()),
+                    prompt: "check metadata".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            res.blocked
+                .iter()
+                .any(|b| b == "browser: http://169.254.169.254/latest"),
+            "expected browser-labeled SSRF block, got {:?}",
+            res.blocked
+        );
+        assert!(
+            !res.blocked.iter().any(|b| b.starts_with("webfetch:")),
+            "browser SSRF must not be mislabeled as webfetch: {:?}",
+            res.blocked
+        );
+        let msgs = db.list_messages(&res.session_id).unwrap();
+        let parts: Vec<String> = msgs
+            .iter()
+            .flat_map(|m| db.list_parts(&res.session_id, &m.id).unwrap_or_default())
+            .map(|p| p.data)
+            .collect();
+        assert!(
+            parts
+                .iter()
+                .any(|d| d.contains("permission denied: browser: http://169.254.169.254/latest")),
+            "expected tool output to attribute block to browser, got {parts:?}"
+        );
     }
 }

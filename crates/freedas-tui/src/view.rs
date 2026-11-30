@@ -398,10 +398,40 @@ pub(crate) fn draw_running(f: &mut Frame, area: Rect, line: &str) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+fn compact_footer_hint(hint: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(hint) <= max_width {
+        return hint.to_string();
+    }
+    let parts: Vec<&str> = hint.split(" · ").collect();
+    if parts.len() > 1 {
+        for keep in (1..parts.len()).rev() {
+            let candidate = parts[..keep].join(" · ");
+            if UnicodeWidthStr::width(candidate.as_str()) <= max_width {
+                return candidate;
+            }
+        }
+        return truncate(parts[0], max_width);
+    }
+    truncate(hint, max_width)
+}
+
 pub(crate) fn draw_footer(f: &mut Frame, area: Rect, hint: &str, right: &str) {
-    let right_width = right.chars().count() as u16;
-    let hint_width = hint.chars().count() as u16;
-    if right_width > 0 && hint_width + right_width + 2 <= area.width {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let right_width = UnicodeWidthStr::width(right) as u16;
+    let hint_width = UnicodeWidthStr::width(hint) as u16;
+    if right_width == 0 {
+        f.render_widget(
+            Paragraph::new(compact_footer_hint(hint, area.width as usize)).style(style::dim()),
+            area,
+        );
+        return;
+    }
+    if hint_width + right_width + 2 <= area.width {
         let [left, right_area] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(area);
         f.render_widget(Paragraph::new(hint).style(style::dim()), left);
@@ -411,8 +441,28 @@ pub(crate) fn draw_footer(f: &mut Frame, area: Rect, hint: &str, right: &str) {
                 .alignment(Alignment::Right),
             right_area,
         );
+        return;
+    }
+    let avail_hint = area.width.saturating_sub(right_width + 2);
+    if avail_hint >= 8 {
+        let compact = compact_footer_hint(hint, avail_hint as usize);
+        let [left, right_area] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(area);
+        f.render_widget(Paragraph::new(compact).style(style::dim()), left);
+        f.render_widget(
+            Paragraph::new(right)
+                .style(style::dim())
+                .alignment(Alignment::Right),
+            right_area,
+        );
     } else {
-        f.render_widget(Paragraph::new(hint).style(style::dim()), area);
+        let right_text = truncate(right, area.width as usize);
+        f.render_widget(
+            Paragraph::new(right_text)
+                .style(style::dim())
+                .alignment(Alignment::Right),
+            area,
+        );
     }
 }
 
@@ -3046,5 +3096,55 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(cbuf.contains("[Image #1]: a.png 10x10"), "{cbuf}");
+    }
+
+    #[test]
+    fn footer_prioritizes_right_status_over_hint_at_80_cols() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let render_row = |width: u16, hint: &str, right: &str| -> String {
+            let mut term = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            term.draw(|f| draw_footer(f, f.area(), hint, right))
+                .unwrap();
+            term.backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+
+        let hint = footer_hint(&FooterState::default());
+        let right = status_right_with_mode(
+            Some("ses_0123456789"),
+            true,
+            false,
+            false,
+            true,
+            false,
+            Some(42),
+            80,
+        );
+        let row_80 = render_row(80, &hint, &right);
+        assert!(
+            row_80.contains(&right),
+            "missing right status in 80-col footer: {row_80}"
+        );
+        assert!(
+            row_80.contains("Enter send"),
+            "expected compacted left hint: {row_80}"
+        );
+
+        let right_idle = status_right_with_mode(None, false, false, false, true, false, None, 80);
+        let row_idle_80 = render_row(80, &hint, &right_idle);
+        assert!(row_idle_80.contains(&right_idle), "{row_idle_80}");
+        assert!(
+            row_idle_80.contains("Enter send · ? shortcuts · Shift+Tab mode"),
+            "{row_idle_80}"
+        );
+
+        let row_narrow = render_row(38, &hint, &right_idle);
+        assert!(row_narrow.contains(&right_idle), "{row_narrow}");
     }
 }

@@ -3366,7 +3366,7 @@ impl Tool for WebSearch {
             "https://html.duckduckgo.com/html/?q={}",
             query.replace(' ', "+")
         );
-        check_ssrf(&url).await?;
+        check_ssrf_for("websearch", &url).await?;
         let mut next_url = url.clone();
         let mut resp = client
             .get(&next_url)
@@ -3390,7 +3390,7 @@ impl Tool for WebSearch {
                 .join(loc)
                 .map(|u| u.to_string())
                 .unwrap_or_else(|_| loc.to_string());
-            check_ssrf(&next_url).await?;
+            check_ssrf_for("websearch", &next_url).await?;
             resp = client
                 .get(&next_url)
                 .header("user-agent", "Freedas")
@@ -3722,7 +3722,7 @@ async fn browser_operation(
     let (content, metadata, truncated) = match operation {
         "navigate" => {
             let url = input["url"].as_str().unwrap_or_default();
-            check_ssrf(url).await?;
+            check_ssrf_for("browser", url).await?;
             if let Err(err) = page.navigate(url).await {
                 return match err {
                     FreedasError::PermissionDenied { .. } => {
@@ -3740,7 +3740,7 @@ async fn browser_operation(
             // Fetch.enable blocks SSRF targets pre-connect on every navigation
             // and redirect hop; keep this final-URL check as defense-in-depth
             // against client-side history/location changes.
-            if let Err(e) = check_ssrf(&final_url).await {
+            if let Err(e) = check_ssrf_for("browser", &final_url).await {
                 let _ = page.close().await;
                 return Err(e);
             }
@@ -3888,7 +3888,7 @@ impl Tool for BrowserTool {
                     parsed.scheme()
                 )));
             }
-            check_ssrf(resource).await?;
+            check_ssrf_for("browser", resource).await?;
         }
         // Reading the page is not interacting with it: `ask` is treated as
         // allowed for those, matching the documented prompt set.
@@ -3971,44 +3971,39 @@ impl reqwest::dns::Resolve for SsrfResolver {
 /// DNS-resolve the host and reject private/loopback/link-local addresses;
 /// literal IPs skip resolution. Every redirect hop re-runs this check.
 pub(crate) async fn check_ssrf(url: &str) -> Result<()> {
+    check_ssrf_for("webfetch", url).await
+}
+
+/// Same as [`check_ssrf`], attributing any SSRF `PermissionDenied` block to `action`
+/// (e.g. `"webfetch"`, `"websearch"`, or `"browser"`).
+pub(crate) async fn check_ssrf_for(action: &str, url: &str) -> Result<()> {
+    let denied = || FreedasError::PermissionDenied {
+        action: action.into(),
+        resource: url.into(),
+    };
     // `Url` parsing handles IPv6 (`[::1]:8080`), userinfo, and default ports;
     // string splits misparsed both and could let a blocked host through.
-    let parsed = reqwest::Url::parse(url).map_err(|_| FreedasError::PermissionDenied {
-        action: "webfetch".into(),
-        resource: url.into(),
-    })?;
+    let parsed = reqwest::Url::parse(url).map_err(|_| denied())?;
     let hostname = parsed.host_str().unwrap_or("");
     if hostname.is_empty() {
-        return Err(FreedasError::PermissionDenied {
-            action: "webfetch".into(),
-            resource: url.into(),
-        });
+        return Err(denied());
     }
     let bare = hostname.trim_matches(['[', ']']);
     // Literal IP: check directly. Hostname: resolve and check every address.
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         if is_ssrf_ip(ip) {
-            return Err(FreedasError::PermissionDenied {
-                action: "webfetch".into(),
-                resource: url.into(),
-            });
+            return Err(denied());
         }
     } else {
         if is_ssrf_host(bare) {
-            return Err(FreedasError::PermissionDenied {
-                action: "webfetch".into(),
-                resource: url.into(),
-            });
+            return Err(denied());
         }
         let port = parsed.port_or_known_default().unwrap_or(80);
         match tokio::net::lookup_host(format!("{bare}:{port}")).await {
             Ok(addrs) => {
                 for addr in addrs {
                     if is_ssrf_ip(addr.ip()) {
-                        return Err(FreedasError::PermissionDenied {
-                            action: "webfetch".into(),
-                            resource: url.into(),
-                        });
+                        return Err(denied());
                     }
                 }
             }
@@ -4748,7 +4743,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, FreedasError::PermissionDenied { .. }),
+            matches!(err, FreedasError::PermissionDenied { ref action, .. } if action == "browser"),
             "{err:?}"
         );
     }
@@ -4856,8 +4851,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(err, FreedasError::PermissionDenied { .. }),
-            "expected PermissionDenied on SSRF redirect, got {err:?}"
+            matches!(err, FreedasError::PermissionDenied { ref action, .. } if action == "browser"),
+            "expected PermissionDenied(browser) on SSRF redirect, got {err:?}"
         );
         let recorded = log.lock().unwrap();
         assert!(

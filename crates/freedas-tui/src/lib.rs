@@ -902,17 +902,60 @@ fn usage_of(db: &Db, project_id: &str) -> (i64, i64, f64) {
     totals
 }
 
+/// Resolve the context window for `provider/id` from the active catalog,
+/// bundled catalog, or configured custom/local provider metadata.
+fn resolve_model_context(
+    provider: &str,
+    id: &str,
+    catalog: &[freedas_catalog::ModelInfo],
+    cfg: Option<&Config>,
+) -> Option<u64> {
+    freedas_catalog::get_model_parts(catalog, provider, id)
+        .or_else(|| freedas_catalog::get_model_parts(freedas_catalog::builtin(), provider, id))
+        .map(|m| m.context)
+        .or_else(|| {
+            let custom_or_local = cfg.is_some_and(|c| {
+                c.providers.contains_key(provider) && c.provider_enabled(provider)
+            }) || matches!(provider, "ollama" | "lmstudio");
+            custom_or_local
+                .then(|| freedas_catalog::model_info_for_discovered(provider, id).context)
+        })
+        .filter(|&c| c > 0)
+}
+
 /// Percentage of the session model's context the last request used, when the
-/// model is in the bundled catalog. Unknown models hide the indicator.
+/// model is in the bundled catalog or configured custom/local providers.
+#[cfg_attr(not(test), allow(dead_code))]
 fn context_used_pct(db: &Db, session: Option<&str>) -> Option<u8> {
     context_usage_detail(db, session, None).0
 }
 
+fn context_used_pct_with_config(
+    db: &Db,
+    session: Option<&str>,
+    model_override: Option<&str>,
+    catalog: &[freedas_catalog::ModelInfo],
+    cfg: Option<&Config>,
+) -> Option<u8> {
+    context_usage_detail_with_config(db, session, model_override, catalog, cfg).0
+}
+
 /// Returns `(used_pct, used_tokens, context_limit)` for the active session/model.
+#[cfg_attr(not(test), allow(dead_code))]
 fn context_usage_detail(
     db: &Db,
     session: Option<&str>,
     model_override: Option<&str>,
+) -> (Option<u8>, Option<u64>, Option<u64>) {
+    context_usage_detail_with_config(db, session, model_override, &[], None)
+}
+
+fn context_usage_detail_with_config(
+    db: &Db,
+    session: Option<&str>,
+    model_override: Option<&str>,
+    catalog: &[freedas_catalog::ModelInfo],
+    cfg: Option<&Config>,
 ) -> (Option<u8>, Option<u64>, Option<u64>) {
     let session_model = session
         .and_then(|sid| db.session_full(sid).ok().flatten())
@@ -924,12 +967,7 @@ fn context_usage_detail(
     } else {
         return (None, None, None);
     };
-    let Some(context) = freedas_catalog::builtin()
-        .iter()
-        .find(|m| m.provider == provider && m.id == id)
-        .map(|m| m.context)
-        .filter(|&c| c > 0)
-    else {
+    let Some(context) = resolve_model_context(&provider, &id, catalog, cfg) else {
         return (None, None, None);
     };
     let Some(sid) = session else {
@@ -2006,6 +2044,7 @@ fn last_assistant_message_id(db: &Db, session_id: Option<&str>) -> Option<String
         .map(|m| m.id)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn sync_after_undo(
     db: &Db,
     session_id: Option<&str>,
@@ -2015,9 +2054,36 @@ fn sync_after_undo(
     tail_mark: &mut usize,
     sha: &str,
 ) {
+    sync_after_undo_with(
+        db,
+        session_id,
+        None,
+        &[],
+        None,
+        transcript,
+        last_message,
+        context_pct,
+        tail_mark,
+        sha,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_after_undo_with(
+    db: &Db,
+    session_id: Option<&str>,
+    model_override: Option<&str>,
+    catalog: &[freedas_catalog::ModelInfo],
+    cfg: Option<&Config>,
+    transcript: &mut Transcript,
+    last_message: &mut Option<String>,
+    context_pct: &mut Option<u8>,
+    tail_mark: &mut usize,
+    sha: &str,
+) {
     transcript.truncate_user_tail();
     *last_message = last_user_message_id(db, session_id);
-    *context_pct = context_used_pct(db, session_id);
+    *context_pct = context_used_pct_with_config(db, session_id, model_override, catalog, cfg);
     *tail_mark = transcript.len();
     if sha.is_empty() {
         transcript.push("undone: removed last turn (no file changes to restore)".into());
@@ -2029,6 +2095,7 @@ fn sync_after_undo(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn sync_after_redo(
     db: &Db,
     session_id: Option<&str>,
@@ -2039,9 +2106,38 @@ fn sync_after_redo(
     tail_mark: &mut usize,
     sha: &str,
 ) {
+    sync_after_redo_with(
+        db,
+        session_id,
+        None,
+        &[],
+        None,
+        show_thinking,
+        transcript,
+        last_message,
+        context_pct,
+        tail_mark,
+        sha,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_after_redo_with(
+    db: &Db,
+    session_id: Option<&str>,
+    model_override: Option<&str>,
+    catalog: &[freedas_catalog::ModelInfo],
+    cfg: Option<&Config>,
+    show_thinking: bool,
+    transcript: &mut Transcript,
+    last_message: &mut Option<String>,
+    context_pct: &mut Option<u8>,
+    tail_mark: &mut usize,
+    sha: &str,
+) {
     if let Some(sid) = session_id {
         *last_message = load_session(db, transcript, sid, show_thinking);
-        *context_pct = context_used_pct(db, Some(sid));
+        *context_pct = context_used_pct_with_config(db, Some(sid), model_override, catalog, cfg);
         *tail_mark = transcript.len();
     }
     if sha.is_empty() {
@@ -2372,6 +2468,45 @@ fn open_review_picker(kind: popup::Kind, root: &std::path::Path) -> popup::Picke
     }
 }
 
+fn configured_catalog_for_tui(
+    auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
+    paths: &Paths,
+    cfg: &Config,
+    active_model: Option<&str>,
+) -> Vec<freedas_catalog::ModelInfo> {
+    let mut models = match auth_snapshot {
+        Some(snap) => snap.configured_catalog_with_home(Some(&paths.home), Some(cfg)),
+        None => freedas_provider::configured_catalog_with_home(
+            &paths.data_dir,
+            Some(&paths.home),
+            Some(cfg),
+        ),
+    };
+    if let Some(pinned) = active_model
+        && let Some((prov, model_id)) = pinned.split_once('/')
+        && cfg.providers.contains_key(prov)
+        && cfg.provider_enabled(prov)
+        && freedas_catalog::get_model_parts(&models, prov, model_id).is_none()
+        && auth_snapshot.is_none_or(|snap| {
+            snap.active_status(Some(cfg))
+                .providers
+                .iter()
+                .any(|p| p.provider == prov && p.enabled && p.supports_chat && !p.expired)
+        })
+    {
+        models.push(freedas_catalog::model_info_for_discovered(prov, model_id));
+    }
+    models
+}
+
+fn tui_sandbox_enabled(cfg: &Config) -> bool {
+    (cfg.sandbox.mode == "on" || cfg.sandbox.mode == "auto")
+        && !matches!(
+            cfg.sandbox.policy.as_str(),
+            "full-access" | "danger-full-access"
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_picker(
     kind: popup::Kind,
@@ -2385,7 +2520,7 @@ fn open_picker(
 ) -> popup::Picker {
     match kind {
         popup::Kind::Models => {
-            let models = auth_snapshot.configured_catalog_with_home(Some(&paths.home), Some(cfg));
+            let models = configured_catalog_for_tui(Some(auth_snapshot), paths, cfg, active_model);
             let mut picker = popup::Picker::new(
                 kind,
                 "Models",
@@ -3807,14 +3942,7 @@ fn slash_arg_rows_for_model(
     auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
     active_model: Option<&str>,
 ) -> Vec<popup::Row> {
-    let catalog = || match auth_snapshot {
-        Some(snap) => snap.configured_catalog_with_home(Some(&paths.home), Some(cfg)),
-        None => freedas_provider::configured_catalog_with_home(
-            &paths.data_dir,
-            Some(&paths.home),
-            Some(cfg),
-        ),
-    };
+    let catalog = || configured_catalog_for_tui(auth_snapshot, paths, cfg, active_model);
     match canonical_slash_arg_cmd(cmd) {
         "model" => catalog()
             .into_iter()
@@ -5475,7 +5603,13 @@ fn event_loop(
         && let Some(sid) = current_session.clone()
     {
         last_message = load_session(&db, &mut transcript, &sid, show_thinking);
-        context_pct = context_used_pct(&db, Some(sid.as_str()));
+        context_pct = context_used_pct_with_config(
+            &db,
+            Some(sid.as_str()),
+            model.as_deref(),
+            &[],
+            Some(&cfg),
+        );
         tail_mark = transcript.len();
     }
     db.shrink_memory();
@@ -6416,7 +6550,7 @@ fn event_loop(
                     collab_plan: collab_mode.is_plan(),
                     auto,
                     manual,
-                    sandbox: cfg.sandbox.mode == "on" || cfg.sandbox.mode == "auto",
+                    sandbox: tui_sandbox_enabled(&cfg),
                     relay: relay_on,
                     context_pct,
                 };
@@ -6864,7 +6998,13 @@ fn event_loop(
                     last_user_message_id(&db, current_session.as_deref()).or(last_message);
             }
             usage = usage_of(&db, &project_id);
-            context_pct = context_used_pct(&db, current_session.as_deref());
+            context_pct = context_used_pct_with_config(
+                &db,
+                current_session.as_deref(),
+                model.as_deref(),
+                runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                Some(&cfg),
+            );
             // A failed or interrupted run must not consume the queue: keep the
             // order and let the next successful run drain it.
             if !completed && !queue.is_empty() {
@@ -6944,8 +7084,13 @@ fn event_loop(
                                             fresh.extend(kept);
                                             transcript = fresh;
                                             transcript.push(summary);
-                                            context_pct =
-                                                context_used_pct(&db, current_session.as_deref());
+                                            context_pct = context_used_pct_with_config(
+                                                &db,
+                                                current_session.as_deref(),
+                                                model.as_deref(),
+                                                runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                                                Some(&cfg),
+                                            );
                                             tail_mark = transcript.len();
                                         }
                                         Err(e) => {
@@ -6957,9 +7102,12 @@ fn event_loop(
                             }
                             BgDone::Undo(result) => match result {
                                 Ok(sha) => {
-                                    sync_after_undo(
+                                    sync_after_undo_with(
                                         &db,
                                         current_session.as_deref(),
+                                        model.as_deref(),
+                                        runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                                        Some(&cfg),
                                         &mut transcript,
                                         &mut last_message,
                                         &mut context_pct,
@@ -6976,9 +7124,12 @@ fn event_loop(
                             },
                             BgDone::Redo(result) => match result {
                                 Ok(sha) => {
-                                    sync_after_redo(
+                                    sync_after_redo_with(
                                         &db,
                                         current_session.as_deref(),
+                                        model.as_deref(),
+                                        runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                                        Some(&cfg),
                                         show_thinking,
                                         &mut transcript,
                                         &mut last_message,
@@ -7563,7 +7714,13 @@ fn event_loop(
                                         current_session = Some(id.clone());
                                         last_message =
                                             load_session(&db, &mut transcript, &id, show_thinking);
-                                        context_pct = context_used_pct(&db, Some(id.as_str()));
+                                        context_pct = context_used_pct_with_config(
+                                            &db,
+                                            Some(id.as_str()),
+                                            model.as_deref(),
+                                            runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                                            Some(&cfg),
+                                        );
                                         scroll = 0;
                                         tail_mark = transcript.len();
                                         history_pos = None;
@@ -7599,7 +7756,13 @@ fn event_loop(
                                         current_session = Some(id.clone());
                                         last_message =
                                             load_session(&db, &mut transcript, &id, show_thinking);
-                                        context_pct = context_used_pct(&db, Some(id.as_str()));
+                                        context_pct = context_used_pct_with_config(
+                                            &db,
+                                            Some(id.as_str()),
+                                            model.as_deref(),
+                                            runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                                            Some(&cfg),
+                                        );
                                         scroll = 0;
                                         tail_mark = transcript.len();
                                         history_pos = None;
@@ -7931,7 +8094,13 @@ fn event_loop(
                                     current_session = Some(id.clone());
                                     last_message =
                                         load_session(&db, &mut transcript, &id, show_thinking);
-                                    context_pct = context_used_pct(&db, Some(id.as_str()));
+                                    context_pct = context_used_pct_with_config(
+                                        &db,
+                                        Some(id.as_str()),
+                                        model.as_deref(),
+                                        runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                                        Some(&cfg),
+                                    );
                                     scroll = 0;
                                     tail_mark = transcript.len();
                                     history_pos = None;
@@ -7970,8 +8139,13 @@ fn event_loop(
                                                 &new_id,
                                                 show_thinking,
                                             );
-                                            context_pct =
-                                                context_used_pct(&db, Some(new_id.as_str()));
+                                            context_pct = context_used_pct_with_config(
+                                                &db,
+                                                Some(new_id.as_str()),
+                                                model.as_deref(),
+                                                runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                                                Some(&cfg),
+                                            );
                                             scroll = 0;
                                             tail_mark = transcript.len();
                                             history_pos = None;
@@ -9314,7 +9488,16 @@ fn event_loop(
                                                     args,
                                                     show_thinking,
                                                 );
-                                                context_pct = context_used_pct(&db, Some(args));
+                                                context_pct = context_used_pct_with_config(
+                                                    &db,
+                                                    Some(args),
+                                                    model.as_deref(),
+                                                    runner
+                                                        .as_ref()
+                                                        .map(|r| r.catalog())
+                                                        .unwrap_or(&[]),
+                                                    Some(&cfg),
+                                                );
                                                 scroll = 0;
                                                 tail_mark = transcript.len();
                                                 history_pos = None;
@@ -9363,10 +9546,17 @@ fn event_loop(
                                                                     &new,
                                                                     show_thinking,
                                                                 );
-                                                                context_pct = context_used_pct(
-                                                                    &db,
-                                                                    Some(new.as_str()),
-                                                                );
+                                                                context_pct =
+                                                                    context_used_pct_with_config(
+                                                                        &db,
+                                                                        Some(new.as_str()),
+                                                                        model.as_deref(),
+                                                                        runner
+                                                                            .as_ref()
+                                                                            .map(|r| r.catalog())
+                                                                            .unwrap_or(&[]),
+                                                                        Some(&cfg),
+                                                                    );
                                                                 scroll = 0;
                                                                 tail_mark = transcript.len();
                                                                 history_pos = None;
@@ -9558,10 +9748,17 @@ fn event_loop(
                                                                 &id,
                                                                 show_thinking,
                                                             );
-                                                            context_pct = context_used_pct(
-                                                                &db,
-                                                                Some(id.as_str()),
-                                                            );
+                                                            context_pct =
+                                                                context_used_pct_with_config(
+                                                                    &db,
+                                                                    Some(id.as_str()),
+                                                                    model.as_deref(),
+                                                                    runner
+                                                                        .as_ref()
+                                                                        .map(|r| r.catalog())
+                                                                        .unwrap_or(&[]),
+                                                                    Some(&cfg),
+                                                                );
                                                             scroll = 0;
                                                             tail_mark = transcript.len();
                                                             history_pos = None;
@@ -9598,8 +9795,16 @@ fn event_loop(
                                                         &id,
                                                         show_thinking,
                                                     );
-                                                    context_pct =
-                                                        context_used_pct(&db, Some(id.as_str()));
+                                                    context_pct = context_used_pct_with_config(
+                                                        &db,
+                                                        Some(id.as_str()),
+                                                        model.as_deref(),
+                                                        runner
+                                                            .as_ref()
+                                                            .map(|r| r.catalog())
+                                                            .unwrap_or(&[]),
+                                                        Some(&cfg),
+                                                    );
                                                     scroll = 0;
                                                     tail_mark = transcript.len();
                                                     history_pos = None;
@@ -9848,10 +10053,12 @@ fn event_loop(
                                         );
                                         startup_auth_status = None;
                                         let (live_ctx_pct, ctx_used_tokens, ctx_limit) =
-                                            context_usage_detail(
+                                            context_usage_detail_with_config(
                                                 &db,
                                                 current_session.as_deref(),
                                                 model.as_deref(),
+                                                runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                                                Some(&cfg),
                                             );
                                         let mcp_statuses =
                                             freedas_mcp::status_from_config_with_paths(
@@ -10037,11 +10244,12 @@ fn event_loop(
                                             next.follow(variant.as_deref());
                                             picker = Some(next);
                                         } else {
-                                            let catalog = auth_snapshot
-                                                .configured_catalog_with_home(
-                                                    Some(&paths.home),
-                                                    Some(&cfg),
-                                                );
+                                            let catalog = configured_catalog_for_tui(
+                                                Some(&auth_snapshot),
+                                                &paths,
+                                                &cfg,
+                                                model.as_deref(),
+                                            );
                                             apply_model_command(
                                                 args,
                                                 &catalog,
@@ -10056,6 +10264,7 @@ fn event_loop(
                                                 &mut variant,
                                                 &mut transcript,
                                             );
+                                            slash_arg_cache.invalidate();
                                         }
                                     }
                                     "sandbox" => {
@@ -10141,9 +10350,11 @@ fn event_loop(
                                         }
                                     }
                                     "variants" => {
-                                        let catalog = auth_snapshot.configured_catalog_with_home(
-                                            Some(&paths.home),
-                                            Some(&cfg),
+                                        let catalog = configured_catalog_for_tui(
+                                            Some(&auth_snapshot),
+                                            &paths,
+                                            &cfg,
+                                            model.as_deref(),
                                         );
                                         apply_variant_command(
                                             args,
@@ -11587,7 +11798,7 @@ fn event_loop(
                                     auto,
                                     manual,
                                     read_hashes: Default::default(),
-                                    sandbox: cfg.sandbox.mode == "on" || cfg.sandbox.mode == "auto",
+                                    sandbox: tui_sandbox_enabled(&cfg),
                                     session_rules: session_rules.clone(),
                                     bypass: false,
                                     plans_dir: Some(paths.plans_dir()),
@@ -15605,5 +15816,100 @@ mod keymap_tests {
         assert!(aout.contains("* agent plan [primary]"), "{aout}");
         assert!(aout.contains("perms=read-only"), "{aout}");
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn custom_provider_models_appear_in_models_picker_completions_and_context_pct() {
+        let paths = temp_paths("custom-models");
+        let db = Arc::new(Db::memory().unwrap());
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+
+        let mut cfg = Config {
+            model: Some("mockprov/mock-1".into()),
+            small_model: Some("mockprov/mock-small".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "http://127.0.0.1:18080/v1".into(),
+                wire_api: "chat".into(),
+                env_key: None,
+                headers: Default::default(),
+            },
+        );
+        let auth_snapshot = freedas_provider::AuthSnapshot::load(&paths.data_dir);
+
+        let picker = open_picker(
+            popup::Kind::Models,
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &[],
+            "build",
+            Some("mockprov/mock-active"),
+            &auth_snapshot,
+        );
+        let values: Vec<&str> = picker.rows.iter().map(|r| r.value.as_str()).collect();
+        assert!(values.contains(&"mockprov/mock-1"), "{values:?}");
+        assert!(values.contains(&"mockprov/mock-small"), "{values:?}");
+        assert!(values.contains(&"mockprov/mock-active"), "{values:?}");
+
+        let completion_rows = slash_arg_rows_for_model(
+            "model",
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &db,
+            &pid,
+            Some(&auth_snapshot),
+            Some("mockprov/mock-active"),
+        );
+        let comp_vals: Vec<&str> = completion_rows.iter().map(|r| r.value.as_str()).collect();
+        assert!(comp_vals.contains(&"mockprov/mock-1"), "{comp_vals:?}");
+        assert!(comp_vals.contains(&"mockprov/mock-small"), "{comp_vals:?}");
+        assert!(comp_vals.contains(&"mockprov/mock-active"), "{comp_vals:?}");
+
+        let sid = db.create_session(&pid, "build", "custom", None).unwrap();
+        db.set_session_model(&sid, "mockprov", "mock-1", None)
+            .unwrap();
+        let u1 = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(&sid, &u1, 0, "text", &serde_json::json!({ "text": "hi" }))
+            .unwrap();
+        let a1 = db
+            .add_message(&sid, "assistant", &serde_json::json!({}))
+            .unwrap();
+        db.set_message_usage(&sid, &a1, &serde_json::json!({ "input": 32_000 }))
+            .unwrap();
+
+        let catalog = configured_catalog_for_tui(Some(&auth_snapshot), &paths, &cfg, None);
+        let pct = context_used_pct_with_config(&db, Some(&sid), None, &catalog, Some(&cfg));
+        assert_eq!(pct, Some(25));
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn full_access_policy_reports_sandbox_off_in_tui_status() {
+        let mut cfg = Config::default();
+        assert!(tui_sandbox_enabled(&cfg));
+
+        cfg.sandbox.policy = "read-only".into();
+        assert!(tui_sandbox_enabled(&cfg));
+
+        cfg.sandbox.policy = "full-access".into();
+        assert!(!tui_sandbox_enabled(&cfg));
+
+        cfg.sandbox.mode = "on".into();
+        assert!(!tui_sandbox_enabled(&cfg));
+
+        cfg.sandbox.policy = "danger-full-access".into();
+        assert!(!tui_sandbox_enabled(&cfg));
+
+        cfg.sandbox.policy = "workspace-write".into();
+        cfg.sandbox.mode = "off".into();
+        assert!(!tui_sandbox_enabled(&cfg));
     }
 }

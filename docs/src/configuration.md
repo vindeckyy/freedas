@@ -65,6 +65,7 @@ Every top-level key, with its type and default:
 | `router.quality_floor` | number | `0.80` | Base quality floor |
 | `router.max_escalations` | number | `2` | Floor raises on consecutive failures |
 | `router.learn` | bool | `true` | Blend learned outcomes, allow exploration |
+| `router.budget_usd` | number | none | Optional workspace USD spend cap; negative or non-finite values fail config load, and exceeding it exits 4 headless |
 | `standards.enabled` | bool | `true` | Run the gate after edit batches |
 | `standards.commands` | array | detected | Gate commands; read only from system/global config so a repo cannot inject them |
 | `standards.max_attempts` | number | `3` | Gate retry cap |
@@ -82,6 +83,8 @@ Every top-level key, with its type and default:
 | `tui.no_alt_screen` | bool | `false` | Disable alternate screen for inline scrollback |
 | `tui.statusline` | array | built-in defaults | Ordered statusline segments (`session`, `collab`, `mode`, `sandbox`, `relay`, `ctx`, `model`, `agent`, `branch`, `project`, `usage`, `cost`; `status_line` alias; `[]` hides) |
 | `tui.collaboration_mode` | string | none | Preferred collaboration mode (`default` or `plan`) |
+| `tui.notifications` | bool\|array | `true` | Desktop notification filter: `true`, `false`, or event names (`"agent-turn-complete"`, `"approval-requested"`) |
+| `tui.notification_method` | `auto\|osc9\|bel\|off` | `auto` | Terminal notification transport (`auto` chooses `osc9` when supported, else `bel`) |
 | `mcp` | object | `{}` | MCP server map (see [MCP](./mcp.md)) |
 | `mcp_defer_threshold` | number | `8` | Defer MCP schemas behind `tool_search` above this count; `0` disables deferral |
 | `providers` | object | `{}` | Custom OpenAI-compatible providers: `base_url`, `wire_api` (`chat`/`responses`), optional `env_key`, `headers` |
@@ -98,7 +101,7 @@ Every top-level key, with its type and default:
 | `workspace` | string | none | Billing workspace slug |
 | `theme` | string | none | UI theme |
 | `max_steps` | number | `50` | Model steps per turn |
-| other keys | any | - | Unknown keys are preserved and ignored |
+| other keys | any | - | Unknown keys are preserved in config files, warn with typo suggestions (`did you mean '...'?`), and fail config load under `--strict-config` |
 
 `model`/`small_model` validation accepts `freedas/auto`, `freedas/auto-cheap`,
 or a string with exactly one `/`. Anything else fails config load with

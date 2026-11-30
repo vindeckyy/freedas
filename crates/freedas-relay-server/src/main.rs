@@ -55,6 +55,6 @@ fn is_loopback(host: &str) -> bool {
 }
 
 /// `GET /`: the dashboard SPA, which drives `/machines` and `/sessions`.
-async fn index() -> Html<&'static str> {
-    Html(freedas_web::INDEX_HTML)
+async fn index() -> Html<String> {
+    Html(freedas_web::index_html_decompressed())
 }

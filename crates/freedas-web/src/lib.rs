@@ -23,8 +23,27 @@ pub const ROUTES: &[&str] = &[
     "/relay",
 ];
 
+#[cfg(test)]
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
 pub const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
+/// Precomputed base64 SHA-256 digest of the inline `<style>` block in `index.html`.
+pub const INDEX_HTML_STYLE_SHA256_B64: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/style_sha256_b64.txt"));
+/// Precomputed base64 SHA-256 digest of the inline `<script>` block in `index.html`.
+pub const INDEX_HTML_SCRIPT_SHA256_B64: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/script_sha256_b64.txt"));
+/// Precomputed CSP hash source (`'sha256-...'`) for the inline `<style>` block.
+pub const INDEX_HTML_STYLE_CSP: &str = concat!(
+    "'sha256-",
+    include_str!(concat!(env!("OUT_DIR"), "/style_sha256_b64.txt")),
+    "'"
+);
+/// Precomputed CSP hash source (`'sha256-...'`) for the inline `<script>` block.
+pub const INDEX_HTML_SCRIPT_CSP: &str = concat!(
+    "'sha256-",
+    include_str!(concat!(env!("OUT_DIR"), "/script_sha256_b64.txt")),
+    "'"
+);
 
 /// Return the pre-compressed gzip payload for `index.html`.
 pub fn index_html_gz() -> &'static [u8] {
@@ -1166,5 +1185,33 @@ function runSpa() {
         );
         assert_eq!(index_html_gz(), INDEX_HTML_GZ);
         assert_eq!(index_html_decompressed(), INDEX_HTML);
+    }
+
+    #[test]
+    fn precomputed_csp_hashes_match_decompressed_index_html() {
+        let html = index_html_decompressed();
+        assert_eq!(INDEX_HTML_STYLE_SHA256_B64.len(), 44);
+        assert_eq!(INDEX_HTML_SCRIPT_SHA256_B64.len(), 44);
+        assert_eq!(
+            INDEX_HTML_STYLE_CSP,
+            format!("'sha256-{INDEX_HTML_STYLE_SHA256_B64}'")
+        );
+        assert_eq!(
+            INDEX_HTML_SCRIPT_CSP,
+            format!("'sha256-{INDEX_HTML_SCRIPT_SHA256_B64}'")
+        );
+
+        let meta_line = html
+            .lines()
+            .find(|l| l.contains("http-equiv=\"Content-Security-Policy\""))
+            .expect("<meta http-equiv=\"Content-Security-Policy\">");
+        assert!(
+            meta_line.contains(&format!("style-src 'self' {INDEX_HTML_STYLE_CSP}")),
+            "expected precomputed style hash {INDEX_HTML_STYLE_CSP} in {meta_line}"
+        );
+        assert!(
+            meta_line.contains(&format!("script-src 'self' {INDEX_HTML_SCRIPT_CSP}")),
+            "expected precomputed script hash {INDEX_HTML_SCRIPT_CSP} in {meta_line}"
+        );
     }
 }

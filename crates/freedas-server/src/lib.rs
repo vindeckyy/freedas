@@ -777,6 +777,7 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 
 /// Compute the base64 SHA-256 CSP source token (`'sha256-...'`) for an inline
 /// style or script block.
+#[cfg(test)]
 fn sha256_csp_source(bytes: &[u8]) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(bytes);
@@ -787,6 +788,7 @@ fn sha256_csp_source(bytes: &[u8]) -> String {
 }
 
 /// Extract the exact text between `<{tag}>` and `</{tag}>` from embedded HTML.
+#[cfg(test)]
 fn extract_inline_block<'a>(html: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -795,19 +797,15 @@ fn extract_inline_block<'a>(html: &'a str, tag: &str) -> Option<&'a str> {
     Some(&html[start..end])
 }
 
-/// Exact HTTP Content-Security-Policy header for the embedded SPA, computed once
-/// from the inline `<style>` and `<script>` SHA-256 digests.
+/// Exact HTTP Content-Security-Policy header for the embedded SPA, built from
+/// the build-time `<style>` and `<script>` SHA-256 digests.
 fn spa_csp_header() -> &'static str {
     static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CSP.get_or_init(|| {
-        let style_hash = extract_inline_block(freedas_web::INDEX_HTML, "style")
-            .map(|s| sha256_csp_source(s.as_bytes()))
-            .expect("embedded index.html must contain <style>...</style>");
-        let script_hash = extract_inline_block(freedas_web::INDEX_HTML, "script")
-            .map(|s| sha256_csp_source(s.as_bytes()))
-            .expect("embedded index.html must contain <script>...</script>");
         format!(
-            "default-src 'self'; style-src 'self' {style_hash}; script-src 'self' {script_hash}; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+            "default-src 'self'; style-src 'self' {}; script-src 'self' {}; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            freedas_web::INDEX_HTML_STYLE_CSP,
+            freedas_web::INDEX_HTML_SCRIPT_CSP
         )
     })
 }
@@ -2180,47 +2178,53 @@ fn merge_patch(base: &mut Value, patch: Value) {
     }
 }
 
-/// Persist a config patch into the global config file, atomically, then
-/// return the redacted effective config. JSONC comments are not preserved
-/// (same documented tradeoff as `remember_rule`).
+/// Persist a config patch into the active global config file (`freedas.jsonc`
+/// if present, otherwise `freedas.json`), atomically with `0600` permissions
+/// while preserving existing JSONC comments, then return the redacted effective config.
 async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> ApiResult {
     if !body.is_object() {
         return Err(bad_request("body must be a JSON object"));
     }
     // Serialize read-modify-write so concurrent PATCHes cannot lose keys.
     let _guard = s.config_lock.lock().await;
-    let path = s.paths.global_config();
+    let path = freedas_core::config::loaded_global_config(&s.paths);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(internal)?;
     }
-    let mut root: Value = match tokio::fs::read_to_string(&path).await {
+    let (source, mut root): (String, Value) = match tokio::fs::read_to_string(&path).await {
         Ok(text) => {
-            jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default())
-                .ok()
-                .flatten()
-                .filter(Value::is_object)
-                .ok_or_else(|| bad_request("existing config file is not a JSON object"))?
+            let parsed =
+                jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default())
+                    .ok()
+                    .flatten()
+                    .filter(Value::is_object)
+                    .ok_or_else(|| bad_request("existing config file is not a JSON object"))?;
+            (text, parsed)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), json!({})),
         Err(error) => return Err(internal(error)),
     };
-    merge_patch(&mut root, body);
-    // Reject a patch that would leave a document the loader cannot read.
-    let config: freedas_core::config::Config = serde_json::from_value(root.clone())
+    merge_patch(&mut root, body.clone());
+    // Reject a patch that would leave a document the loader cannot read or validate.
+    let mut config: freedas_core::config::Config = serde_json::from_value(root)
         .map_err(|error| bad_request(format!("invalid config: {error}")))?;
-    for (key, model) in [
-        ("model", &config.model),
-        ("small_model", &config.small_model),
-    ] {
-        if let Some(model) = model.as_deref()
-            && let Err(error) = freedas_core::config::check_model(model)
-        {
-            return Err(bad_request(format!("invalid `{key}`: {error}")));
-        }
-    }
+    freedas_core::config::validate_and_normalize(&mut config)
+        .map_err(|error| bad_request(error.to_string()))?;
+
+    let updated = if source.is_empty() && body.as_object().is_some_and(serde_json::Map::is_empty) {
+        "{}\n".to_string()
+    } else {
+        freedas_core::config::patch_jsonc_object(&source, &body)
+            .map_err(|error| bad_request(error.to_string()))?
+    };
     let tmp = path.with_extension("jsonc.tmp");
     let write = async {
-        tokio::fs::write(&tmp, serde_json::to_vec_pretty(&root)?).await?;
+        tokio::fs::write(&tmp, updated.as_bytes()).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
+        }
         tokio::fs::rename(&tmp, &path).await
     };
     write.await.map_err(internal)?;
@@ -2869,7 +2873,10 @@ mod tests {
         let plain_bytes = axum::body::to_bytes(plain_resp.into_body(), usize::MAX)
             .await
             .expect("body");
-        assert_eq!(plain_bytes.as_ref(), freedas_web::INDEX_HTML.as_bytes());
+        assert_eq!(
+            plain_bytes.as_ref(),
+            freedas_web::index_html_decompressed().as_bytes()
+        );
     }
 
     /// A client that reconnects with a cursor from a previous server process
@@ -3725,10 +3732,9 @@ mod tests {
             .get(header::CONTENT_SECURITY_POLICY)
             .and_then(|v| v.to_str().ok())
             .expect("Content-Security-Policy header");
-        let style =
-            extract_inline_block(freedas_web::INDEX_HTML, "style").expect("embedded <style> block");
-        let script = extract_inline_block(freedas_web::INDEX_HTML, "script")
-            .expect("embedded <script> block");
+        let html = freedas_web::index_html_decompressed();
+        let style = extract_inline_block(&html, "style").expect("embedded <style> block");
+        let script = extract_inline_block(&html, "script").expect("embedded <script> block");
         let style_src = sha256_csp_source(style.as_bytes());
         let script_src = sha256_csp_source(script.as_bytes());
         assert!(
@@ -3745,7 +3751,7 @@ mod tests {
         );
         assert!(!csp.contains("'unsafe-inline'"), "unexpected unsafe-inline");
 
-        let meta_line = freedas_web::INDEX_HTML
+        let meta_line = html
             .lines()
             .find(|l| l.contains("http-equiv=\"Content-Security-Policy\""))
             .expect("<meta http-equiv=\"Content-Security-Policy\">");
@@ -4094,6 +4100,99 @@ for line in sys.stdin:
         .await;
         assert_eq!(st_ok, StatusCode::OK, "{accepted}");
         assert_eq!(accepted["accepted"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn config_patch_validates_budget_sandbox_wire_api_and_preserves_jsonc_comments() {
+        let (_dir, db, paths) = setup();
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        let jsonc_path = paths.config_dir.join("freedas.jsonc");
+        let original = r#"// Top-level header comment
+{
+  // Keep this model comment
+  "model": "openai/gpt-4o",
+  "router": {
+    /* keep budget comment */
+    "budget_usd": 5.0
+  }
+}
+"#;
+        std::fs::write(&jsonc_path, original).expect("write jsonc");
+
+        let server = app_with_auth(db, paths.clone(), Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        for invalid in [
+            r#"{"router":{"budget_usd":-5}}"#,
+            r#"{"sandbox":{"policy":"unrestricted"}}"#,
+            r#"{"sandbox":{"network":"anything"}}"#,
+            r#"{"providers":{"mock":{"base_url":"http://127.0.0.1:8080/v1","wire_api":"grpc"}}}"#,
+        ] {
+            let (status, _) = send(&server, "PATCH", "/config", Some(invalid), &hdr).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {invalid}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&jsonc_path).expect("read jsonc"),
+            original,
+            "rejected patches must not alter freedas.jsonc"
+        );
+
+        let (status, updated) = send(
+            &server,
+            "PATCH",
+            "/config",
+            Some(r#"{"router":{"budget_usd":12.5},"sandbox":{"policy":"read-only"}}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["router"]["budget_usd"], json!(12.5));
+        assert_eq!(updated["sandbox"]["policy"], json!("read-only"));
+
+        let on_disk = std::fs::read_to_string(&jsonc_path).expect("read updated jsonc");
+        assert!(on_disk.contains("// Top-level header comment"), "{on_disk}");
+        assert!(on_disk.contains("// Keep this model comment"), "{on_disk}");
+        assert!(on_disk.contains("/* keep budget comment */"), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn list_models_configured_includes_custom_provider_models() {
+        let (_dir, db, paths) = setup();
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({
+                "model": "mockprov/mock-1",
+                "small_model": "mockprov/mock-small",
+                "providers": {
+                    "mockprov": {
+                        "base_url": "http://127.0.0.1:18080/v1",
+                        "wire_api": "chat"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write config");
+
+        let server = app_with_auth(db, paths, Auth::default());
+        let (status, models) = send(&server, "GET", "/model?configured=true", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let arr = models.as_array().expect("models array");
+        assert!(
+            arr.iter()
+                .any(|m| m["full_id"] == "mockprov/mock-1" && m["configured"] == true),
+            "{models}"
+        );
+        assert!(
+            arr.iter()
+                .any(|m| m["full_id"] == "mockprov/mock-small" && m["configured"] == true),
+            "{models}"
+        );
     }
 }
 

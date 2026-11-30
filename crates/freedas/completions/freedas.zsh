@@ -1100,6 +1100,7 @@ _freedas_cmd_165() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1123,6 +1124,7 @@ _freedas_cmd_164() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:VERSION:_files' \
@@ -1147,6 +1149,7 @@ _freedas_cmd_163() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:WHAT:(paths config prompt layers db)' \
@@ -1219,6 +1222,7 @@ _freedas_cmd_159() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1244,6 +1248,7 @@ _freedas_cmd_158() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -1286,6 +1291,7 @@ _freedas_cmd_157() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1378,6 +1384,7 @@ _freedas_cmd_150() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1402,6 +1409,7 @@ _freedas_cmd_149() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -1427,6 +1435,7 @@ _freedas_cmd_148() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -1452,6 +1461,7 @@ _freedas_cmd_147() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1477,6 +1487,7 @@ _freedas_cmd_146() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -1576,6 +1587,7 @@ _freedas_cmd_141() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1600,6 +1612,7 @@ _freedas_cmd_140() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1625,6 +1638,7 @@ _freedas_cmd_139() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -1747,6 +1761,7 @@ _freedas_cmd_131() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1770,6 +1785,7 @@ _freedas_cmd_130() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -1794,6 +1810,7 @@ _freedas_cmd_129() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -1818,6 +1835,7 @@ _freedas_cmd_128() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1842,6 +1860,7 @@ _freedas_cmd_127() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1867,6 +1886,7 @@ _freedas_cmd_126() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -1917,6 +1937,7 @@ _freedas_cmd_125() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1944,6 +1965,7 @@ _freedas_cmd_124() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -1968,6 +1990,7 @@ _freedas_cmd_123() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -2042,6 +2065,7 @@ _freedas_cmd_118() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:SLUG:_files' \
@@ -2066,6 +2090,7 @@ _freedas_cmd_117() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -2091,6 +2116,7 @@ _freedas_cmd_116() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -2195,6 +2221,7 @@ _freedas_cmd_110() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:PROVIDER:_files' \
@@ -2220,6 +2247,7 @@ _freedas_cmd_109() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -2245,6 +2273,7 @@ _freedas_cmd_108() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:PROVIDER:_files' \
@@ -2271,6 +2300,7 @@ _freedas_cmd_107() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -2318,6 +2348,7 @@ _freedas_cmd_106() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -2401,6 +2432,7 @@ _freedas_cmd_100() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -2425,6 +2457,7 @@ _freedas_cmd_99() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -2449,6 +2482,7 @@ _freedas_cmd_98() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -2475,6 +2509,7 @@ _freedas_cmd_97() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -2617,6 +2652,7 @@ _freedas_cmd_87() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -2641,6 +2677,7 @@ _freedas_cmd_86() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -2670,6 +2707,7 @@ _freedas_cmd_85() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -2695,6 +2733,7 @@ _freedas_cmd_84() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -2723,6 +2762,7 @@ _freedas_cmd_83() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -2749,6 +2789,7 @@ _freedas_cmd_82() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -2774,6 +2815,7 @@ _freedas_cmd_81() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -2799,6 +2841,7 @@ _freedas_cmd_80() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -2923,6 +2966,7 @@ _freedas_cmd_73() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -2949,6 +2993,7 @@ _freedas_cmd_72() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -2974,6 +3019,7 @@ _freedas_cmd_71() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NAME:_files' \
@@ -3000,6 +3046,7 @@ _freedas_cmd_70() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -3025,6 +3072,7 @@ _freedas_cmd_69() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -3124,6 +3172,7 @@ _freedas_cmd_64() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -3153,6 +3202,7 @@ _freedas_cmd_63() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -3178,6 +3228,7 @@ _freedas_cmd_62() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -3226,6 +3277,7 @@ _freedas_cmd_61() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ACTION:_files' \
@@ -3254,6 +3306,7 @@ _freedas_cmd_60() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -3277,6 +3330,7 @@ _freedas_cmd_59() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:FILE:_files' \
@@ -3303,6 +3357,7 @@ _freedas_cmd_58() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -3414,6 +3469,7 @@ _freedas_cmd_49() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -3440,6 +3496,7 @@ _freedas_cmd_48() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -3464,6 +3521,7 @@ _freedas_cmd_47() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -3488,6 +3546,7 @@ _freedas_cmd_46() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -3512,6 +3571,7 @@ _freedas_cmd_45() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -3539,6 +3599,7 @@ _freedas_cmd_44() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -3564,6 +3625,7 @@ _freedas_cmd_43() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -3616,6 +3678,7 @@ _freedas_cmd_42() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:NUMBER:_files' \
@@ -3640,6 +3703,7 @@ _freedas_cmd_41() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:URL:_files' \
@@ -3709,6 +3773,7 @@ _freedas_cmd_37() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '*:COMMAND:_files' \
@@ -3735,6 +3800,7 @@ _freedas_cmd_36() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -3779,6 +3845,7 @@ _freedas_cmd_35() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ACTION:_files' \
@@ -3805,6 +3872,7 @@ _freedas_cmd_34() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:SHELL:_files' \
@@ -3832,6 +3900,7 @@ _freedas_cmd_33() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '*:COMMAND:_files' \
@@ -3858,6 +3927,7 @@ _freedas_cmd_32() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -3883,6 +3953,7 @@ _freedas_cmd_31() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -3907,6 +3978,7 @@ _freedas_cmd_30() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -3931,6 +4003,7 @@ _freedas_cmd_29() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:ID:_files' \
@@ -4016,6 +4089,7 @@ _freedas_cmd_23() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:FEATURE:_files' \
@@ -4041,6 +4115,7 @@ _freedas_cmd_22() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:FEATURE:_files' \
@@ -4066,6 +4141,7 @@ _freedas_cmd_21() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -4091,6 +4167,7 @@ _freedas_cmd_20() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -4137,6 +4214,7 @@ _freedas_cmd_19() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:PROVIDER:_files' \
@@ -4203,6 +4281,7 @@ _freedas_cmd_15() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         && ret=0
@@ -4230,6 +4309,7 @@ _freedas_cmd_14() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \
@@ -4274,6 +4354,7 @@ _freedas_cmd_13() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:SESSION_ID:_files' \
@@ -4310,6 +4391,7 @@ _freedas_cmd_12() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:SESSION_ID:_files' \
@@ -4347,6 +4429,7 @@ _freedas_cmd_11() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:SESSION_ID:_files' \
@@ -4389,6 +4472,7 @@ _freedas_cmd_10() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:PROMPT:_files' \
@@ -4476,7 +4560,6 @@ _freedas_cmd_4() {
         '--ignore-user-config[Ignore user global config files (auth and DB remain available)]' \
         '--ignore-rules[Ignore user execpolicy `.rules` files]' \
         '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME: ' \
-        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT: ' \
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
         '--variant=[Reasoning variant for the model]:VARIANT: ' \
@@ -4498,6 +4581,7 @@ _freedas_cmd_4() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:PROMPT:_files' \
@@ -4525,7 +4609,6 @@ _freedas_cmd_3() {
         '--ignore-rules[Ignore user execpolicy `.rules` files]' \
         '--title=[Custom title for the session]:TITLE: ' \
         '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME: ' \
-        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT: ' \
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
         '--variant=[Reasoning variant for the model]:VARIANT: ' \
@@ -4547,6 +4630,7 @@ _freedas_cmd_3() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:SESSION_ID:_files' \
@@ -4575,7 +4659,6 @@ _freedas_cmd_2() {
         '--ignore-rules[Ignore user execpolicy `.rules` files]' \
         '--title=[Custom title for the session]:TITLE: ' \
         '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME: ' \
-        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT: ' \
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
         '--variant=[Reasoning variant for the model]:VARIANT: ' \
@@ -4597,6 +4680,7 @@ _freedas_cmd_2() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1:SESSION_ID:_files' \
@@ -4632,7 +4716,6 @@ _freedas_cmd_1() {
         '(--session -S)--session=[Resume a specific session ID]:ID: ' \
         '(--session -S)-S[Resume a specific session ID]:ID: ' \
         '--fork[Fork the target session before running]' \
-        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT: ' \
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
         '--variant=[Reasoning variant for the model]:VARIANT: ' \
@@ -4654,6 +4737,7 @@ _freedas_cmd_1() {
         '--oss[Use a local open-weight model server (Ollama or LM Studio)]' \
         '--local-provider=[Select local open-weight provider (`ollama` or `lmstudio`)]:PROVIDER:(ollama lmstudio lm-studio)' \
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
         '1: :->cmds' \

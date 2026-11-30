@@ -93,7 +93,7 @@ pub(crate) struct Cli {
     #[arg(long, value_hint = clap::ValueHint::Other)]
     pub worktree: Option<Option<String>>,
     /// Primary agent for the session
-    #[arg(long, value_hint = clap::ValueHint::Other)]
+    #[arg(long, global = true, value_hint = clap::ValueHint::Other)]
     pub agent: Option<String>,
     /// Pin the model as `provider/model`
     #[arg(long, short = 'm', value_hint = clap::ValueHint::Other)]
@@ -293,9 +293,6 @@ pub(crate) struct RunArgs {
     /// Fork the target session before running
     #[arg(long)]
     pub fork: bool,
-    /// Agent profile for the run (e.g. build, plan, explore)
-    #[arg(long, global = true, value_name = "AGENT", value_hint = clap::ValueHint::Other)]
-    pub agent: Option<String>,
     /// Pin the model as `provider/model`
     #[arg(long, short = 'm', global = true, value_name = "MODEL", value_hint = clap::ValueHint::Other)]
     pub model: Option<String>,
@@ -1677,5 +1674,34 @@ mod tests {
             fish.contains("sandbox; and not __fish_seen_subcommand_from help' -l mode -d 'Sandbox posture: read-only, workspace-write, or full-access' -xa 'read-only workspace-write full-access'"),
             "expected sandbox --mode values in fish"
         );
+    }
+
+    #[test]
+    fn global_agent_parses_across_subcommands_without_conflicts() {
+        Cli::command().debug_assert();
+
+        let dbg_after = Cli::parse_from(["freedas", "debug", "prompt", "--agent", "plan"]);
+        assert_eq!(dbg_after.agent.as_deref(), Some("plan"));
+        assert!(matches!(
+            dbg_after.command,
+            Some(Commands::Debug {
+                what: Some(ref w),
+                prompt: None,
+            }) if w == "prompt"
+        ));
+
+        let dbg_before =
+            Cli::parse_from(["freedas", "--agent", "explore", "debug", "prompt", "hi"]);
+        assert_eq!(dbg_before.agent.as_deref(), Some("explore"));
+
+        let run_after = Cli::parse_from(["freedas", "run", "--agent", "plan", "hi"]);
+        assert_eq!(run_after.agent.as_deref(), Some("plan"));
+
+        let run_before = Cli::parse_from(["freedas", "--agent", "plan", "run", "hi"]);
+        assert_eq!(run_before.agent.as_deref(), Some("plan"));
+
+        let review_after =
+            Cli::parse_from(["freedas", "review", "--uncommitted", "--agent", "plan"]);
+        assert_eq!(review_after.agent.as_deref(), Some("plan"));
     }
 }

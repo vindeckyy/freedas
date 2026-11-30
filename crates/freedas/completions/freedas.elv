@@ -35,7 +35,6 @@ var _freedas_val_flags = [
     &'1:--worktree'=$false
     &'1:--session'=$true
     &'1:-S'=$true
-    &'1:--agent'=$true
     &'1:--model'=$true
     &'1:-m'=$true
     &'1:--variant'=$true
@@ -49,6 +48,7 @@ var _freedas_val_flags = [
     &'1:-s'=$true
     &'1:--add-dir'=$true
     &'1:--local-provider'=$true
+    &'1:--agent'=$true
     &'2:--format'=$true
     &'2:--color'=$true
     &'2:--image'=$true
@@ -58,7 +58,6 @@ var _freedas_val_flags = [
     &'2:-o'=$true
     &'2:--title'=$true
     &'2:--worktree'=$false
-    &'2:--agent'=$true
     &'2:--model'=$true
     &'2:-m'=$true
     &'2:--variant'=$true
@@ -72,6 +71,7 @@ var _freedas_val_flags = [
     &'2:-s'=$true
     &'2:--add-dir'=$true
     &'2:--local-provider'=$true
+    &'2:--agent'=$true
     &'3:--format'=$true
     &'3:--color'=$true
     &'3:--image'=$true
@@ -81,7 +81,6 @@ var _freedas_val_flags = [
     &'3:-o'=$true
     &'3:--title'=$true
     &'3:--worktree'=$false
-    &'3:--agent'=$true
     &'3:--model'=$true
     &'3:-m'=$true
     &'3:--variant'=$true
@@ -95,6 +94,7 @@ var _freedas_val_flags = [
     &'3:-s'=$true
     &'3:--add-dir'=$true
     &'3:--local-provider'=$true
+    &'3:--agent'=$true
     &'4:--base'=$true
     &'4:--commit'=$true
     &'4:--title'=$true
@@ -106,7 +106,6 @@ var _freedas_val_flags = [
     &'4:--output-last-message'=$true
     &'4:-o'=$true
     &'4:--worktree'=$false
-    &'4:--agent'=$true
     &'4:--model'=$true
     &'4:-m'=$true
     &'4:--variant'=$true
@@ -120,6 +119,7 @@ var _freedas_val_flags = [
     &'4:-s'=$true
     &'4:--add-dir'=$true
     &'4:--local-provider'=$true
+    &'4:--agent'=$true
     &'10:--base'=$true
     &'10:--commit'=$true
     &'10:--title'=$true
@@ -140,6 +140,7 @@ var _freedas_val_flags = [
     &'10:-s'=$true
     &'10:--add-dir'=$true
     &'10:--local-provider'=$true
+    &'10:--agent'=$true
     &'11:--model'=$true
     &'11:-m'=$true
     &'11:--variant'=$true
@@ -155,6 +156,7 @@ var _freedas_val_flags = [
     &'11:-s'=$true
     &'11:--add-dir'=$true
     &'11:--local-provider'=$true
+    &'11:--agent'=$true
     &'12:--model'=$true
     &'12:-m'=$true
     &'12:--variant'=$true
@@ -170,6 +172,7 @@ var _freedas_val_flags = [
     &'12:-s'=$true
     &'12:--add-dir'=$true
     &'12:--local-provider'=$true
+    &'12:--agent'=$true
     &'13:--cd'=$true
     &'13:-C'=$true
     &'13:--profile'=$true
@@ -180,6 +183,7 @@ var _freedas_val_flags = [
     &'13:-s'=$true
     &'13:--add-dir'=$true
     &'13:--local-provider'=$true
+    &'13:--agent'=$true
     &'14:--cd'=$true
     &'14:-C'=$true
     &'14:--profile'=$true
@@ -190,6 +194,7 @@ var _freedas_val_flags = [
     &'14:-s'=$true
     &'14:--add-dir'=$true
     &'14:--local-provider'=$true
+    &'14:--agent'=$true
     &'15:--cd'=$true
     &'15:-C'=$true
     &'15:--profile'=$true
@@ -200,6 +205,7 @@ var _freedas_val_flags = [
     &'15:-s'=$true
     &'15:--add-dir'=$true
     &'15:--local-provider'=$true
+    &'15:--agent'=$true
     &'19:--cd'=$true
     &'19:-C'=$true
     &'19:--profile'=$true
@@ -210,6 +216,7 @@ var _freedas_val_flags = [
     &'19:-s'=$true
     &'19:--add-dir'=$true
     &'19:--local-provider'=$true
+    &'19:--agent'=$true
     &'20:--cd'=$true
     &'20:-C'=$true
     &'20:--profile'=$true
@@ -220,6 +227,7 @@ var _freedas_val_flags = [
     &'20:-s'=$true
     &'20:--add-dir'=$true
     &'20:--local-provider'=$true
+    &'20:--agent'=$true
     &'21:--cd'=$true
     &'21:-C'=$true
     &'21:--profile'=$true
@@ -230,6 +238,7 @@ var _freedas_val_flags = [
     &'21:-s'=$true
     &'21:--add-dir'=$true
     &'21:--local-provider'=$true
+    &'21:--agent'=$true
     &'22:--cd'=$true
     &'22:-C'=$true
     &'22:--profile'=$true
@@ -240,6 +249,7 @@ var _freedas_val_flags = [
     &'22:-s'=$true
     &'22:--add-dir'=$true
     &'22:--local-provider'=$true
+    &'22:--agent'=$true
     &'23:--cd'=$true
     &'23:-C'=$true
     &'23:--profile'=$true
@@ -250,6 +260,7 @@ var _freedas_val_flags = [
     &'23:-s'=$true
     &'23:--add-dir'=$true
     &'23:--local-provider'=$true
+    &'23:--agent'=$true
     &'29:--cd'=$true
     &'29:-C'=$true
     &'29:--profile'=$true
@@ -260,6 +271,7 @@ var _freedas_val_flags = [
     &'29:-s'=$true
     &'29:--add-dir'=$true
     &'29:--local-provider'=$true
+    &'29:--agent'=$true
     &'30:--cd'=$true
     &'30:-C'=$true
     &'30:--profile'=$true
@@ -270,6 +282,7 @@ var _freedas_val_flags = [
     &'30:-s'=$true
     &'30:--add-dir'=$true
     &'30:--local-provider'=$true
+    &'30:--agent'=$true
     &'31:--cd'=$true
     &'31:-C'=$true
     &'31:--profile'=$true
@@ -280,6 +293,7 @@ var _freedas_val_flags = [
     &'31:-s'=$true
     &'31:--add-dir'=$true
     &'31:--local-provider'=$true
+    &'31:--agent'=$true
     &'32:--cd'=$true
     &'32:-C'=$true
     &'32:--profile'=$true
@@ -290,6 +304,7 @@ var _freedas_val_flags = [
     &'32:-s'=$true
     &'32:--add-dir'=$true
     &'32:--local-provider'=$true
+    &'32:--agent'=$true
     &'33:--mode'=$true
     &'33:--network'=$true
     &'33:--cd'=$true
@@ -302,6 +317,7 @@ var _freedas_val_flags = [
     &'33:-s'=$true
     &'33:--add-dir'=$true
     &'33:--local-provider'=$true
+    &'33:--agent'=$true
     &'34:--bin-name'=$true
     &'34:--cd'=$true
     &'34:-C'=$true
@@ -313,6 +329,7 @@ var _freedas_val_flags = [
     &'34:-s'=$true
     &'34:--add-dir'=$true
     &'34:--local-provider'=$true
+    &'34:--agent'=$true
     &'35:--target'=$true
     &'35:--cd'=$true
     &'35:-C'=$true
@@ -324,6 +341,7 @@ var _freedas_val_flags = [
     &'35:-s'=$true
     &'35:--add-dir'=$true
     &'35:--local-provider'=$true
+    &'35:--agent'=$true
     &'36:--cd'=$true
     &'36:-C'=$true
     &'36:--profile'=$true
@@ -334,6 +352,7 @@ var _freedas_val_flags = [
     &'36:-s'=$true
     &'36:--add-dir'=$true
     &'36:--local-provider'=$true
+    &'36:--agent'=$true
     &'37:--rules'=$true
     &'37:-r'=$true
     &'37:--cd'=$true
@@ -346,6 +365,7 @@ var _freedas_val_flags = [
     &'37:-s'=$true
     &'37:--add-dir'=$true
     &'37:--local-provider'=$true
+    &'37:--agent'=$true
     &'41:--cd'=$true
     &'41:-C'=$true
     &'41:--profile'=$true
@@ -356,6 +376,7 @@ var _freedas_val_flags = [
     &'41:-s'=$true
     &'41:--add-dir'=$true
     &'41:--local-provider'=$true
+    &'41:--agent'=$true
     &'42:--cd'=$true
     &'42:-C'=$true
     &'42:--profile'=$true
@@ -366,6 +387,7 @@ var _freedas_val_flags = [
     &'42:-s'=$true
     &'42:--add-dir'=$true
     &'42:--local-provider'=$true
+    &'42:--agent'=$true
     &'43:--cd'=$true
     &'43:-C'=$true
     &'43:--profile'=$true
@@ -376,6 +398,7 @@ var _freedas_val_flags = [
     &'43:-s'=$true
     &'43:--add-dir'=$true
     &'43:--local-provider'=$true
+    &'43:--agent'=$true
     &'44:--cd'=$true
     &'44:-C'=$true
     &'44:--profile'=$true
@@ -386,6 +409,7 @@ var _freedas_val_flags = [
     &'44:-s'=$true
     &'44:--add-dir'=$true
     &'44:--local-provider'=$true
+    &'44:--agent'=$true
     &'45:--cd'=$true
     &'45:-C'=$true
     &'45:--profile'=$true
@@ -396,6 +420,7 @@ var _freedas_val_flags = [
     &'45:-s'=$true
     &'45:--add-dir'=$true
     &'45:--local-provider'=$true
+    &'45:--agent'=$true
     &'46:--cd'=$true
     &'46:-C'=$true
     &'46:--profile'=$true
@@ -406,6 +431,7 @@ var _freedas_val_flags = [
     &'46:-s'=$true
     &'46:--add-dir'=$true
     &'46:--local-provider'=$true
+    &'46:--agent'=$true
     &'47:--cd'=$true
     &'47:-C'=$true
     &'47:--profile'=$true
@@ -416,6 +442,7 @@ var _freedas_val_flags = [
     &'47:-s'=$true
     &'47:--add-dir'=$true
     &'47:--local-provider'=$true
+    &'47:--agent'=$true
     &'48:--at'=$true
     &'48:--cd'=$true
     &'48:-C'=$true
@@ -427,6 +454,7 @@ var _freedas_val_flags = [
     &'48:-s'=$true
     &'48:--add-dir'=$true
     &'48:--local-provider'=$true
+    &'48:--agent'=$true
     &'49:--cd'=$true
     &'49:-C'=$true
     &'49:--profile'=$true
@@ -437,6 +465,7 @@ var _freedas_val_flags = [
     &'49:-s'=$true
     &'49:--add-dir'=$true
     &'49:--local-provider'=$true
+    &'49:--agent'=$true
     &'58:--output'=$true
     &'58:--cd'=$true
     &'58:-C'=$true
@@ -448,6 +477,7 @@ var _freedas_val_flags = [
     &'58:-s'=$true
     &'58:--add-dir'=$true
     &'58:--local-provider'=$true
+    &'58:--agent'=$true
     &'59:--cd'=$true
     &'59:-C'=$true
     &'59:--profile'=$true
@@ -458,6 +488,7 @@ var _freedas_val_flags = [
     &'59:-s'=$true
     &'59:--add-dir'=$true
     &'59:--local-provider'=$true
+    &'59:--agent'=$true
     &'60:--days'=$true
     &'60:--project'=$true
     &'60:--cd'=$true
@@ -470,6 +501,7 @@ var _freedas_val_flags = [
     &'60:-s'=$true
     &'60:--add-dir'=$true
     &'60:--local-provider'=$true
+    &'60:--agent'=$true
     &'61:--dir'=$true
     &'61:--memory'=$true
     &'61:--cd'=$true
@@ -482,6 +514,7 @@ var _freedas_val_flags = [
     &'61:-s'=$true
     &'61:--add-dir'=$true
     &'61:--local-provider'=$true
+    &'61:--agent'=$true
     &'62:--cd'=$true
     &'62:-C'=$true
     &'62:--profile'=$true
@@ -492,6 +525,7 @@ var _freedas_val_flags = [
     &'62:-s'=$true
     &'62:--add-dir'=$true
     &'62:--local-provider'=$true
+    &'62:--agent'=$true
     &'63:--id'=$true
     &'63:--description'=$true
     &'63:--mode'=$true
@@ -507,6 +541,7 @@ var _freedas_val_flags = [
     &'63:-s'=$true
     &'63:--add-dir'=$true
     &'63:--local-provider'=$true
+    &'63:--agent'=$true
     &'64:--cd'=$true
     &'64:-C'=$true
     &'64:--profile'=$true
@@ -517,6 +552,7 @@ var _freedas_val_flags = [
     &'64:-s'=$true
     &'64:--add-dir'=$true
     &'64:--local-provider'=$true
+    &'64:--agent'=$true
     &'69:--cd'=$true
     &'69:-C'=$true
     &'69:--profile'=$true
@@ -527,6 +563,7 @@ var _freedas_val_flags = [
     &'69:-s'=$true
     &'69:--add-dir'=$true
     &'69:--local-provider'=$true
+    &'69:--agent'=$true
     &'70:--cd'=$true
     &'70:-C'=$true
     &'70:--profile'=$true
@@ -537,6 +574,7 @@ var _freedas_val_flags = [
     &'70:-s'=$true
     &'70:--add-dir'=$true
     &'70:--local-provider'=$true
+    &'70:--agent'=$true
     &'71:--dir'=$true
     &'71:--cd'=$true
     &'71:-C'=$true
@@ -548,6 +586,7 @@ var _freedas_val_flags = [
     &'71:-s'=$true
     &'71:--add-dir'=$true
     &'71:--local-provider'=$true
+    &'71:--agent'=$true
     &'72:--cd'=$true
     &'72:-C'=$true
     &'72:--profile'=$true
@@ -558,6 +597,7 @@ var _freedas_val_flags = [
     &'72:-s'=$true
     &'72:--add-dir'=$true
     &'72:--local-provider'=$true
+    &'72:--agent'=$true
     &'73:--cd'=$true
     &'73:-C'=$true
     &'73:--profile'=$true
@@ -568,6 +608,7 @@ var _freedas_val_flags = [
     &'73:-s'=$true
     &'73:--add-dir'=$true
     &'73:--local-provider'=$true
+    &'73:--agent'=$true
     &'80:--cd'=$true
     &'80:-C'=$true
     &'80:--profile'=$true
@@ -578,6 +619,7 @@ var _freedas_val_flags = [
     &'80:-s'=$true
     &'80:--add-dir'=$true
     &'80:--local-provider'=$true
+    &'80:--agent'=$true
     &'81:--cd'=$true
     &'81:-C'=$true
     &'81:--profile'=$true
@@ -588,6 +630,7 @@ var _freedas_val_flags = [
     &'81:-s'=$true
     &'81:--add-dir'=$true
     &'81:--local-provider'=$true
+    &'81:--agent'=$true
     &'82:--cd'=$true
     &'82:-C'=$true
     &'82:--profile'=$true
@@ -598,6 +641,7 @@ var _freedas_val_flags = [
     &'82:-s'=$true
     &'82:--add-dir'=$true
     &'82:--local-provider'=$true
+    &'82:--agent'=$true
     &'83:--url'=$true
     &'83:--env'=$true
     &'83:--bearer-token-env-var'=$true
@@ -611,6 +655,7 @@ var _freedas_val_flags = [
     &'83:-s'=$true
     &'83:--add-dir'=$true
     &'83:--local-provider'=$true
+    &'83:--agent'=$true
     &'84:--cd'=$true
     &'84:-C'=$true
     &'84:--profile'=$true
@@ -621,6 +666,7 @@ var _freedas_val_flags = [
     &'84:-s'=$true
     &'84:--add-dir'=$true
     &'84:--local-provider'=$true
+    &'84:--agent'=$true
     &'85:--oauth-client-id'=$true
     &'85:--oauth-client-secret'=$true
     &'85:--scopes'=$true
@@ -634,6 +680,7 @@ var _freedas_val_flags = [
     &'85:-s'=$true
     &'85:--add-dir'=$true
     &'85:--local-provider'=$true
+    &'85:--agent'=$true
     &'86:--cd'=$true
     &'86:-C'=$true
     &'86:--profile'=$true
@@ -644,6 +691,7 @@ var _freedas_val_flags = [
     &'86:-s'=$true
     &'86:--add-dir'=$true
     &'86:--local-provider'=$true
+    &'86:--agent'=$true
     &'87:--cd'=$true
     &'87:-C'=$true
     &'87:--profile'=$true
@@ -654,6 +702,7 @@ var _freedas_val_flags = [
     &'87:-s'=$true
     &'87:--add-dir'=$true
     &'87:--local-provider'=$true
+    &'87:--agent'=$true
     &'97:--cd'=$true
     &'97:-C'=$true
     &'97:--profile'=$true
@@ -664,6 +713,7 @@ var _freedas_val_flags = [
     &'97:-s'=$true
     &'97:--add-dir'=$true
     &'97:--local-provider'=$true
+    &'97:--agent'=$true
     &'98:--cd'=$true
     &'98:-C'=$true
     &'98:--profile'=$true
@@ -674,6 +724,7 @@ var _freedas_val_flags = [
     &'98:-s'=$true
     &'98:--add-dir'=$true
     &'98:--local-provider'=$true
+    &'98:--agent'=$true
     &'99:--cd'=$true
     &'99:-C'=$true
     &'99:--profile'=$true
@@ -684,6 +735,7 @@ var _freedas_val_flags = [
     &'99:-s'=$true
     &'99:--add-dir'=$true
     &'99:--local-provider'=$true
+    &'99:--agent'=$true
     &'100:--cd'=$true
     &'100:-C'=$true
     &'100:--profile'=$true
@@ -694,6 +746,7 @@ var _freedas_val_flags = [
     &'100:-s'=$true
     &'100:--add-dir'=$true
     &'100:--local-provider'=$true
+    &'100:--agent'=$true
     &'106:--cd'=$true
     &'106:-C'=$true
     &'106:--profile'=$true
@@ -704,6 +757,7 @@ var _freedas_val_flags = [
     &'106:-s'=$true
     &'106:--add-dir'=$true
     &'106:--local-provider'=$true
+    &'106:--agent'=$true
     &'107:--cd'=$true
     &'107:-C'=$true
     &'107:--profile'=$true
@@ -714,6 +768,7 @@ var _freedas_val_flags = [
     &'107:-s'=$true
     &'107:--add-dir'=$true
     &'107:--local-provider'=$true
+    &'107:--agent'=$true
     &'108:--cd'=$true
     &'108:-C'=$true
     &'108:--profile'=$true
@@ -724,6 +779,7 @@ var _freedas_val_flags = [
     &'108:-s'=$true
     &'108:--add-dir'=$true
     &'108:--local-provider'=$true
+    &'108:--agent'=$true
     &'109:--cd'=$true
     &'109:-C'=$true
     &'109:--profile'=$true
@@ -734,6 +790,7 @@ var _freedas_val_flags = [
     &'109:-s'=$true
     &'109:--add-dir'=$true
     &'109:--local-provider'=$true
+    &'109:--agent'=$true
     &'110:--cd'=$true
     &'110:-C'=$true
     &'110:--profile'=$true
@@ -744,6 +801,7 @@ var _freedas_val_flags = [
     &'110:-s'=$true
     &'110:--add-dir'=$true
     &'110:--local-provider'=$true
+    &'110:--agent'=$true
     &'116:--cd'=$true
     &'116:-C'=$true
     &'116:--profile'=$true
@@ -754,6 +812,7 @@ var _freedas_val_flags = [
     &'116:-s'=$true
     &'116:--add-dir'=$true
     &'116:--local-provider'=$true
+    &'116:--agent'=$true
     &'117:--cd'=$true
     &'117:-C'=$true
     &'117:--profile'=$true
@@ -764,6 +823,7 @@ var _freedas_val_flags = [
     &'117:-s'=$true
     &'117:--add-dir'=$true
     &'117:--local-provider'=$true
+    &'117:--agent'=$true
     &'118:--cd'=$true
     &'118:-C'=$true
     &'118:--profile'=$true
@@ -774,6 +834,7 @@ var _freedas_val_flags = [
     &'118:-s'=$true
     &'118:--add-dir'=$true
     &'118:--local-provider'=$true
+    &'118:--agent'=$true
     &'123:--port'=$true
     &'123:--cd'=$true
     &'123:-C'=$true
@@ -785,6 +846,7 @@ var _freedas_val_flags = [
     &'123:-s'=$true
     &'123:--add-dir'=$true
     &'123:--local-provider'=$true
+    &'123:--agent'=$true
     &'124:--port'=$true
     &'124:--hostname'=$true
     &'124:--cors'=$true
@@ -798,6 +860,7 @@ var _freedas_val_flags = [
     &'124:-s'=$true
     &'124:--add-dir'=$true
     &'124:--local-provider'=$true
+    &'124:--agent'=$true
     &'125:--cd'=$true
     &'125:-C'=$true
     &'125:--profile'=$true
@@ -808,6 +871,7 @@ var _freedas_val_flags = [
     &'125:-s'=$true
     &'125:--add-dir'=$true
     &'125:--local-provider'=$true
+    &'125:--agent'=$true
     &'126:--cd'=$true
     &'126:-C'=$true
     &'126:--profile'=$true
@@ -818,6 +882,7 @@ var _freedas_val_flags = [
     &'126:-s'=$true
     &'126:--add-dir'=$true
     &'126:--local-provider'=$true
+    &'126:--agent'=$true
     &'127:--cd'=$true
     &'127:-C'=$true
     &'127:--profile'=$true
@@ -828,6 +893,7 @@ var _freedas_val_flags = [
     &'127:-s'=$true
     &'127:--add-dir'=$true
     &'127:--local-provider'=$true
+    &'127:--agent'=$true
     &'128:--cd'=$true
     &'128:-C'=$true
     &'128:--profile'=$true
@@ -838,6 +904,7 @@ var _freedas_val_flags = [
     &'128:-s'=$true
     &'128:--add-dir'=$true
     &'128:--local-provider'=$true
+    &'128:--agent'=$true
     &'129:--cd'=$true
     &'129:-C'=$true
     &'129:--profile'=$true
@@ -848,6 +915,7 @@ var _freedas_val_flags = [
     &'129:-s'=$true
     &'129:--add-dir'=$true
     &'129:--local-provider'=$true
+    &'129:--agent'=$true
     &'130:--cd'=$true
     &'130:-C'=$true
     &'130:--profile'=$true
@@ -858,6 +926,7 @@ var _freedas_val_flags = [
     &'130:-s'=$true
     &'130:--add-dir'=$true
     &'130:--local-provider'=$true
+    &'130:--agent'=$true
     &'131:--cd'=$true
     &'131:-C'=$true
     &'131:--profile'=$true
@@ -868,6 +937,7 @@ var _freedas_val_flags = [
     &'131:-s'=$true
     &'131:--add-dir'=$true
     &'131:--local-provider'=$true
+    &'131:--agent'=$true
     &'139:--cd'=$true
     &'139:-C'=$true
     &'139:--profile'=$true
@@ -878,6 +948,7 @@ var _freedas_val_flags = [
     &'139:-s'=$true
     &'139:--add-dir'=$true
     &'139:--local-provider'=$true
+    &'139:--agent'=$true
     &'140:--cd'=$true
     &'140:-C'=$true
     &'140:--profile'=$true
@@ -888,6 +959,7 @@ var _freedas_val_flags = [
     &'140:-s'=$true
     &'140:--add-dir'=$true
     &'140:--local-provider'=$true
+    &'140:--agent'=$true
     &'141:--cd'=$true
     &'141:-C'=$true
     &'141:--profile'=$true
@@ -898,6 +970,7 @@ var _freedas_val_flags = [
     &'141:-s'=$true
     &'141:--add-dir'=$true
     &'141:--local-provider'=$true
+    &'141:--agent'=$true
     &'146:--cd'=$true
     &'146:-C'=$true
     &'146:--profile'=$true
@@ -908,6 +981,7 @@ var _freedas_val_flags = [
     &'146:-s'=$true
     &'146:--add-dir'=$true
     &'146:--local-provider'=$true
+    &'146:--agent'=$true
     &'147:--cd'=$true
     &'147:-C'=$true
     &'147:--profile'=$true
@@ -918,6 +992,7 @@ var _freedas_val_flags = [
     &'147:-s'=$true
     &'147:--add-dir'=$true
     &'147:--local-provider'=$true
+    &'147:--agent'=$true
     &'148:--cd'=$true
     &'148:-C'=$true
     &'148:--profile'=$true
@@ -928,6 +1003,7 @@ var _freedas_val_flags = [
     &'148:-s'=$true
     &'148:--add-dir'=$true
     &'148:--local-provider'=$true
+    &'148:--agent'=$true
     &'149:--cd'=$true
     &'149:-C'=$true
     &'149:--profile'=$true
@@ -938,6 +1014,7 @@ var _freedas_val_flags = [
     &'149:-s'=$true
     &'149:--add-dir'=$true
     &'149:--local-provider'=$true
+    &'149:--agent'=$true
     &'150:--cd'=$true
     &'150:-C'=$true
     &'150:--profile'=$true
@@ -948,6 +1025,7 @@ var _freedas_val_flags = [
     &'150:-s'=$true
     &'150:--add-dir'=$true
     &'150:--local-provider'=$true
+    &'150:--agent'=$true
     &'157:--cd'=$true
     &'157:-C'=$true
     &'157:--profile'=$true
@@ -958,6 +1036,7 @@ var _freedas_val_flags = [
     &'157:-s'=$true
     &'157:--add-dir'=$true
     &'157:--local-provider'=$true
+    &'157:--agent'=$true
     &'158:--cd'=$true
     &'158:-C'=$true
     &'158:--profile'=$true
@@ -968,6 +1047,7 @@ var _freedas_val_flags = [
     &'158:-s'=$true
     &'158:--add-dir'=$true
     &'158:--local-provider'=$true
+    &'158:--agent'=$true
     &'159:--suite'=$true
     &'159:--repeat'=$true
     &'159:--router'=$true
@@ -982,6 +1062,7 @@ var _freedas_val_flags = [
     &'159:-s'=$true
     &'159:--add-dir'=$true
     &'159:--local-provider'=$true
+    &'159:--agent'=$true
     &'163:--cd'=$true
     &'163:-C'=$true
     &'163:--profile'=$true
@@ -992,6 +1073,7 @@ var _freedas_val_flags = [
     &'163:-s'=$true
     &'163:--add-dir'=$true
     &'163:--local-provider'=$true
+    &'163:--agent'=$true
     &'164:--cd'=$true
     &'164:-C'=$true
     &'164:--profile'=$true
@@ -1002,6 +1084,7 @@ var _freedas_val_flags = [
     &'164:-s'=$true
     &'164:--add-dir'=$true
     &'164:--local-provider'=$true
+    &'164:--agent'=$true
     &'165:--cd'=$true
     &'165:-C'=$true
     &'165:--profile'=$true
@@ -1012,6 +1095,7 @@ var _freedas_val_flags = [
     &'165:-s'=$true
     &'165:--add-dir'=$true
     &'165:--local-provider'=$true
+    &'165:--agent'=$true
 ]
 
 var _freedas_sub_next = [
@@ -1739,9 +1823,6 @@ fn _freedas_node_1 {|cur prev_flag eq_flag eq_val|
         elif (or (eq $prev_flag '--session') (eq $prev_flag '-S')) {
             return
         }
-        elif (eq $prev_flag '--agent') {
-            return
-        }
         elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
             return
         }
@@ -1776,6 +1857,9 @@ fn _freedas_node_1 {|cur prev_flag eq_flag eq_val|
             if (str:has-prefix 'lm-studio' $cur) {
                 edit:complex-candidate 'lm-studio'
             }
+            return
+        }
+        elif (eq $prev_flag '--agent') {
             return
         }
         edit:complete-filename $cur
@@ -1820,9 +1904,6 @@ fn _freedas_node_1 {|cur prev_flag eq_flag eq_val|
         elif (eq $eq_flag '--session') {
             return
         }
-        elif (eq $eq_flag '--agent') {
-            return
-        }
         elif (eq $eq_flag '--model') {
             return
         }
@@ -1863,6 +1944,9 @@ fn _freedas_node_1 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -1974,10 +2058,6 @@ fn _freedas_node_1 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--fork' &display='--fork (Fork the target session before running)'
         set matched = (+ $matched 1)
     }
-    if (str:has-prefix '--agent' $cur) {
-        edit:complex-candidate '--agent' &display='--agent (Agent profile for the run (e.g. build, plan, explore))'
-        set matched = (+ $matched 1)
-    }
     if (str:has-prefix '--model' $cur) {
         edit:complex-candidate '--model' &display='--model (Pin the model as `provider/model`)'
         set matched = (+ $matched 1)
@@ -2062,6 +2142,10 @@ fn _freedas_node_1 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -2104,9 +2188,6 @@ fn _freedas_node_2 {|cur prev_flag eq_flag eq_val|
         elif (eq $prev_flag '--worktree') {
             return
         }
-        elif (eq $prev_flag '--agent') {
-            return
-        }
         elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
             return
         }
@@ -2143,6 +2224,9 @@ fn _freedas_node_2 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -2177,9 +2261,6 @@ fn _freedas_node_2 {|cur prev_flag eq_flag eq_val|
             return
         }
         elif (eq $eq_flag '--worktree') {
-            return
-        }
-        elif (eq $eq_flag '--agent') {
             return
         }
         elif (eq $eq_flag '--model') {
@@ -2222,6 +2303,9 @@ fn _freedas_node_2 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -2297,10 +2381,6 @@ fn _freedas_node_2 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--worktree' &display='--worktree (Run inside a git worktree (optional branch/worktree name))'
         set matched = (+ $matched 1)
     }
-    if (str:has-prefix '--agent' $cur) {
-        edit:complex-candidate '--agent' &display='--agent (Agent profile for the run (e.g. build, plan, explore))'
-        set matched = (+ $matched 1)
-    }
     if (str:has-prefix '--model' $cur) {
         edit:complex-candidate '--model' &display='--model (Pin the model as `provider/model`)'
         set matched = (+ $matched 1)
@@ -2385,6 +2465,10 @@ fn _freedas_node_2 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -2427,9 +2511,6 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
         elif (eq $prev_flag '--worktree') {
             return
         }
-        elif (eq $prev_flag '--agent') {
-            return
-        }
         elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
             return
         }
@@ -2466,6 +2547,9 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -2500,9 +2584,6 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
             return
         }
         elif (eq $eq_flag '--worktree') {
-            return
-        }
-        elif (eq $eq_flag '--agent') {
             return
         }
         elif (eq $eq_flag '--model') {
@@ -2545,6 +2626,9 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -2620,10 +2704,6 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--worktree' &display='--worktree (Run inside a git worktree (optional branch/worktree name))'
         set matched = (+ $matched 1)
     }
-    if (str:has-prefix '--agent' $cur) {
-        edit:complex-candidate '--agent' &display='--agent (Agent profile for the run (e.g. build, plan, explore))'
-        set matched = (+ $matched 1)
-    }
     if (str:has-prefix '--model' $cur) {
         edit:complex-candidate '--model' &display='--model (Pin the model as `provider/model`)'
         set matched = (+ $matched 1)
@@ -2708,6 +2788,10 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -2750,9 +2834,6 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
         elif (eq $prev_flag '--worktree') {
             return
         }
-        elif (eq $prev_flag '--agent') {
-            return
-        }
         elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
             return
         }
@@ -2789,6 +2870,9 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -2823,9 +2907,6 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
             return
         }
         elif (eq $eq_flag '--worktree') {
-            return
-        }
-        elif (eq $eq_flag '--agent') {
             return
         }
         elif (eq $eq_flag '--model') {
@@ -2868,6 +2949,9 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -2943,10 +3027,6 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--worktree' &display='--worktree (Run inside a git worktree (optional branch/worktree name))'
         set matched = (+ $matched 1)
     }
-    if (str:has-prefix '--agent' $cur) {
-        edit:complex-candidate '--agent' &display='--agent (Agent profile for the run (e.g. build, plan, explore))'
-        set matched = (+ $matched 1)
-    }
     if (str:has-prefix '--model' $cur) {
         edit:complex-candidate '--model' &display='--model (Pin the model as `provider/model`)'
         set matched = (+ $matched 1)
@@ -3029,6 +3109,10 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -3202,6 +3286,9 @@ fn _freedas_node_10 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -3275,6 +3362,9 @@ fn _freedas_node_10 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -3406,6 +3496,10 @@ fn _freedas_node_10 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -3457,6 +3551,9 @@ fn _freedas_node_11 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -3501,6 +3598,9 @@ fn _freedas_node_11 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -3610,6 +3710,10 @@ fn _freedas_node_11 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -3663,6 +3767,9 @@ fn _freedas_node_12 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -3707,6 +3814,9 @@ fn _freedas_node_12 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -3818,6 +3928,10 @@ fn _freedas_node_12 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -3863,6 +3977,9 @@ fn _freedas_node_13 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -3901,6 +4018,9 @@ fn _freedas_node_13 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -3972,6 +4092,10 @@ fn _freedas_node_13 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -4017,6 +4141,9 @@ fn _freedas_node_14 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -4055,6 +4182,9 @@ fn _freedas_node_14 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -4134,6 +4264,10 @@ fn _freedas_node_14 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -4179,6 +4313,9 @@ fn _freedas_node_15 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -4217,6 +4354,9 @@ fn _freedas_node_15 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -4278,6 +4418,10 @@ fn _freedas_node_15 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -4381,6 +4525,9 @@ fn _freedas_node_19 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -4419,6 +4566,9 @@ fn _freedas_node_19 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -4482,6 +4632,10 @@ fn _freedas_node_19 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -4527,6 +4681,9 @@ fn _freedas_node_20 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -4565,6 +4722,9 @@ fn _freedas_node_20 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -4644,6 +4804,10 @@ fn _freedas_node_20 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -4689,6 +4853,9 @@ fn _freedas_node_21 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -4727,6 +4894,9 @@ fn _freedas_node_21 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -4794,6 +4964,10 @@ fn _freedas_node_21 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -4839,6 +5013,9 @@ fn _freedas_node_22 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -4877,6 +5054,9 @@ fn _freedas_node_22 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -4942,6 +5122,10 @@ fn _freedas_node_22 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -4989,6 +5173,9 @@ fn _freedas_node_23 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -5027,6 +5214,9 @@ fn _freedas_node_23 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -5092,6 +5282,10 @@ fn _freedas_node_23 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -5235,6 +5429,9 @@ fn _freedas_node_29 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -5273,6 +5470,9 @@ fn _freedas_node_29 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -5334,6 +5534,10 @@ fn _freedas_node_29 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -5381,6 +5585,9 @@ fn _freedas_node_30 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -5419,6 +5626,9 @@ fn _freedas_node_30 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -5482,6 +5692,10 @@ fn _freedas_node_30 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -5527,6 +5741,9 @@ fn _freedas_node_31 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -5565,6 +5782,9 @@ fn _freedas_node_31 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -5636,6 +5856,10 @@ fn _freedas_node_31 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -5681,6 +5905,9 @@ fn _freedas_node_32 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -5719,6 +5946,9 @@ fn _freedas_node_32 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -5790,6 +6020,10 @@ fn _freedas_node_32 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -5847,6 +6081,9 @@ fn _freedas_node_33 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -5900,6 +6137,9 @@ fn _freedas_node_33 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -5975,6 +6215,10 @@ fn _freedas_node_33 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -6020,6 +6264,9 @@ fn _freedas_node_34 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -6058,6 +6305,9 @@ fn _freedas_node_34 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -6125,6 +6375,10 @@ fn _freedas_node_34 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -6170,6 +6424,9 @@ fn _freedas_node_35 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -6208,6 +6465,9 @@ fn _freedas_node_35 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -6279,6 +6539,10 @@ fn _freedas_node_35 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -6324,6 +6588,9 @@ fn _freedas_node_36 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -6362,6 +6629,9 @@ fn _freedas_node_36 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -6433,6 +6703,10 @@ fn _freedas_node_36 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -6478,6 +6752,9 @@ fn _freedas_node_37 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -6516,6 +6793,9 @@ fn _freedas_node_37 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -6589,6 +6869,10 @@ fn _freedas_node_37 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -6692,6 +6976,9 @@ fn _freedas_node_41 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -6730,6 +7017,9 @@ fn _freedas_node_41 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -6791,6 +7081,10 @@ fn _freedas_node_41 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -6838,6 +7132,9 @@ fn _freedas_node_42 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -6876,6 +7173,9 @@ fn _freedas_node_42 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -6939,6 +7239,10 @@ fn _freedas_node_42 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -6984,6 +7288,9 @@ fn _freedas_node_43 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -7022,6 +7329,9 @@ fn _freedas_node_43 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -7113,6 +7423,10 @@ fn _freedas_node_43 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -7158,6 +7472,9 @@ fn _freedas_node_44 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -7196,6 +7513,9 @@ fn _freedas_node_44 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -7271,6 +7591,10 @@ fn _freedas_node_44 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -7316,6 +7640,9 @@ fn _freedas_node_45 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -7354,6 +7681,9 @@ fn _freedas_node_45 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -7415,6 +7745,10 @@ fn _freedas_node_45 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -7462,6 +7796,9 @@ fn _freedas_node_46 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -7500,6 +7837,9 @@ fn _freedas_node_46 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -7561,6 +7901,10 @@ fn _freedas_node_46 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -7608,6 +7952,9 @@ fn _freedas_node_47 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -7646,6 +7993,9 @@ fn _freedas_node_47 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -7709,6 +8059,10 @@ fn _freedas_node_47 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -7754,6 +8108,9 @@ fn _freedas_node_48 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -7792,6 +8149,9 @@ fn _freedas_node_48 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -7859,6 +8219,10 @@ fn _freedas_node_48 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -7904,6 +8268,9 @@ fn _freedas_node_49 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -7942,6 +8309,9 @@ fn _freedas_node_49 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -8003,6 +8373,10 @@ fn _freedas_node_49 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -8206,6 +8580,9 @@ fn _freedas_node_58 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -8244,6 +8621,9 @@ fn _freedas_node_58 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -8315,6 +8695,10 @@ fn _freedas_node_58 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -8360,6 +8744,9 @@ fn _freedas_node_59 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -8398,6 +8785,9 @@ fn _freedas_node_59 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -8461,6 +8851,10 @@ fn _freedas_node_59 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -8506,6 +8900,9 @@ fn _freedas_node_60 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -8544,6 +8941,9 @@ fn _freedas_node_60 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -8623,6 +9023,10 @@ fn _freedas_node_60 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -8668,6 +9072,9 @@ fn _freedas_node_61 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -8706,6 +9113,9 @@ fn _freedas_node_61 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -8785,6 +9195,10 @@ fn _freedas_node_61 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -8830,6 +9244,9 @@ fn _freedas_node_62 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -8868,6 +9285,9 @@ fn _freedas_node_62 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -8943,6 +9363,10 @@ fn _freedas_node_62 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -9003,6 +9427,9 @@ fn _freedas_node_63 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -9059,6 +9486,9 @@ fn _freedas_node_63 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -9146,6 +9576,10 @@ fn _freedas_node_63 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -9191,6 +9625,9 @@ fn _freedas_node_64 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -9229,6 +9666,9 @@ fn _freedas_node_64 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -9290,6 +9730,10 @@ fn _freedas_node_64 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -9413,6 +9857,9 @@ fn _freedas_node_69 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -9451,6 +9898,9 @@ fn _freedas_node_69 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -9534,6 +9984,10 @@ fn _freedas_node_69 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -9579,6 +10033,9 @@ fn _freedas_node_70 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -9617,6 +10074,9 @@ fn _freedas_node_70 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -9688,6 +10148,10 @@ fn _freedas_node_70 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -9733,6 +10197,9 @@ fn _freedas_node_71 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -9771,6 +10238,9 @@ fn _freedas_node_71 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -9838,6 +10308,10 @@ fn _freedas_node_71 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -9883,6 +10357,9 @@ fn _freedas_node_72 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -9921,6 +10398,9 @@ fn _freedas_node_72 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -9992,6 +10472,10 @@ fn _freedas_node_72 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -10037,6 +10521,9 @@ fn _freedas_node_73 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -10075,6 +10562,9 @@ fn _freedas_node_73 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -10136,6 +10626,10 @@ fn _freedas_node_73 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -10299,6 +10793,9 @@ fn _freedas_node_80 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -10337,6 +10834,9 @@ fn _freedas_node_80 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -10436,6 +10936,10 @@ fn _freedas_node_80 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -10481,6 +10985,9 @@ fn _freedas_node_81 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -10519,6 +11026,9 @@ fn _freedas_node_81 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -10584,6 +11094,10 @@ fn _freedas_node_81 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -10631,6 +11145,9 @@ fn _freedas_node_82 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -10669,6 +11186,9 @@ fn _freedas_node_82 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -10736,6 +11256,10 @@ fn _freedas_node_82 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -10781,6 +11305,9 @@ fn _freedas_node_83 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -10819,6 +11346,9 @@ fn _freedas_node_83 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -10898,6 +11428,10 @@ fn _freedas_node_83 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -10943,6 +11477,9 @@ fn _freedas_node_84 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -10981,6 +11518,9 @@ fn _freedas_node_84 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -11048,6 +11588,10 @@ fn _freedas_node_84 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -11093,6 +11637,9 @@ fn _freedas_node_85 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -11131,6 +11678,9 @@ fn _freedas_node_85 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -11214,6 +11764,10 @@ fn _freedas_node_85 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -11259,6 +11813,9 @@ fn _freedas_node_86 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -11297,6 +11854,9 @@ fn _freedas_node_86 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -11358,6 +11918,10 @@ fn _freedas_node_86 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -11405,6 +11969,9 @@ fn _freedas_node_87 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -11443,6 +12010,9 @@ fn _freedas_node_87 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -11504,6 +12074,10 @@ fn _freedas_node_87 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -11727,6 +12301,9 @@ fn _freedas_node_97 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -11765,6 +12342,9 @@ fn _freedas_node_97 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -11848,6 +12428,10 @@ fn _freedas_node_97 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -11893,6 +12477,9 @@ fn _freedas_node_98 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -11931,6 +12518,9 @@ fn _freedas_node_98 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -11992,6 +12582,10 @@ fn _freedas_node_98 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -12039,6 +12633,9 @@ fn _freedas_node_99 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -12077,6 +12674,9 @@ fn _freedas_node_99 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -12138,6 +12738,10 @@ fn _freedas_node_99 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -12185,6 +12789,9 @@ fn _freedas_node_100 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -12223,6 +12830,9 @@ fn _freedas_node_100 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -12284,6 +12894,10 @@ fn _freedas_node_100 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -12427,6 +13041,9 @@ fn _freedas_node_106 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -12465,6 +13082,9 @@ fn _freedas_node_106 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -12532,6 +13152,10 @@ fn _freedas_node_106 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -12577,6 +13201,9 @@ fn _freedas_node_107 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -12615,6 +13242,9 @@ fn _freedas_node_107 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -12694,6 +13324,10 @@ fn _freedas_node_107 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -12739,6 +13373,9 @@ fn _freedas_node_108 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -12777,6 +13414,9 @@ fn _freedas_node_108 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -12848,6 +13488,10 @@ fn _freedas_node_108 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -12893,6 +13537,9 @@ fn _freedas_node_109 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -12931,6 +13578,9 @@ fn _freedas_node_109 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -12998,6 +13648,10 @@ fn _freedas_node_109 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -13043,6 +13697,9 @@ fn _freedas_node_110 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -13081,6 +13738,9 @@ fn _freedas_node_110 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -13142,6 +13802,10 @@ fn _freedas_node_110 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -13285,6 +13949,9 @@ fn _freedas_node_116 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -13323,6 +13990,9 @@ fn _freedas_node_116 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -13398,6 +14068,10 @@ fn _freedas_node_116 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -13443,6 +14117,9 @@ fn _freedas_node_117 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -13481,6 +14158,9 @@ fn _freedas_node_117 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -13542,6 +14222,10 @@ fn _freedas_node_117 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -13589,6 +14273,9 @@ fn _freedas_node_118 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -13627,6 +14314,9 @@ fn _freedas_node_118 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -13688,6 +14378,10 @@ fn _freedas_node_118 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -13811,6 +14505,9 @@ fn _freedas_node_123 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -13849,6 +14546,9 @@ fn _freedas_node_123 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -13916,6 +14616,10 @@ fn _freedas_node_123 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -13961,6 +14665,9 @@ fn _freedas_node_124 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -13999,6 +14706,9 @@ fn _freedas_node_124 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -14078,6 +14788,10 @@ fn _freedas_node_124 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -14123,6 +14837,9 @@ fn _freedas_node_125 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -14161,6 +14878,9 @@ fn _freedas_node_125 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -14224,6 +14944,10 @@ fn _freedas_node_125 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -14269,6 +14993,9 @@ fn _freedas_node_126 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -14307,6 +15034,9 @@ fn _freedas_node_126 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -14394,6 +15124,10 @@ fn _freedas_node_126 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -14439,6 +15173,9 @@ fn _freedas_node_127 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -14477,6 +15214,9 @@ fn _freedas_node_127 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -14544,6 +15284,10 @@ fn _freedas_node_127 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -14589,6 +15333,9 @@ fn _freedas_node_128 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -14627,6 +15374,9 @@ fn _freedas_node_128 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -14688,6 +15438,10 @@ fn _freedas_node_128 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -14735,6 +15489,9 @@ fn _freedas_node_129 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -14773,6 +15530,9 @@ fn _freedas_node_129 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -14834,6 +15594,10 @@ fn _freedas_node_129 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -14881,6 +15645,9 @@ fn _freedas_node_130 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -14919,6 +15686,9 @@ fn _freedas_node_130 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -14980,6 +15750,10 @@ fn _freedas_node_130 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -15027,6 +15801,9 @@ fn _freedas_node_131 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -15065,6 +15842,9 @@ fn _freedas_node_131 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -15126,6 +15906,10 @@ fn _freedas_node_131 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -15309,6 +16093,9 @@ fn _freedas_node_139 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -15347,6 +16134,9 @@ fn _freedas_node_139 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -15422,6 +16212,10 @@ fn _freedas_node_139 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -15467,6 +16261,9 @@ fn _freedas_node_140 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -15505,6 +16302,9 @@ fn _freedas_node_140 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -15572,6 +16372,10 @@ fn _freedas_node_140 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -15617,6 +16421,9 @@ fn _freedas_node_141 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -15655,6 +16462,9 @@ fn _freedas_node_141 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -15716,6 +16526,10 @@ fn _freedas_node_141 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -15839,6 +16653,9 @@ fn _freedas_node_146 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -15877,6 +16694,9 @@ fn _freedas_node_146 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -15960,6 +16780,10 @@ fn _freedas_node_146 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -16005,6 +16829,9 @@ fn _freedas_node_147 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -16043,6 +16870,9 @@ fn _freedas_node_147 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -16110,6 +16940,10 @@ fn _freedas_node_147 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -16155,6 +16989,9 @@ fn _freedas_node_148 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -16193,6 +17030,9 @@ fn _freedas_node_148 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -16258,6 +17098,10 @@ fn _freedas_node_148 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -16305,6 +17149,9 @@ fn _freedas_node_149 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -16343,6 +17190,9 @@ fn _freedas_node_149 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -16410,6 +17260,10 @@ fn _freedas_node_149 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -16455,6 +17309,9 @@ fn _freedas_node_150 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -16493,6 +17350,9 @@ fn _freedas_node_150 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -16554,6 +17414,10 @@ fn _freedas_node_150 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -16717,6 +17581,9 @@ fn _freedas_node_157 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -16755,6 +17622,9 @@ fn _freedas_node_157 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -16818,6 +17688,10 @@ fn _freedas_node_157 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -16863,6 +17737,9 @@ fn _freedas_node_158 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -16901,6 +17778,9 @@ fn _freedas_node_158 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -16972,6 +17852,10 @@ fn _freedas_node_158 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -17032,6 +17916,9 @@ fn _freedas_node_159 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -17088,6 +17975,9 @@ fn _freedas_node_159 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -17169,6 +18059,10 @@ fn _freedas_node_159 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
@@ -17272,6 +18166,9 @@ fn _freedas_node_163 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -17310,6 +18207,9 @@ fn _freedas_node_163 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -17393,6 +18293,10 @@ fn _freedas_node_163 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -17438,6 +18342,9 @@ fn _freedas_node_164 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -17476,6 +18383,9 @@ fn _freedas_node_164 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -17539,6 +18449,10 @@ fn _freedas_node_164 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--help' $cur) {
         edit:complex-candidate '--help' &display='--help (Print help)'
         set matched = (+ $matched 1)
@@ -17584,6 +18498,9 @@ fn _freedas_node_165 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
@@ -17622,6 +18539,9 @@ fn _freedas_node_165 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--agent') {
             return
         }
         return
@@ -17695,6 +18615,10 @@ fn _freedas_node_165 {|cur prev_flag eq_flag eq_val|
     }
     if (str:has-prefix '--strict-config' $cur) {
         edit:complex-candidate '--strict-config' &display='--strict-config (Fail when config files or overrides contain unknown keys)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--agent' $cur) {
+        edit:complex-candidate '--agent' &display='--agent (Primary agent for the session)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--help' $cur) {
