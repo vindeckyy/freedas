@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-7WbLOjjp7/fnjgqmy8aEhnncwjJlrL8wKERtrNpOlhM='; script-src 'self' 'sha256-L9qFAdAu5eStgzuRLez9pbmVzFqNC4OLtL8jv3W4kIM='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-7WbLOjjp7/fnjgqmy8aEhnncwjJlrL8wKERtrNpOlhM='; script-src 'self' 'sha256-YGHYeZgh2YhdhypAMH+Oo46bK1JL2FhmhGbt7Redv3s='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -5601,38 +5601,45 @@ PAGES["/mcp"] = async (root) => {
   box.append(el("div", { class: "actions" }, refreshBtn, statusMsg));
 
   box.append(servers.length
-    ? dataTable(["Name", "State", "Tools", "Prompts", "Error", "Action"],
+    ? dataTable(["Name", "Scope", "State", "Tools", "Prompts", "Error", "Action"],
         servers.map((s) => {
+          const scope = s.scope === "global" ? "global" : "project";
           const stateText = s.state || "unknown";
           const stateBadge = stateText === "connected"
             ? el("span", { class: "badge ok", text: stateText })
             : stateText === "error" || stateText === "failed"
               ? el("span", { class: "badge err", text: stateText })
               : badge(stateText);
-          const removeBtn = el("button", {
-            type: "button",
-            class: "danger",
-            "aria-label": "Remove MCP server " + s.name,
-            text: "Remove",
-            onclick: async () => {
-              removeBtn.disabled = true;
-              statusMsg.textContent = "Removing " + s.name + "...";
-              try {
-                await api("/mcp/" + encodeURIComponent(s.name), { method: "DELETE" });
-                await route();
-              } catch (err) {
-                statusMsg.textContent = "Remove failed: " + apiErrorMessage(err);
-                removeBtn.disabled = false;
-              }
-            },
-          });
+          const actionCell = scope === "global"
+            ? el("span", { class: "muted", text: "Global config" })
+            : (() => {
+              const removeBtn = el("button", {
+                type: "button",
+                class: "danger",
+                "aria-label": "Remove MCP server " + s.name,
+                text: "Remove",
+                onclick: async () => {
+                  removeBtn.disabled = true;
+                  statusMsg.textContent = "Removing " + s.name + "...";
+                  try {
+                    await api("/mcp/" + encodeURIComponent(s.name), { method: "DELETE" });
+                    await route();
+                  } catch (err) {
+                    statusMsg.textContent = "Remove failed: " + apiErrorMessage(err);
+                    removeBtn.disabled = false;
+                  }
+                },
+              });
+              return removeBtn;
+            })();
           return [
             el("code", { text: s.name }),
+            badge(scope),
             stateBadge,
             s.tools == null ? "-" : String(s.tools),
             s.prompts == null ? "-" : String(s.prompts),
             s.error || "-",
-            removeBtn,
+            actionCell,
           ];
         }))
     : el("p", { class: "muted", text: "No MCP servers configured." }));

@@ -8,6 +8,7 @@ pub(crate) struct Composer {
     cursor: usize,
     cursor_byte: usize,
     char_len: usize,
+    desired_col: Option<usize>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
 }
@@ -21,12 +22,14 @@ impl Composer {
         };
         self.cursor = self.cursor.min(self.char_len);
         self.cursor_byte = self.compute_byte_idx(self.cursor);
+        self.desired_col = None;
     }
 
     fn set_cursor(&mut self, char_idx: usize) {
         let next = char_idx.min(self.char_len);
         self.cursor_byte = self.byte_idx(next);
         self.cursor = next;
+        self.desired_col = None;
     }
 
     fn compute_byte_idx(&self, char_idx: usize) -> usize {
@@ -90,27 +93,31 @@ impl Composer {
     }
 
     pub(crate) fn word_forward(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut i = self.cursor.min(chars.len());
-        while i < chars.len() && !chars[i].is_whitespace() {
-            i += 1;
+        let mut step = 0usize;
+        let mut iter = self.text[self.cursor_byte..].chars().peekable();
+        while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
+            iter.next();
+            step += 1;
         }
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
+        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
+            iter.next();
+            step += 1;
         }
-        self.set_cursor(i);
+        self.set_cursor(self.cursor + step);
     }
 
     pub(crate) fn word_backward(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut i = self.cursor.min(chars.len());
-        while i > 0 && chars[i - 1].is_whitespace() {
-            i -= 1;
+        let mut step = 0usize;
+        let mut iter = self.text[..self.cursor_byte].chars().rev().peekable();
+        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
+            iter.next();
+            step += 1;
         }
-        while i > 0 && !chars[i - 1].is_whitespace() {
-            i -= 1;
+        while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
+            iter.next();
+            step += 1;
         }
-        self.set_cursor(i);
+        self.set_cursor(self.cursor.saturating_sub(step));
     }
 
     pub(crate) fn delete_word_forward(&mut self) {
@@ -131,6 +138,7 @@ impl Composer {
             self.cursor = start;
             self.cursor_byte = from;
         }
+        self.desired_col = None;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -158,6 +166,7 @@ impl Composer {
         self.char_len -= end - start;
         self.cursor = start;
         self.cursor_byte = from;
+        self.desired_col = None;
         taken
     }
 
@@ -175,6 +184,7 @@ impl Composer {
         };
         self.cursor = self.char_len;
         self.cursor_byte = self.text.len();
+        self.desired_col = None;
     }
 
     pub(crate) fn clear(&mut self) {
@@ -185,6 +195,7 @@ impl Composer {
         self.cursor = 0;
         self.cursor_byte = 0;
         self.char_len = 0;
+        self.desired_col = None;
     }
 
     /// Replace the char range `start..end`; the cursor lands after the insert.
@@ -202,6 +213,7 @@ impl Composer {
         self.char_len = self.char_len - (end - start) + added;
         self.cursor = start + added;
         self.cursor_byte = from + text.len();
+        self.desired_col = None;
     }
 
     /// Delete the char range `start..end` as one undoable edit, placing cursor at `start`.
@@ -218,6 +230,7 @@ impl Composer {
         self.char_len -= end - start;
         self.cursor = start;
         self.cursor_byte = from;
+        self.desired_col = None;
     }
 
     pub(crate) fn take_trimmed(&mut self) -> String {
@@ -227,13 +240,13 @@ impl Composer {
     }
 
     /// Move cursor one visual row up (handling both hard newlines and soft-wrapped lines),
-    /// preserving display column offset when possible. Returns `false` if already on row 0.
+    /// preserving preferred display column across ragged lines. Returns `false` if on row 0.
     pub(crate) fn move_visual_up(&mut self, width: usize) -> bool {
         self.move_visual_vertical(width, -1)
     }
 
     /// Move cursor one visual row down (handling both hard newlines and soft-wrapped lines),
-    /// preserving display column offset when possible. Returns `false` if already on the last row.
+    /// preserving preferred display column across ragged lines. Returns `false` if on the last row.
     pub(crate) fn move_visual_down(&mut self, width: usize) -> bool {
         self.move_visual_vertical(width, 1)
     }
@@ -269,6 +282,7 @@ impl Composer {
             .chars()
             .map(|ch| ch.width().unwrap_or(1).max(1))
             .sum();
+        let target_col = self.desired_col.unwrap_or(cur_col);
 
         let target = rows[target_row_idx];
         let max_char = if target.hard_break {
@@ -285,7 +299,7 @@ impl Composer {
                 break;
             }
             let w = ch.width().unwrap_or(1).max(1);
-            if used + w > cur_col {
+            if used + w > target_col {
                 break;
             }
             used += w;
@@ -294,6 +308,7 @@ impl Composer {
         }
         self.cursor = pos;
         self.cursor_byte = byte_pos;
+        self.desired_col = Some(target_col);
         true
     }
 
@@ -306,6 +321,7 @@ impl Composer {
             return false;
         }
         let col = self.cursor.saturating_sub(start);
+        let target_col = self.desired_col.unwrap_or(col);
         let prev_end = start - 1;
         let prev_byte_end = self.byte_idx(prev_end);
         let prev_start = match self.text[..prev_byte_end].rfind('\n') {
@@ -313,7 +329,8 @@ impl Composer {
             None => 0,
         };
         let prev_len = prev_end.saturating_sub(prev_start);
-        self.set_cursor(prev_start + col.min(prev_len));
+        self.set_cursor(prev_start + target_col.min(prev_len));
+        self.desired_col = Some(target_col);
         true
     }
 
@@ -328,6 +345,7 @@ impl Composer {
         }
         let start = self.line_start();
         let col = self.cursor.saturating_sub(start);
+        let target_col = self.desired_col.unwrap_or(col);
         let next_start = end + 1;
         let next_byte_start = self.byte_idx(next_start);
         let next_end = match self.text[next_byte_start..].find('\n') {
@@ -335,7 +353,8 @@ impl Composer {
             None => total,
         };
         let next_len = next_end.saturating_sub(next_start);
-        self.set_cursor(next_start + col.min(next_len));
+        self.set_cursor(next_start + target_col.min(next_len));
+        self.desired_col = Some(target_col);
         true
     }
 
@@ -355,6 +374,7 @@ impl Composer {
         self.cursor += 1;
         self.cursor_byte += c.len_utf8();
         self.char_len += 1;
+        self.desired_col = None;
     }
 
     /// A draft is a prompt, not a file: the composer keeps a bounded
@@ -377,6 +397,7 @@ impl Composer {
         self.cursor += added;
         self.cursor_byte += s.len();
         self.char_len += added;
+        self.desired_col = None;
     }
 
     pub(crate) fn newline(&mut self) {
@@ -385,6 +406,7 @@ impl Composer {
 
     pub(crate) fn backspace(&mut self) {
         if self.cursor == 0 {
+            self.desired_col = None;
             return;
         }
         self.checkpoint();
@@ -396,10 +418,12 @@ impl Composer {
         self.cursor -= 1;
         self.cursor_byte = from;
         self.char_len -= 1;
+        self.desired_col = None;
     }
 
     pub(crate) fn delete(&mut self) {
         if self.cursor >= self.char_len {
+            self.desired_col = None;
             return;
         }
         self.checkpoint();
@@ -409,9 +433,11 @@ impl Composer {
         let to = self.cursor_byte + ch.len_utf8();
         self.text.replace_range(self.cursor_byte..to, "");
         self.char_len -= 1;
+        self.desired_col = None;
     }
 
     pub(crate) fn left(&mut self) {
+        self.desired_col = None;
         if self.cursor == 0 {
             return;
         }
@@ -422,6 +448,7 @@ impl Composer {
     }
 
     pub(crate) fn right(&mut self) {
+        self.desired_col = None;
         if self.cursor >= self.char_len {
             return;
         }
@@ -451,6 +478,7 @@ impl Composer {
             start -= 1;
         }
         if start == self.cursor {
+            self.desired_col = None;
             return;
         }
         self.snapshot();
@@ -460,6 +488,7 @@ impl Composer {
         self.char_len -= self.cursor - start;
         self.cursor = start;
         self.cursor_byte = from;
+        self.desired_col = None;
     }
 
     pub(crate) fn clear_line(&mut self) {
@@ -475,6 +504,7 @@ impl Composer {
         } else if self.cursor > 0 {
             self.snapshot();
             let Some(ch) = self.text[..self.cursor_byte].chars().next_back() else {
+                self.desired_col = None;
                 return;
             };
             let from = self.cursor_byte - ch.len_utf8();
@@ -483,6 +513,7 @@ impl Composer {
             self.cursor_byte = from;
             self.char_len -= 1;
         }
+        self.desired_col = None;
     }
 
     /// Kill from the cursor to the end of the line. At the end of the line
@@ -496,6 +527,7 @@ impl Composer {
             self.text.replace_range(from..to, "");
             self.char_len -= end - self.cursor;
         }
+        self.desired_col = None;
     }
 
     fn char_count(&self) -> usize {
@@ -993,5 +1025,52 @@ mod tests {
         assert_eq!(c.text(), "a界b");
         c.redo_edit();
         assert_eq!(c.text(), "a界");
+    }
+
+    #[test]
+    fn word_navigation_and_preferred_column_across_ragged_and_wrapped_lines() {
+        let mut c = Composer::default();
+        c.set("hello   world\n界a  test");
+        c.home(); // line 2 start ("界a  test", char idx 14)
+        c.word_forward();
+        assert_eq!(c.cursor(), 18); // start of "test"
+        c.word_backward();
+        assert_eq!(c.cursor(), 14); // back to "界a"
+        c.word_backward();
+        assert_eq!(c.cursor(), 8); // "world" on previous line
+        c.word_backward();
+        assert_eq!(c.cursor(), 0); // "hello"
+        c.word_forward();
+        assert_eq!(c.cursor(), 8); // skips spaces to "world"
+
+        // Preferred column (`desired_col`) survives a shorter middle line.
+        c.set("12345678\nx\nabcdefgh");
+        assert_eq!(c.cursor(), 19); // line 2 col 8
+        assert!(c.move_visual_up(40));
+        assert_eq!(c.cursor(), 10); // line 1 ("x"), clamped to col 1
+        assert!(c.move_visual_up(40));
+        assert_eq!(c.cursor(), 8); // line 0 restored to col 8!
+        assert!(c.move_visual_down(40));
+        assert_eq!(c.cursor(), 10); // line 1 ("x"), clamped to col 1
+        assert!(c.move_visual_down(40));
+        assert_eq!(c.cursor(), 19); // line 2 restored to col 8!
+
+        // Horizontal movement clears desired_col so subsequent vertical moves use the new col.
+        assert!(c.move_visual_up(40));
+        assert_eq!(c.cursor(), 10); // col 1 on "x"
+        c.left();
+        assert_eq!(c.cursor(), 9); // col 0 on "x"
+        assert!(c.move_visual_down(40));
+        assert_eq!(c.cursor(), 11); // col 0 on "abcdefgh"
+
+        // Soft-wrapped ragged lines keep desired_col when passing through short lines.
+        c.set("12345678\nxy\nabcdef");
+        c.set_cursor(4); // row 0 ("12345") col 4 ('5')
+        assert!(c.move_visual_down(5));
+        assert_eq!(c.cursor(), 8); // row 1 ("678") col 3 (end)
+        assert!(c.move_visual_down(5));
+        assert_eq!(c.cursor(), 11); // row 2 ("xy") col 2 (end)
+        assert!(c.move_visual_down(5));
+        assert_eq!(c.cursor(), 16); // row 3 ("abcde") col 4 ('e')!
     }
 }

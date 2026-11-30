@@ -1563,6 +1563,9 @@ fn merge_permission_modes(
 fn resolve_run_args(cli: &Cli, mut run_args: crate::RunArgs) -> Result<crate::RunArgs, String> {
     run_args.continue_ = run_args.continue_ || cli.continue_;
     run_args.session = merge_cli_opt("--session", cli.session.clone(), run_args.session)?;
+    if run_args.continue_ && run_args.session.is_some() {
+        return Err("freedas: cannot combine -c/--continue with -S/--session".into());
+    }
     run_args.fork = run_args.fork || cli.fork;
     run_args.worktree = merge_cli_worktree(cli.worktree.clone(), run_args.worktree)?;
     run_args.model = merge_cli_opt("--model", cli.model.clone(), run_args.model)?;
@@ -1675,6 +1678,10 @@ pub async fn run(
     match cli.command.clone() {
         None => {
             // Interactive TUI (with --worktree, -c, -S, --fork, or --oss).
+            if cli.continue_ && cli.session.is_some() {
+                eprintln!("freedas: cannot combine -c/--continue with -S/--session");
+                return Ok(2);
+            }
             if cli.fork && cli.session.is_none() && !cli.continue_ {
                 eprintln!("freedas: --fork requires --continue or --session");
                 return Ok(2);
@@ -2318,6 +2325,10 @@ pub async fn run(
             continue_,
             session,
         }) => {
+            if (continue_ || cli.continue_) && (session.is_some() || cli.session.is_some()) {
+                eprintln!("freedas: cannot combine -c/--continue with -S/--session");
+                return Ok(2);
+            }
             if cli.worktree.is_some() {
                 eprintln!("freedas: --worktree cannot be used with attach");
                 return Ok(2);
@@ -8563,6 +8574,9 @@ mod tests {
         // 6. Conflicting before/after subcommand values are rejected clearly instead of silently dropped.
         for conflict_argv in [
             vec!["freedas", "-S", "ses_a", "exec", "-S", "ses_b", "hi"],
+            vec!["freedas", "-c", "exec", "-S", "ses_x", "hi"],
+            vec!["freedas", "-S", "ses_x", "exec", "-c", "hi"],
+            vec!["freedas", "exec", "-c", "-S", "ses_x", "hi"],
             vec![
                 "freedas",
                 "-m",

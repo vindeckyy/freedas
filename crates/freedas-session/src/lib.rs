@@ -862,6 +862,56 @@ impl Runner {
         // shared character budget, folding any prior summary first and
         // scanning newest-first from the latest compaction boundary so the most
         // recent turns are never dropped under the 100_000-char cap.
+        // Retain the active working tail (`compaction_split`) via
+        // `keep_from_message_id` when there are older turns before it; short
+        // sessions (`keep == 0`) compact everything from `start`.
+        struct CompactCandidate {
+            id: String,
+            chat_msg: ChatMessage,
+            summary_text: String,
+        }
+        let mut candidates: Vec<CompactCandidate> = Vec::new();
+        for m in &msgs[start..] {
+            if m.role == "system" && parse_compaction_metadata(&m.metadata).is_some() {
+                continue;
+            }
+            let raw_parts = parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
+            let mut parsed_parts: Vec<(String, serde_json::Value)> =
+                Vec::with_capacity(raw_parts.len());
+            let mut summary_text = String::new();
+            for p in raw_parts {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&p.data) else {
+                    continue;
+                };
+                match p.kind.as_str() {
+                    "text" => {
+                        if let Some(t) = v["text"].as_str() {
+                            summary_text.push_str(t);
+                        }
+                    }
+                    "tool_result" => {
+                        if let Some(t) = v["output"].as_str() {
+                            summary_text.push_str(&format!("\n[tool output] {t}\n"));
+                        }
+                    }
+                    _ => {}
+                }
+                parsed_parts.push((p.kind.clone(), v));
+            }
+            let chat_msg = match stored_message(&m.role, &parsed_parts) {
+                Some(Stored::Chat(msg)) => msg,
+                Some(Stored::System(text)) => ChatMessage::new(m.role.clone(), text),
+                None if !summary_text.trim().is_empty() => {
+                    ChatMessage::new(m.role.clone(), summary_text.clone())
+                }
+                None => continue,
+            };
+            candidates.push(CompactCandidate {
+                id: m.id.clone(),
+                chat_msg,
+                summary_text,
+            });
+        }
         let mut budget = 100_000usize;
         let prior_msg = prior_summary.map(|prev| {
             let labeled = format!("[compaction summary]\n{prev}");
@@ -869,39 +919,37 @@ impl Runner {
             budget = budget.saturating_sub(bounded.len());
             ChatMessage::new("user", bounded)
         });
+        let candidate_chats: Vec<ChatMessage> =
+            candidates.iter().map(|c| c.chat_msg.clone()).collect();
+        let mut keep = compaction_split(&candidate_chats, 8, 4);
+        if keep > 0 {
+            while keep < candidates.len() && candidates[keep].chat_msg.role == "tool" {
+                keep += 1;
+            }
+            let head_has_summary_input = prior_msg.is_some()
+                || candidates[..keep]
+                    .iter()
+                    .any(|c| !c.summary_text.trim().is_empty());
+            if keep >= candidates.len() || !head_has_summary_input {
+                keep = 0;
+            }
+        }
+        let (to_summarize, keep_from_id) = if keep > 0 {
+            (&candidates[..keep], Some(candidates[keep].id.clone()))
+        } else {
+            (&candidates[..], None)
+        };
         let mut tail_rev = Vec::new();
-        for m in msgs[start..].iter().rev() {
+        for c in to_summarize.iter().rev() {
             if budget == 0 {
                 break;
             }
-            if m.role == "system" && parse_compaction_metadata(&m.metadata).is_some() {
+            if c.summary_text.trim().is_empty() {
                 continue;
             }
-            let mut text = String::new();
-            for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&p.data) else {
-                    continue;
-                };
-                match p.kind.as_str() {
-                    "text" => {
-                        if let Some(t) = v["text"].as_str() {
-                            text.push_str(t);
-                        }
-                    }
-                    "tool_result" => {
-                        if let Some(t) = v["output"].as_str() {
-                            text.push_str(&format!("\n[tool output] {t}\n"));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if text.trim().is_empty() {
-                continue;
-            }
-            let text = clamp_chars(&text, budget.min(20_000));
+            let text = clamp_chars(&c.summary_text, budget.min(20_000));
             budget = budget.saturating_sub(text.len());
-            tail_rev.push(ChatMessage::new(m.role.clone(), text));
+            tail_rev.push(ChatMessage::new(c.chat_msg.role.clone(), text));
         }
         tail_rev.reverse();
         let mut chat = Vec::with_capacity(tail_rev.len() + usize::from(prior_msg.is_some()));
@@ -966,12 +1014,16 @@ impl Runner {
                 "compaction",
             )?;
         }
-        let replaced_count = msgs.len().saturating_sub(start);
-        let mid = self.db.add_message(
-            session_id,
-            "system",
-            &serde_json::json!({"compaction": true}),
-        )?;
+        let replaced_count = if keep > 0 {
+            to_summarize.len()
+        } else {
+            msgs.len().saturating_sub(start)
+        };
+        let mut meta = serde_json::json!({"compaction": true});
+        if let Some(ref keep_from) = keep_from_id {
+            meta["keep_from_message_id"] = serde_json::json!(keep_from);
+        }
+        let mid = self.db.add_message(session_id, "system", &meta)?;
         let mut part_payload = serde_json::json!({"summary": summary, "replaced": replaced_count});
         if let Some(f) = clean_focus {
             part_payload["focus"] = serde_json::json!(f);
@@ -10910,6 +10962,60 @@ for line in sys.stdin:
             !s2.contains("POST_C1_OLD_DROPPED"),
             "expected oldest post-C1 turn beyond 100k cap to be shed first: {s2}"
         );
+    }
+
+    #[tokio::test]
+    async fn manual_compact_retains_compaction_split_tail_with_keep_from_message_id() {
+        let (_dir, root, runner) = temp_runner(Config::default());
+        let pid = runner.db.ensure_project(&root).unwrap();
+        let sid = runner
+            .db
+            .create_session(&pid, "build", "manual-keep-tail", None)
+            .unwrap();
+
+        let mut msg_ids = Vec::new();
+        for i in 0..12 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let mid = runner
+                .db
+                .add_message(&sid, role, &serde_json::json!({}))
+                .unwrap();
+            runner
+                .db
+                .add_part(
+                    &sid,
+                    &mid,
+                    0,
+                    "text",
+                    &serde_json::json!({"text": format!("TURN_{i}_MARKER")}),
+                )
+                .unwrap();
+            msg_ids.push(mid);
+        }
+
+        let summary = runner.compact_with_focus(&sid, None).await.unwrap();
+        assert!(summary.contains("TURN_0_MARKER"), "{summary}");
+        assert!(summary.contains("TURN_3_MARKER"), "{summary}");
+        assert!(
+            !summary.contains("TURN_4_MARKER"),
+            "kept tail should not be folded into summary: {summary}"
+        );
+
+        let rows = runner.db.list_messages(&sid).unwrap();
+        let comp_row = rows
+            .iter()
+            .rfind(|m| m.role == "system" && parse_compaction_metadata(&m.metadata).is_some())
+            .expect("compaction row");
+        let keep_from = parse_compaction_metadata(&comp_row.metadata)
+            .flatten()
+            .expect("keep_from_message_id persisted");
+        assert_eq!(keep_from, msg_ids[4]);
+
+        let (_sys, history) = load_history_tracked(&runner.db, &sid, "", 100_000);
+        let texts: Vec<&str> = history.iter().map(|(_, m)| m.content.as_str()).collect();
+        assert!(!texts.iter().any(|t| t.contains("TURN_0_MARKER")));
+        assert!(texts.iter().any(|t| t.contains("TURN_4_MARKER")));
+        assert!(texts.iter().any(|t| t.contains("TURN_11_MARKER")));
     }
 
     #[test]

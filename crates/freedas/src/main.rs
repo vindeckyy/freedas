@@ -1554,6 +1554,35 @@ where
 {
     let args: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
     let cli = Cli::try_parse_from(&args).map_err(CliParseError::Clap)?;
+    let json = match &cli.command {
+        Some(Commands::Run(r)) => r.json || r.format == "json",
+        Some(Commands::Review { json, format, .. }) => *json || format == "json",
+        _ => false,
+    };
+    let has_continue = cli.continue_
+        || matches!(&cli.command, Some(Commands::Run(r)) if r.continue_)
+        || matches!(
+            &cli.command,
+            Some(Commands::Attach {
+                continue_: true,
+                ..
+            })
+        );
+    let has_session = cli.session.is_some()
+        || matches!(&cli.command, Some(Commands::Run(r)) if r.session.is_some())
+        || matches!(
+            &cli.command,
+            Some(Commands::Attach {
+                session: Some(_),
+                ..
+            })
+        );
+    if has_continue && has_session {
+        return Err(CliParseError::Conflict {
+            message: "freedas: cannot combine -c/--continue with -S/--session".to_string(),
+            json,
+        });
+    }
     if cli.command.is_some()
         && (cli.cd.is_some()
             || cli.profile.is_some()
@@ -1712,6 +1741,10 @@ mod tests {
                     ROOT_SUBCOMMANDS.contains(&alias),
                     "missing alias `{alias}` in ROOT_SUBCOMMANDS"
                 );
+                assert!(matches!(
+                    try_fast_path(["freedas", alias].into_iter().map(std::ffi::OsString::from)),
+                    FastPath::Fallback
+                ));
             }
             assert!(matches!(
                 try_fast_path(
@@ -2123,6 +2156,69 @@ mod tests {
         ] {
             parse_cli_from(&valid_argv)
                 .unwrap_or_else(|e| panic!("expected valid parse for {valid_argv:?}: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn continue_and_session_flags_reject_all_combinations() {
+        for argv in [
+            vec!["freedas", "-c", "-S", "ses_x"],
+            vec!["freedas", "--continue", "--session", "ses_x"],
+            vec!["freedas", "-c", "exec", "-S", "ses_x", "hi"],
+            vec!["freedas", "-S", "ses_x", "exec", "-c", "hi"],
+            vec!["freedas", "exec", "-c", "-S", "ses_x", "hi"],
+            vec!["freedas", "-c", "e", "-S", "ses_x", "hi"],
+            vec!["freedas", "e", "-c", "-S", "ses_x", "hi"],
+            vec![
+                "freedas",
+                "-c",
+                "attach",
+                "-S",
+                "ses_x",
+                "http://127.0.0.1:4096",
+            ],
+            vec![
+                "freedas",
+                "-S",
+                "ses_x",
+                "attach",
+                "-c",
+                "http://127.0.0.1:4096",
+            ],
+            vec![
+                "freedas",
+                "attach",
+                "-c",
+                "-S",
+                "ses_x",
+                "http://127.0.0.1:4096",
+            ],
+        ] {
+            let err = parse_cli_from(&argv).expect_err("expected -c + -S conflict");
+            assert!(
+                matches!(err, CliParseError::Conflict { json: false, .. }),
+                "expected Conflict error for {argv:?}, got {err:?}"
+            );
+        }
+
+        let json_err = parse_cli_from(["freedas", "-c", "exec", "-S", "ses_x", "--json", "hi"])
+            .expect_err("expected -c + -S json conflict");
+        assert!(
+            matches!(json_err, CliParseError::Conflict { json: true, .. }),
+            "expected JSON Conflict error, got {json_err:?}"
+        );
+
+        // Single-side -c or -S remains valid.
+        for valid in [
+            vec!["freedas", "-c"],
+            vec!["freedas", "-S", "ses_x"],
+            vec!["freedas", "-c", "exec", "hi"],
+            vec!["freedas", "-S", "ses_x", "exec", "hi"],
+            vec!["freedas", "-c", "e", "hi"],
+            vec!["freedas", "-c", "attach", "http://127.0.0.1:4096"],
+        ] {
+            parse_cli_from(&valid)
+                .unwrap_or_else(|e| panic!("expected valid parse for {valid:?}: {e:?}"));
         }
     }
 }

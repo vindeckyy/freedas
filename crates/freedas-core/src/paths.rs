@@ -56,7 +56,7 @@ impl Paths {
     fn resolve_with(project_root: PathBuf, get: impl Fn(&str) -> Option<OsString>) -> Self {
         let home = home_dir(&get);
         let config_dir = first_env(&get, &["FREEDAS_CONFIG_DIR"])
-            .unwrap_or_else(|| home.join(".config").join("freedas"));
+            .unwrap_or_else(|| xdg(&get, &home, "XDG_CONFIG_HOME", "freedas", ".config"));
         let data_dir = first_env(&get, &["FREEDAS_DATA"])
             .unwrap_or_else(|| xdg(&get, &home, "XDG_DATA_HOME", "freedas", ".local/share"));
         let state_dir = first_env(&get, &["FREEDAS_STATE"])
@@ -205,10 +205,41 @@ mod tests {
     fn empty_xdg_is_treated_as_unset() {
         let p = with_vars(&[
             ("HOME", "/home/user"),
+            ("XDG_CONFIG_HOME", ""),
             ("XDG_DATA_HOME", ""),
             ("XDG_CACHE_HOME", ""),
         ]);
+        assert_eq!(p.config_dir, PathBuf::from("/home/user/.config/freedas"));
         assert_eq!(p.data_dir, PathBuf::from("/home/user/.local/share/freedas"));
         assert_eq!(p.cache_dir, PathBuf::from("/home/user/.cache/freedas"));
+    }
+
+    #[test]
+    fn honours_xdg_config_home_with_freedas_precedence() {
+        let p_default = with_vars(&[("HOME", "/home/user")]);
+        assert_eq!(
+            p_default.config_dir,
+            PathBuf::from("/home/user/.config/freedas")
+        );
+
+        let p_xdg = with_vars(&[
+            ("HOME", "/home/user"),
+            ("FREEDAS_HOME", "/srv/freedas"),
+            ("XDG_CONFIG_HOME", "/xdg/config"),
+        ]);
+        assert_eq!(p_xdg.config_dir, PathBuf::from("/xdg/config/freedas"));
+
+        let p_override = with_vars(&[
+            ("HOME", "/home/user"),
+            ("XDG_CONFIG_HOME", "/xdg/config"),
+            ("FREEDAS_CONFIG_DIR", "/explicit/config"),
+        ]);
+        assert_eq!(p_override.config_dir, PathBuf::from("/explicit/config"));
+
+        let p_freedas_home = with_vars(&[("HOME", "/home/user"), ("FREEDAS_HOME", "/srv/freedas")]);
+        assert_eq!(
+            p_freedas_home.config_dir,
+            PathBuf::from("/srv/freedas/.config/freedas")
+        );
     }
 }

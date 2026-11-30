@@ -33,7 +33,7 @@ use cell::Cell;
 use composer::{Composer, cursor_row_col, wrapped_height};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
     MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -1095,14 +1095,35 @@ fn context_usage_detail_with_config(
         let pct = (input.saturating_mul(100) / context).min(100) as u8;
         return (Some(pct), Some(input), Some(context));
     }
-    if comp_idx.is_some()
+    if let Some(idx) = comp_idx
         && let Ok(Some((_, raw_data))) = db.latest_compaction(sid)
     {
         let summary = serde_json::from_str::<serde_json::Value>(&raw_data)
             .ok()
             .and_then(|v| v["summary"].as_str().map(str::to_string))
             .unwrap_or(raw_data);
-        let est_tokens = (summary.len() as u64).div_ceil(4);
+        let mut kept_chars = 0usize;
+        if let Some(keep_id) = parse_compaction_keep_from(&msgs[idx].metadata).flatten()
+            && let Some(keep_idx) = msgs.iter().position(|m| m.id == keep_id)
+            && keep_idx < idx
+            && let Ok(parts_by_msg) = db.list_parts_for_session(sid)
+        {
+            for m in &msgs[keep_idx..idx] {
+                if m.role == "system" && parse_compaction_keep_from(&m.metadata).is_some() {
+                    continue;
+                }
+                for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&p.data) {
+                        if let Some(t) = v["text"].as_str() {
+                            kept_chars += t.len();
+                        } else if let Some(t) = v["output"].as_str() {
+                            kept_chars += t.len();
+                        }
+                    }
+                }
+            }
+        }
+        let est_tokens = ((summary.len() + kept_chars) as u64).div_ceil(4);
         let pct = (est_tokens.saturating_mul(100) / context).min(100) as u8;
         return (Some(pct), Some(est_tokens), Some(context));
     }
@@ -3625,6 +3646,7 @@ struct ProjectSwitchCtx<'a> {
     file_index_started: &'a mut bool,
     current_session: &'a mut Option<String>,
     last_message: &'a mut Option<String>,
+    last_prompt: &'a mut Option<String>,
     context_pct: &'a mut Option<u8>,
     last_error: &'a mut Option<String>,
     history: &'a mut Vec<String>,
@@ -3632,6 +3654,8 @@ struct ProjectSwitchCtx<'a> {
     history_pos: &'a mut Option<usize>,
     history_draft: &'a mut Option<String>,
     usage: &'a mut (i64, i64, f64),
+    transcript: &'a mut Transcript,
+    tail_mark: &'a mut usize,
     scroll: &'a mut u16,
     session_rules: &'a Arc<Mutex<Vec<freedas_core::config::PermissionRule>>>,
     session_goal: &'a mut Option<String>,
@@ -3679,12 +3703,15 @@ fn switch_project_context(
     *ctx.file_index_started = false;
     *ctx.branch = branch_of(ctx.project_root).unwrap_or_else(|| "no git".into());
 
-    // Reset session, history, and usage state so the previous project's session
-    // or prompt history cannot leak into the new directory/worktree.
+    // Reset session, transcript, history, and usage state so the previous
+    // project's messages or prompt history cannot leak into the new directory.
     *ctx.current_session = None;
     *ctx.last_message = None;
+    *ctx.last_prompt = None;
     *ctx.context_pct = None;
     *ctx.last_error = None;
+    ctx.transcript.clear();
+    *ctx.tail_mark = 0;
     *ctx.scroll = 0;
     ctx.history.clear();
     *ctx.history_loaded = false;
@@ -3708,6 +3735,73 @@ fn transcript_point_at(
     let rel_y = row.saturating_sub(area.y) as usize;
     let line_idx = (offset + rel_y).min(total.saturating_sub(1));
     (line_idx, col.saturating_sub(area.x))
+}
+
+fn autoscroll_transcript_for_drag(
+    area: ratatui::layout::Rect,
+    total: usize,
+    scroll: &mut u16,
+    offset: &mut usize,
+    row: u16,
+) {
+    if area.height == 0 || total <= area.height as usize {
+        return;
+    }
+    let max_scroll = total
+        .saturating_sub(area.height as usize)
+        .min(u16::MAX as usize) as u16;
+    if row < area.y {
+        let step = (area.y - row).clamp(1, 3);
+        *scroll = (*scroll).saturating_add(step).min(max_scroll);
+    } else if row >= area.bottom() {
+        let step = (row - area.bottom() + 1).clamp(1, 3);
+        *scroll = (*scroll).saturating_sub(step);
+    } else {
+        return;
+    }
+    *offset = total
+        .saturating_sub(area.height as usize)
+        .saturating_sub(*scroll as usize);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_transcript_drag(
+    sel: &mut selection::TranscriptSelection,
+    transcript: &mut Transcript,
+    live_text: &std::sync::Mutex<String>,
+    frame_width: usize,
+    area: ratatui::layout::Rect,
+    offset: &mut usize,
+    total: usize,
+    scroll: &mut u16,
+    col: u16,
+    row: u16,
+) {
+    autoscroll_transcript_for_drag(area, total, scroll, offset, row);
+    handle_transcript_mouse(
+        sel,
+        transcript,
+        live_text,
+        frame_width,
+        area,
+        *offset,
+        total,
+        col,
+        row,
+        true,
+    );
+}
+
+fn apply_composer_horizontal_key(composer: &mut Composer, key: KeyEvent) {
+    let word =
+        key.modifiers.contains(KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Left if word => composer.word_backward(),
+        KeyCode::Right if word => composer.word_forward(),
+        KeyCode::Left => composer.left(),
+        KeyCode::Right => composer.right(),
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7993,6 +8087,7 @@ fn event_loop(
                                         file_index_started: &mut file_index_started,
                                         current_session: &mut current_session,
                                         last_message: &mut last_message,
+                                        last_prompt: &mut last_prompt,
                                         context_pct: &mut context_pct,
                                         last_error: &mut last_error,
                                         history: &mut history,
@@ -8000,6 +8095,8 @@ fn event_loop(
                                         history_pos: &mut history_pos,
                                         history_draft: &mut history_draft,
                                         usage: &mut usage,
+                                        transcript: &mut transcript,
+                                        tail_mark: &mut tail_mark,
                                         scroll: &mut scroll,
                                         session_rules: &session_rules,
                                         session_goal: &mut session_goal,
@@ -8292,17 +8389,17 @@ fn event_loop(
                             && last_transcript_area.height > 0
                             && last_transcript_total > 0 =>
                     {
-                        handle_transcript_mouse(
+                        handle_transcript_drag(
                             &mut transcript_selection,
                             &mut transcript,
                             &live_text,
                             last_frame_width,
                             last_transcript_area,
-                            last_transcript_offset,
+                            &mut last_transcript_offset,
                             last_transcript_total,
+                            &mut scroll,
                             mouse.column,
                             mouse.row,
-                            true,
                         );
                         redraw.mark_dirty();
                     }
@@ -9031,8 +9128,8 @@ fn event_loop(
                                         panel.set_edit_text(prev);
                                     }
                                 }
-                                KeyCode::Left if alt => panel.edit_word_left(),
-                                KeyCode::Right if alt => panel.edit_word_right(),
+                                KeyCode::Left if alt || ctrl => panel.edit_word_left(),
+                                KeyCode::Right if alt || ctrl => panel.edit_word_right(),
                                 KeyCode::Char('b') if alt => panel.edit_word_left(),
                                 KeyCode::Char('f') if alt => panel.edit_word_right(),
                                 KeyCode::Left => panel.edit_left(),
@@ -9903,13 +10000,18 @@ fn event_loop(
                                 vim_pending_d = false;
                                 continue;
                             }
-                            KeyCode::Char('h') | KeyCode::Left => {
+                            KeyCode::Char('h') => {
                                 composer.left();
                                 vim_pending_d = false;
                                 continue;
                             }
-                            KeyCode::Char('l') | KeyCode::Right => {
+                            KeyCode::Char('l') => {
                                 composer.right();
+                                vim_pending_d = false;
+                                continue;
+                            }
+                            KeyCode::Left | KeyCode::Right => {
+                                apply_composer_horizontal_key(&mut composer, key);
                                 vim_pending_d = false;
                                 continue;
                             }
@@ -12245,6 +12347,7 @@ fn event_loop(
                                                                 &mut file_index_started,
                                                             current_session: &mut current_session,
                                                             last_message: &mut last_message,
+                                                            last_prompt: &mut last_prompt,
                                                             context_pct: &mut context_pct,
                                                             last_error: &mut last_error,
                                                             history: &mut history,
@@ -12252,6 +12355,8 @@ fn event_loop(
                                                             history_pos: &mut history_pos,
                                                             history_draft: &mut history_draft,
                                                             usage: &mut usage,
+                                                            transcript: &mut transcript,
+                                                            tail_mark: &mut tail_mark,
                                                             scroll: &mut scroll,
                                                             session_rules: &session_rules,
                                                             session_goal: &mut session_goal,
@@ -12761,10 +12866,9 @@ fn event_loop(
                                 &mut shell_mode,
                             );
                         }
-                        KeyCode::Left if alt => composer.word_backward(),
-                        KeyCode::Right if alt => composer.word_forward(),
-                        KeyCode::Left => composer.left(),
-                        KeyCode::Right => composer.right(),
+                        KeyCode::Left | KeyCode::Right => {
+                            apply_composer_horizontal_key(&mut composer, key);
+                        }
                         KeyCode::Home => {
                             if ctrl || (composer.is_empty() && scroll > 0) {
                                 // `scroll` counts rendered lines back from the
@@ -17388,6 +17492,78 @@ mod keymap_tests {
         std::fs::remove_dir_all(&paths.project_root).ok();
     }
 
+    #[tokio::test]
+    async fn manual_compact_retains_tail_and_sync_after_compact_preserves_it() {
+        let paths = temp_paths("manual-compact-sync");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let db = Arc::new(Db::memory().unwrap());
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let sid = db.create_session(&pid, "build", "compact", None).unwrap();
+
+        let mut user_ids = Vec::new();
+        for i in 0..10 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let mid = db.add_message(&sid, role, &serde_json::json!({})).unwrap();
+            db.add_part(
+                &sid,
+                &mid,
+                0,
+                "text",
+                &serde_json::json!({"text": format!("MSG_{i}_BODY")}),
+            )
+            .unwrap();
+            if role == "user" {
+                user_ids.push(mid);
+            }
+        }
+
+        let runner = freedas_session::Runner::with_builtin_catalog(
+            db.clone(),
+            paths.clone(),
+            Config::default(),
+        );
+        let summary = runner.compact_with_focus(&sid, None).await.unwrap();
+        assert!(summary.contains("MSG_0_BODY"), "{summary}");
+        assert!(summary.contains("MSG_1_BODY"), "{summary}");
+        assert!(!summary.contains("MSG_2_BODY"), "{summary}");
+
+        let mut transcript = Transcript::new();
+        transcript.push_user("stale pre-compact line".into());
+        let mut last_message = Some(user_ids[0].clone());
+        let mut context_pct = None;
+        let mut tail_mark = 0;
+        let mut scroll = 4;
+
+        sync_after_compact(
+            &db,
+            &sid,
+            &summary,
+            false,
+            None,
+            &[],
+            None,
+            &mut transcript,
+            &mut last_message,
+            &mut context_pct,
+            &mut tail_mark,
+            &mut scroll,
+        );
+
+        let rendered = transcript.text();
+        assert!(!rendered.contains("stale pre-compact line"), "{rendered}");
+        assert!(rendered.contains("[context compacted"), "{rendered}");
+        assert!(rendered.contains("MSG_0_BODY"), "{rendered}");
+        assert!(rendered.contains("MSG_2_BODY"), "{rendered}");
+        assert!(rendered.contains("MSG_9_BODY"), "{rendered}");
+        assert_eq!(
+            last_message.as_deref(),
+            Some(user_ids.last().unwrap().as_str())
+        );
+        assert_eq!(scroll, 0);
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
     #[test]
     fn switch_project_context_resets_session_history_and_usage() {
         let paths1 = temp_paths("cd-one");
@@ -17432,6 +17608,7 @@ mod keymap_tests {
         let mut file_index_started = true;
         let mut current_session = Some(sid1);
         let mut last_message = Some("msg_1".to_string());
+        let mut last_prompt = Some("old prompt".to_string());
         let mut context_pct = Some(40);
         let mut last_error = Some("old error".to_string());
         let mut history = vec!["old prompt".to_string()];
@@ -17439,6 +17616,10 @@ mod keymap_tests {
         let mut history_pos = Some(0);
         let mut history_draft = Some("wip".to_string());
         let mut usage = (500, 120, 0.42);
+        let mut transcript = Transcript::new();
+        transcript.push_user("project A prompt".into());
+        transcript.push_assistant("project A answer".into());
+        let mut tail_mark = 2;
         let mut scroll = 5;
         let session_rules = Arc::new(Mutex::new(Vec::new()));
         let mut session_goal = Some("old goal".to_string());
@@ -17470,6 +17651,7 @@ mod keymap_tests {
                 file_index_started: &mut file_index_started,
                 current_session: &mut current_session,
                 last_message: &mut last_message,
+                last_prompt: &mut last_prompt,
                 context_pct: &mut context_pct,
                 last_error: &mut last_error,
                 history: &mut history,
@@ -17477,6 +17659,8 @@ mod keymap_tests {
                 history_pos: &mut history_pos,
                 history_draft: &mut history_draft,
                 usage: &mut usage,
+                transcript: &mut transcript,
+                tail_mark: &mut tail_mark,
                 scroll: &mut scroll,
                 session_rules: &session_rules,
                 session_goal: &mut session_goal,
@@ -17490,8 +17674,13 @@ mod keymap_tests {
         assert_eq!(project_root, target2);
         assert_eq!(current_session, None);
         assert_eq!(last_message, None);
+        assert_eq!(last_prompt, None);
         assert_eq!(context_pct, None);
         assert_eq!(last_error, None);
+        assert_eq!(transcript.len(), 0);
+        assert!(transcript.text().is_empty());
+        assert_eq!(tail_mark, 0);
+        assert_eq!(scroll, 0);
         assert!(history.is_empty());
         assert!(!history_loaded);
         assert_eq!(history_pos, None);
@@ -17565,5 +17754,135 @@ mod keymap_tests {
         assert!(snap_joined.contains("+snapshot-delta"), "{snap_joined}");
 
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn composer_word_nav_accepts_alt_and_ctrl_arrows() {
+        let mut c = Composer::default();
+        c.set("one two three");
+        assert_eq!(c.cursor(), 13);
+
+        apply_composer_horizontal_key(&mut c, KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(c.cursor(), 8);
+        apply_composer_horizontal_key(&mut c, KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(c.cursor(), 4);
+        apply_composer_horizontal_key(&mut c, KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(c.cursor(), 8);
+        apply_composer_horizontal_key(&mut c, KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(c.cursor(), 13);
+        apply_composer_horizontal_key(&mut c, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(c.cursor(), 12);
+        apply_composer_horizontal_key(&mut c, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(c.cursor(), 13);
+    }
+
+    #[test]
+    fn mouse_drag_outside_transcript_area_autoscrolls_and_extends_selection() {
+        let mut transcript = Transcript::new();
+        for i in 0..20 {
+            transcript.push(format!("line-{i:02}"));
+        }
+        let live_text = std::sync::Mutex::new(String::new());
+        let frame_width = 40usize;
+        let total = {
+            let live = live_text.lock().unwrap();
+            transcript
+                .display_segments(&live, frame_width)
+                .iter()
+                .map(|s| s.len())
+                .sum::<usize>()
+        };
+        assert!(total >= 20);
+
+        let area = Rect::new(0, 2, 40, 6); // visible rows 2..8
+        let mut scroll: u16 = 0;
+        let mut offset = total - area.height as usize;
+        let mut sel = selection::TranscriptSelection::default();
+
+        // Click near top of visible viewport (row 3 -> offset + 1).
+        handle_transcript_mouse(
+            &mut sel,
+            &mut transcript,
+            &live_text,
+            frame_width,
+            area,
+            offset,
+            total,
+            0,
+            3,
+            false,
+        );
+        let anchor_line = sel.anchor.unwrap().line;
+        assert_eq!(anchor_line, offset + 1);
+
+        // Drag 1 row above `area.y` -> scrolls up 1 line and extends selection upward.
+        handle_transcript_drag(
+            &mut sel,
+            &mut transcript,
+            &live_text,
+            frame_width,
+            area,
+            &mut offset,
+            total,
+            &mut scroll,
+            0,
+            1,
+        );
+        assert_eq!(scroll, 1);
+        assert_eq!(offset, total - area.height as usize - 1);
+        assert_eq!(sel.head.unwrap().line, offset);
+
+        // Drag 2 rows above `area.y` -> scrolls up 2 more lines.
+        handle_transcript_drag(
+            &mut sel,
+            &mut transcript,
+            &live_text,
+            frame_width,
+            area,
+            &mut offset,
+            total,
+            &mut scroll,
+            0,
+            0,
+        );
+        assert_eq!(scroll, 3);
+        assert_eq!(sel.head.unwrap().line, offset);
+
+        // Drag inside viewport -> no auto-scroll change.
+        handle_transcript_drag(
+            &mut sel,
+            &mut transcript,
+            &live_text,
+            frame_width,
+            area,
+            &mut offset,
+            total,
+            &mut scroll,
+            2,
+            5,
+        );
+        assert_eq!(scroll, 3);
+
+        // Drag 2 rows below `area.bottom()` (row 9 >= 8) -> scrolls back down by 2.
+        handle_transcript_drag(
+            &mut sel,
+            &mut transcript,
+            &live_text,
+            frame_width,
+            area,
+            &mut offset,
+            total,
+            &mut scroll,
+            5,
+            9,
+        );
+        assert_eq!(scroll, 1);
+        assert_eq!(sel.head.unwrap().line, offset + area.height as usize - 1);
+
+        assert!(sel.finish_drag());
+        let live = live_text.lock().unwrap();
+        let segments = transcript.display_segments(&live, frame_width);
+        let extracted = sel.extract_text(&segments);
+        assert!(extracted.contains("line-"), "{extracted}");
     }
 }

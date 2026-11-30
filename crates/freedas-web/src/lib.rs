@@ -1427,7 +1427,10 @@ function runSpa() {
   assert(String(errResult.className).includes("tool-result-err"), "expected tool-result-err class on failed tool result");
 
   // 30-33. Functional #/skills, #/mcp delete, #/plugins, and #/memory pages.
-  let mcpServers = [{ name: "docs", state: "connected", tools: 2, prompts: 1, error: null }];
+  let mcpServers = [
+    { name: "docs", scope: "project", state: "connected", tools: 2, prompts: 1, error: null },
+    { name: "user_mcp", scope: "global", state: "connected", tools: 1, prompts: 0, error: null },
+  ];
   let memoryRows = [{ id: "mem_1", kind: "fact", text: "Repo uses cargo locked tests" }];
   const pageApiCalls = [];
   globalThis.fetch = async (url, options = {}) => {
@@ -1450,7 +1453,7 @@ function runSpa() {
       return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => mcpServers };
     }
     if (u === "/mcp/docs" && method === "DELETE") {
-      mcpServers = [];
+      mcpServers = mcpServers.filter((s) => s.name !== "docs");
       return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true, removed: true }) };
     }
     if (u === "/plugin") {
@@ -1482,11 +1485,15 @@ function runSpa() {
 
   globalThis.location.hash = "#/mcp";
   await reloaded.route();
-  const removeMcpBtn = collectTags(element("page"), "button").find((b) => b.textContent === "Remove");
-  assert(Boolean(removeMcpBtn), "expected Remove button on #/mcp");
-  removeMcpBtn.dispatchEvent("click", {});
+  const mcpScopeText = collectAllText(element("page"));
+  assert(mcpScopeText.includes("docs") && mcpScopeText.includes("project"), "expected project MCP scope badge: " + mcpScopeText);
+  assert(mcpScopeText.includes("user_mcp") && mcpScopeText.includes("global") && mcpScopeText.includes("Global config"), "expected global MCP scope badge without Remove: " + mcpScopeText);
+  const removeMcpBtns = collectTags(element("page"), "button").filter((b) => b.textContent === "Remove");
+  assert(removeMcpBtns.length === 1, "expected Remove button only for project MCP server, got " + removeMcpBtns.length);
+  removeMcpBtns[0].dispatchEvent("click", {});
   await flush();
   assert(pageApiCalls.some((c) => c.u === "/mcp/docs" && c.method === "DELETE"), "expected DELETE /mcp/docs");
+  assert(!pageApiCalls.some((c) => c.u.includes("user_mcp") && c.method === "DELETE"), "must not DELETE global MCP server");
 
   globalThis.location.hash = "#/plugins";
   await reloaded.route();

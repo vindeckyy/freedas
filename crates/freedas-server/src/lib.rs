@@ -1101,7 +1101,7 @@ fn router(state: AppState, auth: Auth) -> Router {
         .route("/provider/auth", get(provider_auth))
         .route("/auth/{id}", put(set_auth))
         .route("/mcp", get(list_mcp).post(add_mcp))
-        .route("/mcp/{name}", delete(delete_named_resource))
+        .route("/mcp/{name}", delete(delete_mcp))
         .route("/skill", get(get_collection))
         .route("/plugin", get(get_collection))
         .route("/memory", get(get_collection).post(create_memory))
@@ -2790,19 +2790,57 @@ async fn post_command(
     })))
 }
 
+fn mcp_project_names(s: &AppState) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    if s.config_options.disable_project
+        || std::env::var_os("FREEDAS_CONFIG").is_some_and(|v| !v.is_empty())
+    {
+        return names;
+    }
+    let root = &s.paths.project_root;
+    for candidate in [
+        root.join(".freedas").join("freedas.jsonc"),
+        root.join(".freedas").join("freedas.json"),
+        root.join("freedas.jsonc"),
+        root.join("freedas.json"),
+    ] {
+        let Ok(text) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        let Ok(Some(Value::Object(obj))) =
+            jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default())
+        else {
+            continue;
+        };
+        if let Some(Value::Object(mcp)) = obj.get("mcp") {
+            names.extend(mcp.keys().cloned());
+        }
+    }
+    names
+}
+
 async fn list_mcp(State(s): State<AppState>) -> Json<Value> {
     let cfg = s.effective_config();
     let servers = freedas_mcp::status_from_config_with_paths(&s.paths, &cfg);
+    let project_names = mcp_project_names(&s);
     Json(json!(
         servers
             .iter()
-            .map(|x| json!({
-                "name": x.name,
-                "state": x.state,
-                "tools": x.tools,
-                "prompts": x.prompts,
-                "error": x.error,
-            }))
+            .map(|x| {
+                let scope = if project_names.contains(&x.name) {
+                    "project"
+                } else {
+                    "global"
+                };
+                json!({
+                    "name": x.name,
+                    "scope": scope,
+                    "state": x.state,
+                    "tools": x.tools,
+                    "prompts": x.prompts,
+                    "error": x.error,
+                })
+            })
             .collect::<Vec<_>>()
     ))
 }
@@ -2815,14 +2853,32 @@ fn json_obj(entries: Vec<(&'static str, Value)>) -> Value {
     Value::Object(map)
 }
 
-fn delete_mcp_sync(s: &AppState, name: &str) -> ApiResult {
-    let root = &s.paths.project_root;
-    let candidates = [
-        root.join(".freedas").join("freedas.jsonc"),
-        root.join(".freedas").join("freedas.json"),
-        root.join("freedas.jsonc"),
-        root.join("freedas.json"),
-    ];
+#[derive(Deserialize)]
+struct McpScopeQuery {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+fn delete_mcp_sync(s: &AppState, name: &str, scope: Option<&str>) -> ApiResult {
+    let target_scope = match scope.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("project") => "project",
+        Some("global") => "global",
+        Some(_) => return Err(bad_request("scope must be \"project\" or \"global\"")),
+    };
+    let candidates: Vec<std::path::PathBuf> = if target_scope == "global" {
+        vec![
+            s.paths.config_dir.join("freedas.jsonc"),
+            s.paths.global_config(),
+        ]
+    } else {
+        let root = &s.paths.project_root;
+        vec![
+            root.join(".freedas").join("freedas.jsonc"),
+            root.join(".freedas").join("freedas.json"),
+            root.join("freedas.jsonc"),
+            root.join("freedas.json"),
+        ]
+    };
     let mut removed_path = None;
     for candidate in &candidates {
         if !candidate.exists() {
@@ -2836,19 +2892,24 @@ fn delete_mcp_sync(s: &AppState, name: &str) -> ApiResult {
         }
     }
     let Some(path) = removed_path else {
-        return Err(missing("mcp server not found in project config"));
+        return Err(missing(format!(
+            "mcp server not found in {target_scope} config"
+        )));
     };
-    for suffix in ["", "-refresh", "-token-url"] {
-        let _ = freedas_provider::credentials::remove(
-            &s.paths.data_dir,
-            &format!("mcp-{name}{suffix}"),
-        );
-    }
     s.invalidate_config_cache();
+    if !s.effective_config().mcp.contains_key(name) {
+        for suffix in ["", "-refresh", "-token-url"] {
+            let _ = freedas_provider::credentials::remove(
+                &s.paths.data_dir,
+                &format!("mcp-{name}{suffix}"),
+            );
+        }
+    }
     Ok(Json(json_obj(vec![
         ("ok", Value::Bool(true)),
         ("removed", Value::Bool(true)),
         ("name", Value::String(name.to_string())),
+        ("scope", Value::String(target_scope.to_string())),
         ("path", Value::String(path)),
     ])))
 }
@@ -2954,6 +3015,9 @@ fn list_plugins_sync(s: &AppState) -> Value {
         ("global", s.paths.config_dir.join("plugins")),
         ("installed", s.paths.data_dir.join("plugins")),
     ] {
+        if scope == "project" && !cfg.trust_project_code {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -3081,20 +3145,23 @@ fn delete_memory_sync(s: &AppState, id: &str) -> ApiResult {
     ])))
 }
 
+async fn delete_mcp(
+    State(s): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<McpScopeQuery>,
+) -> ApiResult {
+    let name = validate_mcp_server_name(&id)
+        .map_err(bad_request)?
+        .to_string();
+    let _guard = s.config_lock.lock().await;
+    delete_mcp_sync(&s, &name, q.scope.as_deref())
+}
+
 async fn delete_named_resource(
     State(s): State<AppState>,
-    uri: axum::http::Uri,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult {
-    if uri.path().starts_with("/mcp/") {
-        let name = validate_mcp_server_name(&id)
-            .map_err(bad_request)?
-            .to_string();
-        let _guard = s.config_lock.lock().await;
-        delete_mcp_sync(&s, &name)
-    } else {
-        delete_memory_sync(&s, &id)
-    }
+    delete_memory_sync(&s, &id)
 }
 
 fn sse_event(value: &Value) -> axum::response::sse::Event {
@@ -5738,11 +5805,22 @@ for line in sys.stdin:
             "export function init() {}",
         )
         .unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("plugins")).unwrap();
+        std::fs::write(
+            paths.config_dir.join("plugins/user-helper.js"),
+            "export function init() {}",
+        )
+        .unwrap();
+        std::fs::write(
+            paths.global_config(),
+            r#"{"mcp":{"global-srv":{"type":"remote","url":"http://127.0.0.1:4322/mcp"}}}"#,
+        )
+        .unwrap();
 
         let server = app_with_auth(db.clone(), paths.clone(), Auth::default());
         let hdr = [("content-type", "application/json")];
 
-        // POST /mcp then DELETE /mcp/{name}
+        // POST /mcp then DELETE /mcp/{name} (with global vs project scope)
         let (st, add_res) = send(
             &server,
             "POST",
@@ -5754,17 +5832,31 @@ for line in sys.stdin:
         assert_eq!(st, StatusCode::OK, "{add_res}");
         let (st, list_before) = send(&server, "GET", "/mcp", None, &[]).await;
         assert_eq!(st, StatusCode::OK);
+        let list_arr = list_before.as_array().unwrap();
         assert!(
-            list_before
-                .as_array()
-                .unwrap()
+            list_arr
                 .iter()
-                .any(|m| m["name"] == "temp-srv")
+                .any(|m| m["name"] == "temp-srv" && m["scope"] == "project"),
+            "{list_before}"
         );
+        assert!(
+            list_arr
+                .iter()
+                .any(|m| m["name"] == "global-srv" && m["scope"] == "global"),
+            "{list_before}"
+        );
+
+        let (st, global_proj_del) = send(&server, "DELETE", "/mcp/global-srv", None, &[]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{global_proj_del}");
+        let (st, global_del) =
+            send(&server, "DELETE", "/mcp/global-srv?scope=global", None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{global_del}");
+        assert_eq!(global_del["scope"], "global");
 
         let (st, del_res) = send(&server, "DELETE", "/mcp/temp-srv", None, &[]).await;
         assert_eq!(st, StatusCode::OK, "{del_res}");
         assert_eq!(del_res["removed"], true);
+        assert_eq!(del_res["scope"], "project");
         let (st, list_after) = send(&server, "GET", "/mcp", None, &[]).await;
         assert_eq!(st, StatusCode::OK);
         assert!(
@@ -5772,12 +5864,12 @@ for line in sys.stdin:
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|m| m["name"] == "temp-srv")
+                .any(|m| m["name"] == "temp-srv" || m["name"] == "global-srv")
         );
         let (st, missing_del) = send(&server, "DELETE", "/mcp/temp-srv", None, &[]).await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{missing_del}");
 
-        // GET /skill (respects trust_project_code) & GET /plugin
+        // GET /skill & GET /plugin (both respect trust_project_code)
         let (st, untrusted_skills) = send(&server, "GET", "/skill", None, &[]).await;
         assert_eq!(st, StatusCode::OK, "{untrusted_skills}");
         assert!(
@@ -5786,6 +5878,19 @@ for line in sys.stdin:
                 .unwrap()
                 .iter()
                 .any(|s| s["id"] == "deploy")
+        );
+        let (st, untrusted_plugins) = send(&server, "GET", "/plugin", None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{untrusted_plugins}");
+        let untrusted_plug_arr = untrusted_plugins.as_array().unwrap();
+        assert!(
+            !untrusted_plug_arr.iter().any(|p| p["id"] == "lint"),
+            "project plugin leaked while untrusted: {untrusted_plugins}"
+        );
+        assert!(
+            untrusted_plug_arr
+                .iter()
+                .any(|p| p["id"] == "user-helper" && p["scope"] == "global"),
+            "global plugin should remain visible while untrusted: {untrusted_plugins}"
         );
 
         let (st, _) = send(
