@@ -24,6 +24,22 @@ Freedas is one Rust workspace (31 crates) with one client binary plus optional s
 
 If you know Codex, Cursor, or Devin, the shape will feel familiar. The difference is where the state lives: on your disk, in a schema you can read, behind commands you can script.
 
+### Terminal UI
+
+Live interactive terminal session (`freedas`) with inline diffs, Markdown tables, syntax blocks, tool status, and context/sandbox statusline:
+
+<img alt="Freedas terminal UI showing an edited Rust file diff, Markdown summary table, composer, and statusline" src="docs/ui-tui-dark.png">
+
+### Web UI
+
+Browser workspace (`freedas web`) backed by the same local session engine over JSON/SSE, with dark and light themes:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/ui-web-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/ui-web-light.png">
+  <img alt="Freedas web UI workspace showing the session sidebar, Markdown code and table output, action bar, and composer" src="docs/ui-web-light.png">
+</picture>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks-launch-dark-v7.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/benchmarks-launch-light-v7.png">
