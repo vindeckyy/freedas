@@ -37,6 +37,7 @@ use crossterm::execute;
 use freedas_core::config::{Config, PermissionMode};
 use freedas_core::paths::Paths;
 use freedas_db::Db;
+use ratatui::backend::{Backend as RatatuiBackend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::prelude::*;
 use view::FooterState;
 
@@ -433,39 +434,178 @@ impl TerminalGuard {
     }
 }
 
-fn init_terminal_with(
-    alt_screen: bool,
-    mouse_capture: bool,
-) -> Terminal<CrosstermBackend<std::io::Stdout>> {
-    if alt_screen {
-        let terminal = ratatui::init();
-        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
-        if mouse_capture {
-            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+const INLINE_BASE_HEIGHT: u16 = 14;
+const INLINE_MODAL_MAX_HEIGHT: u16 = 28;
+
+/// Backend wrapper that can supply a known cursor position when resizing an
+/// inline viewport programmatically, avoiding mid-session DSR `\x1b[6n` reads
+/// that can collide with user keystrokes on stdin.
+struct InlineBackend<B> {
+    inner: B,
+    override_cursor_pos: Option<Position>,
+}
+
+impl<B> InlineBackend<B> {
+    fn new(inner: B) -> Self {
+        Self {
+            inner,
+            override_cursor_pos: None,
         }
-        let _ = execute!(
-            std::io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
-        terminal
-    } else {
-        let _ = crossterm::terminal::enable_raw_mode();
-        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
-        if mouse_capture {
-            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
+
+    fn with_cursor_pos(inner: B, pos: Position) -> Self {
+        Self {
+            inner,
+            override_cursor_pos: Some(pos),
         }
-        let _ = execute!(
-            std::io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
-        let backend = CrosstermBackend::new(std::io::stdout());
-        let viewport = ratatui::Viewport::Inline(14);
-        Terminal::with_options(backend, ratatui::TerminalOptions { viewport })
-            .unwrap_or_else(|_| ratatui::init())
     }
 }
 
-fn restore_terminal_with(alt_screen: bool) {
+impl<B: RatatuiBackend> RatatuiBackend for InlineBackend<B> {
+    type Error = B::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        self.inner.draw(content)
+    }
+
+    fn append_lines(&mut self, n: u16) -> Result<(), Self::Error> {
+        self.inner.append_lines(n)
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.inner.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+        if let Some(pos) = self.override_cursor_pos.take() {
+            return Ok(pos);
+        }
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
+        self.inner.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> Result<Size, Self::Error> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.inner.flush()
+    }
+}
+
+fn resolve_terminal_init<T, E, FInline, FAlt>(
+    requested_alt_screen: bool,
+    try_inline: FInline,
+    init_alt: FAlt,
+) -> (T, bool)
+where
+    FInline: FnOnce() -> Result<T, E>,
+    FAlt: FnOnce() -> T,
+{
+    if requested_alt_screen {
+        (init_alt(), true)
+    } else {
+        match try_inline() {
+            Ok(terminal) => (terminal, false),
+            Err(_) => (init_alt(), true),
+        }
+    }
+}
+
+fn init_alt_terminal() -> Terminal<InlineBackend<CrosstermBackend<std::io::Stdout>>> {
+    // Let ratatui::init() install its panic hook, enable raw mode, and enter
+    // the alternate screen; drop the temporary handle (hidden_cursor is false)
+    // and wrap stdout in InlineBackend for uniform Terminal typing.
+    let alt = ratatui::init();
+    drop(alt);
+    Terminal::new(InlineBackend::new(CrosstermBackend::new(std::io::stdout()))).unwrap_or_else(
+        |_| {
+            let _ = crossterm::terminal::enable_raw_mode();
+            let _ = execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen);
+            Terminal::new(InlineBackend::new(CrosstermBackend::new(std::io::stdout())))
+                .expect("failed to initialize alternate screen terminal")
+        },
+    )
+}
+
+fn init_terminal_with(
+    requested_alt_screen: bool,
+    mouse_capture: bool,
+) -> (
+    Terminal<InlineBackend<CrosstermBackend<std::io::Stdout>>>,
+    bool,
+) {
+    let (terminal, actual_alt_screen) = resolve_terminal_init(
+        requested_alt_screen,
+        || {
+            let _ = crossterm::terminal::enable_raw_mode();
+            let backend = InlineBackend::new(CrosstermBackend::new(std::io::stdout()));
+            let viewport = ratatui::Viewport::Inline(INLINE_BASE_HEIGHT);
+            Terminal::with_options(backend, ratatui::TerminalOptions { viewport })
+        },
+        init_alt_terminal,
+    );
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    if mouse_capture {
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
+    let _ = execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
+    (terminal, actual_alt_screen)
+}
+
+fn write_inline_restore<W: std::io::Write>(
+    writer: &mut W,
+    inline_area: Option<Rect>,
+) -> std::io::Result<()> {
+    if let Some(area) = inline_area {
+        let last_row = area.bottom().saturating_sub(1);
+        execute!(
+            writer,
+            crossterm::style::ResetColor,
+            crossterm::style::SetAttribute(crossterm::style::Attribute::Reset),
+            crossterm::cursor::MoveTo(0, last_row),
+            crossterm::style::Print("\r\n"),
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown),
+            crossterm::cursor::Show,
+        )?;
+    } else {
+        execute!(
+            writer,
+            crossterm::style::ResetColor,
+            crossterm::style::SetAttribute(crossterm::style::Attribute::Reset),
+            crossterm::style::Print("\r\n"),
+            crossterm::cursor::Show,
+        )?;
+    }
+    writer.flush()
+}
+
+fn restore_terminal_with(alt_screen: bool, inline_area: Option<Rect>) {
     let _ = execute!(
         std::io::stdout(),
         PopKeyboardEnhancementFlags,
@@ -473,11 +613,68 @@ fn restore_terminal_with(alt_screen: bool) {
         DisableMouseCapture
     );
     if alt_screen {
+        let _ = execute!(std::io::stdout(), crossterm::cursor::Show);
         ratatui::restore();
     } else {
+        let _ = write_inline_restore(&mut std::io::stdout(), inline_area);
         let _ = crossterm::terminal::disable_raw_mode();
-        println!();
     }
+}
+
+fn target_inline_height(modal_open: bool, term_height: u16) -> u16 {
+    let h = term_height.max(1);
+    if modal_open {
+        ((h as u32 * 3) / 4)
+            .clamp(INLINE_BASE_HEIGHT as u32, INLINE_MODAL_MAX_HEIGHT as u32)
+            .min(h as u32) as u16
+    } else {
+        INLINE_BASE_HEIGHT.min(h)
+    }
+}
+
+fn sync_inline_viewport_with<B: RatatuiBackend, F>(
+    terminal: &mut Terminal<InlineBackend<B>>,
+    alt_screen: bool,
+    modal_open: bool,
+    redraw: &mut RedrawTracker,
+    make_backend: F,
+) where
+    F: FnOnce(Position) -> InlineBackend<B>,
+{
+    if alt_screen {
+        return;
+    }
+    let Ok(term_size) = terminal.size() else {
+        return;
+    };
+    let cur_area = terminal.get_frame().area();
+    let want_height = target_inline_height(modal_open, term_size.height);
+    if cur_area.height == want_height {
+        return;
+    }
+    let anchor_y = cur_area.y.min(term_size.height.saturating_sub(1));
+    let anchor = Position::new(0, anchor_y);
+    let _ = terminal.set_cursor_position(anchor);
+    let _ = terminal.backend_mut().clear_region(ClearType::AfterCursor);
+    let _ = terminal.backend_mut().flush();
+    let viewport = ratatui::Viewport::Inline(want_height);
+    if let Ok(next) =
+        Terminal::with_options(make_backend(anchor), ratatui::TerminalOptions { viewport })
+    {
+        *terminal = next;
+        redraw.mark_dirty();
+    }
+}
+
+fn sync_inline_viewport(
+    terminal: &mut Terminal<InlineBackend<CrosstermBackend<std::io::Stdout>>>,
+    alt_screen: bool,
+    modal_open: bool,
+    redraw: &mut RedrawTracker,
+) {
+    sync_inline_viewport_with(terminal, alt_screen, modal_open, redraw, |pos| {
+        InlineBackend::with_cursor_pos(CrosstermBackend::new(std::io::stdout()), pos)
+    });
 }
 
 fn branch_of(root: &std::path::Path) -> Option<String> {
@@ -884,14 +1081,15 @@ pub fn run_with_ready_extra(
     if let Some(theme) = cfg.theme.as_deref() {
         let _ = style::set_theme(theme);
     }
-    let alt_screen = !(extra.no_alt_screen || cfg.tui.no_alt_screen);
-    let mut terminal = init_terminal_with(alt_screen, true);
+    let requested_alt_screen = !(extra.no_alt_screen || cfg.tui.no_alt_screen);
+    let (mut terminal, mut alt_screen) = init_terminal_with(requested_alt_screen, true);
     if timing {
         eprintln!("terminal: {:?}", t0.elapsed());
     }
     let result = event_loop(
         &mut terminal,
-        alt_screen,
+        requested_alt_screen,
+        &mut alt_screen,
         db,
         paths,
         cfg,
@@ -900,7 +1098,8 @@ pub fn run_with_ready_extra(
         opts,
         extra,
     );
-    restore_terminal_with(alt_screen);
+    let inline_area = (!alt_screen).then(|| terminal.get_frame().area());
+    restore_terminal_with(alt_screen, inline_area);
     result
 }
 
@@ -1206,12 +1405,28 @@ fn load_session(
     last
 }
 
+fn primary_agents(root: &std::path::Path, trust_project: bool) -> Vec<freedas_agent::AgentDef> {
+    freedas_agent::merged_agents(root, trust_project)
+        .into_iter()
+        .filter(|a| a.mode == "primary" || a.mode == "all")
+        .collect()
+}
+
+fn mcp_state_label(state: &str) -> &str {
+    match state {
+        "unknown" => "configured (connects on turn)",
+        other => other,
+    }
+}
+
 fn open_picker(
     kind: popup::Kind,
     paths: &Paths,
     root: &std::path::Path,
     cfg: &Config,
     disabled: &[String],
+    active_agent: &str,
+    active_model: Option<&str>,
 ) -> popup::Picker {
     match kind {
         popup::Kind::Models => {
@@ -1246,6 +1461,7 @@ fn open_picker(
                 .iter()
                 .map(|m| (m.full_id(), m.variants.clone()))
                 .collect();
+            picker.active = active_model.or(cfg.model.as_deref()).map(str::to_string);
             picker
         }
         popup::Kind::Permissions => {
@@ -1273,40 +1489,54 @@ fn open_picker(
             picker.active = Some(cfg.permission_mode.as_str().to_string());
             picker
         }
-        popup::Kind::Agents => popup::Picker::new(
-            kind,
-            "Agents",
-            freedas_agent::merged_agents(root, cfg.trust_project_code)
-                .into_iter()
-                .map(|a| {
-                    popup::row(
-                        a.id.clone(),
-                        format!("{} [{}] {}", a.id, a.mode, a.description),
-                        a.id,
-                    )
-                })
-                .collect(),
-        ),
-        popup::Kind::Mcp => popup::Picker::new(
-            kind,
-            "MCP servers",
-            freedas_mcp::status_from_config(cfg)
+        popup::Kind::Agents => {
+            let mut picker = popup::Picker::new(
+                kind,
+                "Agents",
+                primary_agents(root, cfg.trust_project_code)
+                    .into_iter()
+                    .map(|a| {
+                        popup::detailed_row(
+                            a.id.clone(),
+                            format!("{} [{}]", a.id, a.mode),
+                            a.description,
+                            a.id,
+                        )
+                    })
+                    .collect(),
+            );
+            picker.active = Some(active_agent.to_string());
+            picker
+        }
+        popup::Kind::Mcp => {
+            let statuses = freedas_mcp::status_from_config(cfg);
+            let mut active_values = std::collections::BTreeSet::new();
+            let rows = statuses
                 .into_iter()
                 .map(|s| {
                     let off = s.state == "disabled" || disabled.iter().any(|d| d == &s.name);
+                    if !off {
+                        active_values.insert(s.name.clone());
+                    }
+                    let state_label = mcp_state_label(&s.state);
                     popup::row(
                         s.name.clone(),
                         format!(
                             "{} · {}{}",
                             s.name,
-                            s.state,
+                            state_label,
                             if off { " (off)" } else { "" }
                         ),
                         s.name,
                     )
                 })
-                .collect(),
-        ),
+                .collect();
+            let mut picker = popup::Picker::new(kind, "MCP servers", rows);
+            picker.active_values = active_values;
+            picker.empty_message =
+                Some("No MCP servers configured. Add one with: freedas mcp add <name> -- <cmd>");
+            picker
+        }
     }
 }
 
@@ -1411,8 +1641,9 @@ fn split_shell_command(cmd: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn edit_in_editor(
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    alt_screen: bool,
+    terminal: &mut Terminal<InlineBackend<CrosstermBackend<std::io::Stdout>>>,
+    requested_alt_screen: bool,
+    alt_screen: &mut bool,
     mouse_capture: bool,
     composer: &mut Composer,
     transcript: &mut Transcript,
@@ -1433,12 +1664,15 @@ fn edit_in_editor(
     };
     // Hand the terminal to the editor, then build a fresh Terminal so every
     // cell is repainted. Keep the user's draft untouched if launch fails.
-    restore_terminal_with(alt_screen);
+    let inline_area = (!*alt_screen).then(|| terminal.get_frame().area());
+    restore_terminal_with(*alt_screen, inline_area);
     let status = std::process::Command::new(&prog)
         .args(&args)
         .arg(&path)
         .status();
-    *terminal = init_terminal_with(alt_screen, mouse_capture);
+    let (next_term, next_alt) = init_terminal_with(requested_alt_screen, mouse_capture);
+    *terminal = next_term;
+    *alt_screen = next_alt;
     match status {
         Ok(s) if s.success() => {
             if let Ok(updated) = std::fs::read_to_string(&path) {
@@ -1809,9 +2043,16 @@ fn slash_arg_rows(
             .collect(),
         "mcp" | "mcps" => freedas_mcp::status_from_config(cfg)
             .into_iter()
-            .map(|s| popup::detailed_row(s.name.clone(), s.name.clone(), s.state, s.name))
+            .map(|s| {
+                popup::detailed_row(
+                    s.name.clone(),
+                    s.name.clone(),
+                    mcp_state_label(&s.state),
+                    s.name,
+                )
+            })
             .collect(),
-        "agent" | "agents" => freedas_agent::merged_agents(root, cfg.trust_project_code)
+        "agent" | "agents" => primary_agents(root, cfg.trust_project_code)
             .into_iter()
             .map(|a| {
                 popup::detailed_row(
@@ -1950,6 +2191,7 @@ fn handle_completion_key<F>(
     last_completion_draft: &mut String,
     slash_dismissed: &mut Option<String>,
     file_dismissed: &mut Option<String>,
+    file_loading: bool,
     completion_visible: bool,
 ) -> CompletionKeyAction
 where
@@ -1994,6 +2236,24 @@ where
         .filter(|_| file_dismissed.as_deref() != Some(draft.as_str()))
         .map(|(_, _, query)| popup::rank(&query, file_items, popup::MENU_ROWS))
         .filter(|picks| !picks.is_empty());
+
+    let loading_only = !(slash.is_some() || slash_arg.is_some() || file.is_some())
+        && file_loading
+        && popup::at_token(&draft, composer.cursor()).is_some()
+        && file_dismissed.as_deref() != Some(draft.as_str());
+
+    if loading_only {
+        return match key.code {
+            KeyCode::Esc => {
+                *file_dismissed = Some(draft);
+                CompletionKeyAction::Consumed
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab if !ctrl && !alt => {
+                CompletionKeyAction::Consumed
+            }
+            _ => CompletionKeyAction::NotHandled,
+        };
+    }
 
     if !(slash.is_some() || slash_arg.is_some() || file.is_some()) {
         return CompletionKeyAction::NotHandled;
@@ -2313,6 +2573,42 @@ fn maybe_trigger_file_index_with<F>(
     }
 }
 
+fn poll_file_index(
+    file_index_rx: &mut Option<mpsc::Receiver<Vec<popup::Row>>>,
+    file_items: &mut Vec<popup::Row>,
+    file_selected: &mut usize,
+    draft: &str,
+    cursor: usize,
+    redraw: &mut RedrawTracker,
+) -> bool {
+    let Some(rx) = file_index_rx.as_ref() else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(rows) => {
+            *file_items = rows;
+            *file_index_rx = None;
+            *file_selected = 0;
+            if popup::at_token(draft, cursor).is_some() {
+                redraw.mark_dirty();
+            }
+            true
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            *file_index_rx = None;
+            if popup::at_token(draft, cursor).is_some() {
+                redraw.mark_dirty();
+            }
+            true
+        }
+        Err(mpsc::TryRecvError::Empty) => false,
+    }
+}
+
+fn handle_cwd_mismatch_cancel(exit_on_cancel: &mut bool) -> bool {
+    std::mem::take(exit_on_cancel)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_startup_onboarding(
     paths: &Paths,
@@ -2410,8 +2706,9 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    alt_screen: bool,
+    terminal: &mut Terminal<InlineBackend<CrosstermBackend<std::io::Stdout>>>,
+    requested_alt_screen: bool,
+    alt_screen: &mut bool,
     db: Arc<Db>,
     mut paths: Paths,
     mut cfg: Config,
@@ -2485,6 +2782,7 @@ fn event_loop(
             extra.resume_cwd_mismatch.as_deref(),
             extra.fork_on_pick,
         );
+    let mut cwd_mismatch_exit_on_cancel = cwd_mismatch.is_some();
     if cwd_mismatch.is_some() {
         current_session = None;
     }
@@ -2612,6 +2910,7 @@ fn event_loop(
     // Whether the completion list was drawn last frame: a list that cannot
     // be drawn must not own the keys.
     let mut completion_visible = false;
+    let mut file_loading_visible = false;
     // How many sessions the picker shows and `/sessions` searches: one
     // window, so a session in the picker is always reachable by name.
     let mut settings: Option<config_panel::Panel> = None;
@@ -3047,6 +3346,29 @@ fn event_loop(
             &mut file_index_rx,
             || spawn_file_index(project_root.clone()),
         );
+        poll_file_index(
+            &mut file_index_rx,
+            &mut file_items,
+            &mut file_selected,
+            composer.text(),
+            composer.cursor(),
+            &mut redraw,
+        );
+        let modal_open = approval_modal.is_open()
+            || trust_prompt.is_some()
+            || cwd_mismatch.is_some()
+            || login_picker.is_some()
+            || sessions_picker.is_some()
+            || backtrack.is_some()
+            || shortcuts_open
+            || help_open
+            || diff_view.is_some()
+            || transcript_find.is_some()
+            || search.is_some()
+            || transcript_open
+            || picker.is_some()
+            || settings.is_some();
+        sync_inline_viewport(terminal, *alt_screen, modal_open, &mut redraw);
         if redraw.take_redraw() {
             let unseen = if scroll > 0 {
                 transcript.len().saturating_sub(tail_mark)
@@ -3221,20 +3543,29 @@ fn event_loop(
                     .filter(|_| completions && file_dismissed.as_deref() != Some(draft))
                     .map(|(_, _, query)| popup::rank(&query, &file_items, popup::MENU_ROWS))
                     .filter(|picks| !picks.is_empty());
+                let file_loading = completions
+                    && slash_picks.is_none()
+                    && slash_arg_items.is_none()
+                    && file_picks.is_none()
+                    && file_index_rx.is_some()
+                    && file_dismissed.as_deref() != Some(draft)
+                    && popup::at_token(draft, composer.cursor()).is_some();
                 // The key handler and the renderer must agree on whether the
                 // list exists: an invisible list must not swallow Enter.
                 completion_visible = match (&slash_picks, &slash_arg_items, &file_picks) {
-                    (Some(picks), _, _) => {
-                        popup::completion_visible(chunks[3], area.height, picks.len())
-                    }
+                    (Some(picks), _, _) => popup::completion_visible(chunks[3], area, picks.len()),
                     (None, Some((_, picks)), _) => {
-                        popup::completion_visible(chunks[3], area.height, picks.len())
+                        popup::completion_visible(chunks[3], area, picks.len())
                     }
                     (None, None, Some(picks)) => {
-                        popup::completion_visible(chunks[3], area.height, picks.len())
+                        popup::completion_visible(chunks[3], area, picks.len())
+                    }
+                    (None, None, None) if file_loading => {
+                        popup::completion_visible(chunks[3], area, 1)
                     }
                     _ => false,
                 };
+                file_loading_visible = file_loading && completion_visible;
                 if let Some(picks) = &slash_picks {
                     let items = ensure_slash_rows(&mut slash_items, &commands);
                     popup::draw_completion(f, chunks[3], items, picks, slash_selected);
@@ -3242,6 +3573,8 @@ fn event_loop(
                     popup::draw_completion(f, chunks[3], rows, picks, slash_selected);
                 } else if let Some(picks) = &file_picks {
                     popup::draw_completion(f, chunks[3], &file_items, picks, file_selected);
+                } else if file_loading {
+                    popup::draw_completion_loading(f, chunks[3]);
                 }
                 if let Some(active) = &picker {
                     popup::draw_picker(f, area, active);
@@ -3276,7 +3609,7 @@ fn event_loop(
                         .as_ref()
                         .is_some_and(|p| p.kind == popup::Kind::Models),
                     slash: slash_picks.is_some() || slash_arg_items.is_some(),
-                    file: file_picks.is_some(),
+                    file: file_picks.is_some() || file_loading_visible,
                     quit_armed: quit_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
                     esc_armed: esc_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
                     draft: !composer.is_empty(),
@@ -3389,22 +3722,6 @@ fn event_loop(
                     config_max_scroll = view::draw_config(f, area, panel);
                 }
             })?;
-        }
-
-        if let Some(rx) = &file_index_rx {
-            match rx.try_recv() {
-                Ok(rows) => {
-                    file_items = rows;
-                    file_index_rx = None;
-                    if popup::at_token(composer.text(), composer.cursor()).is_some() {
-                        redraw.mark_dirty();
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    file_index_rx = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
         }
 
         // Interactive requests from `ChannelApprover` (permissions, QuestionTool, MCP Elicitation).
@@ -4207,8 +4524,13 @@ fn event_loop(
                                 onboarding::CwdMismatchAction::Cancel => {
                                     pending_initial_submit = false;
                                     deferred_startup_extra = None;
+                                    if handle_cwd_mismatch_cancel(&mut cwd_mismatch_exit_on_cancel)
+                                    {
+                                        break;
+                                    }
                                 }
                                 onboarding::CwdMismatchAction::UseSessionCwd => {
+                                    cwd_mismatch_exit_on_cancel = false;
                                     let sess_dir = std::path::PathBuf::from(&target_session.cwd);
                                     if sess_dir.is_dir() {
                                         if let Ok(pid) = db.ensure_project(&sess_dir) {
@@ -4282,6 +4604,7 @@ fn event_loop(
                                     }
                                 }
                                 onboarding::CwdMismatchAction::UpdateToCurrentCwd => {
+                                    cwd_mismatch_exit_on_cancel = false;
                                     let cur_str = project_root.to_string_lossy().to_string();
                                     let next_id = if is_fork {
                                         match db.fork_session(&project_id, &target_session.id, None)
@@ -4535,6 +4858,7 @@ fn event_loop(
                                 sessions_picker = None;
                                 let sess_cwd = std::path::PathBuf::from(&sess.cwd);
                                 if onboarding::cwds_differ(&sess_cwd, &project_root) {
+                                    cwd_mismatch_exit_on_cancel = false;
                                     cwd_mismatch = Some((
                                         onboarding::CwdMismatchState::new(
                                             &sess.id,
@@ -4568,6 +4892,7 @@ fn event_loop(
                                 sessions_picker = None;
                                 let sess_cwd = std::path::PathBuf::from(&sess.cwd);
                                 if onboarding::cwds_differ(&sess_cwd, &project_root) {
+                                    cwd_mismatch_exit_on_cancel = false;
                                     cwd_mismatch = Some((
                                         onboarding::CwdMismatchState::new(
                                             &sess.id,
@@ -5322,6 +5647,7 @@ fn event_loop(
                                 &mut last_completion_draft,
                                 &mut slash_dismissed,
                                 &mut file_dismissed,
+                                file_loading_visible,
                                 completion_visible,
                             ),
                             CompletionKeyAction::Consumed
@@ -5718,6 +6044,7 @@ fn event_loop(
                                         {
                                             let sess_cwd = std::path::PathBuf::from(&sess.cwd);
                                             if onboarding::cwds_differ(&sess_cwd, &project_root) {
+                                                cwd_mismatch_exit_on_cancel = false;
                                                 cwd_mismatch = Some((
                                                     onboarding::CwdMismatchState::new(
                                                         &sess.id,
@@ -5761,6 +6088,7 @@ fn event_loop(
                                                         &sess_cwd,
                                                         &project_root,
                                                     ) {
+                                                        cwd_mismatch_exit_on_cancel = false;
                                                         cwd_mismatch = Some((
                                                             onboarding::CwdMismatchState::new(
                                                                 &sess.id,
@@ -6288,10 +6616,8 @@ fn event_loop(
                                         }
                                     }
                                     "agents" | "agent" => {
-                                        let agents = freedas_agent::merged_agents(
-                                            &project_root,
-                                            cfg.trust_project_code,
-                                        );
+                                        let agents =
+                                            primary_agents(&project_root, cfg.trust_project_code);
                                         if args.is_empty() {
                                             picker = Some(open_picker(
                                                 popup::Kind::Agents,
@@ -6299,6 +6625,8 @@ fn event_loop(
                                                 &project_root,
                                                 &cfg,
                                                 &disabled_mcps,
+                                                &agent,
+                                                model.as_deref(),
                                             ));
                                         } else if agents.iter().any(|a| a.id == args) {
                                             agent = args.to_string();
@@ -6315,6 +6643,8 @@ fn event_loop(
                                                 &project_root,
                                                 &cfg,
                                                 &disabled_mcps,
+                                                &agent,
+                                                model.as_deref(),
                                             );
                                             next.follow(variant.as_deref());
                                             picker = Some(next);
@@ -6410,6 +6740,8 @@ fn event_loop(
                                             &project_root,
                                             &cfg,
                                             &disabled_mcps,
+                                            &agent,
+                                            model.as_deref(),
                                         ));
                                     }
                                     "variants" => {
@@ -6431,6 +6763,8 @@ fn event_loop(
                                                 &project_root,
                                                 &cfg,
                                                 &disabled_mcps,
+                                                &agent,
+                                                model.as_deref(),
                                             ));
                                         } else if cfg.mcp.contains_key(args) {
                                             if let Some(pos) =
@@ -7060,6 +7394,7 @@ fn event_loop(
                                     "editor" => {
                                         edit_in_editor(
                                             terminal,
+                                            requested_alt_screen,
                                             alt_screen,
                                             term_guard.mouse_captured,
                                             &mut composer,
@@ -7947,9 +8282,8 @@ fn event_loop(
                                 continue;
                             }
                             let agents: Vec<String> =
-                                freedas_agent::merged_agents(&project_root, cfg.trust_project_code)
+                                primary_agents(&project_root, cfg.trust_project_code)
                                     .into_iter()
-                                    .filter(|a| a.mode == "primary" || a.mode == "all")
                                     .map(|a| a.id)
                                     .collect();
                             if !agents.is_empty() {
@@ -7990,6 +8324,7 @@ fn event_loop(
                         KeyCode::Char('g') if ctrl => {
                             edit_in_editor(
                                 terminal,
+                                requested_alt_screen,
                                 alt_screen,
                                 term_guard.mouse_captured,
                                 &mut composer,
@@ -8027,6 +8362,8 @@ fn event_loop(
                                 &project_root,
                                 &cfg,
                                 &disabled_mcps,
+                                &agent,
+                                model.as_deref(),
                             );
                             next.follow(variant.as_deref());
                             picker = Some(next);
@@ -8038,6 +8375,8 @@ fn event_loop(
                                 &project_root,
                                 &cfg,
                                 &disabled_mcps,
+                                &agent,
+                                model.as_deref(),
                             ));
                         }
                         KeyCode::Char('m') if alt => {
@@ -8047,6 +8386,8 @@ fn event_loop(
                                 &project_root,
                                 &cfg,
                                 &disabled_mcps,
+                                &agent,
+                                model.as_deref(),
                             ));
                         }
                         KeyCode::Char('v') if ctrl || alt => {
@@ -8571,6 +8912,7 @@ mod keymap_tests {
             &mut last,
             &mut s_dis,
             &mut f_dis,
+            false,
             true,
         );
         assert_eq!(act, CompletionKeyAction::ExecuteSlash);
@@ -8591,6 +8933,7 @@ mod keymap_tests {
             &mut last,
             &mut s_dis,
             &mut f_dis,
+            false,
             true,
         );
         assert_eq!(act, CompletionKeyAction::ExecuteSlash);
@@ -8611,6 +8954,7 @@ mod keymap_tests {
             &mut last,
             &mut s_dis,
             &mut f_dis,
+            false,
             true,
         );
         assert_eq!(act, CompletionKeyAction::Consumed);
@@ -8632,6 +8976,7 @@ mod keymap_tests {
                 &mut last,
                 &mut s_dis,
                 &mut f_dis,
+                false,
                 true,
             ),
             CompletionKeyAction::Consumed
@@ -8650,6 +8995,7 @@ mod keymap_tests {
                 &mut last,
                 &mut s_dis,
                 &mut f_dis,
+                false,
                 true,
             ),
             CompletionKeyAction::ExecuteSlash
@@ -8673,6 +9019,7 @@ mod keymap_tests {
                 &mut last,
                 &mut s_dis,
                 &mut f_dis,
+                false,
                 true,
             ),
             CompletionKeyAction::ExecuteSlash
@@ -8696,6 +9043,7 @@ mod keymap_tests {
                 &mut last,
                 &mut s_dis,
                 &mut f_dis,
+                false,
                 true,
             ),
             CompletionKeyAction::Consumed
@@ -8717,6 +9065,7 @@ mod keymap_tests {
                 &mut last,
                 &mut s_dis,
                 &mut f_dis,
+                false,
                 true,
             ),
             CompletionKeyAction::Consumed
@@ -8795,6 +9144,7 @@ mod keymap_tests {
             &mut last,
             &mut s_dis,
             &mut f_dis,
+            false,
             true,
         );
         assert_eq!(act, CompletionKeyAction::ExecuteSlash);
@@ -9302,5 +9652,347 @@ mod keymap_tests {
         assert!(!ensure_slash_rows(&mut slash_cache, &[]).is_empty());
         assert!(help_cache.is_some());
         assert!(slash_cache.is_some());
+    }
+
+    #[test]
+    fn dsr_fallback_tracks_alt_screen_and_inline_restore_moves_below_viewport() {
+        let (val, alt) = resolve_terminal_init(
+            false,
+            || Err::<&'static str, &'static str>("dsr timeout"),
+            || "alt",
+        );
+        assert_eq!(val, "alt");
+        assert!(alt, "DSR fallback must track alt_screen=true");
+
+        let (val_ok, alt_ok) = resolve_terminal_init(
+            false,
+            || Ok::<&'static str, &'static str>("inline"),
+            || "alt",
+        );
+        assert_eq!(val_ok, "inline");
+        assert!(!alt_ok);
+
+        let mut buf = Vec::new();
+        write_inline_restore(&mut buf, Some(Rect::new(0, 26, 120, 14))).unwrap();
+        let seq = String::from_utf8_lossy(&buf);
+        // MoveTo(0, 39) emits 1-based `\x1b[40;1H` followed by `\r\n`, Clear(FromCursorDown), Show.
+        assert!(seq.contains("\x1b[40;1H"), "{seq:?}");
+        assert!(seq.contains("\r\n"), "{seq:?}");
+        assert!(seq.contains("\x1b[J"), "{seq:?}");
+        assert!(seq.contains("\x1b[?25h"), "{seq:?}");
+    }
+
+    #[test]
+    fn inline_viewport_dynamically_resizes_for_tall_modals_without_dsr() {
+        use ratatui::backend::TestBackend;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone)]
+        struct SharedTestBackend {
+            inner: Arc<Mutex<TestBackend>>,
+            dsr_calls: Arc<AtomicUsize>,
+        }
+
+        impl RatatuiBackend for SharedTestBackend {
+            type Error = std::convert::Infallible;
+
+            fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+            where
+                I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+            {
+                self.inner.lock().unwrap().draw(content)
+            }
+
+            fn append_lines(&mut self, n: u16) -> Result<(), Self::Error> {
+                self.inner.lock().unwrap().append_lines(n)
+            }
+
+            fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+                self.inner.lock().unwrap().hide_cursor()
+            }
+
+            fn show_cursor(&mut self) -> Result<(), Self::Error> {
+                self.inner.lock().unwrap().show_cursor()
+            }
+
+            fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+                self.dsr_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.lock().unwrap().get_cursor_position()
+            }
+
+            fn set_cursor_position<P: Into<Position>>(
+                &mut self,
+                position: P,
+            ) -> Result<(), Self::Error> {
+                self.inner.lock().unwrap().set_cursor_position(position)
+            }
+
+            fn clear(&mut self) -> Result<(), Self::Error> {
+                self.inner.lock().unwrap().clear()
+            }
+
+            fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+                self.inner.lock().unwrap().clear_region(clear_type)
+            }
+
+            fn size(&self) -> Result<Size, Self::Error> {
+                self.inner.lock().unwrap().size()
+            }
+
+            fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+                self.inner.lock().unwrap().window_size()
+            }
+
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                self.inner.lock().unwrap().flush()
+            }
+        }
+
+        let dsr_calls = Arc::new(AtomicUsize::new(0));
+        let mut raw = TestBackend::new(120, 40);
+        raw.set_cursor_position(Position::new(0, 39)).unwrap();
+        let shared = SharedTestBackend {
+            inner: Arc::new(Mutex::new(raw)),
+            dsr_calls: dsr_calls.clone(),
+        };
+        let mut terminal = Terminal::with_options(
+            InlineBackend::new(shared.clone()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Inline(INLINE_BASE_HEIGHT),
+            },
+        )
+        .unwrap();
+        assert_eq!(dsr_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(terminal.get_frame().area(), Rect::new(0, 26, 120, 14));
+
+        let mut redraw = RedrawTracker::default();
+        sync_inline_viewport_with(&mut terminal, false, true, &mut redraw, |pos| {
+            InlineBackend::with_cursor_pos(shared.clone(), pos)
+        });
+        assert_eq!(dsr_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(terminal.get_frame().area(), Rect::new(0, 12, 120, 28));
+
+        sync_inline_viewport_with(&mut terminal, false, false, &mut redraw, |pos| {
+            InlineBackend::with_cursor_pos(shared.clone(), pos)
+        });
+        assert_eq!(dsr_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(terminal.get_frame().area(), Rect::new(0, 12, 120, 14));
+    }
+
+    #[test]
+    fn at_loading_row_shows_until_index_arrives_and_refreshes_items() {
+        let (tx, rx) = mpsc::channel();
+        let mut file_rx = Some(rx);
+        let mut file_items = Vec::new();
+        let mut file_selected = 2usize;
+        let mut redraw = RedrawTracker {
+            dirty: false,
+            last_spinner_step: None,
+        };
+        let mut composer = Composer::default();
+        composer.set("check @main");
+
+        // Before worker completes: poll returns false, loading popup is shown,
+        // Esc dismisses without clearing draft, and Enter is not swallowed.
+        assert!(!poll_file_index(
+            &mut file_rx,
+            &mut file_items,
+            &mut file_selected,
+            composer.text(),
+            composer.cursor(),
+            &mut redraw,
+        ));
+        assert!(file_rx.is_some());
+
+        let mut slash_items = None;
+        let (mut s_sel, mut nav) = (0usize, false);
+        let mut last = String::new();
+        let (mut s_dis, mut f_dis) = (None, None);
+        let enter =
+            crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+        assert_eq!(
+            handle_completion_key(
+                enter,
+                &mut composer,
+                &mut slash_items,
+                &[],
+                |_| Vec::new(),
+                &file_items,
+                &mut s_sel,
+                &mut file_selected,
+                &mut nav,
+                &mut last,
+                &mut s_dis,
+                &mut f_dis,
+                true,
+                true,
+            ),
+            CompletionKeyAction::NotHandled
+        );
+        assert_eq!(composer.text(), "check @main");
+
+        let esc =
+            crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
+        assert_eq!(
+            handle_completion_key(
+                esc,
+                &mut composer,
+                &mut slash_items,
+                &[],
+                |_| Vec::new(),
+                &file_items,
+                &mut s_sel,
+                &mut file_selected,
+                &mut nav,
+                &mut last,
+                &mut s_dis,
+                &mut f_dis,
+                true,
+                true,
+            ),
+            CompletionKeyAction::Consumed
+        );
+        assert_eq!(f_dis.as_deref(), Some("check @main"));
+        assert_eq!(composer.text(), "check @main");
+
+        // Index completes -> poll_file_index populates file_items, resets selection,
+        // clears rx, and marks redraw dirty.
+        tx.send(vec![popup::row(
+            "src/main.rs",
+            "src/main.rs",
+            "src/main.rs",
+        )])
+        .unwrap();
+        assert!(poll_file_index(
+            &mut file_rx,
+            &mut file_items,
+            &mut file_selected,
+            composer.text(),
+            composer.cursor(),
+            &mut redraw,
+        ));
+        assert!(file_rx.is_none());
+        assert_eq!(file_items.len(), 1);
+        assert_eq!(file_selected, 0);
+        assert!(redraw.dirty);
+    }
+
+    #[test]
+    fn cwd_mismatch_cancel_exits_only_for_cli_startup() {
+        let mut cli_flag = true;
+        assert!(handle_cwd_mismatch_cancel(&mut cli_flag));
+        assert!(!cli_flag);
+
+        let mut in_app_flag = false;
+        assert!(!handle_cwd_mismatch_cancel(&mut in_app_flag));
+        assert!(!in_app_flag);
+    }
+
+    #[test]
+    fn ctrl_o_filters_subagents_and_alt_m_shows_preconnect_and_empty_state() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let paths = temp_paths("pickers-polish");
+        let mut cfg = Config::default();
+
+        // Ctrl+O: only primary/all agents (never subagents explore/general), marks active.
+        let agent_picker = open_picker(
+            popup::Kind::Agents,
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &[],
+            "plan",
+            None,
+        );
+        let values: Vec<&str> = agent_picker.rows.iter().map(|r| r.value.as_str()).collect();
+        assert!(values.contains(&"build"), "{values:?}");
+        assert!(values.contains(&"plan"), "{values:?}");
+        assert!(!values.contains(&"explore"), "{values:?}");
+        assert!(!values.contains(&"general"), "{values:?}");
+        assert_eq!(agent_picker.active.as_deref(), Some("plan"));
+
+        let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        term.draw(|f| popup::draw_picker(f, f.area(), &agent_picker))
+            .unwrap();
+        let agent_buf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(agent_buf.contains("● plan [primary]"), "{agent_buf}");
+        assert!(!agent_buf.contains("explore"), "{agent_buf}");
+
+        // Alt+M with empty cfg.mcp -> guidance message instead of blank box.
+        let empty_mcp = open_picker(
+            popup::Kind::Mcp,
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &[],
+            "build",
+            None,
+        );
+        term.draw(|f| popup::draw_picker(f, f.area(), &empty_mcp))
+            .unwrap();
+        let empty_buf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            empty_buf.contains(
+                "No MCP servers configured. Add one with: freedas mcp add <name> -- <cmd>"
+            ),
+            "{empty_buf}"
+        );
+
+        // Alt+M before first turn with configured servers -> pre-connect label + dot.
+        cfg.mcp.insert(
+            "docs".into(),
+            freedas_core::config::McpServerConfig {
+                command: Some(vec!["echo".into()]),
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "off_srv".into(),
+            freedas_core::config::McpServerConfig {
+                command: Some(vec!["echo".into()]),
+                disabled: true,
+                ..Default::default()
+            },
+        );
+        let populated_mcp = open_picker(
+            popup::Kind::Mcp,
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &[],
+            "build",
+            None,
+        );
+        term.draw(|f| popup::draw_picker(f, f.area(), &populated_mcp))
+            .unwrap();
+        let pop_buf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            pop_buf.contains("● docs · configured (connects on turn)"),
+            "{pop_buf}"
+        );
+        assert!(!pop_buf.contains("unknown"), "{pop_buf}");
+        assert!(pop_buf.contains("off_srv · disabled (off)"), "{pop_buf}");
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
     }
 }

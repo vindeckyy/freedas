@@ -1447,9 +1447,13 @@ fn draw_question_modal(f: &mut Frame, area: Rect, state: &QuestionState) {
     }
     body.push(Line::raw(""));
 
+    let mut selected_option_row: Option<usize> = None;
     if !state.prompt.options.is_empty() {
         for (i, opt) in state.prompt.options.iter().enumerate() {
             let is_sel = !state.freeform_active && i == state.highlighted;
+            if is_sel {
+                selected_option_row = Some(body.len());
+            }
             let marker = if is_sel { "▸ " } else { "  " };
             let label = sanitize_text(&opt.label);
             let mut spans = vec![
@@ -1547,7 +1551,19 @@ fn draw_question_modal(f: &mut Frame, area: Rect, state: &QuestionState) {
 
     let [body_area, footer_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-    let skip = body.len().saturating_sub(body_area.height as usize);
+    let body_h = body_area.height as usize;
+    let focus_row = if state.freeform_active {
+        freeform_row_offset.map(|(idx, _)| idx)
+    } else {
+        selected_option_row
+    }
+    .unwrap_or(0);
+    let max_skip = body.len().saturating_sub(body_h);
+    let skip = if body.len() <= body_h || focus_row < body_h / 2 {
+        0
+    } else {
+        focus_row.saturating_sub(body_h / 2).min(max_skip)
+    };
     let visible: Vec<Line> = body.into_iter().skip(skip).collect();
     f.render_widget(Paragraph::new(visible), body_area);
     f.render_widget(

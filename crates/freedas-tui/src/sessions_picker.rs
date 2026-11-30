@@ -616,7 +616,11 @@ impl SessionsPicker {
             return;
         }
         let width = ((area.width as usize * 92) / 100).clamp(10, 120) as u16;
-        let height = ((area.height as usize * 86) / 100).clamp(8, 38) as u16;
+        let height = if area.height <= 18 {
+            area.height
+        } else {
+            ((area.height as usize * 86) / 100).clamp(8, 38) as u16
+        };
         let rect = centered(area, width.min(area.width), height.min(area.height));
 
         let title = if self.fork_on_pick {
@@ -640,7 +644,11 @@ impl SessionsPicker {
             PickerSubMode::List => 0,
             PickerSubMode::Rename { .. } | PickerSubMode::ConfirmDelete { .. } => 2,
         };
-        let footer_h: u16 = if inner.width >= 158 { 1 } else { 2 };
+        let footer_h: u16 = if inner.width >= 158 || inner.height <= 14 {
+            1
+        } else {
+            2
+        };
 
         let [header_area, meta_area, body_area, submode_area, footer_area] = Layout::vertical([
             Constraint::Length(1),
@@ -794,7 +802,7 @@ impl SessionsPicker {
         }
 
         // Two lines per session when height allows, otherwise 1 line per session.
-        let two_line = area.height >= 6;
+        let two_line = area.height >= 10;
         let rows_per_item = if two_line { 2 } else { 1 };
         let capacity = (area.height as usize / rows_per_item).max(1);
         let sel = self.selected.min(self.sessions.len() - 1);
@@ -1410,6 +1418,42 @@ mod tests {
         assert!(joined.contains("untrusted"), "{joined}");
         assert!(joined.contains("repositories"), "{joined}");
         assert!(joined.contains("carefully"), "{joined}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_fourteen_row_height_shows_multiple_sessions() {
+        let (db, dir) = temp_db("inline-14");
+        let pid = db.ensure_project(&dir).unwrap();
+        for i in 0..6 {
+            db.create_session_with(
+                &pid,
+                "build",
+                &format!("Inline Session {i}"),
+                None,
+                Some(&dir.to_string_lossy()),
+                true,
+            )
+            .unwrap();
+        }
+        let picker = SessionsPicker::open(
+            &db,
+            &pid,
+            dir.clone(),
+            SessionsPickerOptions {
+                scope: PickerScope::Repo,
+                ..Default::default()
+            },
+        );
+        let rendered = render_picker(&picker, 120, 14);
+        let visible_count = (0..6)
+            .filter(|i| rendered.contains(&format!("Inline Session {i}")))
+            .count();
+        assert!(
+            visible_count >= 5,
+            "expected multiple compact session rows in 14-row inline area, got {visible_count}: {rendered}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

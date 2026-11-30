@@ -970,11 +970,11 @@ pub(crate) fn draw_shortcuts(f: &mut Frame, area: Rect) {
 /// Full-screen `/config` browser: search line, grouped rows, footer hints.
 /// Returns the max scroll offset (in rows) so callers can handle mouse/page scrolling.
 pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel) -> u16 {
-    let block = overlay_block("Config");
+    let mut block = overlay_block("Config");
     let inner = block.inner(area);
     f.render_widget(Clear, area);
-    f.render_widget(block, area);
     if inner.height < 3 || inner.width == 0 {
+        f.render_widget(block, area);
         return 0;
     }
 
@@ -1087,6 +1087,14 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
     let offset = selected_line
         .saturating_sub(height.saturating_sub(1))
         .min(max_offset);
+    if max_offset > 0 && area.width >= 28 {
+        let top = offset + 1;
+        let bot = (offset + height).min(lines.len());
+        block = block.title_bottom(
+            Line::styled(format!(" {top}-{bot} / {} ", lines.len()), style::dim()).right_aligned(),
+        );
+    }
+    f.render_widget(block, area);
     if lines.is_empty() {
         f.render_widget(
             Paragraph::new("no matching settings").style(style::dim()),

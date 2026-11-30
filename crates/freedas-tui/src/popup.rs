@@ -183,8 +183,12 @@ pub(crate) struct Picker {
     pub variant: Option<usize>,
     /// Value the variant state belongs to, so moving rows resets it once.
     pub last_value: Option<String>,
-    /// Row value that is the currently applied setting (Permissions).
+    /// Row value that is the currently applied setting (Permissions, Agents, Models).
     pub active: Option<String>,
+    /// Multiple active values (e.g. enabled MCP servers).
+    pub active_values: std::collections::BTreeSet<String>,
+    /// Guidance shown when `rows` is empty.
+    pub empty_message: Option<&'static str>,
 }
 
 impl Picker {
@@ -199,6 +203,8 @@ impl Picker {
             variant: None,
             last_value: None,
             active: None,
+            active_values: std::collections::BTreeSet::new(),
+            empty_message: None,
         }
     }
 
@@ -303,15 +309,32 @@ fn draw_rows(f: &mut Frame, area: Rect, lines: &[Line<'static>], selected: usize
     f.render_widget(Paragraph::new(rows), area);
 }
 
+/// Compute the completion popup rectangle above `anchor`, strictly inside
+/// `area` and below the TUI header row (`area.y`). Returns `None` when fewer
+/// than 3 rows (borders + at least 1 row) fit.
+pub(crate) fn completion_rect(anchor: Rect, area: Rect, shown: usize) -> Option<Rect> {
+    if shown == 0 {
+        return None;
+    }
+    let shown = shown.min(MENU_ROWS);
+    // Leave the header row (`area.y`) alone and stay inside the frame on inline/short terminals.
+    let min_y = area.y.saturating_add(1);
+    let avail_above = anchor.y.saturating_sub(min_y);
+    let height = (shown as u16 + 2).min(avail_above).min(area.height);
+    if height < 3 {
+        return None;
+    }
+    let y = anchor.y.saturating_sub(height);
+    let rect = Rect::new(anchor.x, y, anchor.width.min(80), height).intersection(area);
+    (rect.height >= 3 && rect.width >= 3).then_some(rect)
+}
+
 /// Would the completion list fit above the composer? The key handler and
 /// the renderer must agree: a list that cannot be drawn must not own the
 /// keys, or Enter would complete an invisible list instead of sending the
 /// prompt.
-pub(crate) fn completion_visible(anchor: Rect, area_height: u16, shown: usize) -> bool {
-    let height = (shown as u16 + 2)
-        .min(anchor.y.saturating_sub(1))
-        .min(area_height);
-    height >= 3
+pub(crate) fn completion_visible(anchor: Rect, area: Rect, shown: usize) -> bool {
+    completion_rect(anchor, area, shown).is_some()
 }
 
 /// Slash and `@` completion list, drawn just above the composer.
@@ -326,15 +349,9 @@ pub(crate) fn draw_completion(
         return;
     }
     let shown = picks.len().min(MENU_ROWS);
-    // Leave the header row alone and stay inside the frame on short terminals.
-    let height = (shown as u16 + 2)
-        .min(anchor.y.saturating_sub(1))
-        .min(f.area().height);
-    if !completion_visible(anchor, f.area().height, shown) {
+    let Some(rect) = completion_rect(anchor, f.area(), shown) else {
         return;
-    }
-    let rect =
-        Rect::new(anchor.x, anchor.y - height, anchor.width.min(80), height).intersection(f.area());
+    };
     let lines: Vec<Line> = picks
         .iter()
         .take(shown)
@@ -345,6 +362,24 @@ pub(crate) fn draw_completion(
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     draw_rows(f, inner, &lines, clamp(picks, selected));
+}
+
+/// Non-interactive loading placeholder for `@` completion while the background
+/// file index is still running.
+pub(crate) fn draw_completion_loading(f: &mut Frame, anchor: Rect) {
+    let Some(rect) = completion_rect(anchor, f.area(), 1) else {
+        return;
+    };
+    f.render_widget(Clear, rect);
+    let block = block("Complete");
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.height > 0 && inner.width > 0 {
+        f.render_widget(
+            Paragraph::new(Line::styled("Indexing files...", style::dim())),
+            inner,
+        );
+    }
 }
 
 fn footer_height(kind: Kind) -> u16 {
@@ -381,7 +416,27 @@ fn reasoning_line(picker: &Picker) -> Line<'static> {
 pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
     let picks = picker.picks();
     let footer = footer_height(picker.kind);
-    let height = picks.len().min(10) as u16 + 3 + footer;
+    let box_width = 80u16.min(area.width);
+    let inner_width = box_width.saturating_sub(2).max(1) as usize;
+    let empty_lines: Vec<Line<'static>> = if picks.is_empty() {
+        let msg = if picker.rows.is_empty() {
+            picker.empty_message.unwrap_or("No items")
+        } else {
+            "No matches"
+        };
+        crate::composer::wrap_words(msg, inner_width)
+            .into_iter()
+            .map(|row| Line::styled(row, style::dim()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let list_rows = if picks.is_empty() {
+        empty_lines.len().max(1)
+    } else {
+        picks.len().min(10)
+    };
+    let height = list_rows as u16 + 3 + footer;
     let rect = crate::view::centered(area, 80, height);
     f.render_widget(Clear, rect);
     let block = block(picker.title);
@@ -412,26 +467,38 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
         Span::styled("▏", style::dim()),
     ]);
     f.render_widget(Paragraph::new(input), input_area);
-    let lines: Vec<Line> = picks
-        .iter()
-        .map(|&i| {
-            let row = &picker.rows[i];
-            let mut spans = Vec::new();
-            if picker.kind == Kind::Permissions {
-                let on = picker.active.as_deref() == Some(row.value.as_str());
-                spans.push(Span::styled(
-                    if on { "● " } else { "  " },
-                    if on { style::accent() } else { style::dim() },
-                ));
-            }
-            spans.push(Span::raw(row.display.clone()));
-            if !row.detail.is_empty() {
-                spans.push(Span::styled(format!("  {}", row.detail), style::dim()));
-            }
-            Line::from(spans)
-        })
-        .collect();
-    draw_rows(f, list_area, &lines, clamp(&picks, picker.selected));
+    if picks.is_empty() {
+        if list_area.height > 0 {
+            f.render_widget(Paragraph::new(empty_lines), list_area);
+        }
+    } else {
+        let show_dot = picker.kind == Kind::Permissions
+            || picker.kind == Kind::Agents
+            || picker.kind == Kind::Mcp
+            || picker.active.is_some()
+            || !picker.active_values.is_empty();
+        let lines: Vec<Line> = picks
+            .iter()
+            .map(|&i| {
+                let row = &picker.rows[i];
+                let mut spans = Vec::new();
+                if show_dot {
+                    let on = picker.active.as_deref() == Some(row.value.as_str())
+                        || picker.active_values.contains(row.value.as_str());
+                    spans.push(Span::styled(
+                        if on { "● " } else { "  " },
+                        if on { style::accent() } else { style::dim() },
+                    ));
+                }
+                spans.push(Span::raw(row.display.clone()));
+                if !row.detail.is_empty() {
+                    spans.push(Span::styled(format!("  {}", row.detail), style::dim()));
+                }
+                Line::from(spans)
+            })
+            .collect();
+        draw_rows(f, list_area, &lines, clamp(&picks, picker.selected));
+    }
     match picker.kind {
         Kind::Models => {
             let [reasoning_area, hint_area] =
@@ -605,5 +672,143 @@ mod tests {
         assert!(text.contains("Permissions"), "{text}");
         assert!(text.contains("●"), "{text}");
         assert!(text.contains("Enter apply · Esc cancel"), "{text}");
+    }
+
+    #[test]
+    fn inline_completion_respects_nonzero_area_origin_and_preserves_header() {
+        use ratatui::backend::{Backend, TestBackend};
+        use ratatui::layout::Position;
+        use ratatui::{Terminal, TerminalOptions, Viewport};
+
+        let mut backend = TestBackend::new(120, 40);
+        backend.set_cursor_position(Position::new(0, 39)).unwrap();
+        let mut terminal = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Inline(14),
+            },
+        )
+        .unwrap();
+
+        let many: Vec<Row> = (0..8)
+            .map(|i| {
+                row(
+                    format!("cmd{i}"),
+                    format!("/cmd{i} - action {i}"),
+                    format!("cmd{i}"),
+                )
+            })
+            .collect();
+        let picks: Vec<usize> = (0..8).collect();
+        let mut got_rect = None;
+
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                assert!(area.y > 0, "inline viewport should start below row 0");
+                let header = Rect::new(area.x, area.y, area.width, 1);
+                let anchor = Rect::new(area.x, area.y + 10, area.width, 3);
+                f.render_widget(Paragraph::new("freedas · header"), header);
+                got_rect = completion_rect(anchor, area, picks.len());
+                assert!(completion_visible(anchor, area, picks.len()));
+                draw_completion(f, anchor, &many, &picks, 0);
+            })
+            .unwrap();
+
+        let rect = got_rect.expect("completion popup should fit above composer");
+        let area = terminal.get_frame().area();
+        assert!(rect.y > area.y, "rect={rect:?} area={area:?}");
+        assert!(rect.bottom() <= area.y + 10, "rect={rect:?}");
+        assert!(rect.bottom() <= area.bottom(), "rect={rect:?}");
+
+        let buf = terminal.backend().buffer();
+        let header_row: String = (0..20).map(|x| buf[(x, area.y)].symbol()).collect();
+        assert!(header_row.contains("freedas · header"), "{header_row:?}");
+
+        // Loading placeholder also stays strictly below header and inside inline area.
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                let header = Rect::new(area.x, area.y, area.width, 1);
+                let anchor = Rect::new(area.x, area.y + 10, area.width, 3);
+                f.render_widget(Paragraph::new("freedas · header"), header);
+                draw_completion_loading(f, anchor);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let header_row: String = (0..20).map(|x| buf[(x, area.y)].symbol()).collect();
+        assert!(header_row.contains("freedas · header"), "{header_row:?}");
+        let all: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(all.contains("Indexing files..."), "{all}");
+
+        // Tall composer leaving only 1 row under header hides completion cleanly.
+        let tight_anchor = Rect::new(area.x, area.y + 2, area.width, 11);
+        assert!(!completion_visible(tight_anchor, area, picks.len()));
+    }
+
+    #[test]
+    fn agents_models_and_mcp_overlays_render_active_dot_and_empty_guidance() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut agents = Picker::new(
+            Kind::Agents,
+            "Agents",
+            vec![
+                detailed_row("build", "build [primary]", "Default", "build"),
+                detailed_row("plan", "plan [primary]", "Deep Plan", "plan"),
+            ],
+        );
+        agents.active = Some("plan".into());
+        let text = render(&agents);
+        assert!(text.contains("● plan [primary]"), "{text}");
+        assert!(!text.contains("● build [primary]"), "{text}");
+
+        let mut models = models_picker();
+        models.active = Some("b/y".into());
+        let text = render(&models);
+        assert!(text.contains("● b/y"), "{text}");
+        assert!(!text.contains("● a/x"), "{text}");
+
+        let mut mcp = Picker::new(
+            Kind::Mcp,
+            "MCP servers",
+            vec![
+                row("fs", "fs · configured (connects on turn)", "fs"),
+                row("gh", "gh · disabled (off)", "gh"),
+            ],
+        );
+        mcp.active_values.insert("fs".into());
+        let text = render(&mcp);
+        assert!(text.contains("● fs"), "{text}");
+        assert!(!text.contains("● gh"), "{text}");
+
+        let mut empty_mcp = Picker::new(Kind::Mcp, "MCP servers", Vec::new());
+        empty_mcp.empty_message =
+            Some("No MCP servers configured. Add one with: freedas mcp add <name> -- <cmd>");
+        let wide_text = render(&empty_mcp);
+        assert!(
+            wide_text.contains(
+                "No MCP servers configured. Add one with: freedas mcp add <name> -- <cmd>"
+            ),
+            "{wide_text}"
+        );
+        let mut narrow = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        narrow
+            .draw(|f| draw_picker(f, f.area(), &empty_mcp))
+            .unwrap();
+        let narrow_text: String = narrow
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            narrow_text.contains("No MCP servers configured."),
+            "{narrow_text}"
+        );
+        assert!(narrow_text.contains("freedas mcp add"), "{narrow_text}");
+        assert!(narrow_text.contains("<name> -- <cmd>"), "{narrow_text}");
     }
 }
