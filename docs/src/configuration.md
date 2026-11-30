@@ -19,7 +19,7 @@ Lowest to highest:
 `FREEDAS_DISABLE_PROJECT_CONFIG=1` skips step 5. `FREEDAS_CONFIG`
 replaces steps 2-5 with one file. In an untrusted project layer,
 `trust_project_code` (always), `server`, `sandbox`, `standards`, `skills`,
-`providers`, `profiles`, `profile`, `hooks_enabled`, `notify`,
+`providers`, `profiles`, `profile`, `hooks_enabled`, `ignore_rules`, `notify`,
 `permission_mode: bypass`, and `{env:}`/`{file:}` under sensitive keys are
 ignored until `trust_project_code` is set in a global layer. In particular, a
 repository cannot choose an operator-defined profile or disable lifecycle
@@ -92,6 +92,7 @@ Every top-level key, with its type and default:
 | `profiles` | object | `{}` | Named config objects applied by `--profile`, `FREEDAS_PROFILE`, or trusted config |
 | `profile` | string | none | Default profile name (project layers cannot select it unless trusted) |
 | `hooks_enabled` | bool | `true` | Enable lifecycle hooks |
+| `ignore_rules` | bool | `false` | Ignore user execpolicy `.rules` files in `~/.config/freedas/rules/*.rules` (project `.freedas/rules/*.rules` still apply; ignored in untrusted project config; also toggled per run by `--ignore-rules`) |
 | `notify` | array | none | Command run after a completed turn; receives a compact JSON summary argument |
 | `vim_mode` | bool | `false` | Start the TUI composer in Vim key mode |
 | `plugin` | array | `[]` | Plugin specs (see [Plugins](./plugins.md)) |

@@ -1315,6 +1315,50 @@ function runSpa() {
   assert(mcpText.includes("preserving existing JSONC comments"), "expected #/mcp to note JSONC comment preservation");
   assert(!mcpText.includes("comments in the original JSONC file are lost"), "stale JSONC loss warning must not appear in #/mcp");
 
+  // 27. #/settings Save updates `cfg = res` so re-saving or reverting a key works properly.
+  let serverCfg = { model: "openai/gpt-4o", theme: "dark", sandbox: { mode: "auto", network: "deny" } };
+  const patchCalls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u === "/config" && (!options.method || options.method === "GET")) {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ...serverCfg }) };
+    }
+    if (u === "/config" && options.method === "PATCH") {
+      const body = JSON.parse(options.body || "{}");
+      patchCalls.push(body);
+      serverCfg = { ...serverCfg, ...body };
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ...serverCfg }) };
+    }
+    return origFetch(url, options);
+  };
+  globalThis.location.hash = "#/settings";
+  await mdSpa.route();
+  const cfgEditor = collectTags(element("page"), "textarea").find((t) => t.getAttribute("id") === "config-json");
+  assert(Boolean(cfgEditor), "expected #config-json textarea on #/settings");
+  const saveBtn = collectTags(element("page"), "button").find((b) => b.textContent === "Save");
+  assert(Boolean(saveBtn), "expected Save button on #/settings");
+
+  // First edit: change model from openai/gpt-4o to anthropic/claude-sonnet-4-5.
+  cfgEditor.value = JSON.stringify({ ...serverCfg, model: "anthropic/claude-sonnet-4-5" }, null, 2);
+  saveBtn.dispatchEvent("click", {});
+  await flush();
+  assert(patchCalls.length === 1, "expected first PATCH /config call");
+  assert(patchCalls[0].model === "anthropic/claude-sonnet-4-5", "expected patched model");
+
+  // Clicking Save again with no further edits must report No changes without issuing PATCH.
+  saveBtn.dispatchEvent("click", {});
+  await flush();
+  assert(patchCalls.length === 1, "unchanged post-save editor must not send another PATCH");
+  const settingsStatus = collectTags(element("page"), "p").map((p) => p.textContent).join("\n");
+  assert(settingsStatus.includes("No changes to save."), "expected No changes to save after no-op Save, got: " + settingsStatus);
+
+  // Reverting model back to openai/gpt-4o must detect the change against updated `cfg` and PATCH.
+  cfgEditor.value = JSON.stringify({ ...serverCfg, model: "openai/gpt-4o" }, null, 2);
+  saveBtn.dispatchEvent("click", {});
+  await flush();
+  assert(patchCalls.length === 2, "expected revert edit to issue PATCH /config instead of No changes");
+  assert(patchCalls[1].model === "openai/gpt-4o", "expected reverted model in second PATCH");
+
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
   else delete globalThis.navigator;
   globalThis.fetch = origFetch;

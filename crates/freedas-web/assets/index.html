@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-UgSDfX2RJ4Zv7L4VWxol8bZx3DgXLCZSgOGI/TYrmbo='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-89LET8ejBCBDcPH3UhqvDMZdnxdvgLlesfoImdGQv7g='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -5234,6 +5234,8 @@ PAGES["/settings"] = async (root) => {
         }
         try {
           const res = await api("/config", { method: "PATCH", body: JSON.stringify(patch) });
+          cfg = res;
+          state.config = res;
           status.textContent = "Saved " + Object.keys(patch).join(", ") + " to the global config. Effective model: " + (res.model || "unset") + ".";
           editor.value = JSON.stringify(res, null, 2);
         } catch (err) {

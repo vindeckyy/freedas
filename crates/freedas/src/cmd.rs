@@ -1500,14 +1500,129 @@ fn use_memory_db_upfront(cli: &Cli) -> bool {
         Some(Commands::Run(run_args)) => {
             run_args.ephemeral
                 && matches!(run_args.command, None | Some(ExecCommands::Review(_)))
-                && !run_args.continue_
+                && !(run_args.continue_ || cli.continue_)
                 && run_args.session.is_none()
+                && cli.session.is_none()
         }
         Some(Commands::Review {
             ephemeral: true, ..
         }) => true,
         _ => false,
     }
+}
+
+fn merge_cli_opt(
+    flag: &str,
+    cli_val: Option<String>,
+    sub_val: Option<String>,
+) -> Result<Option<String>, String> {
+    match (cli_val, sub_val) {
+        (Some(a), Some(b)) if a != b => Err(format!(
+            "conflicting {flag} values before and after subcommand: `{a}` vs `{b}`"
+        )),
+        (Some(a), _) | (None, Some(a)) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn merge_cli_worktree(
+    cli_val: Option<Option<String>>,
+    sub_val: Option<Option<String>>,
+) -> Result<Option<Option<String>>, String> {
+    match (cli_val, sub_val) {
+        (Some(a), Some(b)) if a != b => Err(format!(
+            "conflicting --worktree values before and after subcommand: `{}` vs `{}`",
+            a.as_deref().unwrap_or("<auto>"),
+            b.as_deref().unwrap_or("<auto>")
+        )),
+        (Some(a), _) | (None, Some(a)) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn merge_permission_modes(
+    cli: &Cli,
+    sub_auto: bool,
+    sub_bypass: bool,
+    sub_manual: bool,
+) -> Result<(bool, bool, bool), String> {
+    let bypass = cli.dangerously_bypass_approvals_and_sandbox || sub_bypass;
+    let auto = cli.auto || cli.full_auto || sub_auto || bypass;
+    let manual = cli.manual || sub_manual;
+    if manual && auto {
+        return Err(
+            "freedas: cannot combine --manual with --auto, --full-auto, or --dangerously-bypass-approvals-and-sandbox"
+                .into(),
+        );
+    }
+    Ok((auto, bypass, manual))
+}
+
+/// Merge top-level `Cli` flags into `RunArgs` so pre-subcommand flags like
+/// `freedas -S <id> exec ...` take effect instead of being silently ignored.
+fn resolve_run_args(cli: &Cli, mut run_args: crate::RunArgs) -> Result<crate::RunArgs, String> {
+    run_args.continue_ = run_args.continue_ || cli.continue_;
+    run_args.session = merge_cli_opt("--session", cli.session.clone(), run_args.session)?;
+    run_args.fork = run_args.fork || cli.fork;
+    run_args.worktree = merge_cli_worktree(cli.worktree.clone(), run_args.worktree)?;
+    run_args.model = merge_cli_opt("--model", cli.model.clone(), run_args.model)?;
+    run_args.variant = merge_cli_opt("--variant", cli.variant.clone(), run_args.variant)?;
+    if !cli.image.is_empty() && cli.image != run_args.image {
+        if run_args.image.is_empty() {
+            run_args.image = cli.image.clone();
+        } else {
+            let mut merged_images = cli.image.clone();
+            merged_images.extend(run_args.image);
+            run_args.image = merged_images;
+        }
+    }
+    let (auto, bypass, manual) = merge_permission_modes(
+        cli,
+        run_args.auto,
+        run_args.dangerously_bypass_approvals_and_sandbox,
+        run_args.manual,
+    )?;
+    run_args.auto = auto;
+    run_args.dangerously_bypass_approvals_and_sandbox = bypass;
+    run_args.manual = manual;
+    Ok(run_args)
+}
+
+struct ResolvedReviewCliFlags {
+    image: Vec<String>,
+    model: Option<String>,
+    variant: Option<String>,
+    auto: bool,
+    bypass: bool,
+    manual: bool,
+}
+
+fn resolve_review_cli_args(
+    cli: &Cli,
+    model: Option<String>,
+    variant: Option<String>,
+    auto: bool,
+    dangerously_bypass_approvals_and_sandbox: bool,
+    manual: bool,
+) -> Result<ResolvedReviewCliFlags, String> {
+    if cli.continue_ || cli.session.is_some() || cli.fork || cli.worktree.is_some() {
+        return Err(
+            "freedas review: cannot combine -c/--continue, -S/--session, --fork, or --worktree"
+                .into(),
+        );
+    }
+    let model = merge_cli_opt("--model", cli.model.clone(), model)?;
+    let variant = merge_cli_opt("--variant", cli.variant.clone(), variant)?;
+    let (auto, bypass, manual) =
+        merge_permission_modes(cli, auto, dangerously_bypass_approvals_and_sandbox, manual)?;
+    Ok(ResolvedReviewCliFlags {
+        image: cli.image.clone(),
+        model,
+        variant,
+        auto,
+        bypass,
+        manual,
+    })
 }
 
 /// Dispatch the parsed CLI. Exit codes: 0 ok, 1 error, 2 usage, 3
@@ -1717,6 +1832,21 @@ pub async fn run(
             } else {
                 format.as_str()
             };
+            let resolved = match resolve_review_cli_args(
+                &cli,
+                model,
+                variant,
+                auto,
+                dangerously_bypass_approvals_and_sandbox,
+                manual,
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    emit_json_error(effective_format == "json", "", &msg);
+                    eprintln!("{msg}");
+                    return Ok(2);
+                }
+            };
             execute_review(ReviewRunParams {
                 cli: &cli,
                 p: &p,
@@ -1728,19 +1858,28 @@ pub async fn run(
                 color: &color,
                 output_last_message,
                 ephemeral,
-                image: Vec::new(),
+                image: resolved.image,
                 output_schema: None,
                 title: None,
                 agent: cli.agent.clone(),
-                model,
-                variant,
-                auto: auto || dangerously_bypass_approvals_and_sandbox,
-                bypass: cli_bypass_mode || dangerously_bypass_approvals_and_sandbox,
-                manual,
+                model: resolved.model,
+                variant: resolved.variant,
+                auto: resolved.auto,
+                bypass: cli_bypass_mode || resolved.bypass,
+                manual: resolved.manual,
             })
             .await
         }
-        Some(Commands::Run(run_args)) => {
+        Some(Commands::Run(raw_run_args)) => {
+            let pre_json = raw_run_args.json || raw_run_args.format == "json";
+            let merged_run_args = match resolve_run_args(&cli, *raw_run_args) {
+                Ok(v) => v,
+                Err(msg) => {
+                    emit_json_error(pre_json, "", &msg);
+                    eprintln!("{msg}");
+                    return Ok(2);
+                }
+            };
             let crate::RunArgs {
                 command,
                 task,
@@ -1766,7 +1905,7 @@ pub async fn run(
                 auto,
                 dangerously_bypass_approvals_and_sandbox,
                 manual,
-            } = *run_args;
+            } = merged_run_args;
             let effective_format = if json || format == "json" {
                 "json"
             } else {
@@ -1790,6 +1929,19 @@ pub async fn run(
                     "freedas exec {verb}: cannot combine -c/--continue, -S/--session, --fork, -f/--file, or --attach"
                 );
                 emit_json_error(effective_format == "json", "", &msg);
+                eprintln!("{msg}");
+                return Ok(2);
+            }
+            if matches!(command, Some(ExecCommands::Review(_)))
+                && (continue_
+                    || session.is_some()
+                    || fork
+                    || run_worktree.is_some()
+                    || !file.is_empty()
+                    || attach.is_some())
+            {
+                let msg = "freedas exec review: cannot combine -c/--continue, -S/--session, --fork, --worktree, -f/--file, or --attach";
+                emit_json_error(effective_format == "json", "", msg);
                 eprintln!("{msg}");
                 return Ok(2);
             }
@@ -3703,6 +3855,7 @@ async fn execute_headless_run(
             agent,
             model: model
                 .clone()
+                .or_else(|| cli.model.clone())
                 .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap"),
             variant,
             output_last_message: output_last_message.clone(),
@@ -8262,5 +8415,173 @@ mod tests {
         assert!(loaded.mcp.contains_key("acme.docs"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn top_level_cli_flags_are_honored_on_exec_and_review() {
+        // 1. `freedas -S <id> exec "..."` merges session and disables upfront memory DB.
+        let cli_s = Cli::parse_from(["freedas", "-S", "ses_123", "exec", "--ephemeral", "hi"]);
+        assert!(!use_memory_db_upfront(&cli_s));
+        let Some(Commands::Run(run_s)) = cli_s.command.clone() else {
+            panic!("expected Run");
+        };
+        let merged_s = resolve_run_args(&cli_s, *run_s).unwrap();
+        assert_eq!(merged_s.session.as_deref(), Some("ses_123"));
+        assert_eq!(merged_s.task.as_deref(), Some("hi"));
+
+        // 2. `freedas -c exec "..."` merges continue_ and disables upfront memory DB.
+        let cli_c = Cli::parse_from(["freedas", "-c", "exec", "--ephemeral", "next"]);
+        assert!(!use_memory_db_upfront(&cli_c));
+        let Some(Commands::Run(run_c)) = cli_c.command.clone() else {
+            panic!("expected Run");
+        };
+        let merged_c = resolve_run_args(&cli_c, *run_c).unwrap();
+        assert!(merged_c.continue_);
+
+        // 3. `freedas -m ... --variant ... --auto --fork -i ... --worktree=... exec ...`
+        let cli_multi = Cli::parse_from([
+            "freedas",
+            "-m",
+            "openai/gpt-4o",
+            "--variant",
+            "high",
+            "--auto",
+            "--fork",
+            "-i",
+            "a.png",
+            "--worktree=wt-top",
+            "-S",
+            "ses_1",
+            "exec",
+            "do work",
+        ]);
+        let Some(Commands::Run(run_multi)) = cli_multi.command.clone() else {
+            panic!("expected Run");
+        };
+        let merged_multi = resolve_run_args(&cli_multi, *run_multi).unwrap();
+        assert_eq!(merged_multi.model.as_deref(), Some("openai/gpt-4o"));
+        assert_eq!(merged_multi.variant.as_deref(), Some("high"));
+        assert!(merged_multi.auto);
+        assert!(merged_multi.fork);
+        assert_eq!(merged_multi.session.as_deref(), Some("ses_1"));
+        assert_eq!(merged_multi.worktree, Some(Some("wt-top".to_string())));
+        assert_eq!(merged_multi.image, vec!["a.png"]);
+
+        // 4. `freedas --full-auto exec ...` and `freedas --yolo exec ...`
+        let cli_full_auto = Cli::parse_from(["freedas", "--full-auto", "exec", "hi"]);
+        let Some(Commands::Run(run_fa)) = cli_full_auto.command.clone() else {
+            panic!("expected Run");
+        };
+        assert!(resolve_run_args(&cli_full_auto, *run_fa).unwrap().auto);
+
+        let cli_yolo = Cli::parse_from(["freedas", "--yolo", "exec", "hi"]);
+        let Some(Commands::Run(run_yolo)) = cli_yolo.command.clone() else {
+            panic!("expected Run");
+        };
+        let merged_yolo = resolve_run_args(&cli_yolo, *run_yolo).unwrap();
+        assert!(merged_yolo.auto);
+        assert!(merged_yolo.dangerously_bypass_approvals_and_sandbox);
+
+        // 5. `freedas -m ... --variant ... --auto -i ... review --uncommitted`
+        let cli_rev = Cli::parse_from([
+            "freedas",
+            "-m",
+            "anthropic/claude-sonnet-4-5",
+            "--variant",
+            "medium",
+            "--auto",
+            "-i",
+            "rev.png",
+            "review",
+            "--uncommitted",
+        ]);
+        let Some(Commands::Review {
+            model,
+            variant,
+            auto,
+            dangerously_bypass_approvals_and_sandbox,
+            manual,
+            ..
+        }) = cli_rev.command.clone()
+        else {
+            panic!("expected Review");
+        };
+        let rev_merged = resolve_review_cli_args(
+            &cli_rev,
+            model,
+            variant,
+            auto,
+            dangerously_bypass_approvals_and_sandbox,
+            manual,
+        )
+        .unwrap();
+        assert_eq!(
+            rev_merged.model.as_deref(),
+            Some("anthropic/claude-sonnet-4-5")
+        );
+        assert_eq!(rev_merged.variant.as_deref(), Some("medium"));
+        assert!(rev_merged.auto);
+        assert_eq!(rev_merged.image, vec!["rev.png"]);
+
+        // 6. Conflicting before/after subcommand values are rejected clearly instead of silently dropped.
+        for conflict_argv in [
+            vec!["freedas", "-S", "ses_a", "exec", "-S", "ses_b", "hi"],
+            vec!["freedas", "--auto", "exec", "--manual", "hi"],
+            vec!["freedas", "--manual", "exec", "--auto", "hi"],
+            vec!["freedas", "--full-auto", "exec", "--manual", "hi"],
+            vec!["freedas", "--yolo", "exec", "--manual", "hi"],
+        ] {
+            let parsed = Cli::parse_from(&conflict_argv);
+            let Some(Commands::Run(r)) = parsed.command.clone() else {
+                panic!("expected Run for {conflict_argv:?}");
+            };
+            assert!(
+                resolve_run_args(&parsed, *r).is_err(),
+                "expected conflict error for {conflict_argv:?}"
+            );
+        }
+
+        for rev_conflict_argv in [
+            vec!["freedas", "-S", "ses_a", "review", "--uncommitted"],
+            vec!["freedas", "-c", "review", "--uncommitted"],
+            vec!["freedas", "--fork", "review", "--uncommitted"],
+            vec!["freedas", "--worktree=wt", "review", "--uncommitted"],
+            vec![
+                "freedas",
+                "-m",
+                "openai/gpt-4o",
+                "review",
+                "-m",
+                "anthropic/claude-sonnet-4-5",
+                "--uncommitted",
+            ],
+            vec!["freedas", "--auto", "review", "--manual", "--uncommitted"],
+            vec!["freedas", "--manual", "review", "--auto", "--uncommitted"],
+        ] {
+            let parsed = Cli::parse_from(&rev_conflict_argv);
+            let Some(Commands::Review {
+                model,
+                variant,
+                auto,
+                dangerously_bypass_approvals_and_sandbox,
+                manual,
+                ..
+            }) = parsed.command.clone()
+            else {
+                panic!("expected Review for {rev_conflict_argv:?}");
+            };
+            assert!(
+                resolve_review_cli_args(
+                    &parsed,
+                    model,
+                    variant,
+                    auto,
+                    dangerously_bypass_approvals_and_sandbox,
+                    manual,
+                )
+                .is_err(),
+                "expected review conflict error for {rev_conflict_argv:?}"
+            );
+        }
     }
 }

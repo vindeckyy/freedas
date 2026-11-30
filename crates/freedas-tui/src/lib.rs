@@ -71,7 +71,20 @@ struct CachedLines {
     lines: Vec<Line<'static>>,
 }
 
-type FlatCacheKey = (u64, usize, &'static str, bool, usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlatCellSpan {
+    rev: u64,
+    start: usize,
+    end: usize,
+}
+
+struct FlatCacheSlot {
+    width: usize,
+    theme: &'static str,
+    timestamps: bool,
+    lines: Arc<Vec<Line<'static>>>,
+    spans: Vec<FlatCellSpan>,
+}
 
 struct TranscriptEntry {
     ts: i64,
@@ -81,20 +94,74 @@ struct TranscriptEntry {
     caches: [Option<CachedLines>; 2],
 }
 
+impl TranscriptEntry {
+    fn render_cached(
+        &mut self,
+        width: usize,
+        theme: &'static str,
+        timestamps: bool,
+        #[cfg(test)] render_count: &mut usize,
+    ) -> &[Line<'static>] {
+        let hit_slot = self.caches.iter().position(|slot| {
+            slot.as_ref().is_some_and(|c| {
+                c.rev == self.rev
+                    && c.width == width
+                    && c.theme == theme
+                    && c.timestamps == timestamps
+            })
+        });
+        let slot_idx = match hit_slot {
+            Some(0) => 0,
+            Some(1) => {
+                self.caches.swap(0, 1);
+                0
+            }
+            _ => {
+                let mut lines = self.cell.lines(width);
+                if timestamps && let Some(first) = lines.first_mut() {
+                    first.spans.insert(
+                        0,
+                        Span::styled(format!("[{}] ", stamp(self.ts)), style::dim()),
+                    );
+                }
+                #[cfg(test)]
+                {
+                    *render_count += 1;
+                }
+                self.caches[1] = self.caches[0].take();
+                self.caches[0] = Some(CachedLines {
+                    rev: self.rev,
+                    width,
+                    theme,
+                    timestamps,
+                    lines,
+                });
+                0
+            }
+        };
+        self.caches[slot_idx]
+            .as_ref()
+            .map(|c| c.lines.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
 /// Transcript cells with their timestamps; rendered according to the
 /// `/timestamps` toggle, with two-slot per-cell `(rev, width, theme, timestamps)`
-/// rendered line caching so idle redraws and `Ctrl+T` toggles avoid re-parsing markdown/wrapping.
+/// rendered line caching and incremental flat-cache cell spans so streaming
+/// updates only touch changed/appended tail cells.
 #[derive(Default)]
 struct Transcript {
     entries: Vec<TranscriptEntry>,
     timestamps: bool,
     next_rev: u64,
     live_cache: markdown::StreamingCache,
-    /// Two-slot cache of flattened display lines when `live` is empty and no cell rev changed.
-    flat_caches: [Option<(FlatCacheKey, Arc<Vec<Line<'static>>>)>; 2],
-    flat_cache_lines: Arc<Vec<Line<'static>>>,
+    /// Two-slot incremental cache of flattened display lines indexed by per-cell spans.
+    flat_caches: [Option<FlatCacheSlot>; 2],
     #[cfg(test)]
     cell_render_count: usize,
+    #[cfg(test)]
+    flat_line_clone_count: usize,
 }
 
 fn stamp(ts: i64) -> String {
@@ -202,7 +269,6 @@ impl Transcript {
 
     fn alloc_rev(&mut self) -> u64 {
         self.next_rev = self.next_rev.wrapping_add(1);
-        self.flat_caches = [None, None];
         self.next_rev
     }
 
@@ -368,7 +434,6 @@ impl Transcript {
     fn clear(&mut self) {
         self.entries.clear();
         self.flat_caches = [None, None];
-        self.flat_cache_lines = Arc::new(Vec::new());
         self.live_cache.clear();
     }
     /// Drop the newest user message and everything after it; returns whether a
@@ -381,7 +446,6 @@ impl Transcript {
         {
             Some(at) => {
                 self.entries.truncate(at);
-                self.flat_caches = [None, None];
                 true
             }
             None => false,
@@ -396,7 +460,6 @@ impl Transcript {
         }
     }
     fn split_off(&mut self, at: usize) -> Vec<(i64, Cell)> {
-        self.flat_caches = [None, None];
         self.entries
             .split_off(at)
             .into_iter()
@@ -474,89 +537,137 @@ impl Transcript {
         hits
     }
 
-    fn ensure_flat_cache(&mut self, width: usize, theme: &'static str) {
-        let timestamps = self.timestamps;
-        let flat_key = (self.next_rev, width, theme, timestamps, self.entries.len());
-        if let Some((_, lines)) = &self.flat_caches[0]
-            && self.flat_caches[0]
-                .as_ref()
-                .is_some_and(|(k, _)| *k == flat_key)
-        {
-            self.flat_cache_lines = Arc::clone(lines);
-            return;
-        }
-        if self.flat_caches[1]
-            .as_ref()
-            .is_some_and(|(k, _)| *k == flat_key)
-        {
-            self.flat_caches.swap(0, 1);
-            if let Some((_, lines)) = &self.flat_caches[0] {
-                self.flat_cache_lines = Arc::clone(lines);
+    fn append_flat_entries(
+        lines_vec: &mut Vec<Line<'static>>,
+        spans: &mut Vec<FlatCellSpan>,
+        entries_tail: &mut [TranscriptEntry],
+        (width, theme, timestamps): (usize, &'static str, bool),
+        #[cfg(test)] render_count: &mut usize,
+        #[cfg(test)] clone_count: &mut usize,
+    ) {
+        for entry in entries_tail {
+            let cell_lines = entry.render_cached(
+                width,
+                theme,
+                timestamps,
+                #[cfg(test)]
+                render_count,
+            );
+            let start = lines_vec.len();
+            lines_vec.extend_from_slice(cell_lines);
+            #[cfg(test)]
+            {
+                *clone_count += cell_lines.len();
             }
-            return;
-        }
-
-        let mut out = Vec::with_capacity(self.entries.len() * 2 + 4);
-        for entry in &mut self.entries {
-            let hit_slot = entry.caches.iter().position(|slot| {
-                slot.as_ref().is_some_and(|c| {
-                    c.rev == entry.rev
-                        && c.width == width
-                        && c.theme == theme
-                        && c.timestamps == timestamps
-                })
+            let end = lines_vec.len();
+            spans.push(FlatCellSpan {
+                rev: entry.rev,
+                start,
+                end,
             });
-            let slot_idx = match hit_slot {
-                Some(0) => 0,
-                Some(1) => {
-                    entry.caches.swap(0, 1);
-                    0
-                }
-                _ => {
-                    let mut lines = entry.cell.lines(width);
-                    if timestamps && let Some(first) = lines.first_mut() {
-                        first.spans.insert(
-                            0,
-                            Span::styled(format!("[{}] ", stamp(entry.ts)), style::dim()),
-                        );
-                    }
-                    #[cfg(test)]
-                    {
-                        self.cell_render_count += 1;
-                    }
-                    entry.caches[1] = entry.caches[0].take();
-                    entry.caches[0] = Some(CachedLines {
-                        rev: entry.rev,
-                        width,
-                        theme,
-                        timestamps,
-                        lines,
-                    });
-                    0
-                }
-            };
-            if let Some(c) = &entry.caches[slot_idx] {
-                out.extend(c.lines.iter().cloned());
-            }
         }
-        let arc = Arc::new(out);
-        self.flat_caches[1] = self.flat_caches[0].take();
-        self.flat_caches[0] = Some((flat_key, Arc::clone(&arc)));
-        self.flat_cache_lines = arc;
     }
 
-    /// Borrow rendered display lines without cloning `flat_cache_lines` or
+    fn ensure_flat_cache(&mut self, width: usize, theme: &'static str) {
+        let timestamps = self.timestamps;
+        let matches = |slot: &Option<FlatCacheSlot>| {
+            slot.as_ref()
+                .is_some_and(|s| s.width == width && s.theme == theme && s.timestamps == timestamps)
+        };
+        if !matches(&self.flat_caches[0]) {
+            if matches(&self.flat_caches[1]) {
+                self.flat_caches.swap(0, 1);
+            } else {
+                self.flat_caches[1] = self.flat_caches[0].take();
+                self.flat_caches[0] = Some(FlatCacheSlot {
+                    width,
+                    theme,
+                    timestamps,
+                    lines: Arc::new(Vec::with_capacity(self.entries.len() * 2 + 4)),
+                    spans: Vec::with_capacity(self.entries.len()),
+                });
+            }
+        }
+
+        let slot = self.flat_caches[0]
+            .as_mut()
+            .expect("active flat cache slot");
+        let prefix_entries = slot
+            .spans
+            .iter()
+            .zip(self.entries.iter())
+            .take_while(|(span, entry)| span.rev == entry.rev)
+            .count();
+        if prefix_entries == slot.spans.len() && prefix_entries == self.entries.len() {
+            return;
+        }
+
+        let keep_lines = if prefix_entries == 0 {
+            0
+        } else {
+            slot.spans[prefix_entries - 1].end
+        };
+        slot.spans.truncate(prefix_entries);
+
+        let entries_tail = &mut self.entries[prefix_entries..];
+        let key = (width, theme, timestamps);
+        #[cfg(test)]
+        let render_count = &mut self.cell_render_count;
+        #[cfg(test)]
+        let clone_count = &mut self.flat_line_clone_count;
+
+        if let Some(lines_vec) = Arc::get_mut(&mut slot.lines) {
+            lines_vec.truncate(keep_lines);
+            Self::append_flat_entries(
+                lines_vec,
+                &mut slot.spans,
+                entries_tail,
+                key,
+                #[cfg(test)]
+                render_count,
+                #[cfg(test)]
+                clone_count,
+            );
+        } else {
+            let mut next_vec = Vec::with_capacity(keep_lines + entries_tail.len() * 2 + 4);
+            next_vec.extend_from_slice(&slot.lines[..keep_lines]);
+            #[cfg(test)]
+            {
+                *clone_count += keep_lines;
+            }
+            Self::append_flat_entries(
+                &mut next_vec,
+                &mut slot.spans,
+                entries_tail,
+                key,
+                #[cfg(test)]
+                render_count,
+                #[cfg(test)]
+                clone_count,
+            );
+            slot.lines = Arc::new(next_vec);
+        }
+    }
+
+    fn flat_cache_slice(&self) -> &[Line<'static>] {
+        self.flat_caches[0]
+            .as_ref()
+            .map(|s| s.lines.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Borrow rendered display lines without cloning `flat_caches` or
     /// committed streaming blocks.
     fn display_segments(&mut self, live: &str, width: usize) -> [&[Line<'static>]; 3] {
         let theme = style::current_theme();
         self.ensure_flat_cache(width, theme);
         if live.is_empty() {
             self.live_cache.clear();
-            return [self.flat_cache_lines.as_slice(), &[], &[]];
+            return [self.flat_cache_slice(), &[], &[]];
         }
         self.live_cache.update(live, width, theme);
         [
-            self.flat_cache_lines.as_slice(),
+            self.flat_cache_slice(),
             self.live_cache.committed_lines.as_slice(),
             self.live_cache.tail_lines.as_slice(),
         ]
@@ -568,17 +679,23 @@ impl Transcript {
     fn display_lines(&mut self, live: &str, width: usize) -> Arc<Vec<Line<'static>>> {
         let theme = style::current_theme();
         self.ensure_flat_cache(width, theme);
+        let flat_arc = Arc::clone(
+            &self.flat_caches[0]
+                .as_ref()
+                .expect("active flat cache slot")
+                .lines,
+        );
         if live.is_empty() {
             self.live_cache.clear();
-            return Arc::clone(&self.flat_cache_lines);
+            return flat_arc;
         }
         self.live_cache.update(live, width, theme);
         let mut out = Vec::with_capacity(
-            self.flat_cache_lines.len()
+            flat_arc.len()
                 + self.live_cache.committed_lines.len()
                 + self.live_cache.tail_lines.len(),
         );
-        out.extend(self.flat_cache_lines.iter().cloned());
+        out.extend(flat_arc.iter().cloned());
         out.extend(self.live_cache.committed_lines.iter().cloned());
         out.extend(self.live_cache.tail_lines.iter().cloned());
         Arc::new(out)
@@ -16520,5 +16637,186 @@ mod keymap_tests {
             .any(|r| r.value == "custommock/m3");
         assert!(found_refreshed);
         std::fs::remove_dir_all(paths.config_dir.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn incremental_transcript_cache_avoids_cloning_earlier_cells_and_preserves_parity() {
+        let mut t = Transcript::new();
+        for i in 0..5 {
+            t.push_user(format!("user turn {i}"));
+            t.push_assistant(format!(
+                "assistant turn {i} with [link](https://example.com/{i}) and\n\n- bullet a\n- bullet b"
+            ));
+        }
+        t.start_exec(42, "echo stream".into());
+
+        // Initial render populates all 11 cells and records prefix line spans.
+        let initial_len = t.display_segments("", 80)[0].len();
+        assert_eq!(t.cell_render_count, 11);
+        let baseline_clones = t.flat_line_clone_count;
+        assert_eq!(baseline_clones, initial_len);
+        let earlier_cell_lines = t.flat_caches[0].as_ref().unwrap().spans[9].end;
+        assert!(earlier_cell_lines >= 20, "expected substantial prefix");
+
+        // Stream 10 chunks into the tail exec cell: earlier 10 cells must not be
+        // re-rendered or re-cloned on any chunk.
+        for step in 1..=10 {
+            let renders_before = t.cell_render_count;
+            let clones_before = t.flat_line_clone_count;
+            t.append_exec_chunk(
+                42,
+                freedas_tools::BashOutputChunk::Stdout(format!("chunk line {step}\n")),
+            );
+            let segs_len = t.display_segments("", 80)[0].len();
+            let tail_span = t.flat_caches[0].as_ref().unwrap().spans[10];
+            let tail_lines = tail_span.end - tail_span.start;
+            assert_eq!(tail_span.start, earlier_cell_lines);
+            assert_eq!(segs_len, tail_span.end);
+            assert_eq!(
+                t.cell_render_count - renders_before,
+                1,
+                "only the active exec cell should re-render on chunk {step}"
+            );
+            assert_eq!(
+                t.flat_line_clone_count - clones_before,
+                tail_lines,
+                "earlier cells must not be cloned on chunk {step}"
+            );
+        }
+
+        // Finish exec and push a follow-up assistant cell: earlier cells still untouched.
+        let renders_before_finish = t.cell_render_count;
+        let clones_before_finish = t.flat_line_clone_count;
+        t.finish_exec(42, Some(0), false, None);
+        let _ = t.display_segments("", 80);
+        let tail_span_done = t.flat_caches[0].as_ref().unwrap().spans[10];
+        assert_eq!(t.cell_render_count - renders_before_finish, 1);
+        assert_eq!(
+            t.flat_line_clone_count - clones_before_finish,
+            tail_span_done.end - tail_span_done.start
+        );
+
+        let renders_before_push = t.cell_render_count;
+        let clones_before_push = t.flat_line_clone_count;
+        t.push_assistant("after stream `src/main.rs`".into());
+        let segs_len_after_push = t.display_segments("", 80)[0].len();
+        let pushed_span = t.flat_caches[0].as_ref().unwrap().spans[11];
+        assert_eq!(pushed_span.start, tail_span_done.end);
+        assert_eq!(segs_len_after_push, pushed_span.end);
+        assert_eq!(t.cell_render_count - renders_before_push, 1);
+        assert_eq!(
+            t.flat_line_clone_count - clones_before_push,
+            pushed_span.end - pushed_span.start
+        );
+
+        // Full parity check against an uncached Transcript built from scratch,
+        // including search hits and timestamps toggle.
+        let mut fresh = Transcript::new();
+        for e in &t.entries {
+            let cloned_cell = match &e.cell {
+                Cell::User(s) => Cell::User(s.clone()),
+                Cell::Assistant(s) => Cell::Assistant(s.clone()),
+                Cell::Tool(tl) => Cell::Tool(cell::Tool {
+                    name: tl.name.clone(),
+                    ok: tl.ok,
+                    output: tl.output.clone(),
+                    diff: tl.diff.clone(),
+                    kind: tl.kind.clone(),
+                    files: tl.files.clone(),
+                }),
+                Cell::Exec(ex) => Cell::Exec(cell::Exec {
+                    id: ex.id,
+                    command: ex.command.clone(),
+                    output: ex.output.clone(),
+                    exit_code: ex.exit_code,
+                    cancelled: ex.cancelled,
+                    finished: ex.finished,
+                }),
+                Cell::Error(s) => Cell::Error(s.clone()),
+                Cell::Notice(s) => Cell::Notice(s.clone()),
+                Cell::Reasoning(s) => Cell::Reasoning(s.clone()),
+            };
+            fresh.push_entry(e.ts, cloned_cell);
+        }
+        assert_eq!(t.display_lines("", 80), fresh.display_lines("", 80));
+        assert_eq!(
+            t.find_display_hits("chunk line 7", 80),
+            fresh.find_display_hits("chunk line 7", 80)
+        );
+        assert_eq!(
+            t.find_display_hits("example.com", 80),
+            fresh.find_display_hits("example.com", 80)
+        );
+
+        // Timestamps toggle & interior cell update preserve prefix and parity.
+        t.timestamps = true;
+        fresh.timestamps = true;
+        assert_eq!(t.display_lines("", 80), fresh.display_lines("", 80));
+        t.timestamps = false;
+        fresh.timestamps = false;
+        // Switching back hits slot 1 with zero extra renders or clones!
+        let r_ts = t.cell_render_count;
+        let c_ts = t.flat_line_clone_count;
+        let _ = t.display_segments("", 80);
+        assert_eq!(t.cell_render_count, r_ts);
+        assert_eq!(t.flat_line_clone_count, c_ts);
+
+        // Truncating user tail drops only suffix lines with zero extra renders or clones.
+        let r_trunc = t.cell_render_count;
+        let c_trunc = t.flat_line_clone_count;
+        assert!(t.truncate_user_tail());
+        assert!(fresh.truncate_user_tail());
+        let segs_trunc = t.display_segments("", 80);
+        assert_eq!(segs_trunc[0], fresh.display_segments("", 80)[0]);
+        assert_eq!(t.cell_render_count, r_trunc);
+        assert_eq!(t.flat_line_clone_count, c_trunc);
+    }
+
+    #[test]
+    fn incremental_transcript_cache_handles_interior_tool_completion_and_osc8_parity() {
+        let mut t = Transcript::new();
+        t.push_user("run tool".into());
+        t.push_tool(cell::Tool::running("read".into()));
+        t.push("working...".into());
+        let _ = t.display_segments("", 72);
+
+        let before_renders = t.cell_render_count;
+        let before_clones = t.flat_line_clone_count;
+        t.complete_tool_with(
+            "read",
+            true,
+            "file:///tmp/demo.rs https://example.com/docs",
+            None,
+            None,
+            vec![],
+        );
+        let _ = t.display_segments("", 72);
+        // Only the completed tool cell re-renders; the trailing notice hits its per-cell cache;
+        // cell 0 (user) is untouched in the flat cache.
+        assert_eq!(t.cell_render_count - before_renders, 1);
+        let spans = &t.flat_caches[0].as_ref().unwrap().spans;
+        assert_eq!(spans.len(), 3);
+        let updated_suffix_lines =
+            (spans[1].end - spans[1].start) + (spans[2].end - spans[2].start);
+        assert_eq!(
+            t.flat_line_clone_count - before_clones,
+            updated_suffix_lines
+        );
+
+        let segs = t.display_segments("", 72);
+        let term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 12)).unwrap();
+        let mut term = term;
+        term.draw(|f| {
+            view::draw_pane_segments_with_links(f, f.area(), &segs, 0, None);
+        })
+        .unwrap();
+        let buf_text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_text.contains("https://example.com/docs"), "{buf_text}");
     }
 }

@@ -64,6 +64,141 @@ fn ensure_idle(s: &AppState, id: &str) -> Result<(), ApiError> {
 type SteerQueue = Arc<std::sync::Mutex<std::collections::VecDeque<freedas_session::SteerMessage>>>;
 type SteerMap = Arc<std::sync::Mutex<std::collections::HashMap<String, SteerQueue>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WatchedPathStamp {
+    Missing,
+    #[cfg(unix)]
+    File {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        ino: u64,
+        ctime: i64,
+        ctime_nsec: i64,
+    },
+    #[cfg(not(unix))]
+    File {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    },
+}
+
+fn stamp_watched_path(path: &std::path::Path) -> WatchedPathStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let len = meta.len();
+            let modified = meta.modified().ok();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                WatchedPathStamp::File {
+                    len,
+                    modified,
+                    ino: meta.ino(),
+                    ctime: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                WatchedPathStamp::File { len, modified }
+            }
+        }
+        Err(_) => WatchedPathStamp::Missing,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfigCacheKey {
+    explicit_config: Option<String>,
+    ancestors: bool,
+    profile_env: Option<String>,
+    model_env: Option<String>,
+    trust_env: Option<String>,
+    org_cache_second: Option<i64>,
+    watched: Vec<(std::path::PathBuf, WatchedPathStamp)>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedEffectiveConfig {
+    key: ConfigCacheKey,
+    config: freedas_core::config::Config,
+}
+
+fn capture_config_cache_key(paths: &Paths, disable_project: bool) -> ConfigCacheKey {
+    let explicit_config = std::env::var("FREEDAS_CONFIG").ok();
+    let ancestors = std::env::var("FREEDAS_CONFIG_ANCESTORS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let profile_env = std::env::var("FREEDAS_PROFILE").ok();
+    let model_env = std::env::var("FREEDAS_MODEL").ok();
+    let trust_env = std::env::var("FREEDAS_TRUST_PROJECT_CODE").ok();
+
+    let mut watched_paths = Vec::new();
+    let mut org_cache_second = None;
+    if let Some(explicit) = &explicit_config {
+        watched_paths.push(std::path::PathBuf::from(explicit));
+    } else {
+        watched_paths.push(std::path::PathBuf::from("/etc/freedas/freedas.json"));
+        watched_paths.push(std::path::PathBuf::from("/etc/freedas/freedas.jsonc"));
+        watched_paths.push(paths.global_config());
+        watched_paths.push(paths.config_dir.join("freedas.jsonc"));
+        let org_cache = paths.cache_dir.join("org-settings.json");
+        if matches!(
+            stamp_watched_path(&org_cache),
+            WatchedPathStamp::File { .. }
+        ) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(i64::MAX);
+            org_cache_second = Some(now);
+        }
+        watched_paths.push(org_cache);
+        watched_paths.push(paths.trusted_projects_file());
+        if !disable_project {
+            let mut dirs = Vec::new();
+            let mut cur = paths.project_root.clone();
+            loop {
+                dirs.push(cur.clone());
+                if !ancestors {
+                    break;
+                }
+                match cur.parent() {
+                    Some(parent) => cur = parent.to_path_buf(),
+                    None => break,
+                }
+            }
+            dirs.reverse();
+            for dir in &dirs {
+                watched_paths.push(dir.join("freedas.json"));
+                watched_paths.push(dir.join("freedas.jsonc"));
+            }
+            for dir in &dirs {
+                watched_paths.push(dir.join(".freedas").join("freedas.json"));
+                watched_paths.push(dir.join(".freedas").join("freedas.jsonc"));
+            }
+        }
+    }
+
+    let watched = watched_paths
+        .into_iter()
+        .map(|p| {
+            let stamp = stamp_watched_path(&p);
+            (p, stamp)
+        })
+        .collect();
+
+    ConfigCacheKey {
+        explicit_config,
+        ancestors,
+        profile_env,
+        model_env,
+        trust_env,
+        org_cache_second,
+        watched,
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Db>,
@@ -88,6 +223,10 @@ pub struct AppState {
     events: EventLog,
     /// Serializes config read-modify-write cycles.
     config_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Cached parsed config keyed by watched config path metadata + env inputs.
+    config_cache: Arc<std::sync::Mutex<Option<CachedEffectiveConfig>>>,
+    #[cfg(test)]
+    config_load_count: Arc<std::sync::atomic::AtomicUsize>,
     /// Config loading options (project config toggle, `--profile`, `--config` overrides).
     config_options: freedas_core::config::LoadOptions,
     /// Signalled on Ctrl-C / SIGTERM so open SSE streams exit promptly.
@@ -107,6 +246,9 @@ impl AppState {
             pending_questions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             events: EventLog::new(),
             config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_cache: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            config_load_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             config_options: freedas_core::config::LoadOptions {
                 disable_project: project_config_disabled(),
                 ..Default::default()
@@ -117,11 +259,35 @@ impl AppState {
 
     pub fn with_config_options(mut self, options: freedas_core::config::LoadOptions) -> Self {
         self.config_options = options;
+        self.invalidate_config_cache();
         self
     }
 
+    fn invalidate_config_cache(&self) {
+        if let Ok(mut guard) = self.config_cache.lock() {
+            *guard = None;
+        }
+    }
+
     fn load_config(&self) -> Result<freedas_core::config::Config, freedas_core::FreedasError> {
-        freedas_core::config::load_with_options(&self.paths, &self.config_options)
+        let key = capture_config_cache_key(&self.paths, self.config_options.disable_project);
+        if let Ok(guard) = self.config_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.key == key
+        {
+            return Ok(cached.config.clone());
+        }
+        #[cfg(test)]
+        self.config_load_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cfg = freedas_core::config::load_with_options(&self.paths, &self.config_options)?;
+        if let Ok(mut guard) = self.config_cache.lock() {
+            *guard = Some(CachedEffectiveConfig {
+                key,
+                config: cfg.clone(),
+            });
+        }
+        Ok(cfg)
     }
 
     fn effective_config(&self) -> freedas_core::config::Config {
@@ -2323,6 +2489,7 @@ async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> Api
     write_private_config(&path, &updated)
         .await
         .map_err(internal)?;
+    s.invalidate_config_cache();
     drop(_guard);
     get_config(State(s)).await
 }
@@ -4639,6 +4806,192 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn post_mcp_semantic_validation_rejects_invalid_names_and_configs() {
+        let (_dir, db, paths) = setup();
+        let jsonc_path = paths.project_root.join(".freedas").join("freedas.jsonc");
+        let server = app_with_auth(db, paths, Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        let invalid_payloads = [
+            // Invalid names: empty, whitespace, control, path chars.
+            r#"{"name":"","config":{"type":"local","command":["echo"]}}"#,
+            r#"{"name":"   ","config":{"type":"local","command":["echo"]}}"#,
+            r#"{"name":"bad name","config":{"type":"local","command":["echo"]}}"#,
+            r#"{"name":" bad","config":{"type":"local","command":["echo"]}}"#,
+            "{\"name\":\"bad\\nname\",\"config\":{\"type\":\"local\",\"command\":[\"echo\"]}}",
+            r#"{"name":".","config":{"type":"local","command":["echo"]}}"#,
+            r#"{"name":"..","config":{"type":"local","command":["echo"]}}"#,
+            r#"{"name":"../escape","config":{"type":"local","command":["echo"]}}"#,
+            r#"{"name":"a/b","config":{"type":"local","command":["echo"]}}"#,
+            r#"{"name":"a\\b","config":{"type":"local","command":["echo"]}}"#,
+            r#"{"name":"/abs","config":{"type":"local","command":["echo"]}}"#,
+            // Invalid config shape / missing transport / unknown type.
+            r#"{"name":"no-cfg"}"#,
+            r#"{"name":"null-cfg","config":null}"#,
+            r#"{"name":"empty-cfg","config":{}}"#,
+            r#"{"name":"bad-type","config":{"type":"websocket","url":"https://93.184.216.34/mcp"}}"#,
+            // Local transport semantic invariants.
+            r#"{"name":"local-no-cmd","config":{"type":"local"}}"#,
+            r#"{"name":"local-empty-cmd","config":{"type":"local","command":[]}}"#,
+            r#"{"name":"local-empty-cmd0","config":{"type":"local","command":["","arg"]}}"#,
+            r#"{"name":"local-blank-cmd0","config":{"type":"local","command":["   "]}}"#,
+            r#"{"name":"local-with-url","config":{"type":"local","command":["echo"],"url":"https://93.184.216.34/mcp"}}"#,
+            // Remote transport semantic invariants.
+            r#"{"name":"remote-no-url","config":{"type":"remote"}}"#,
+            r#"{"name":"remote-empty-url","config":{"type":"remote","url":""}}"#,
+            r#"{"name":"remote-bad-url","config":{"type":"remote","url":"not-a-url"}}"#,
+            r#"{"name":"remote-ftp-url","config":{"type":"remote","url":"ftp://93.184.216.34/mcp"}}"#,
+            r#"{"name":"remote-http-nonloopback","config":{"type":"remote","url":"http://93.184.216.34/mcp"}}"#,
+            r#"{"name":"remote-ws-url","config":{"type":"remote","url":" https://93.184.216.34/mcp"}}"#,
+            r#"{"name":"remote-with-cmd","config":{"type":"remote","url":"https://93.184.216.34/mcp","command":["echo"]}}"#,
+            // Conflicting or invalid implicit transport & timeout.
+            r#"{"name":"both-transports","config":{"url":"https://93.184.216.34/mcp","command":["echo"]}}"#,
+            r#"{"name":"zero-timeout","config":{"type":"local","command":["echo"],"timeout_ms":0}}"#,
+        ];
+
+        for payload in invalid_payloads {
+            let (st, resp) = send(&server, "POST", "/mcp", Some(payload), &hdr).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "payload={payload} resp={resp}");
+            assert!(
+                resp["error"].as_str().is_some_and(|e| !e.is_empty()),
+                "{resp}"
+            );
+            assert!(
+                !jsonc_path.exists(),
+                "invalid payload must not write config: {payload}"
+            );
+        }
+
+        // Valid remote loopback endpoint succeeds and writes config.
+        let (st, resp) = send(
+            &server,
+            "POST",
+            "/mcp",
+            Some(r#"{"name":"valid-remote","config":{"type":"remote","url":"http://127.0.0.1:4321/mcp","timeout_ms":5000}}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert!(jsonc_path.exists());
+    }
+
+    #[tokio::test]
+    async fn effective_config_caches_unchanged_files_and_picks_up_edits_and_mutations() {
+        let (_dir, db, paths) = setup();
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        let global_cfg = paths.config_dir.join("freedas.jsonc");
+        std::fs::write(&global_cfg, "{\n  \"theme\": \"dark\"\n}\n").expect("write global");
+
+        let state = AppState::new(db, paths.clone());
+        let server = router(state.clone(), Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        // First request loads from disk; repeated requests hit cache without re-parsing.
+        let (st, body1) = send(&server, "GET", "/config", None, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body1["theme"], "dark");
+        assert_eq!(
+            state
+                .config_load_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        for path in ["/config", "/provider", "/model", "/mcp"] {
+            let (st, _) = send(&server, "GET", path, None, &[]).await;
+            assert_eq!(st, StatusCode::OK, "GET {path}");
+        }
+        assert_eq!(
+            state
+                .config_load_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "unchanged config files must not trigger re-reading/re-parsing"
+        );
+
+        // External edit on disk (even with a different value of the same length) invalidates cache.
+        std::fs::write(&global_cfg, "{\n  \"theme\": \"warm\"\n}\n").expect("rewrite global");
+        let (st, body2) = send(&server, "GET", "/config", None, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body2["theme"], "warm");
+        assert_eq!(
+            state
+                .config_load_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+
+        // Creating a project config file invalidates cache and merges project layer.
+        let proj_jsonc = paths.project_root.join(".freedas").join("freedas.jsonc");
+        std::fs::create_dir_all(proj_jsonc.parent().unwrap()).expect("mkdir .freedas");
+        std::fs::write(&proj_jsonc, "{\n  \"variant\": \"high\"\n}\n").expect("write proj");
+        let (st, body3) = send(&server, "GET", "/config", None, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body3["variant"], "high");
+        assert_eq!(
+            state
+                .config_load_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+
+        // PATCH /config invalidates and picks up the new global value immediately.
+        let (st, patched) = send(
+            &server,
+            "PATCH",
+            "/config",
+            Some(r#"{"theme":"light"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["theme"], "light");
+        assert_eq!(
+            state
+                .config_load_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
+        // Subsequent GET hits cache again.
+        let (st, body4) = send(&server, "GET", "/config", None, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body4["theme"], "light");
+        assert_eq!(
+            state
+                .config_load_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
+
+        // POST /mcp invalidates cache so GET /mcp sees the newly added server immediately.
+        let (st, mcp_resp) = send(
+            &server,
+            "POST",
+            "/mcp",
+            Some(r#"{"name":"cached-check","config":{"type":"local","command":["echo","ok"]}}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{mcp_resp}");
+        let (st, list_body) = send(&server, "GET", "/mcp", None, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            list_body
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == "cached-check"),
+            "{list_body}"
+        );
+        assert_eq!(
+            state
+                .config_load_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            5
+        );
+    }
+
+    #[tokio::test]
     async fn get_mcp_scopes_status_to_workspace_paths() {
         let (_dir_a, db_a, paths_a) = setup();
         let (_dir_b, db_b, paths_b) = setup();
@@ -5739,20 +6092,57 @@ struct AddMcp {
     config: Value,
 }
 
+fn validate_mcp_server_name(raw: &str) -> Result<&str, String> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err("name required".into());
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "invalid mcp server name: whitespace and control characters are not allowed".into(),
+        );
+    }
+    if raw == "."
+        || raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+        || std::path::Path::new(raw).is_absolute()
+    {
+        return Err(format!("invalid mcp server name: {raw:?}"));
+    }
+    Ok(raw)
+}
+
+fn validate_mcp_command(cmd: &[String]) -> Result<(), String> {
+    if cmd.is_empty() {
+        return Err("local mcp server requires non-empty command".into());
+    }
+    if cmd[0].trim().is_empty() {
+        return Err("local mcp command[0] cannot be empty".into());
+    }
+    if cmd.iter().any(|arg| arg.contains('\0')) {
+        return Err("local mcp command cannot contain NUL bytes".into());
+    }
+    Ok(())
+}
+
+async fn validate_mcp_url(url: &str) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Err("remote mcp server requires non-empty url".into());
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("mcp url cannot contain whitespace or control characters".into());
+    }
+    mcp_url_allowed(url).await
+}
+
 /// Merge one server into the project config's `mcp` map while preserving
 /// existing JSONC comments and enforcing `0600` permissions.
 async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResult {
-    let name = body.name.trim();
-    if name.is_empty() {
-        return Err(bad_request("name required"));
-    }
-    let entry = if body.config.is_null() {
-        json!({})
-    } else if body.config.is_object() {
-        body.config
-    } else {
+    let name = validate_mcp_server_name(&body.name).map_err(bad_request)?;
+    if !body.config.is_object() {
         return Err(bad_request("config must be a JSON object"));
-    };
+    }
+    let entry = body.config;
     let unknown = freedas_core::config::check_unknown_fields(&json!({ "mcp": { name: &entry } }));
     if !unknown.is_empty() {
         return Err(bad_request(format!(
@@ -5763,10 +6153,56 @@ async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResu
     let parsed_cfg: freedas_core::config::McpServerConfig =
         serde_json::from_value(entry.clone())
             .map_err(|error| bad_request(format!("invalid mcp config: {error}")))?;
-    // A registered URL makes the server dial it; refuse endpoints that point
-    // at internal infrastructure before the config is written.
-    if let Some(url) = parsed_cfg.url.as_deref() {
-        mcp_url_allowed(url).await.map_err(bad_request)?;
+    if parsed_cfg.timeout_ms == 0 {
+        return Err(bad_request("mcp timeout_ms must be greater than 0"));
+    }
+    if parsed_cfg
+        .cwd
+        .as_deref()
+        .is_some_and(|cwd| cwd.trim().is_empty() || cwd.contains('\0'))
+    {
+        return Err(bad_request("mcp cwd cannot be empty or contain NUL bytes"));
+    }
+    match parsed_cfg.server_type.as_deref() {
+        Some("local") => {
+            if parsed_cfg.url.is_some() {
+                return Err(bad_request("local mcp server cannot specify url"));
+            }
+            let Some(cmd) = parsed_cfg.command.as_deref() else {
+                return Err(bad_request("local mcp server requires non-empty command"));
+            };
+            validate_mcp_command(cmd).map_err(bad_request)?;
+        }
+        Some("remote") => {
+            if parsed_cfg.command.is_some() {
+                return Err(bad_request("remote mcp server cannot specify command"));
+            }
+            let Some(url) = parsed_cfg.url.as_deref() else {
+                return Err(bad_request("remote mcp server requires url"));
+            };
+            validate_mcp_url(url).await.map_err(bad_request)?;
+        }
+        Some(other) => {
+            return Err(bad_request(format!(
+                "invalid mcp type `{other}`: expected \"local\" or \"remote\""
+            )));
+        }
+        None => match (parsed_cfg.url.as_deref(), parsed_cfg.command.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(bad_request(
+                    "mcp config cannot specify both url and command",
+                ));
+            }
+            (None, None) => {
+                return Err(bad_request("mcp config requires either url or command"));
+            }
+            (Some(url), None) => {
+                validate_mcp_url(url).await.map_err(bad_request)?;
+            }
+            (None, Some(cmd)) => {
+                validate_mcp_command(cmd).map_err(bad_request)?;
+            }
+        },
     }
     let _guard = s.config_lock.lock().await;
     let root = &s.paths.project_root;
@@ -5808,6 +6244,7 @@ async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResu
     write_private_config(&path, &updated)
         .await
         .map_err(internal)?;
+    s.invalidate_config_cache();
     Ok(Json(json!({"ok": true, "path": path})))
 }
 
