@@ -65,6 +65,26 @@ fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Cached
     &CACHE
 }
 
+fn evict_cached_server(server: &McpServer) {
+    let mut guard = cache().lock().expect("mcp cache");
+    guard.retain(|_, entry| {
+        !std::ptr::eq(
+            std::sync::Arc::as_ptr(&entry.server),
+            server as *const McpServer,
+        ) && !entry.server.client.is_closed()
+    });
+}
+
+fn is_dead_transport_error(err: &rmcp::service::ServiceError) -> bool {
+    matches!(
+        err,
+        rmcp::service::ServiceError::TransportSend(_)
+            | rmcp::service::ServiceError::TransportClosed
+            | rmcp::service::ServiceError::Cancelled { .. }
+            | rmcp::service::ServiceError::Timeout { .. }
+    )
+}
+
 /// Last observed connection/listing status per configured server (covering
 /// direct connections outside `cached_connect` as well as last error messages).
 #[derive(Debug, Clone)]
@@ -273,12 +293,19 @@ async fn cached_connect_with_approval_in(
 ) -> Result<std::sync::Arc<McpServer>, String> {
     let key = config_key(cfg);
     let ckey = cache_key(paths, name);
-    let hit = cache()
-        .lock()
-        .expect("mcp cache")
-        .get(&ckey)
-        .filter(|c| c.config_key == key)
-        .map(|c| c.server.clone());
+    let hit = {
+        let mut guard = cache().lock().expect("mcp cache");
+        if let Some(entry) = guard.get(&ckey) {
+            if entry.config_key == key && !entry.server.client.is_closed() {
+                Some(entry.server.clone())
+            } else {
+                guard.remove(&ckey);
+                None
+            }
+        } else {
+            None
+        }
+    };
     if let Some(server) = hit {
         return Ok(server);
     }
@@ -865,21 +892,28 @@ pub async fn connect_http_with_handler(
 }
 
 /// Run one MCP call with the server's `timeout_ms` bound (`0` = none). On
-/// timeout the session is cancelled so a hung server cannot stall the run.
-async fn guarded_call<T, E: std::fmt::Display>(
+/// timeout or dead transport error the session is cancelled and evicted from
+/// the cache so subsequent calls reconnect cleanly.
+async fn guarded_call<T>(
     server: &McpServer,
     op: &str,
-    future: impl Future<Output = Result<T, E>>,
+    future: impl Future<Output = Result<T, rmcp::service::ServiceError>>,
 ) -> Result<T, String> {
+    let handle_err = |e: rmcp::service::ServiceError| -> String {
+        if is_dead_transport_error(&e) || server.client.is_closed() {
+            server.client.cancellation_token().cancel();
+            evict_cached_server(server);
+        }
+        format!("{}: {op}: {e}", server.name)
+    };
     if server.timeout_ms == 0 {
-        return future
-            .await
-            .map_err(|e| format!("{}: {op}: {e}", server.name));
+        return future.await.map_err(handle_err);
     }
     match tokio::time::timeout(std::time::Duration::from_millis(server.timeout_ms), future).await {
-        Ok(result) => result.map_err(|e| format!("{}: {op}: {e}", server.name)),
+        Ok(result) => result.map_err(handle_err),
         Err(_) => {
             server.client.cancellation_token().cancel();
+            evict_cached_server(server);
             Err(format!(
                 "{}: {op}: timed out after {}ms",
                 server.name, server.timeout_ms
@@ -1230,9 +1264,9 @@ pub fn status_from_config(config: &freedas_core::config::Config) -> Vec<ServerSt
         .iter()
         .map(|(name, cfg)| {
             let key = config_key(cfg);
-            let cached = cache
-                .values()
-                .find(|c| c.server_name == *name && c.config_key == key);
+            let cached = cache.values().find(|c| {
+                c.server_name == *name && c.config_key == key && !c.server.client.is_closed()
+            });
             let live = runtime
                 .values()
                 .find(|r| r.server_name == *name && r.config_key == key);
@@ -1273,9 +1307,9 @@ pub fn status_from_config_with_paths(
         .map(|(name, cfg)| {
             let ckey = cache_key(paths, name);
             let key = config_key(cfg);
-            let cached = cache
-                .get(&ckey)
-                .filter(|c| c.data_dir == paths.data_dir && c.config_key == key);
+            let cached = cache.get(&ckey).filter(|c| {
+                c.data_dir == paths.data_dir && c.config_key == key && !c.server.client.is_closed()
+            });
             let live = runtime
                 .get(&ckey)
                 .filter(|r| r.data_dir == paths.data_dir && r.config_key == key);
@@ -1762,6 +1796,113 @@ for line in sys.stdin:
         assert_eq!(broken_status.state, "error");
         assert!(broken_status.error.is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn timeout_and_dead_transport_evict_cache_and_reconnect_cleanly() {
+        if !have_python() {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let server_script = r#"
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "evict-mock", "version": "1.0"},
+        }
+    elif method == "tools/list":
+        result = {
+            "tools": [{
+                "name": "ping",
+                "description": "Ping",
+                "inputSchema": {"type": "object", "properties": {"hang": {"type": "boolean"}}},
+            }]
+        }
+    elif method == "tools/call":
+        args = msg.get("params", {}).get("arguments") or {}
+        if args.get("hang"):
+            time.sleep(5)
+            sys.exit(0)
+        result = {"content": [{"type": "text", "text": "pong"}], "isError": False}
+    else:
+        if ident is None:
+            continue
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+"#;
+        let dir = unique_dir("evict-reconnect");
+        let paths = freedas_core::paths::Paths {
+            home: dir.join("home"),
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            bin_dir: dir.join("bin"),
+            project_root: dir.clone(),
+        };
+        let cfg = McpServerConfig {
+            command: Some(vec![
+                "python3".into(),
+                "-c".into(),
+                server_script.trim().into(),
+            ]),
+            timeout_ms: 250,
+            ..McpServerConfig::default()
+        };
+        let ckey = cache_key(&paths, "evict");
+
+        let srv1 = cached_connect_with_approval_in(&paths, "evict", &cfg, true, None)
+            .await
+            .unwrap();
+        let ok1 = call_tool(&srv1, "ping", serde_json::json!({"hang": false}))
+            .await
+            .unwrap();
+        assert_eq!(ok1["content"][0]["text"], "pong");
+
+        // Trigger timeout -> guarded_call cancels and evicts srv1 from cache.
+        let err = call_tool(&srv1, "ping", serde_json::json!({"hang": true}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(srv1.client.is_closed());
+        assert!(!cache().lock().expect("mcp cache").contains_key(&ckey));
+
+        // Reconnect gets a fresh live client and succeeds.
+        let srv2 = cached_connect_with_approval_in(&paths, "evict", &cfg, true, None)
+            .await
+            .unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&srv1, &srv2));
+        assert!(!srv2.client.is_closed());
+        let ok2 = call_tool(&srv2, "ping", serde_json::json!({"hang": false}))
+            .await
+            .unwrap();
+        assert_eq!(ok2["content"][0]["text"], "pong");
+
+        // Closing transport outside guarded_call is detected by cached_connect_with_approval_in.
+        srv2.client.cancellation_token().cancel();
+        let dead_err = call_tool(&srv2, "ping", serde_json::json!({"hang": false}))
+            .await
+            .unwrap_err();
+        assert!(!dead_err.is_empty());
+        let srv3 = cached_connect_with_approval_in(&paths, "evict", &cfg, true, None)
+            .await
+            .unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&srv2, &srv3));
+        let ok3 = call_tool(&srv3, "ping", serde_json::json!({"hang": false}))
+            .await
+            .unwrap();
+        assert_eq!(ok3["content"][0]["text"], "pong");
+
+        cache().lock().expect("mcp cache").remove(&ckey);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

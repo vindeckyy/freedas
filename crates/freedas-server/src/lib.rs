@@ -2214,8 +2214,13 @@ async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> Api
     let updated = if source.is_empty() && body.as_object().is_some_and(serde_json::Map::is_empty) {
         "{}\n".to_string()
     } else {
-        freedas_core::config::patch_jsonc_object(&source, &body)
-            .map_err(|error| bad_request(error.to_string()))?
+        let patched = freedas_core::config::patch_jsonc_object(&source, &body)
+            .map_err(|error| bad_request(error.to_string()))?;
+        if source.is_empty() && patched.trim().is_empty() {
+            "{}\n".to_string()
+        } else {
+            patched
+        }
     };
     let tmp = path.with_extension("jsonc.tmp");
     let write = async {
@@ -4126,6 +4131,7 @@ for line in sys.stdin:
             r#"{"router":{"budget_usd":-5}}"#,
             r#"{"sandbox":{"policy":"unrestricted"}}"#,
             r#"{"sandbox":{"network":"anything"}}"#,
+            r#"{"tui":{"notification_method":"beep"}}"#,
             r#"{"providers":{"mock":{"base_url":"http://127.0.0.1:8080/v1","wire_api":"grpc"}}}"#,
         ] {
             let (status, _) = send(&server, "PATCH", "/config", Some(invalid), &hdr).await;
@@ -4162,6 +4168,9 @@ for line in sys.stdin:
     #[tokio::test]
     async fn list_models_configured_includes_custom_provider_models() {
         let (_dir, db, paths) = setup();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let sid = db.create_session(&pid, "build", "hist", None).unwrap();
+        db.set_session_model(&sid, "mockprov", "m1", None).unwrap();
         std::fs::create_dir_all(&paths.config_dir).expect("config dir");
         std::fs::write(
             paths.global_config(),
@@ -4171,7 +4180,8 @@ for line in sys.stdin:
                 "providers": {
                     "mockprov": {
                         "base_url": "http://127.0.0.1:18080/v1",
-                        "wire_api": "chat"
+                        "wire_api": "chat",
+                        "models": ["explicit-m3"]
                     }
                 }
             }))
@@ -4183,16 +4193,18 @@ for line in sys.stdin:
         let (status, models) = send(&server, "GET", "/model?configured=true", None, &[]).await;
         assert_eq!(status, StatusCode::OK);
         let arr = models.as_array().expect("models array");
-        assert!(
-            arr.iter()
-                .any(|m| m["full_id"] == "mockprov/mock-1" && m["configured"] == true),
-            "{models}"
-        );
-        assert!(
-            arr.iter()
-                .any(|m| m["full_id"] == "mockprov/mock-small" && m["configured"] == true),
-            "{models}"
-        );
+        for expected in [
+            "mockprov/mock-1",
+            "mockprov/mock-small",
+            "mockprov/explicit-m3",
+            "mockprov/m1",
+        ] {
+            assert!(
+                arr.iter()
+                    .any(|m| m["full_id"] == expected && m["configured"] == true),
+                "missing {expected} in {models}"
+            );
+        }
     }
 }
 
@@ -4892,6 +4904,8 @@ async fn formatter_status() -> Json<Value> {
 struct ModelQuery {
     #[serde(default)]
     configured: Option<bool>,
+    #[serde(default)]
+    refresh: Option<bool>,
 }
 
 fn model_entry(model: &freedas_catalog::ModelInfo, configured: bool) -> Value {
@@ -4906,11 +4920,30 @@ fn model_entry(model: &freedas_catalog::ModelInfo, configured: bool) -> Value {
 
 async fn list_models(State(s): State<AppState>, Query(q): Query<ModelQuery>) -> Json<Value> {
     let cfg = s.effective_config();
-    let configured = freedas_provider::configured_catalog_with_home(
+    let history_models = if cfg.providers.is_empty() {
+        Vec::new()
+    } else {
+        s.db.distinct_session_models().unwrap_or_default()
+    };
+    let mut configured = freedas_provider::configured_catalog_with_extras(
         &s.paths.data_dir,
         Some(&s.paths.home),
         Some(&cfg),
+        history_models.iter().map(String::as_str),
     );
+    if q.refresh == Some(true) && !cfg.providers.is_empty() {
+        let discovered = freedas_provider::discover_configured_custom_models(
+            &s.paths.data_dir,
+            &cfg,
+            std::time::Duration::from_millis(400),
+        )
+        .await;
+        for m in discovered {
+            if freedas_catalog::get_model_parts(&configured, &m.provider, &m.id).is_none() {
+                configured.push(m);
+            }
+        }
+    }
     let configured_ids: std::collections::HashSet<(&str, &str)> = configured
         .iter()
         .map(|m| (m.provider.as_ref(), m.id.as_ref()))

@@ -634,6 +634,53 @@ impl Db {
         Ok(())
     }
 
+    /// Distinct `provider/id` model identifiers recorded across session history
+    /// (both current session pins and past assistant messages).
+    pub fn distinct_session_models(&self) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT model_provider, model_id FROM sessions WHERE model_provider IS NOT NULL AND model_id IS NOT NULL",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (prov, id) = row?;
+                let prov = prov.trim();
+                let id = id.trim();
+                if !prov.is_empty() && !id.is_empty() {
+                    let full = format!("{prov}/{id}");
+                    if seen.insert(full.clone()) {
+                        out.push(full);
+                    }
+                }
+            }
+        }
+        {
+            let mut stmt = conn.prepare("SELECT DISTINCT model FROM messages WHERE model != ''")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let (Some(prov), Some(id)) = (
+                        v.get("provider").and_then(|x| x.as_str()).map(str::trim),
+                        v.get("id").and_then(|x| x.as_str()).map(str::trim),
+                    )
+                    && !prov.is_empty()
+                    && !id.is_empty()
+                {
+                    let full = format!("{prov}/{id}");
+                    if seen.insert(full.clone()) {
+                        out.push(full);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Token and cost totals for one session.
     pub fn session_usage(&self, session_id: &str) -> Result<(i64, i64, f64)> {
         let conn = self.lock();

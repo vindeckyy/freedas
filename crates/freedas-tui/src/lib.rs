@@ -2474,29 +2474,40 @@ fn configured_catalog_for_tui(
     cfg: &Config,
     active_model: Option<&str>,
 ) -> Vec<freedas_catalog::ModelInfo> {
-    let mut models = match auth_snapshot {
-        Some(snap) => snap.configured_catalog_with_home(Some(&paths.home), Some(cfg)),
-        None => freedas_provider::configured_catalog_with_home(
+    configured_catalog_for_tui_with_extras(auth_snapshot, paths, cfg, active_model, &[])
+}
+
+fn merged_custom_history_models(cfg: &Config, db: &Db, seen: &[String]) -> Vec<String> {
+    let mut history = if cfg.providers.is_empty() {
+        Vec::new()
+    } else {
+        db.distinct_session_models().unwrap_or_default()
+    };
+    for m in seen {
+        if !history.contains(m) {
+            history.push(m.clone());
+        }
+    }
+    history
+}
+
+fn configured_catalog_for_tui_with_extras(
+    auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
+    paths: &Paths,
+    cfg: &Config,
+    active_model: Option<&str>,
+    extra_models: &[String],
+) -> Vec<freedas_catalog::ModelInfo> {
+    let extra_iter = extra_models.iter().map(String::as_str).chain(active_model);
+    match auth_snapshot {
+        Some(snap) => snap.configured_catalog_with_extras(Some(&paths.home), Some(cfg), extra_iter),
+        None => freedas_provider::configured_catalog_with_extras(
             &paths.data_dir,
             Some(&paths.home),
             Some(cfg),
+            extra_iter,
         ),
-    };
-    if let Some(pinned) = active_model
-        && let Some((prov, model_id)) = pinned.split_once('/')
-        && cfg.providers.contains_key(prov)
-        && cfg.provider_enabled(prov)
-        && freedas_catalog::get_model_parts(&models, prov, model_id).is_none()
-        && auth_snapshot.is_none_or(|snap| {
-            snap.active_status(Some(cfg))
-                .providers
-                .iter()
-                .any(|p| p.provider == prov && p.enabled && p.supports_chat && !p.expired)
-        })
-    {
-        models.push(freedas_catalog::model_info_for_discovered(prov, model_id));
     }
-    models
 }
 
 fn tui_sandbox_enabled(cfg: &Config) -> bool {
@@ -2518,9 +2529,40 @@ fn open_picker(
     active_model: Option<&str>,
     auth_snapshot: &freedas_provider::AuthSnapshot,
 ) -> popup::Picker {
+    open_picker_with_extras(
+        kind,
+        paths,
+        root,
+        cfg,
+        disabled,
+        active_agent,
+        active_model,
+        auth_snapshot,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_picker_with_extras(
+    kind: popup::Kind,
+    paths: &Paths,
+    root: &std::path::Path,
+    cfg: &Config,
+    disabled: &[String],
+    active_agent: &str,
+    active_model: Option<&str>,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
+    extra_models: &[String],
+) -> popup::Picker {
     match kind {
         popup::Kind::Models => {
-            let models = configured_catalog_for_tui(Some(auth_snapshot), paths, cfg, active_model);
+            let models = configured_catalog_for_tui_with_extras(
+                Some(auth_snapshot),
+                paths,
+                cfg,
+                active_model,
+                extra_models,
+            );
             let mut picker = popup::Picker::new(
                 kind,
                 "Models",
@@ -3931,6 +3973,7 @@ impl SlashArgCache {
 }
 
 /// Candidate completion rows for `/<cmd> <arg>`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn slash_arg_rows_for_model(
     cmd: &str,
@@ -3942,7 +3985,35 @@ fn slash_arg_rows_for_model(
     auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
     active_model: Option<&str>,
 ) -> Vec<popup::Row> {
-    let catalog = || configured_catalog_for_tui(auth_snapshot, paths, cfg, active_model);
+    slash_arg_rows_for_model_with_extras(
+        cmd,
+        paths,
+        root,
+        cfg,
+        db,
+        project_id,
+        auth_snapshot,
+        active_model,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slash_arg_rows_for_model_with_extras(
+    cmd: &str,
+    paths: &Paths,
+    root: &std::path::Path,
+    cfg: &Config,
+    db: &Db,
+    project_id: &str,
+    auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
+    active_model: Option<&str>,
+    extra_models: &[String],
+) -> Vec<popup::Row> {
+    let catalog = || {
+        let combined = merged_custom_history_models(cfg, db, extra_models);
+        configured_catalog_for_tui_with_extras(auth_snapshot, paths, cfg, active_model, &combined)
+    };
     match canonical_slash_arg_cmd(cmd) {
         "model" => catalog()
             .into_iter()
@@ -5572,6 +5643,7 @@ fn event_loop(
     let mut picker: Option<popup::Picker> = None;
     let mut slash_items: Option<Vec<popup::Row>> = None;
     let mut skill_items: Option<Vec<popup::Row>> = None;
+    let mut seen_custom_models: Vec<String> = Vec::new();
     let mut slash_arg_cache = SlashArgCache::default();
     let mut popup_rank_cache = PopupRankCache::default();
     // Indexed asynchronously on first `@` in composer so startup stays fast and idle RSS stays low.
@@ -5667,6 +5739,7 @@ fn event_loop(
             lines: Vec<String>,
         },
         Worktree(Result<std::path::PathBuf, String>),
+        CustomModels(Vec<String>),
     }
     struct BgJob {
         tag: &'static str,
@@ -5694,6 +5767,47 @@ fn event_loop(
                 worker: Some($handle),
                 cancel: Some($cancel),
             });
+        }};
+    }
+
+    macro_rules! open_models_picker {
+        ($refresh:expr) => {{
+            let history = merged_custom_history_models(&cfg, &db, &seen_custom_models);
+            let mut next = open_picker_with_extras(
+                popup::Kind::Models,
+                &paths,
+                &project_root,
+                &cfg,
+                &disabled_mcps,
+                &agent,
+                model.as_deref(),
+                &auth_snapshot,
+                &history,
+            );
+            next.follow(variant.as_deref());
+            picker = Some(next);
+            if $refresh
+                && !cfg.providers.is_empty()
+                && std::env::var_os("FREEDAS_TEST_PROVIDER").is_none()
+            {
+                let (tx, rx) = mpsc::channel();
+                let data_dir = paths.data_dir.clone();
+                let cfg_clone = cfg.clone();
+                let handle = std::thread::spawn(move || {
+                    if let Ok(rt) = shared_runtime() {
+                        let found =
+                            rt.block_on(freedas_provider::discover_configured_custom_models(
+                                &data_dir,
+                                &cfg_clone,
+                                Duration::from_millis(400),
+                            ));
+                        let _ = tx.send(BgDone::CustomModels(
+                            found.into_iter().map(|m| m.full_id()).collect(),
+                        ));
+                    }
+                });
+                spawn_bg!("models", rx, handle);
+            }
         }};
     }
 
@@ -6384,7 +6498,7 @@ fn event_loop(
                     .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
                     .and_then(|(cmd, arg, _, _)| {
                         let (rows, picks) = slash_arg_cache.rank_for(cmd, arg, |c| {
-                            slash_arg_rows_for_model(
+                            slash_arg_rows_for_model_with_extras(
                                 c,
                                 &paths,
                                 &project_root,
@@ -6393,6 +6507,7 @@ fn event_loop(
                                 &project_id,
                                 Some(&auth_snapshot),
                                 model.as_deref(),
+                                &seen_custom_models,
                             )
                         });
                         (!rows.is_empty() && !picks.is_empty()).then_some(())
@@ -7320,6 +7435,24 @@ fn event_loop(
                                     transcript.push_error(format!("worktree failed: {e}"));
                                 }
                             },
+                            BgDone::CustomModels(discovered) => {
+                                let mut added = false;
+                                for m in discovered {
+                                    if !seen_custom_models.contains(&m) {
+                                        seen_custom_models.push(m);
+                                        added = true;
+                                    }
+                                }
+                                if added {
+                                    slash_arg_cache.invalidate();
+                                    if picker
+                                        .as_ref()
+                                        .is_some_and(|p| p.kind == popup::Kind::Models)
+                                    {
+                                        open_models_picker!(false);
+                                    }
+                                }
+                            }
                         }
                         usage = usage_of(&db, &project_id);
                     }
@@ -8661,6 +8794,14 @@ fn event_loop(
                                     });
                                     match chosen {
                                         Some((popup::Kind::Models, id, picked_variant)) => {
+                                            if let Some(prev) = model.as_deref()
+                                                && !seen_custom_models.iter().any(|m| m == prev)
+                                            {
+                                                seen_custom_models.push(prev.to_string());
+                                            }
+                                            if !seen_custom_models.contains(&id) {
+                                                seen_custom_models.push(id.clone());
+                                            }
                                             let mut failed = false;
                                             match save_setting_with(
                                                 &paths,
@@ -9001,7 +9142,7 @@ fn event_loop(
                                     |cmd| {
                                         slash_arg_cache
                                             .rows_for(cmd, |c| {
-                                                slash_arg_rows_for_model(
+                                                slash_arg_rows_for_model_with_extras(
                                                     c,
                                                     &paths,
                                                     &project_root,
@@ -9010,6 +9151,7 @@ fn event_loop(
                                                     &project_id,
                                                     Some(&auth_snapshot),
                                                     model.as_deref(),
+                                                    &seen_custom_models,
                                                 )
                                             })
                                             .to_vec()
@@ -10231,24 +10373,24 @@ fn event_loop(
                                     }
                                     "model" | "models" => {
                                         if args.is_empty() {
-                                            let mut next = open_picker(
-                                                popup::Kind::Models,
-                                                &paths,
-                                                &project_root,
-                                                &cfg,
-                                                &disabled_mcps,
-                                                &agent,
-                                                model.as_deref(),
-                                                &auth_snapshot,
-                                            );
-                                            next.follow(variant.as_deref());
-                                            picker = Some(next);
+                                            open_models_picker!(true);
                                         } else {
-                                            let catalog = configured_catalog_for_tui(
+                                            if let Some(prev) = model.as_deref()
+                                                && !seen_custom_models.iter().any(|m| m == prev)
+                                            {
+                                                seen_custom_models.push(prev.to_string());
+                                            }
+                                            let history = merged_custom_history_models(
+                                                &cfg,
+                                                &db,
+                                                &seen_custom_models,
+                                            );
+                                            let catalog = configured_catalog_for_tui_with_extras(
                                                 Some(&auth_snapshot),
                                                 &paths,
                                                 &cfg,
                                                 model.as_deref(),
+                                                &history,
                                             );
                                             apply_model_command(
                                                 args,
@@ -10264,6 +10406,11 @@ fn event_loop(
                                                 &mut variant,
                                                 &mut transcript,
                                             );
+                                            if let Some(cur) = model.as_deref()
+                                                && !seen_custom_models.iter().any(|m| m == cur)
+                                            {
+                                                seen_custom_models.push(cur.to_string());
+                                            }
                                             slash_arg_cache.invalidate();
                                         }
                                     }
@@ -12185,18 +12332,7 @@ fn event_loop(
                             }
                         }
                         KeyCode::Char('l') if ctrl => {
-                            let mut next = open_picker(
-                                popup::Kind::Models,
-                                &paths,
-                                &project_root,
-                                &cfg,
-                                &disabled_mcps,
-                                &agent,
-                                model.as_deref(),
-                                &auth_snapshot,
-                            );
-                            next.follow(variant.as_deref());
-                            picker = Some(next);
+                            open_models_picker!(true);
                         }
                         KeyCode::Char('o') if ctrl => {
                             picker = Some(open_picker(
@@ -15836,6 +15972,7 @@ mod keymap_tests {
                 wire_api: "chat".into(),
                 env_key: None,
                 headers: Default::default(),
+                models: Vec::new(),
             },
         );
         let auth_snapshot = freedas_provider::AuthSnapshot::load(&paths.data_dir);
@@ -15887,6 +16024,31 @@ mod keymap_tests {
         let catalog = configured_catalog_for_tui(Some(&auth_snapshot), &paths, &cfg, None);
         let pct = context_used_pct_with_config(&db, Some(&sid), None, &catalog, Some(&cfg));
         assert_eq!(pct, Some(25));
+
+        // Switching away from mockprov/mock-1 -> mockprov/mock-2 keeps mock-1 in
+        // slash completions via session history.
+        db.set_session_model(&sid, "mockprov", "mock-2", None)
+            .unwrap();
+        db.set_message_model(
+            &sid,
+            &a1,
+            &serde_json::json!({"provider": "mockprov", "id": "mock-1"}),
+        )
+        .unwrap();
+        cfg.model = Some("mockprov/mock-2".into());
+        let after_switch_rows = slash_arg_rows_for_model(
+            "model",
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &db,
+            &pid,
+            Some(&auth_snapshot),
+            Some("mockprov/mock-2"),
+        );
+        let after_vals: Vec<&str> = after_switch_rows.iter().map(|r| r.value.as_str()).collect();
+        assert!(after_vals.contains(&"mockprov/mock-1"), "{after_vals:?}");
+        assert!(after_vals.contains(&"mockprov/mock-2"), "{after_vals:?}");
 
         std::fs::remove_dir_all(&paths.project_root).ok();
     }

@@ -462,6 +462,9 @@ pub struct CustomProviderConfig {
     pub env_key: Option<String>,
     /// Extra static HTTP headers sent with every request.
     pub headers: BTreeMap<String, String>,
+    /// Optional explicit model IDs offered by this custom provider.
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 impl Default for CustomProviderConfig {
@@ -471,6 +474,7 @@ impl Default for CustomProviderConfig {
             wire_api: "chat".into(),
             env_key: None,
             headers: BTreeMap::new(),
+            models: Vec::new(),
         }
     }
 }
@@ -1913,10 +1917,25 @@ pub fn validate_and_normalize(config: &mut Config) -> Result<(), FreedasError> {
     }
     config.sandbox.network = normalize_sandbox_network(&config.sandbox.network)?;
     config.sandbox.policy = normalize_sandbox_policy(&config.sandbox.policy)?;
+    config.tui.notification_method =
+        normalize_notification_method(&config.tui.notification_method)?;
     for (name, prov) in &mut config.providers {
         prov.wire_api = normalize_wire_api(name, &prov.wire_api)?;
     }
     Ok(())
+}
+
+/// Validate and normalize `tui.notification_method`.
+pub fn normalize_notification_method(method: &str) -> Result<String, FreedasError> {
+    match method.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto".into()),
+        "osc9" => Ok("osc9".into()),
+        "bel" => Ok("bel".into()),
+        "off" => Ok("off".into()),
+        other => Err(FreedasError::Config(format!(
+            "tui.notification_method: `{other}` is not valid; use \"auto\", \"osc9\", \"bel\", or \"off\""
+        ))),
+    }
 }
 
 /// Only the exact value `allow` opens the sandbox network; every other value
@@ -2348,18 +2367,20 @@ pub fn remove_config_segments_from_file(target: &Path, segments: &[&str]) -> std
     Ok(true)
 }
 
-/// Update or insert a dotted config path inside a JSONC document while
-/// preserving existing comments, formatting, and trailing commas.
-pub fn patch_jsonc_path(
+/// Update, insert, or remove (when `value` is `Value::Null`) a literal path
+/// `segments` inside a JSONC document while preserving existing comments,
+/// formatting, and trailing commas.
+pub fn patch_jsonc_segments(
     source: &str,
-    dotted_path: &str,
+    segments: &[&str],
     value: &serde_json::Value,
 ) -> Result<String, FreedasError> {
-    let segments: Vec<&str> = dotted_path.split('.').collect();
     if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
-        return Err(FreedasError::Config(format!(
-            "invalid config path `{dotted_path}`"
-        )));
+        return Err(FreedasError::Config("invalid config path".into()));
+    }
+    if value.is_null() {
+        let (updated, _) = remove_jsonc_segments(source, segments)?;
+        return Ok(updated);
     }
     let eol = line_ending(source);
     let parse_opts = jsonc_parser::ParseOptions::default();
@@ -2372,7 +2393,7 @@ pub fn patch_jsonc_path(
 
     let updated = match &ast.value {
         None => {
-            let root = build_nested_value(&segments, value);
+            let root = build_nested_value(segments, value);
             let body = serde_json::to_string_pretty(&root)
                 .map_err(|e| FreedasError::Config(e.to_string()))?;
             let body = if eol == "\r\n" {
@@ -2390,7 +2411,7 @@ pub fn patch_jsonc_path(
         }
         Some(jsonc_parser::ast::Value::Object(root_obj)) => {
             let tokens = ast.tokens.as_deref().unwrap_or(&[]);
-            patch_object_at(source, root_obj, tokens, &segments, value, eol)?
+            patch_object_at(source, root_obj, tokens, segments, value, eol)?
         }
         Some(_) => {
             return Err(FreedasError::Config(
@@ -2404,9 +2425,25 @@ pub fn patch_jsonc_path(
     Ok(updated)
 }
 
+/// Update or insert a dotted config path inside a JSONC document while
+/// preserving existing comments, formatting, and trailing commas.
+pub fn patch_jsonc_path(
+    source: &str,
+    dotted_path: &str,
+    value: &serde_json::Value,
+) -> Result<String, FreedasError> {
+    let segments: Vec<&str> = dotted_path.split('.').collect();
+    if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
+        return Err(FreedasError::Config(format!(
+            "invalid config path `{dotted_path}`"
+        )));
+    }
+    patch_jsonc_segments(source, &segments, value)
+}
+
 /// Apply a JSON object patch onto a JSONC document while preserving existing
 /// comments and formatting. Nested objects merge key-by-key; scalar, array,
-/// and null leaves replace or insert their target keys.
+/// and null leaves replace, insert, or remove their target keys.
 pub fn patch_jsonc_object(source: &str, patch: &serde_json::Value) -> Result<String, FreedasError> {
     let Some(obj) = patch.as_object() else {
         return Err(FreedasError::Config(
@@ -2428,25 +2465,24 @@ pub fn patch_jsonc_object(source: &str, patch: &serde_json::Value) -> Result<Str
         return Ok(current);
     }
 
-    fn apply_entries(
+    fn apply_entries<'a>(
         buf: &mut String,
-        prefix: &mut Vec<String>,
-        map: &serde_json::Map<String, serde_json::Value>,
+        prefix: &mut Vec<&'a str>,
+        map: &'a serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), FreedasError> {
         for (k, v) in map {
-            if k.contains('.') {
-                return Err(FreedasError::Config(format!(
-                    "config patch key `{k}` cannot contain `.`"
-                )));
+            if k.is_empty() {
+                return Err(FreedasError::Config(
+                    "config patch key cannot be empty".into(),
+                ));
             }
-            prefix.push(k.clone());
+            prefix.push(k.as_str());
             if let Some(child_map) = v.as_object()
                 && !child_map.is_empty()
             {
                 apply_entries(buf, prefix, child_map)?;
             } else {
-                let dotted = prefix.join(".");
-                *buf = patch_jsonc_path(buf, &dotted, v)?;
+                *buf = patch_jsonc_segments(buf, prefix, v)?;
             }
             prefix.pop();
         }
@@ -2506,6 +2542,9 @@ pub fn save_config_key_to_file(
             format!("{}: {e}", target.display()),
         )
     })?;
+    if previous.is_none() && updated.trim().is_empty() {
+        return Ok(None);
+    }
     write_atomic(target, updated.as_bytes())?;
     Ok(previous)
 }
@@ -2545,6 +2584,9 @@ pub fn save_config_patch_to_file(
             format!("{}: {e}", target.display()),
         )
     })?;
+    if previous.is_none() && updated.trim().is_empty() {
+        return Ok(None);
+    }
     write_atomic(target, updated.as_bytes())?;
     Ok(previous)
 }
@@ -3605,5 +3647,100 @@ mod tests {
         assert!(remove_project_trust(&paths, &proj_a).unwrap());
         assert!(!is_project_trust_decided(&paths, &proj_a));
         assert!(!is_project_trusted(&paths, &proj_a));
+    }
+
+    #[test]
+    fn patch_jsonc_segments_supports_dotted_keys_and_null_removal() {
+        let original = r#"// header
+{
+  "model": "openai/gpt-4o", // keep model
+  "mcp": {
+    // alpha comment
+    "alpha": { "type": "local", "command": ["echo", "a"] },
+    "my.srv": { "type": "local", "command": ["echo", "old"] }
+  }
+}
+"#;
+        // Dotted key via patch_jsonc_segments and patch_jsonc_object succeeds without "cannot contain '.'".
+        let step1 = patch_jsonc_segments(
+            original,
+            &["permission", "read", "*.env"],
+            &serde_json::json!("deny"),
+        )
+        .unwrap();
+        assert!(step1.contains("// header"), "{step1}");
+        assert!(step1.contains("// keep model"), "{step1}");
+        let v1: serde_json::Value =
+            jsonc_parser::parse_to_serde_value(&step1, &Default::default()).unwrap();
+        assert_eq!(v1["permission"]["read"]["*.env"], "deny");
+
+        let step2 = patch_jsonc_object(
+            &step1,
+            &serde_json::json!({
+                "permission": { "read": { "*.pem": "ask" } },
+                "mcp": {
+                    "my.srv": { "command": ["echo", "new"] },
+                    "alpha": null
+                }
+            }),
+        )
+        .unwrap();
+        assert!(step2.contains("// header"), "{step2}");
+        assert!(!step2.contains("\"alpha\""), "{step2}");
+        let v2: serde_json::Value =
+            jsonc_parser::parse_to_serde_value(&step2, &Default::default()).unwrap();
+        assert_eq!(v2["permission"]["read"]["*.env"], "deny");
+        assert_eq!(v2["permission"]["read"]["*.pem"], "ask");
+        assert_eq!(
+            v2["mcp"]["my.srv"]["command"],
+            serde_json::json!(["echo", "new"])
+        );
+        assert!(v2["mcp"].get("alpha").is_none());
+
+        // Direct Value::Null removes via remove_jsonc_segments.
+        let step3 =
+            patch_jsonc_segments(&step2, &["mcp", "my.srv"], &serde_json::Value::Null).unwrap();
+        let v3: serde_json::Value =
+            jsonc_parser::parse_to_serde_value(&step3, &Default::default()).unwrap();
+        assert!(v3["mcp"].get("my.srv").is_none());
+    }
+
+    #[test]
+    fn notification_method_is_validated_and_normalized_on_load() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+
+        for (raw, expected) in [
+            ("auto", "auto"),
+            ("OSC9", "osc9"),
+            (" bel ", "bel"),
+            ("OFF", "off"),
+        ] {
+            std::fs::write(
+                paths.config_dir.join("freedas.jsonc"),
+                format!(r#"{{"tui": {{"notification_method": "{raw}"}}}}"#),
+            )
+            .unwrap();
+            let (cfg, _) = load_detailed(&paths, &LoadOptions::default()).unwrap();
+            assert_eq!(cfg.tui.notification_method, expected);
+        }
+
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{"tui": {"notification_method": "beep"}}"#,
+        )
+        .unwrap();
+        let err = load_detailed(&paths, &LoadOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tui.notification_method"), "{err}");
+
+        assert!(normalize_notification_method("auto").is_ok());
+        assert!(normalize_notification_method("osc9").is_ok());
+        assert!(normalize_notification_method("bel").is_ok());
+        assert!(normalize_notification_method("off").is_ok());
+        assert!(normalize_notification_method("invalid").is_err());
     }
 }

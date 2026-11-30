@@ -312,7 +312,20 @@ impl AuthSnapshot {
         home: Option<&Path>,
         config: Option<&Config>,
     ) -> Vec<ModelInfo> {
-        configured_catalog_from_status(&self.active_status(config), home, config)
+        configured_catalog_from_status(&self.active_status(config), home, config, &[])
+    }
+
+    /// Build the configured model catalog from this snapshot, also preserving
+    /// any extra `provider/model` identifiers (e.g. from session history) for
+    /// enabled custom providers.
+    pub fn configured_catalog_with_extras<'a>(
+        &self,
+        home: Option<&Path>,
+        config: Option<&Config>,
+        extra_models: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<ModelInfo> {
+        let extras: Vec<&str> = extra_models.into_iter().collect();
+        configured_catalog_from_status(&self.active_status(config), home, config, &extras)
     }
 }
 
@@ -670,10 +683,51 @@ pub fn configured_catalog_with_home(
     AuthSnapshot::load(data_dir).configured_catalog_with_home(home, config)
 }
 
+/// Same as [`configured_catalog_with_home`], while also preserving custom-provider
+/// models from `extra_models` (such as previously used session-history models).
+pub fn configured_catalog_with_extras<'a>(
+    data_dir: &Path,
+    home: Option<&Path>,
+    config: Option<&Config>,
+    extra_models: impl IntoIterator<Item = &'a str>,
+) -> Vec<ModelInfo> {
+    AuthSnapshot::load(data_dir).configured_catalog_with_extras(home, config, extra_models)
+}
+
+fn push_custom_model_if_active(
+    out: &mut Vec<ModelInfo>,
+    status: &ActiveAuthStatus,
+    cfg: &Config,
+    prov: &str,
+    raw_model_id: &str,
+) {
+    let trimmed = raw_model_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let model_id = trimmed
+        .strip_prefix(prov)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    if cfg.providers.contains_key(prov)
+        && cfg.provider_enabled(prov)
+        && status
+            .providers
+            .iter()
+            .any(|p| p.provider == prov && p.enabled && p.supports_chat && !p.expired)
+        && freedas_catalog::get_model_parts(out, prov, model_id).is_none()
+    {
+        out.push(freedas_catalog::model_info_for_discovered(prov, model_id));
+    }
+}
+
 fn append_configured_custom_models(
     out: &mut Vec<ModelInfo>,
     status: &ActiveAuthStatus,
     config: Option<&Config>,
+    extra_models: &[&str],
 ) {
     let Some(cfg) = config else {
         return;
@@ -681,23 +735,20 @@ fn append_configured_custom_models(
     if cfg.providers.is_empty() {
         return;
     }
+    for (prov, custom) in &cfg.providers {
+        for model_id in &custom.models {
+            push_custom_model_if_active(out, status, cfg, prov, model_id);
+        }
+    }
     for candidate in [cfg.model.as_deref(), cfg.small_model.as_deref()]
         .into_iter()
         .flatten()
+        .chain(extra_models.iter().copied())
     {
         let Some((prov, model_id)) = candidate.split_once('/') else {
             continue;
         };
-        if cfg.providers.contains_key(prov)
-            && cfg.provider_enabled(prov)
-            && status
-                .providers
-                .iter()
-                .any(|p| p.provider == prov && p.enabled && p.supports_chat && !p.expired)
-            && freedas_catalog::get_model_parts(out, prov, model_id).is_none()
-        {
-            out.push(freedas_catalog::model_info_for_discovered(prov, model_id));
-        }
+        push_custom_model_if_active(out, status, cfg, prov, model_id);
     }
 }
 
@@ -705,6 +756,7 @@ fn configured_catalog_from_status(
     status: &ActiveAuthStatus,
     home: Option<&Path>,
     config: Option<&Config>,
+    extra_models: &[&str],
 ) -> Vec<ModelInfo> {
     #[cfg(debug_assertions)]
     if status
@@ -717,7 +769,7 @@ fn configured_catalog_from_status(
             .filter(|m| config.is_none_or(|c| c.provider_enabled(&m.provider)))
             .cloned()
             .collect();
-        append_configured_custom_models(&mut out, status, config);
+        append_configured_custom_models(&mut out, status, config, extra_models);
         return out;
     }
 
@@ -737,8 +789,82 @@ fn configured_catalog_from_status(
         Vec::new()
     };
     let mut out = freedas_catalog::catalog_for_configured(&configured_ids, disabled, &extra);
-    append_configured_custom_models(&mut out, status, config);
+    append_configured_custom_models(&mut out, status, config, extra_models);
     out
+}
+
+async fn fetch_models_endpoint(
+    provider_id: &str,
+    resolved_base: &str,
+    bearer_key: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    if !endpoint_url_ok(resolved_base) {
+        return Err(ProviderError {
+            kind: "config".into(),
+            status: None,
+            message: format!("refusing non-https non-loopback local provider URL: {resolved_base}"),
+            retryable: false,
+        });
+    }
+    let timeout = if timeout.is_zero() {
+        Duration::from_millis(400)
+    } else {
+        timeout
+    };
+    let url = format!("{resolved_base}/models");
+    let mut req = http_client().get(&url);
+    if let Some(key) = bearer_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    for (name, value) in extra_headers {
+        req = req.header(name.as_str(), value.as_str());
+    }
+    let resp = tokio::time::timeout(timeout, req.send())
+        .await
+        .map_err(|_| ProviderError {
+            kind: "network".into(),
+            status: None,
+            message: format!("timed out probing {provider_id} models at {url}"),
+            retryable: true,
+        })?
+        .map_err(|e| crate::network_error(&e))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(http_error_for_provider(Some(provider_id), status, &body));
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|e| ProviderError {
+        kind: "decode".into(),
+        status: None,
+        message: crate::truncate_body(&e.to_string()),
+        retryable: false,
+    })?;
+    let mut out = Vec::new();
+    if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
+        for row in arr {
+            if let Some(id) = row
+                .get("id")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                out.push(freedas_catalog::model_info_for_discovered(provider_id, id));
+            }
+        }
+    } else if let Some(arr) = body.get("models").and_then(|d| d.as_array()) {
+        for row in arr {
+            if let Some(id) = row
+                .get("name")
+                .or_else(|| row.get("model"))
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                out.push(freedas_catalog::model_info_for_discovered(provider_id, id));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// On-demand async model discovery for a local OpenAI-compatible server
@@ -758,65 +884,94 @@ pub async fn discover_local_models(
             retryable: false,
         })?,
     };
-    if !endpoint_url_ok(&resolved_base) {
+    fetch_models_endpoint(canonical, &resolved_base, None, &BTreeMap::new(), timeout).await
+}
+
+/// On-demand async model discovery for a configured custom provider
+/// (`GET <base_url>/models`) using its configured `env_key`/stored key and headers.
+pub async fn discover_custom_models(
+    data_dir: &Path,
+    provider_id: &str,
+    custom: &freedas_core::config::CustomProviderConfig,
+    timeout: Duration,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    let trimmed = custom.base_url.trim();
+    if trimmed.is_empty() {
         return Err(ProviderError {
             kind: "config".into(),
             status: None,
-            message: format!("refusing non-https non-loopback local provider URL: {resolved_base}"),
+            message: format!("custom provider '{provider_id}' has empty base_url"),
             retryable: false,
         });
     }
-    let timeout = if timeout.is_zero() {
-        Duration::from_millis(400)
-    } else {
-        timeout
-    };
-    let url = format!("{resolved_base}/models");
-    let send = http_client().get(&url).send();
-    let resp = tokio::time::timeout(timeout, send)
-        .await
-        .map_err(|_| ProviderError {
-            kind: "network".into(),
-            status: None,
-            message: format!("timed out probing {canonical} models at {url}"),
-            retryable: true,
-        })?
-        .map_err(|e| crate::network_error(&e))?;
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(http_error_for_provider(Some(canonical), status, &body));
+    let resolved_base = normalize_v1_base(trimmed);
+    let snapshot = AuthSnapshot::load(data_dir);
+    let bearer_key = custom
+        .env_key
+        .as_deref()
+        .and_then(|var| std::env::var(var).ok())
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| snapshot.credential_key_for(provider_id));
+    fetch_models_endpoint(
+        provider_id,
+        &resolved_base,
+        bearer_key.as_deref(),
+        &custom.headers,
+        timeout,
+    )
+    .await
+}
+
+/// On-demand concurrent `/v1/models` lookup across all enabled custom providers
+/// in `config.providers`. Unreachable endpoints are skipped without failing the rest.
+pub async fn discover_configured_custom_models(
+    data_dir: &Path,
+    config: &Config,
+    timeout: Duration,
+) -> Vec<ModelInfo> {
+    if config.providers.is_empty() {
+        return Vec::new();
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| ProviderError {
-        kind: "decode".into(),
-        status: None,
-        message: crate::truncate_body(&e.to_string()),
-        retryable: false,
-    })?;
+    let snapshot = AuthSnapshot::load(data_dir);
+    let futs = config
+        .providers
+        .iter()
+        .filter(|(prov, custom)| {
+            config.provider_enabled(prov)
+                && !custom.base_url.trim().is_empty()
+                && endpoint_url_ok(&normalize_v1_base(custom.base_url.trim()))
+        })
+        .map(|(prov, custom)| {
+            let resolved_base = normalize_v1_base(custom.base_url.trim());
+            let bearer_key = custom
+                .env_key
+                .as_deref()
+                .and_then(|var| std::env::var(var).ok())
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| snapshot.credential_key_for(prov));
+            let headers = &custom.headers;
+            async move {
+                fetch_models_endpoint(
+                    prov,
+                    &resolved_base,
+                    bearer_key.as_deref(),
+                    headers,
+                    timeout,
+                )
+                .await
+                .unwrap_or_default()
+            }
+        });
+    let lists = futures::future::join_all(futs).await;
     let mut out = Vec::new();
-    if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
-        for row in arr {
-            if let Some(id) = row
-                .get("id")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                out.push(freedas_catalog::model_info_for_discovered(canonical, id));
-            }
-        }
-    } else if let Some(arr) = body.get("models").and_then(|d| d.as_array()) {
-        for row in arr {
-            if let Some(id) = row
-                .get("name")
-                .or_else(|| row.get("model"))
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                out.push(freedas_catalog::model_info_for_discovered(canonical, id));
+    for list in lists {
+        for model in list {
+            if freedas_catalog::get_model_parts(&out, &model.provider, &model.id).is_none() {
+                out.push(model);
             }
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -928,6 +1083,7 @@ mod tests {
                 wire_api: "chat".into(),
                 env_key: None,
                 headers: Default::default(),
+                models: Vec::new(),
             },
         );
 
@@ -1129,6 +1285,7 @@ mod tests {
                 wire_api: "chat".into(),
                 env_key: None,
                 headers: Default::default(),
+                models: Vec::new(),
             },
         );
         // Invalid non-loopback plain HTTP custom provider must not synthesize models.
@@ -1139,6 +1296,7 @@ mod tests {
                 wire_api: "chat".into(),
                 env_key: None,
                 headers: Default::default(),
+                models: Vec::new(),
             },
         );
 
@@ -1171,6 +1329,96 @@ mod tests {
         cfg.disabled_providers.push("mockprov".into());
         let disabled_cat = configured_catalog(&dir, Some(&cfg));
         assert!(freedas_catalog::get_model(&disabled_cat, "mockprov/mock-1").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_custom_models_and_session_history_survive_model_switch() {
+        let _lock = crate::test_env::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::EnvGuard::clear(TEST_ENV_VARS);
+        let dir = temp_dir("custom-explicit-history");
+
+        let mut cfg = Config {
+            model: Some("custommock/m2".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "custommock".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "http://127.0.0.1:18081/v1".into(),
+                wire_api: "chat".into(),
+                env_key: None,
+                headers: Default::default(),
+                models: vec!["m1".into(), "custommock/m2".into(), "m3".into()],
+            },
+        );
+
+        let cat = configured_catalog(&dir, Some(&cfg));
+        for expected in ["custommock/m1", "custommock/m2", "custommock/m3"] {
+            assert!(
+                freedas_catalog::get_model(&cat, expected).is_some(),
+                "expected {expected} in explicit custom models catalog"
+            );
+        }
+        assert_eq!(cat.iter().filter(|m| m.provider == "custommock").count(), 3);
+
+        // Even when `providers.<name>.models` is absent and user switched from m1 -> m2,
+        // passing session history models keeps m1 in the catalog.
+        cfg.providers.get_mut("custommock").unwrap().models.clear();
+        let without_history = configured_catalog(&dir, Some(&cfg));
+        assert!(freedas_catalog::get_model(&without_history, "custommock/m1").is_none());
+        assert!(freedas_catalog::get_model(&without_history, "custommock/m2").is_some());
+
+        let with_history = configured_catalog_with_extras(
+            &dir,
+            None,
+            Some(&cfg),
+            ["custommock/m1", "custommock/m2", "disabled/nope"],
+        );
+        assert!(freedas_catalog::get_model(&with_history, "custommock/m1").is_some());
+        assert!(freedas_catalog::get_model(&with_history, "custommock/m2").is_some());
+        assert!(freedas_catalog::get_model(&with_history, "disabled/nope").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn discover_custom_models_queries_v1_models_with_headers_and_auth() {
+        let dir = temp_dir("discover-custom");
+        crate::credentials::save_api_key(&dir, "custommock", "sk-custom-99").unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer sk-custom-99",
+            ))
+            .and(wiremock::matchers::header("x-custom-hdr", "yes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "m1"}, {"id": "m2"}]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut headers = BTreeMap::new();
+        headers.insert("x-custom-hdr".into(), "yes".into());
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "custommock".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{}/v1", server.uri()),
+                wire_api: "chat".into(),
+                env_key: None,
+                headers,
+                models: Vec::new(),
+            },
+        );
+        let found = discover_configured_custom_models(&dir, &cfg, Duration::from_millis(500)).await;
+        let ids: Vec<String> = found.iter().map(|m| m.full_id()).collect();
+        assert_eq!(ids, vec!["custommock/m1", "custommock/m2"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

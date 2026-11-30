@@ -441,6 +441,23 @@ pub(crate) fn map_reasoning_effort(variant: &str) -> Option<&'static str> {
     }
 }
 
+fn derive_prompt_cache_key(request: &ChatRequest) -> Option<String> {
+    let raw = request
+        .metadata
+        .get("prompt_cache_key")
+        .or_else(|| request.metadata.get("session_id"))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if raw.len() <= 64 {
+        Some(raw.to_string())
+    } else {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(raw.as_bytes());
+        Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
 #[async_trait]
 impl Provider for OpenAiResponses {
     fn id(&self) -> &str {
@@ -551,6 +568,9 @@ impl Provider for OpenAiResponses {
         }
         body.insert("input".into(), serde_json::json!(input_items));
         body.insert("stream".into(), serde_json::json!(true));
+        if let Some(cache_key) = derive_prompt_cache_key(&request) {
+            body.insert("prompt_cache_key".into(), serde_json::json!(cache_key));
+        }
         if !request.tools.is_empty() {
             let tools: Vec<serde_json::Value> = request
                 .tools

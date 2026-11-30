@@ -2086,10 +2086,23 @@ pub mod anthropic {
                 serde_json::json!(request.max_tokens.unwrap_or(8000)),
             );
             if !system.is_empty() {
-                body.insert("system".into(), serde_json::json!(system.join("\n\n")));
+                body.insert(
+                    "system".into(),
+                    serde_json::json!([{
+                        "type": "text",
+                        "text": system.join("\n\n"),
+                        "cache_control": {"type": "ephemeral"},
+                    }]),
+                );
             }
             body.insert("messages".into(), serde_json::json!(messages));
             if !tools.is_empty() {
+                if let Some(last_tool) = tools.last_mut().and_then(|v| v.as_object_mut()) {
+                    last_tool.insert(
+                        "cache_control".into(),
+                        serde_json::json!({"type": "ephemeral"}),
+                    );
+                }
                 body.insert("tools".into(), serde_json::json!(tools));
             }
             body.insert("stream".into(), serde_json::json!(true));
@@ -2507,8 +2520,9 @@ pub mod responses;
 
 pub use auth_status::{
     ActiveAuthStatus, AuthSnapshot, AuthSource, LoginMethodInfo, LoginMethodKind,
-    ProviderAuthStatus, active_auth_status, configured_catalog, configured_catalog_with_home,
-    configured_providers, discover_local_models, is_provider_configured, known_provider_ids,
+    ProviderAuthStatus, active_auth_status, configured_catalog, configured_catalog_with_extras,
+    configured_catalog_with_home, configured_providers, discover_configured_custom_models,
+    discover_custom_models, discover_local_models, is_provider_configured, known_provider_ids,
     provider_login_method_summary, provider_login_methods,
 };
 pub use credentials::{
@@ -2867,6 +2881,18 @@ mod tests {
         };
         let mut req = request("anthropic", "claude-sonnet-4-5");
         req.system = vec!["base".into()];
+        req.tools = vec![
+            ToolSchema {
+                name: "read".into(),
+                description: "Read file".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+            ToolSchema {
+                name: "grep".into(),
+                description: "Search files".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+        ];
         req.messages = vec![
             ChatMessage::new("user", "hi"),
             ChatMessage::new("system", "extra rule"),
@@ -2892,8 +2918,22 @@ mod tests {
             .unwrap();
         let received = server.received_requests().await.unwrap();
         let body: Value = serde_json::from_slice(&received[0].body).unwrap();
-        let system = body["system"].as_str().unwrap_or_default();
+        let sys_blocks = body["system"].as_array().expect("system array blocks");
+        assert_eq!(sys_blocks.len(), 1);
+        assert_eq!(sys_blocks[0]["type"], "text");
+        assert_eq!(
+            sys_blocks[0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+        let system = sys_blocks[0]["text"].as_str().unwrap_or_default();
         assert!(system.contains("base") && system.contains("extra rule"));
+        let tools = body["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(
+            tools[1]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0]["role"], "user");
@@ -3327,6 +3367,68 @@ mod tests {
         assert_eq!(sent["reasoning"]["effort"], "high");
         assert_eq!(sent["text"]["format"]["type"], "json_schema");
         assert_eq!(sent["input"][0]["content"][1]["type"], "input_image");
+        assert!(sent.get("prompt_cache_key").is_none());
+    }
+
+    #[tokio::test]
+    async fn openai_responses_payload_sets_prompt_cache_key_when_provided() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(sse(
+                "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+            ))
+            .mount(&server)
+            .await;
+
+        let provider = responses::OpenAiResponses::new(
+            &format!("{}/v1", server.uri()),
+            Some("sk-test".into()),
+        );
+
+        let mut req_sid = request("openai-responses", "gpt-5.3-codex");
+        req_sid
+            .metadata
+            .insert("session_id".into(), "ses_01JTEST123".into());
+        let mut s1 = provider
+            .stream(req_sid, CancellationToken::new())
+            .await
+            .unwrap();
+        while s1.next().await.is_some() {}
+
+        let mut req_explicit = request("openai-responses", "gpt-5.3-codex");
+        req_explicit
+            .metadata
+            .insert("session_id".into(), "ses_ignored".into());
+        req_explicit
+            .metadata
+            .insert("prompt_cache_key".into(), "prefix:stable-v1".into());
+        let mut s2 = provider
+            .stream(req_explicit, CancellationToken::new())
+            .await
+            .unwrap();
+        while s2.next().await.is_some() {}
+
+        let mut req_long = request("openai-responses", "gpt-5.3-codex");
+        req_long
+            .metadata
+            .insert("prompt_cache_key".into(), "k".repeat(120));
+        let mut s3 = provider
+            .stream(req_long, CancellationToken::new())
+            .await
+            .unwrap();
+        while s3.next().await.is_some() {}
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 3);
+        let b1: Value = serde_json::from_slice(&received[0].body).unwrap();
+        let b2: Value = serde_json::from_slice(&received[1].body).unwrap();
+        let b3: Value = serde_json::from_slice(&received[2].body).unwrap();
+        assert_eq!(b1["prompt_cache_key"], "ses_01JTEST123");
+        assert_eq!(b2["prompt_cache_key"], "prefix:stable-v1");
+        let hashed = b3["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(hashed.len(), 64);
+        assert!(hashed.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -3352,6 +3454,7 @@ mod tests {
             wire_api: "responses".into(),
             env_key: None,
             headers: Default::default(),
+            models: Vec::new(),
         };
         let p = provider_for_config("my-local", None, "http://127.0.0.1:8081/v1", Some(&ok_cfg))
             .unwrap();
@@ -3362,6 +3465,7 @@ mod tests {
             wire_api: "chat".into(),
             env_key: None,
             headers: Default::default(),
+            models: Vec::new(),
         };
         assert!(
             provider_for_config("evil", None, "http://127.0.0.1:8081/v1", Some(&bad_cfg)).is_none()

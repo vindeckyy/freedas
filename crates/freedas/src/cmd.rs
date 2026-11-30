@@ -453,6 +453,7 @@ async fn apply_oss_provider(
             wire_api: "chat".into(),
             env_key: None,
             headers: Default::default(),
+            models: Vec::new(),
         });
 
     let resolved = if let Some(m) = explicit_model {
@@ -4206,7 +4207,20 @@ fn handle_models(
     cfg: &config::Config,
     json: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    let cat = freedas_provider::configured_catalog_with_home(&p.data_dir, Some(&p.home), Some(cfg));
+    let history_models = if !cfg.providers.is_empty() && p.db_path().exists() {
+        Db::open(&p.db_path())
+            .ok()
+            .and_then(|db| db.distinct_session_models().ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let cat = freedas_provider::configured_catalog_with_extras(
+        &p.data_dir,
+        Some(&p.home),
+        Some(cfg),
+        history_models.iter().map(String::as_str),
+    );
     if json {
         println!("{}", serde_json::to_string_pretty(&cat)?);
     } else {

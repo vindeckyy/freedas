@@ -1248,23 +1248,45 @@ impl Tool for Read {
             });
         }
         let mut text = String::from_utf8_lossy(&bytes).to_string();
+        const DEFAULT_LINE_LIMIT: usize = 2_000;
         let offset = input.get("offset").and_then(|v| v.as_u64());
         let limit = input.get("limit").and_then(|v| v.as_u64());
+        let mut truncated_lines = false;
         if offset.is_some() || limit.is_some() {
             // 1-based first line; `limit` caps how many lines are returned.
             let start = offset.unwrap_or(1).saturating_sub(1) as usize;
             let lines: Vec<&str> = text.lines().collect();
-            let start = start.min(lines.len());
-            let end = limit
-                .map(|l| start.saturating_add(l as usize).min(lines.len()))
-                .unwrap_or(lines.len());
+            let total_lines = lines.len();
+            let start = start.min(total_lines);
+            let effective_limit = limit.map(|l| l as usize).unwrap_or(DEFAULT_LINE_LIMIT);
+            let end = start.saturating_add(effective_limit).min(total_lines);
             text = lines[start..end].join("\n");
+            if limit.is_none() && end < total_lines {
+                truncated_lines = true;
+                text.push_str(&format!(
+                    "\n\n[truncated after {DEFAULT_LINE_LIMIT} lines (showing {}-{} of {total_lines}); pass offset={} and limit={DEFAULT_LINE_LIMIT} to read more]",
+                    start + 1,
+                    end,
+                    end + 1
+                ));
+            }
+        } else {
+            let lines: Vec<&str> = text.lines().collect();
+            let total_lines = lines.len();
+            if total_lines > DEFAULT_LINE_LIMIT {
+                truncated_lines = true;
+                text = lines[..DEFAULT_LINE_LIMIT].join("\n");
+                text.push_str(&format!(
+                    "\n\n[truncated after {DEFAULT_LINE_LIMIT} lines (showing 1-{DEFAULT_LINE_LIMIT} of {total_lines}); pass offset={} and limit={DEFAULT_LINE_LIMIT} to read more]",
+                    DEFAULT_LINE_LIMIT + 1
+                ));
+            }
         }
         let (text, truncated_text) = truncate_text(&text, CAP as usize);
         Ok(ToolOutput {
             content: text,
             metadata: json!({"path": path, "hash": hash}),
-            truncated: truncated_read || truncated_text,
+            truncated: truncated_read || truncated_lines || truncated_text,
         })
     }
 }
@@ -2535,7 +2557,7 @@ impl Bash {
             res = wait_fut => match res {
                 Ok(r) => r?,
                 Err(_) => {
-                    kill_group(&child).await;
+                    kill_group(&mut child).await;
                     stdout_task.abort();
                     stderr_task.abort();
                     if let Some(t) = &private_tmp {
@@ -2550,7 +2572,7 @@ impl Bash {
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                kill_group(&child).await;
+                kill_group(&mut child).await;
                 stdout_task.abort();
                 stderr_task.abort();
                 if let Some(t) = &private_tmp {
@@ -2648,13 +2670,18 @@ fn sandbox_failure_hint(
 
 /// Kill the whole process group; killing only the shell leaves its children running.
 #[cfg(unix)]
-pub(crate) async fn kill_group(child: &tokio::process::Child) {
+pub(crate) async fn kill_group(child: &mut tokio::process::Child) {
     if let Some(pid) = child.id() {
         // Direct killpg syscall: no /bin/kill dependency, no extra process.
         // ESRCH (already reaped) is fine; the group is gone either way.
         unsafe { killpg(pid as i32, 15) };
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        unsafe { killpg(pid as i32, 9) };
+        if tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+        {
+            unsafe { killpg(pid as i32, 9) };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+        }
     }
 }
 
@@ -2664,7 +2691,9 @@ unsafe extern "C" {
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn kill_group(_child: &tokio::process::Child) {}
+pub(crate) async fn kill_group(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+}
 
 pub struct Glob;
 #[async_trait]
@@ -3260,6 +3289,42 @@ impl Tool for TaskTool {
     }
 }
 
+const MAX_WEB_BYTES: usize = 5 * 1024 * 1024;
+
+fn ssrf_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(std::sync::Arc::new(SsrfResolver))
+            .build()
+            .expect("ssrf reqwest client")
+    })
+}
+
+async fn read_response_capped(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| FreedasError::Tool(format!("read: {e}")))?
+    {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, truncated))
+}
+
 pub struct WebFetch;
 #[async_trait]
 impl Tool for WebFetch {
@@ -3284,12 +3349,7 @@ impl Tool for WebFetch {
         // No redirect following: each hop must be re-checked, so resolve them
         // manually (bounded) instead of letting reqwest follow blindly. The
         // resolver validates the addresses reqwest actually connects to.
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(std::sync::Arc::new(SsrfResolver))
-            .build()
-            .map_err(|e| FreedasError::Tool(format!("http client: {e}")))?;
+        let client = ssrf_http_client();
         let mut next_url = url.to_string();
         let mut resp = client
             .get(&next_url)
@@ -3322,16 +3382,13 @@ impl Tool for WebFetch {
         if resp.status().is_redirection() {
             return Err(FreedasError::Tool("too many redirects".into()));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| FreedasError::Tool(format!("read: {e}")))?;
-        let (text, truncated) = truncate_text(&String::from_utf8_lossy(&bytes), 5 * 1024 * 1024);
+        let (bytes, chunk_truncated) = read_response_capped(&mut resp, MAX_WEB_BYTES).await?;
+        let (text, text_truncated) = truncate_text(&String::from_utf8_lossy(&bytes), MAX_WEB_BYTES);
         let content = html_md::parse_html(&text);
         Ok(ToolOutput {
             content,
             metadata: json!({"url": url}),
-            truncated,
+            truncated: chunk_truncated || text_truncated,
         })
     }
 }
@@ -3356,12 +3413,7 @@ impl Tool for WebSearch {
             .as_str()
             .ok_or_else(|| FreedasError::Tool("query required".into()))?;
         check_perm(ctx, "websearch", Some(query))?;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(std::sync::Arc::new(SsrfResolver))
-            .build()
-            .map_err(|e| FreedasError::Tool(format!("http client: {e}")))?;
+        let client = ssrf_http_client();
         let url = format!(
             "https://html.duckduckgo.com/html/?q={}",
             query.replace(' ', "+")
@@ -3401,16 +3453,13 @@ impl Tool for WebSearch {
         if resp.status().is_redirection() {
             return Err(FreedasError::Tool("too many redirects".into()));
         }
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| FreedasError::Tool(format!("read: {e}")))?;
-        let md = html_md::parse_html(&text);
-        let (content, truncated) = truncate_text(&md, 100_000);
+        let (bytes, chunk_truncated) = read_response_capped(&mut resp, MAX_WEB_BYTES).await?;
+        let md = html_md::parse_html(&String::from_utf8_lossy(&bytes));
+        let (content, text_truncated) = truncate_text(&md, 100_000);
         Ok(ToolOutput {
             content,
             metadata: json!({"query": query}),
-            truncated,
+            truncated: chunk_truncated || text_truncated,
         })
     }
 }
@@ -5776,5 +5825,99 @@ EOF\n";
             .await
             .unwrap_err();
         assert!(matches!(err, FreedasError::Cancelled), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn kill_group_exits_fast_on_sigterm() {
+        #[cfg(unix)]
+        {
+            let mut cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30");
+            cmd.process_group(0);
+            let mut child = cmd.spawn().unwrap();
+            let started = std::time::Instant::now();
+            kill_group(&mut child).await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "kill_group took {elapsed:?}, expected <500ms on SIGTERM"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        c.auto = true;
+        c.sandbox = false;
+        c.config.sandbox.mode = "off".into();
+        let started = std::time::Instant::now();
+        let err = Bash
+            .execute(&json!({ "command": "sleep 30", "timeout_ms": 80 }), &c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "bash timeout kill took {:?}, expected <500ms",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_caps_unbounded_large_files_with_offset_limit_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let content: String = (1..=2500).map(|i| format!("line-{i}\n")).collect();
+        std::fs::write(root.join("big.txt"), &content).unwrap();
+        let mut c = ctx(&root);
+        c.auto = true;
+
+        let out = Read.execute(&json!({"path": "big.txt"}), &c).await.unwrap();
+        assert!(out.truncated);
+        assert!(out.content.contains("line-1\n"));
+        assert!(out.content.contains("line-2000"));
+        assert!(!out.content.contains("line-2001"));
+        assert!(out.content.contains("offset=2001"));
+        assert!(out.content.contains("limit=2000"));
+
+        let tail = Read
+            .execute(
+                &json!({"path": "big.txt", "offset": 2001, "limit": 500}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!tail.truncated);
+        assert!(tail.content.starts_with("line-2001\n"));
+        assert!(tail.content.ends_with("line-2500"));
+    }
+
+    #[tokio::test]
+    async fn webfetch_client_singleton_and_streaming_cap() {
+        assert!(std::ptr::eq(ssrf_http_client(), ssrf_http_client()));
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let body = "x".repeat(4096);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut resp = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let (bytes, truncated) = read_response_capped(&mut resp, 1024).await.unwrap();
+        assert!(truncated);
+        assert_eq!(bytes.len(), 1024);
     }
 }
