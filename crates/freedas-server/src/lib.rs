@@ -651,48 +651,16 @@ impl freedas_session::InteractiveApprover for SseApprover {
                 message,
                 requested_schema,
             } => {
-                let props: Vec<String> = requested_schema
-                    .get("properties")
-                    .and_then(|p| p.as_object())
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
-                let prompt = freedas_tools::QuestionPrompt {
-                    question: if props.is_empty() {
-                        format!("[mcp server: {server}] {message}")
-                    } else {
-                        format!(
-                            "[mcp server: {server}] {message}\n(reply with JSON for fields: {})",
-                            props.join(", ")
-                        )
-                    },
-                    options: Vec::new(),
-                    allow_freeform: true,
-                };
-                match self.ask_question(&prompt) {
-                    freedas_tools::QuestionReply::Answered(r) if !r.declined => {
-                        let text = r
-                            .text
-                            .clone()
-                            .or_else(|| r.selected.first().cloned())
-                            .unwrap_or_default();
-                        match serde_json::from_str::<Value>(text.trim()) {
-                            Ok(v) if v.is_object() => {
-                                freedas_mcp::ElicitationResponse::accept(Some(v))
-                            }
-                            _ if props.len() == 1 => freedas_mcp::ElicitationResponse::accept(
-                                Some(json!({ props[0].clone(): text })),
-                            ),
-                            _ if props.is_empty() => {
-                                freedas_mcp::ElicitationResponse::accept(Some(json!({})))
-                            }
-                            _ => freedas_mcp::ElicitationResponse::decline(),
-                        }
-                    }
-                    freedas_tools::QuestionReply::Approved if props.is_empty() => {
-                        freedas_mcp::ElicitationResponse::accept(Some(json!({})))
-                    }
-                    _ => freedas_mcp::ElicitationResponse::decline(),
-                }
+                let prompt = freedas_session::interactive::elicitation_form_prompt(
+                    server,
+                    message,
+                    requested_schema,
+                );
+                let reply = self.ask_question(&prompt);
+                freedas_session::interactive::resolve_elicitation_form_reply(
+                    requested_schema,
+                    reply,
+                )
             }
         }
     }
@@ -3196,6 +3164,136 @@ mod tests {
         assert_eq!(diff["files"][0]["path"], "a.txt");
         assert_eq!(diff["files"][0]["added"], 1);
         assert_eq!(diff["untracked"][0], "new.txt");
+    }
+
+    #[tokio::test]
+    async fn sse_approver_elicit_handles_single_and_multi_field_responses() {
+        use freedas_session::InteractiveApprover as _;
+
+        let (_dir, db, paths) = setup();
+        let state = AppState::new(db.clone(), paths.clone());
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let sid = db.create_session(&pid, "build", "elicit", None).unwrap();
+        let server = router(state.clone(), Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        let approver = Arc::new(SseApprover {
+            session_id: sid.clone(),
+            bus: state.bus.clone(),
+            events: state.events.clone(),
+            pending: state.pending_perms.clone(),
+            pending_questions: state.pending_questions.clone(),
+            paths: state.paths.clone(),
+        });
+
+        // Helper to answer the next parked question asynchronously via HTTP.
+        async fn answer_parked(
+            server: &Router,
+            state: &AppState,
+            sid: &str,
+            hdr: &[(&str, &str)],
+            body: &str,
+        ) {
+            let qid = loop {
+                if let Some(id) = state
+                    .pending_questions
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .next()
+                    .cloned()
+                {
+                    break id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            let (status, _) = send(
+                server,
+                "POST",
+                &format!("/session/{sid}/questions/{qid}"),
+                Some(body),
+                hdr,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        // 1. Single-field plain non-JSON string is accepted cleanly.
+        let req1 = freedas_mcp::ElicitationRequest::Form {
+            server: "srv".into(),
+            message: "Enter token".into(),
+            requested_schema: json!({
+                "type": "object",
+                "properties": {"token": {"type": "string"}}
+            }),
+        };
+        let app1 = approver.clone();
+        let h1 = tokio::task::spawn_blocking(move || app1.elicit(&req1));
+        answer_parked(&server, &state, &sid, &hdr, r#"{"text":"secret-123"}"#).await;
+        let r1 = h1.await.unwrap();
+        assert_eq!(r1.action, freedas_mcp::ElicitationAction::Accept);
+        assert_eq!(r1.content, Some(json!({"token": "secret-123"})));
+
+        // 2. Single-field `"yes"` via `response` (QuestionReply::Approved) is accepted cleanly.
+        let req2 = freedas_mcp::ElicitationRequest::Form {
+            server: "srv".into(),
+            message: "Confirm?".into(),
+            requested_schema: json!({
+                "type": "object",
+                "properties": {"answer": {"type": "string"}}
+            }),
+        };
+        let app2 = approver.clone();
+        let h2 = tokio::task::spawn_blocking(move || app2.elicit(&req2));
+        answer_parked(&server, &state, &sid, &hdr, r#"{"response":"yes"}"#).await;
+        let r2 = h2.await.unwrap();
+        assert_eq!(r2.action, freedas_mcp::ElicitationAction::Accept);
+        assert_eq!(r2.content, Some(json!({"answer": "yes"})));
+
+        // 3. Multi-field non-JSON key=value response coerces schema types cleanly.
+        let req3 = freedas_mcp::ElicitationRequest::Form {
+            server: "srv".into(),
+            message: "Connection settings".into(),
+            requested_schema: json!({
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string"},
+                    "port": {"type": "integer"}
+                }
+            }),
+        };
+        let app3 = approver.clone();
+        let h3 = tokio::task::spawn_blocking(move || app3.elicit(&req3));
+        answer_parked(
+            &server,
+            &state,
+            &sid,
+            &hdr,
+            r#"{"text":"host=localhost, port=8080"}"#,
+        )
+        .await;
+        let r3 = h3.await.unwrap();
+        assert_eq!(r3.action, freedas_mcp::ElicitationAction::Accept);
+        assert_eq!(r3.content, Some(json!({"host": "localhost", "port": 8080})));
+
+        // 4. Unmappable plain text on multi-field required form declines cleanly.
+        let req4 = freedas_mcp::ElicitationRequest::Form {
+            server: "srv".into(),
+            message: "Both fields".into(),
+            requested_schema: json!({
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string"},
+                    "b": {"type": "string"}
+                },
+                "required": ["a", "b"]
+            }),
+        };
+        let app4 = approver.clone();
+        let h4 = tokio::task::spawn_blocking(move || app4.elicit(&req4));
+        answer_parked(&server, &state, &sid, &hdr, r#"{"text":"ambiguous"}"#).await;
+        let r4 = h4.await.unwrap();
+        assert_eq!(r4.action, freedas_mcp::ElicitationAction::Decline);
     }
 }
 

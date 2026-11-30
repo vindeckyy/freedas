@@ -1960,11 +1960,15 @@ impl Runner {
             // Every branch that produces a tool result persists it, so resume
             // keeps tool context even when a call is denied or bridged.
             macro_rules! persist_result {
-                ($call_id:expr, $name:expr, $text:expr) => {{
+                ($call_id:expr, $name:expr, $text:expr) => {
+                    persist_result!($call_id, $name, $text, None)
+                };
+                ($call_id:expr, $name:expr, $text:expr, $diff:expr) => {{
                     // One tool result must not fill the context on its own:
                     // a megabyte of build output would overflow the window
                     // and kill the run. The model can read the file again.
                     let text = cap_tool_result(&$text);
+                    let diff_opt: Option<&str> = $diff;
                     if let Ok(tm) = self.db.add_message(
                         &session_id,
                         "tool",
@@ -1975,13 +1979,17 @@ impl Runner {
                         // transcripts/exports. The in-context copy keeps the
                         // original so the model sees what actually happened.
                         let stored = freedas_core::redact::redact(&text);
-                        let _ = self.db.add_part(
-                            &session_id,
-                            &tm,
-                            0,
-                            "tool_result",
-                            &serde_json::json!({"tool": $name, "call_id": $call_id, "output": stored}),
-                        );
+                        let mut part = serde_json::json!({
+                            "tool": $name,
+                            "call_id": $call_id,
+                            "output": stored,
+                        });
+                        if let Some(d) = diff_opt.filter(|d| !d.trim().is_empty()) {
+                            part["metadata"] = serde_json::json!({
+                                "diff": freedas_core::redact::redact(d),
+                            });
+                        }
+                        let _ = self.db.add_part(&session_id, &tm, 0, "tool_result", &part);
                     }
                     messages.push(ChatMessage {
                         tool_call_id: Some($call_id.to_string()),
@@ -2179,7 +2187,7 @@ impl Runner {
                             false,
                         );
                         let final_out = report_tool_result(&progress, &events, ev, final_out);
-                        persist_result!(&call_id, &name, final_out);
+                        persist_result!(&call_id, &name, final_out, diff.as_deref());
                     }
                     continue 'tool;
                 }
@@ -2668,6 +2676,8 @@ impl Runner {
                                     event_meta = Some(serde_json::json!({
                                         "command": out.metadata.get("command"),
                                         "exit": out.metadata.get("exit"),
+                                        "kind": out.metadata.get("kind"),
+                                        "files": out.metadata.get("files"),
                                     }));
                                 }
                                 if let Some(img) = extract_image_metadata(&out.metadata) {
@@ -2785,11 +2795,18 @@ impl Runner {
                     call_ctx.sandbox,
                 );
                 let result_text = report_tool_result(&progress, &events, ev, result_text);
-                persist_result!(call_id, name, result_text);
+                persist_result!(call_id, name, result_text, diff.as_deref());
                 // Only a change that landed counts toward the gate: a denied
                 // or failed edit left the tree alone, and gating it would
                 // report pre-existing breakage as the run's own.
-                if ok && matches!(name.as_str(), "write" | "edit" | "patch" | "apply_patch") {
+                if ok
+                    && (matches!(name.as_str(), "write" | "edit" | "patch" | "apply_patch")
+                        || event_meta
+                            .as_ref()
+                            .and_then(|m| m.get("kind"))
+                            .and_then(|v| v.as_str())
+                            == Some("file_change"))
+                {
                     edited_files += 1;
                 }
             }
@@ -4480,9 +4497,31 @@ fn tool_event_chunk(ev: &ToolEvent) -> String {
     format!("\u{2}{v}")
 }
 
-/// Files a file-change tool touched: path arguments, unified-diff headers,
-/// and `*** Add/Update/Delete File:` lines of an apply_patch body.
-fn changed_files(args: &serde_json::Value, diff: Option<&str>) -> Vec<String> {
+fn strip_patch_summary_prefix(entry: &str) -> Vec<&str> {
+    let s = entry.trim();
+    if let Some(rest) = s.strip_prefix("R ")
+        && let Some((old_p, new_p)) = rest.split_once(" -> ")
+    {
+        return vec![old_p.trim(), new_p.trim()];
+    }
+    if let Some(rest) = s
+        .strip_prefix("A ")
+        .or_else(|| s.strip_prefix("M "))
+        .or_else(|| s.strip_prefix("D "))
+    {
+        return vec![rest.trim()];
+    }
+    vec![s]
+}
+
+/// Files a file-change tool touched: structured `metadata.files`, path
+/// arguments, unified-diff headers, and `*** Add/Update/Delete File:` lines
+/// of an `apply_patch` body (direct or via `bash`).
+fn changed_files_from(
+    args: &serde_json::Value,
+    metadata: Option<&serde_json::Value>,
+    diff: Option<&str>,
+) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     let mut add = |p: &str| {
         let p = p.trim();
@@ -4490,6 +4529,18 @@ fn changed_files(args: &serde_json::Value, diff: Option<&str>) -> Vec<String> {
             files.push(p.to_string());
         }
     };
+    if let Some(arr) = metadata
+        .and_then(|m| m.get("files"))
+        .and_then(|v| v.as_array())
+    {
+        for entry in arr {
+            if let Some(s) = entry.as_str() {
+                for p in strip_patch_summary_prefix(s) {
+                    add(p);
+                }
+            }
+        }
+    }
     for key in ["path", "filePath", "file_path"] {
         if let Some(p) = args.get(key).and_then(|v| v.as_str()) {
             add(p);
@@ -4507,10 +4558,13 @@ fn changed_files(args: &serde_json::Value, diff: Option<&str>) -> Vec<String> {
             } else if let Some(rest) = line.strip_prefix("+++ ") {
                 let rest = rest.split('\t').next().unwrap_or(rest);
                 add(rest.strip_prefix("b/").unwrap_or(rest));
+            } else if let Some(rest) = line.strip_prefix("--- ") {
+                let rest = rest.split('\t').next().unwrap_or(rest);
+                add(rest.strip_prefix("a/").unwrap_or(rest));
             }
         }
     };
-    for key in ["patch", "input", "diff"] {
+    for key in ["patch", "input", "diff", "command"] {
         if let Some(t) = args.get(key).and_then(|v| v.as_str()) {
             scan(t);
         }
@@ -4537,7 +4591,10 @@ fn build_tool_event(
     duration_ms: Option<u64>,
     sandboxed: bool,
 ) -> ToolEvent {
-    let kind = ToolKind::for_tool(name);
+    let kind = metadata
+        .and_then(|m| m.get("kind"))
+        .and_then(|v| serde_json::from_value::<ToolKind>(v.clone()).ok())
+        .unwrap_or_else(|| ToolKind::for_tool(name));
     let mut ev = ToolEvent {
         call_id: call_id.to_string(),
         tool: name.to_string(),
@@ -4564,7 +4621,17 @@ fn build_tool_event(
                 ev.sandbox_hint = freedas_sandbox::diagnose_sandbox_denial(output, ev.exit_code);
             }
         }
-        ToolKind::FileChange => ev.files = changed_files(args, diff),
+        ToolKind::FileChange => {
+            ev.command = metadata
+                .and_then(|m| m.get("command"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            ev.exit_code = metadata
+                .and_then(|m| m.get("exit"))
+                .and_then(|v| v.as_i64())
+                .map(|c| c as i32);
+            ev.files = changed_files_from(args, metadata, diff);
+        }
         _ => {}
     }
     ev
@@ -5250,6 +5317,21 @@ mod tests {
         let calls: serde_json::Value = serde_json::from_str(&tool_part.data).unwrap();
         assert_eq!(calls["calls"][0]["id"], "call_fake_1");
         assert_eq!(calls["calls"][0]["name"], "write");
+        let tool_msg = messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("tool message");
+        let result_part = db
+            .list_parts(&r.session_id, &tool_msg.id)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.kind == "tool_result")
+            .expect("tool_result part");
+        let result_data: serde_json::Value = serde_json::from_str(&result_part.data).unwrap();
+        let persisted_diff = result_data["metadata"]["diff"]
+            .as_str()
+            .expect("persisted tool_result diff");
+        assert!(persisted_diff.contains("+++ b/a.txt"), "{persisted_diff}");
         let final_texts: Vec<String> = db
             .list_parts(&r.session_id, &assistants.last().unwrap().id)
             .unwrap()
@@ -5710,6 +5792,113 @@ mod tests {
         assert!(bash.sandbox_hint.is_some(), "denials get a sandbox hint");
         let text = report_tool_result(&None, &None, bash, "output".into());
         assert!(text.contains("hint"), "{text}");
+
+        let patch_cmd = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: added.txt\n+hi\n*** End Patch\nEOF";
+        let bash_patch_meta = serde_json::json!({
+            "command": patch_cmd,
+            "exit": 0,
+            "kind": "file_change",
+            "files": ["A added.txt", "M keep.txt", "D gone.txt"],
+        });
+        let bash_patch = build_tool_event(
+            "c3",
+            "bash",
+            &serde_json::json!({"command": patch_cmd}),
+            true,
+            "patch applied:\nA added.txt\nexit=0",
+            Some(&bash_patch_meta),
+            Some("--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1,1 @@\n+hi"),
+            Some(4),
+            false,
+        );
+        assert_eq!(bash_patch.kind, Some(ToolKind::FileChange));
+        assert_eq!(
+            bash_patch.files,
+            vec![
+                "added.txt".to_string(),
+                "keep.txt".to_string(),
+                "gone.txt".to_string()
+            ]
+        );
+        let patch_chunk = tool_event_chunk(&bash_patch);
+        let pv: serde_json::Value = serde_json::from_str(&patch_chunk[1..]).unwrap();
+        assert_eq!(pv["tool"], "bash");
+        assert_eq!(pv["kind"], "file_change");
+        assert_eq!(
+            pv["files"],
+            serde_json::json!(["added.txt", "keep.txt", "gone.txt"])
+        );
+        assert_eq!(pv["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    async fn bash_apply_patch_run_emits_file_change_and_persists_diff() {
+        let (_dir, root, runner) = temp_runner(Config::default());
+        let (seen, sink) = event_log();
+        let chunks: Arc<Mutex<Vec<String>>> = Arc::default();
+        let chunk_sink = chunks.clone();
+        let prompt = "RUN:apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: created.txt\n+hello\n*** End Patch\nEOF";
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("fake/fake-1".into()),
+                    prompt: prompt.into(),
+                    auto: true,
+                    headless: true,
+                    events: Some(sink),
+                    progress: Some(Arc::new(move |c: String| {
+                        chunk_sink.lock().unwrap().push(c);
+                    })),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+        assert_eq!(
+            std::fs::read_to_string(root.join("created.txt")).unwrap(),
+            "hello\n"
+        );
+        let events = seen.lock().unwrap();
+        let completed_ev = events
+            .iter()
+            .find_map(|e| match e {
+                RunEvent::ToolCompleted(ev) if ev.tool == "bash" => Some(ev.clone()),
+                _ => None,
+            })
+            .expect("ToolCompleted for bash apply_patch");
+        assert_eq!(completed_ev.kind, Some(ToolKind::FileChange));
+        assert_eq!(completed_ev.files, vec!["created.txt".to_string()]);
+        assert_eq!(completed_ev.exit_code, Some(0));
+
+        let tool_chunk = chunks
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| c.strip_prefix('\u{2}').map(str::to_owned))
+            .expect("progress tool.result chunk");
+        let chunk_v: serde_json::Value = serde_json::from_str(&tool_chunk).unwrap();
+        assert_eq!(chunk_v["kind"], "file_change");
+        assert_eq!(chunk_v["files"], serde_json::json!(["created.txt"]));
+
+        let msgs = runner.db.list_messages(&res.session_id).unwrap();
+        let tool_msg = msgs.iter().find(|m| m.role == "tool").unwrap();
+        let part = runner
+            .db
+            .list_parts(&res.session_id, &tool_msg.id)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.kind == "tool_result")
+            .unwrap();
+        let part_v: serde_json::Value = serde_json::from_str(&part.data).unwrap();
+        let diff = part_v["metadata"]["diff"].as_str().unwrap();
+        assert!(
+            diff.starts_with("--- /dev/null\n+++ b/created.txt"),
+            "{diff}"
+        );
     }
 
     #[tokio::test]

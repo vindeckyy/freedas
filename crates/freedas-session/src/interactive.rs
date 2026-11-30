@@ -656,9 +656,201 @@ impl PermissionApprover for SessionApprover {
     }
 }
 
+fn schema_properties(requested_schema: &serde_json::Value) -> Vec<String> {
+    requested_schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn schema_property_type<'a>(requested_schema: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    requested_schema
+        .get("properties")
+        .and_then(|p| p.get(key))
+        .and_then(|s| s.get("type"))
+        .and_then(|t| t.as_str())
+}
+
+fn coerce_schema_scalar(
+    requested_schema: &serde_json::Value,
+    key: &str,
+    raw: &str,
+) -> serde_json::Value {
+    let trimmed = raw.trim();
+    match schema_property_type(requested_schema, key) {
+        Some("boolean") => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => serde_json::json!(true),
+            "false" | "no" | "0" => serde_json::json!(false),
+            _ => serde_json::Value::String(raw.to_string()),
+        },
+        Some("integer") => trimmed
+            .parse::<i64>()
+            .map(serde_json::Value::from)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.to_string())),
+        Some("number") => trimmed
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or_else(|| serde_json::Value::String(raw.to_string())),
+        _ => serde_json::Value::String(raw.to_string()),
+    }
+}
+
+fn parse_kv_segment<'a>(props: &[String], seg: &'a str) -> Option<(&'a str, &'a str)> {
+    let seg = seg.trim();
+    if seg.is_empty() {
+        return None;
+    }
+    let idx = match (seg.find('='), seg.find(':')) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let key = seg[..idx].trim();
+    let val = seg[idx + 1..].trim();
+    props.iter().any(|p| p == key).then_some((key, val))
+}
+
+fn parse_elicitation_kv_pairs(
+    props: &[String],
+    requested_schema: &serde_json::Value,
+    text: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let parse_segments =
+        |segments: Vec<&str>| -> Option<serde_json::Map<String, serde_json::Value>> {
+            let non_empty: Vec<&str> = segments
+                .into_iter()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if non_empty.is_empty() {
+                return None;
+            }
+            let mut map = serde_json::Map::new();
+            for seg in non_empty {
+                let (key, val) = parse_kv_segment(props, seg)?;
+                map.insert(
+                    key.to_string(),
+                    coerce_schema_scalar(requested_schema, key, val),
+                );
+            }
+            (!map.is_empty()).then_some(map)
+        };
+
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.len() > 1
+        && let Some(map) = parse_segments(lines.clone())
+    {
+        return Some(map);
+    }
+    let delim_parts: Vec<&str> = text.split([',', ';']).collect();
+    if delim_parts.len() > 1
+        && let Some(map) = parse_segments(delim_parts)
+    {
+        return Some(map);
+    }
+    parse_segments(lines)
+}
+
+/// Build the free-text fallback [`QuestionPrompt`] for an MCP form elicitation.
+pub fn elicitation_form_prompt(
+    server: &str,
+    message: &str,
+    requested_schema: &serde_json::Value,
+) -> QuestionPrompt {
+    let props = schema_properties(requested_schema);
+    let question = if props.is_empty() {
+        format!("[mcp server: {server}] {message}")
+    } else if props.len() == 1 {
+        format!("[mcp server: {server}] {message} (field: {})", props[0])
+    } else {
+        format!(
+            "[mcp server: {server}] {message}\n(reply with JSON or key=value for fields: {})",
+            props.join(", ")
+        )
+    };
+    QuestionPrompt {
+        question,
+        options: Vec::new(),
+        allow_freeform: true,
+    }
+}
+
+/// Convert a [`QuestionReply`] into an MCP [`ElicitationResponse`] for a form
+/// elicitation, supporting JSON objects, single-field plain strings, `Approved`
+/// on single/empty forms, and `key=value`/`key: value` multi-field responses.
+pub fn resolve_elicitation_form_reply(
+    requested_schema: &serde_json::Value,
+    reply: QuestionReply,
+) -> ElicitationResponse {
+    let props = schema_properties(requested_schema);
+    match reply {
+        QuestionReply::Answered(r) if !r.declined => {
+            let text = r
+                .text
+                .clone()
+                .or_else(|| r.selected.first().cloned())
+                .unwrap_or_default();
+            let trimmed = text.trim();
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && v.is_object()
+            {
+                return ElicitationResponse::accept(Some(v));
+            }
+            if props.len() == 1 {
+                let key = &props[0];
+                return ElicitationResponse::accept(Some(serde_json::json!({
+                    key: coerce_schema_scalar(requested_schema, key, &text),
+                })));
+            }
+            if props.is_empty() {
+                return ElicitationResponse::accept(Some(serde_json::json!({})));
+            }
+            if let Some(map) = parse_elicitation_kv_pairs(&props, requested_schema, &text) {
+                return ElicitationResponse::accept(Some(serde_json::Value::Object(map)));
+            }
+            if !trimmed.is_empty()
+                && let Some(req) = requested_schema.get("required").and_then(|v| v.as_array())
+            {
+                let req_keys: Vec<&str> = req
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|k| props.iter().any(|p| p == k))
+                    .collect();
+                if req_keys.len() == 1 {
+                    let key = req_keys[0];
+                    return ElicitationResponse::accept(Some(serde_json::json!({
+                        key: coerce_schema_scalar(requested_schema, key, &text),
+                    })));
+                }
+            }
+            ElicitationResponse::decline()
+        }
+        QuestionReply::Approved if props.is_empty() => {
+            ElicitationResponse::accept(Some(serde_json::json!({})))
+        }
+        QuestionReply::Approved if props.len() == 1 => {
+            let key = &props[0];
+            let val = if schema_property_type(requested_schema, key) == Some("boolean") {
+                serde_json::json!(true)
+            } else {
+                serde_json::json!("yes")
+            };
+            ElicitationResponse::accept(Some(serde_json::json!({ key: val })))
+        }
+        _ => ElicitationResponse::decline(),
+    }
+}
+
 /// Resolve an elicitation through a legacy Approve/Deny approver: URL asks
 /// become approvals; form asks become a free-text question whose answer is
-/// JSON (or the value of a single-field form).
+/// JSON (or the value of a single-field form / key=value form).
 fn legacy_elicit(
     approver: &dyn PermissionApprover,
     request: &ElicitationRequest,
@@ -682,46 +874,9 @@ fn legacy_elicit(
             message,
             requested_schema,
         } => {
-            let props: Vec<String> = requested_schema
-                .get("properties")
-                .and_then(|p| p.as_object())
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
-            let prompt = QuestionPrompt {
-                question: if props.is_empty() {
-                    format!("[mcp server: {server}] {message}")
-                } else {
-                    format!(
-                        "[mcp server: {server}] {message}\n(reply with JSON for fields: {})",
-                        props.join(", ")
-                    )
-                },
-                options: Vec::new(),
-                allow_freeform: true,
-            };
-            match approver.ask_question(&prompt) {
-                QuestionReply::Answered(r) if !r.declined => {
-                    let text = r
-                        .text
-                        .clone()
-                        .or_else(|| r.selected.first().cloned())
-                        .unwrap_or_default();
-                    match serde_json::from_str::<serde_json::Value>(text.trim()) {
-                        Ok(v) if v.is_object() => ElicitationResponse::accept(Some(v)),
-                        _ if props.len() == 1 => ElicitationResponse::accept(Some(
-                            serde_json::json!({ props[0].clone(): text }),
-                        )),
-                        _ if props.is_empty() => {
-                            ElicitationResponse::accept(Some(serde_json::json!({})))
-                        }
-                        _ => ElicitationResponse::decline(),
-                    }
-                }
-                QuestionReply::Approved if props.is_empty() => {
-                    ElicitationResponse::accept(Some(serde_json::json!({})))
-                }
-                _ => ElicitationResponse::decline(),
-            }
+            let prompt = elicitation_form_prompt(server, message, requested_schema);
+            let reply = approver.ask_question(&prompt);
+            resolve_elicitation_form_reply(requested_schema, reply)
         }
     }
 }

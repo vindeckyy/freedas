@@ -32,6 +32,16 @@ freedas run [OPTIONS] <TASK>
 
 `--auto` and `--manual` conflict.
 
+## Subcommands (`exec resume`, `fork`, `review`)
+
+`exec` and `e` are aliases for `run`, and accept nested subcommands using the
+same global flags (`--json`, `--format`, `--color`, `-m/--model`, `--variant`,
+`--ephemeral`, `--auto`, `--manual`, `-o`):
+
+- `freedas exec resume [session_id] [prompt]` - continue a session (`--last`, `--all`, `--include-non-interactive`).
+- `freedas exec fork [session_id] [prompt]` - fork a session before prompting (`--last`, `--all`, `--include-non-interactive`).
+- `freedas exec review [--uncommitted | --base <branch> | --commit <sha> [--title <title>]] [prompt]` - run a headless code review.
+
 ## Input
 
 Besides the task argument, `-f/--file` appends each file as
@@ -54,6 +64,15 @@ execution because nobody can approve the risk. Install `sandbox-exec`/`bwrap`,
 set `sandbox.mode = "off"`, or set `FREEDAS_EXPERIMENTAL_SANDBOX=false` to run
 bare.
 
+## Tool execution and `bash` `apply_patch`
+
+When a `bash` tool call runs `apply_patch` or `applypatch` (via heredoc or a
+quoted argument, including optional leading `cd` and chained trailing commands),
+Freedas intercepts the patch through the built-in `apply_patch` engine instead
+of running a shell binary. It enforces sandbox, `.git`, project containment,
+and both `bash` and `edit` permission rules atomically, and emits structured
+`tool.result` metadata with `kind: "file_change"`, `files`, and `diff`.
+
 ## JSON events
 
 `--format json` emits one event per line:
@@ -65,13 +84,20 @@ bare.
 {"type":"message.part.updated","sessionID":"ses_...","messageID":"msg_...","part":{"type":"text","text":"..."}}
 {"type":"usage","sessionID":"ses_...","provider":"anthropic","model":"claude-sonnet-4-5","inputTokens":123,"outputTokens":45,"costUsd":0.0012}
 {"type":"session.marker","sessionID":"ses_...","marker":"bash"}
-{"type":"tool.result","sessionID":"ses_...","tool":"bash","ok":false,"output":"permission denied: read .env"}
+{"type":"tool.result","sessionID":"ses_...","call_id":"call_1","tool":"edit","kind":"file_change","ok":true,"files":["src/lib.rs"],"diff":"--- a/src/lib.rs\n+++ b/src/lib.rs\n...","duration_ms":12,"output":"edited src/lib.rs"}
+{"type":"tool.result","sessionID":"ses_...","call_id":"call_2","tool":"bash","kind":"command","ok":false,"command":"cat .env","exit_code":1,"duration_ms":4,"output":"permission denied: read .env"}
 {"type":"permission.asked","sessionID":"ses_...","permissionID":"perm_0","action":"read","resource":".env"}
 {"type":"permission.replied","sessionID":"ses_...","permissionID":"perm_0","response":"reject"}
 {"type":"session.error","sessionID":"ses_...","error":"cancelled"}
 {"type":"session.completed","sessionID":"ses_...","completed":true,"timestamp":1760000000000}
 {"type":"result","sessionID":"ses_...","text":"final answer","completed":true,"blocked":[]}
 ```
+
+`tool.result` events include `tool`, `ok`, and `output`, plus optional
+structured fields: `call_id`, `kind` (`command`, `file_change`, `mcp`, or
+`tool`), `files` (touched paths for `file_change` calls, including intercepted
+`bash` `apply_patch` calls), `command`, `exit_code`, `diff`, `sandbox_hint`,
+and `duration_ms`.
 
 `completed` means the runner finished without a terminal error; `blocked`
 lists auto-rejected actions. A run that recovered from a rejected tool still

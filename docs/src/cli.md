@@ -16,7 +16,7 @@ prefills the TUI composer as an initial prompt (or reads stdin when `-`).
 | `-s, --sandbox <policy>` | `read-only`, `workspace-write`, or `full-access` |
 | `--add-dir <dir>` | Extra writable sandbox directory (repeatable, appends to configured roots) |
 | `--full-auto` | Alias for `--auto` plus `workspace-write` sandboxing |
-| `--no-alt-screen` | Disable the alternate screen buffer (inline viewport) |
+| `--no-alt-screen` | Disable the alternate screen buffer (inline viewport below existing terminal output) |
 | `--oss` | Use a local open-weight model server (Ollama or LM Studio) |
 | `--local-provider <name>` | Select `ollama` or `lmstudio` |
 | `--strict-config` | Fail when config files or overrides contain unknown keys |
@@ -33,6 +33,9 @@ prefills the TUI composer as an initial prompt (or reads stdin when `-`).
 | `-V, --version` | Print version |
 
 `fd` is the same invocation when the installer added the shell function.
+With `--no-alt-screen`, the TUI renders inline below existing terminal output,
+expands dynamically for modals, falls back to the alternate screen if cursor
+position detection times out, and restores the cursor below the viewport on exit.
 Non-TTY invocations print `Interactive UI requires a TTY. Use `freedas run "task"`
 for headless runs.` to stderr and exit 2.
 
@@ -169,7 +172,7 @@ pull/<n>/head:pr-<n>`) and start the TUI in the checkout.
 
 ## `freedas session <command>`
 
-- `list [--all] [--archived]` - recent sessions in this project; `--all` includes archived rows, `--archived` shows only them.
+- `list [--all] [--archived] [--json]` - recent sessions in this project; `--all` includes archived rows, `--archived` shows only them, and `--json` emits JSON output.
 - `archive <id>` / `unarchive <id>` - hide or restore a session without deleting history.
 - `delete <id>` - delete a session and its snapshot trees.
 - `fork <id> [--at <message>]` - fork a session at a message.

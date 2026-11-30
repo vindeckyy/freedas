@@ -186,7 +186,7 @@ pub fn run_doctor(
     }
 
     // Git repository status.
-    let branch = freedas_git::branch(&paths.project_root);
+    let branch = read_git_branch(&paths.project_root);
     checks.push(DoctorCheck {
         category: "workspace".into(),
         name: "git".into(),
@@ -651,6 +651,49 @@ pub fn is_inside_git_repo(dir: &Path) -> bool {
     false
 }
 
+/// Zero-subprocess `.git/HEAD` reader supporting nested dirs and worktree `.git` gitdir files.
+pub fn read_git_branch(dir: &Path) -> String {
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    for ancestor in canonical.ancestors() {
+        let dotgit = ancestor.join(".git");
+        let head_path = if dotgit.is_file() {
+            let Ok(body) = std::fs::read_to_string(&dotgit) else {
+                continue;
+            };
+            let Some(gitdir) = body.trim().strip_prefix("gitdir:").map(str::trim) else {
+                continue;
+            };
+            let gitdir_path = Path::new(gitdir);
+            if gitdir_path.is_absolute() {
+                gitdir_path.join("HEAD")
+            } else {
+                ancestor.join(gitdir_path).join("HEAD")
+            }
+        } else if dotgit.is_dir() {
+            dotgit.join("HEAD")
+        } else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&head_path) else {
+            continue;
+        };
+        let head = raw.trim();
+        if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+            if !branch.is_empty() {
+                return branch.to_string();
+            }
+        } else if let Some(rest) = head.strip_prefix("ref: ") {
+            if !rest.is_empty() {
+                return rest.strip_prefix("refs/").unwrap_or(rest).to_string();
+            }
+        } else if !head.is_empty() && head.chars().all(|c| c.is_ascii_hexdigit()) {
+            return "HEAD".to_string();
+        }
+        return String::new();
+    }
+    String::new()
+}
+
 /// Resolve whether ANSI color escapes should be used for `--color <auto|always|never>`.
 pub fn should_color(mode: &str, stream_is_tty: bool) -> bool {
     match mode {
@@ -906,16 +949,23 @@ pub fn run_features(
 pub fn summarize_diff(diff: &str) -> Vec<(String, u32, u32)> {
     let mut files = Vec::new();
     let mut current: Option<(String, u32, u32)> = None;
+    let mut pending_old: Option<String> = None;
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(done) = current.take() {
                 files.push(done);
             }
+            pending_old = None;
             if let Some((_, b)) = rest.split_once(" b/") {
                 current = Some((b.to_string(), 0, 0));
             }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let path = rest.split('\t').next().unwrap_or(rest).trim();
+            let path = path.strip_prefix("a/").unwrap_or(path);
+            pending_old = (path != "/dev/null" && !path.is_empty()).then(|| path.to_string());
         } else if let Some(rest) = line.strip_prefix("+++ ") {
-            let path = rest.strip_prefix("b/").unwrap_or(rest).trim().to_string();
+            let path = rest.split('\t').next().unwrap_or(rest).trim();
+            let path = path.strip_prefix("b/").unwrap_or(path).to_string();
             if path != "/dev/null" {
                 match current.as_mut() {
                     Some((cur_path, 0, 0)) if *cur_path == path => {}
@@ -924,6 +974,16 @@ pub fn summarize_diff(diff: &str) -> Vec<(String, u32, u32)> {
                             files.push(done);
                         }
                         current = Some((path, 0, 0));
+                    }
+                }
+            } else if let Some(old_path) = pending_old.take() {
+                match current.as_mut() {
+                    Some((cur_path, 0, 0)) if *cur_path == old_path => {}
+                    _ => {
+                        if let Some(done) = current.take() {
+                            files.push(done);
+                        }
+                        current = Some((old_path, 0, 0));
                     }
                 }
             }
@@ -1088,11 +1148,13 @@ fn collect_diff_from_session(
     let mut tool_diffs = String::new();
     for msg in db.list_messages(&summary.id)? {
         for part in db.list_parts(&summary.id, &msg.id)? {
-            if part.kind != "tool" {
+            if part.kind != "tool" && part.kind != "tool_result" {
                 continue;
             }
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&part.data)
-                && let Some(d) = v["metadata"]["diff"].as_str()
+                && let Some(d) = v["metadata"]["diff"]
+                    .as_str()
+                    .or_else(|| v["diff"].as_str())
                 && !d.trim().is_empty()
             {
                 if !tool_diffs.is_empty() && !tool_diffs.ends_with('\n') {
@@ -1101,6 +1163,9 @@ fn collect_diff_from_session(
                 tool_diffs.push_str(d);
             }
         }
+    }
+    if !tool_diffs.is_empty() && !tool_diffs.ends_with('\n') {
+        tool_diffs.push('\n');
     }
     Ok(tool_diffs)
 }
@@ -1121,6 +1186,9 @@ fn run_git_apply(
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(diff.as_bytes())?;
+        if !diff.is_empty() && !diff.ends_with('\n') {
+            stdin.write_all(b"\n")?;
+        }
     }
     Ok(child.wait_with_output()?)
 }
@@ -1770,14 +1838,197 @@ mod tests {
     }
 
     #[test]
+    fn apply_recovers_reverted_single_turn_same_repo_diffs_from_tool_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init"]);
+        std::fs::write(repo.join("existing.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("gone.txt"), "bye\n").unwrap();
+        git(&repo, &["add", "existing.txt", "gone.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+
+        let p = Paths {
+            home: dir.path().join("home"),
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            bin_dir: dir.path().join("bin"),
+            project_root: repo.clone(),
+        };
+        p.ensure_dirs().unwrap();
+        let db = Db::open(&p.db_path()).unwrap();
+        let pid = db.ensure_project(&repo).unwrap();
+        let sid = db
+            .create_session_with(
+                &pid,
+                "build",
+                "single-turn reverted",
+                None,
+                Some(repo.to_str().unwrap()),
+                true,
+            )
+            .unwrap();
+        let user_msg = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sha = rt.block_on(async {
+            let store = freedas_git::SnapshotStore::open(&p.data_dir, &pid)
+                .await
+                .unwrap();
+            store
+                .snapshot(&repo, &tokio_util::sync::CancellationToken::new())
+                .await
+                .unwrap()
+        });
+        db.record_snapshot(&sid, &user_msg, &sha).unwrap();
+
+        // Record tool_result diff metadata (created, modified, deleted files)
+        // as persisted by freedas-session, while leaving the repo reverted so
+        // the single-turn shadow snapshot matches the working tree.
+        let d_new = freedas_tools::unified_diff("hello.txt", "", "world\n", 200);
+        let d_mod = freedas_tools::unified_diff("existing.txt", "one\n", "one\ntwo\n", 200);
+        let d_del = freedas_tools::unified_diff("gone.txt", "bye\n", "", 200);
+        for (idx, (call_id, tool, diff)) in [
+            ("call_1", "write", d_new),
+            ("call_2", "edit", d_mod),
+            ("call_3", "apply_patch", d_del),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tm = db
+                .add_message(
+                    &sid,
+                    "tool",
+                    &serde_json::json!({"tool": tool, "call_id": call_id}),
+                )
+                .unwrap();
+            db.add_part(
+                &sid,
+                &tm,
+                idx as i64,
+                "tool_result",
+                &serde_json::json!({
+                    "tool": tool,
+                    "call_id": call_id,
+                    "output": "ok",
+                    "metadata": { "diff": diff },
+                }),
+            )
+            .unwrap();
+        }
+
+        // Summarize handles --- /dev/null and +++ /dev/null without diff --git.
+        let resolved = collect_diff_from_session(
+            &p,
+            &db,
+            &repo,
+            &db.get_session_any_project(&sid).unwrap().unwrap(),
+        )
+        .unwrap();
+        let summary = summarize_diff(&resolved);
+        assert_eq!(
+            summary,
+            vec![
+                ("hello.txt".into(), 1, 0),
+                ("existing.txt".into(), 1, 0),
+                ("gone.txt".into(), 0, 1),
+            ]
+        );
+
+        // Same-repo --check leaves working tree reverted and exits 0.
+        assert_eq!(run_apply(&p, &db, &repo, None, true, false).unwrap(), 0);
+        assert!(!repo.join("hello.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("existing.txt")).unwrap(),
+            "one\n"
+        );
+        assert!(repo.join("gone.txt").exists());
+
+        // Real apply restores the created, modified, and deleted changes.
+        assert_eq!(
+            run_apply(&p, &db, &repo, Some(&sid), false, false).unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "world\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("existing.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert!(!repo.join("gone.txt").exists());
+    }
+
+    #[test]
     fn git_repo_detection_and_color_mode_work() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!is_inside_git_repo(dir.path()));
+        assert_eq!(read_git_branch(dir.path()), "");
         git(dir.path(), &["init"]);
         assert!(is_inside_git_repo(dir.path()));
         let sub = dir.path().join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         assert!(is_inside_git_repo(&sub));
+        let branch = read_git_branch(dir.path());
+        assert!(!branch.is_empty());
+        assert_eq!(read_git_branch(&sub), branch);
+
+        // Worktree `.git` gitdir file (absolute) and detached HEAD.
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git(dir.path(), &["add", "a.txt"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let wt = dir.path().join("wt-check");
+        git(
+            dir.path(),
+            &["worktree", "add", "-b", "wt-branch", wt.to_str().unwrap()],
+        );
+        assert_eq!(read_git_branch(&wt), "wt-branch");
+
+        // Relative gitdir file and detached HEAD.
+        let rel_wt = dir.path().join("rel-wt");
+        let fake_gitdir = dir.path().join("custom-gitdir");
+        std::fs::create_dir_all(&rel_wt).unwrap();
+        std::fs::create_dir_all(&fake_gitdir).unwrap();
+        std::fs::write(rel_wt.join(".git"), "gitdir: ../custom-gitdir\n").unwrap();
+        std::fs::write(fake_gitdir.join("HEAD"), "ref: refs/heads/feat/rel\n").unwrap();
+        assert_eq!(read_git_branch(&rel_wt), "feat/rel");
+        std::fs::write(
+            fake_gitdir.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(read_git_branch(&rel_wt), "HEAD");
 
         assert!(should_color("always", false));
         assert!(!should_color("never", true));

@@ -351,9 +351,19 @@ pub fn unified_diff(path: &str, old: &str, new: &str, max_lines: usize) -> Strin
     let old_len = (a_end - start) + tail;
     let new_start = if b.is_empty() { 0 } else { start + 1 };
     let new_len = (b_end - start) + tail;
+    let old_header = if old.is_empty() {
+        "/dev/null".to_string()
+    } else {
+        format!("a/{path}")
+    };
+    let new_header = if new.is_empty() {
+        "/dev/null".to_string()
+    } else {
+        format!("b/{path}")
+    };
     let mut out = vec![
-        format!("--- a/{path}"),
-        format!("+++ b/{path}"),
+        format!("--- {old_header}"),
+        format!("+++ {new_header}"),
         format!("@@ -{old_start},{old_len} +{new_start},{new_len} @@"),
     ];
     for l in &a[start..pre] {
@@ -1959,6 +1969,7 @@ impl Tool for Bash {
                 };
                 if let Some(meta) = rest_out.metadata.as_object_mut() {
                     meta.insert("command".into(), Value::String(command.to_string()));
+                    meta.insert("kind".into(), Value::String("file_change".into()));
                     if let Some(files) = patch_out.metadata.get("files") {
                         meta.insert("files".into(), files.clone());
                     }
@@ -1980,6 +1991,7 @@ impl Tool for Bash {
                 "command": command,
                 "exit": 0,
                 "success": true,
+                "kind": "file_change",
             });
             if let Some(files) = patch_out.metadata.get("files") {
                 metadata["files"] = files.clone();
@@ -2961,14 +2973,12 @@ impl Tool for QuestionTool {
                             "label": {"type": "string"},
                             "description": {"type": "string"}
                         },
-                        "required": ["label"],
-                        "additionalProperties": false
+                        "required": ["label"]
                     }
                 },
                 "allow_freeform": {"type": "boolean"}
             },
-            "required": ["question"],
-            "additionalProperties": false
+            "required": ["question"]
         })
     }
     fn permission_action(&self) -> &str {
@@ -4795,7 +4805,13 @@ mod parity_tests {
     #[test]
     fn diff_new_file() {
         let d = unified_diff("x.txt", "", "a\nb", 200);
-        assert_eq!(d, "--- a/x.txt\n+++ b/x.txt\n@@ -0,0 +1,2 @@\n+a\n+b");
+        assert_eq!(d, "--- /dev/null\n+++ b/x.txt\n@@ -0,0 +1,2 @@\n+a\n+b");
+    }
+
+    #[test]
+    fn diff_deleted_file() {
+        let d = unified_diff("x.txt", "a\nb", "", 200);
+        assert_eq!(d, "--- a/x.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b");
     }
 
     #[test]
@@ -5038,6 +5054,23 @@ mod parity_tests {
                 declined: false,
             })
         );
+
+        let qschema = QuestionTool.schema();
+        assert_eq!(qschema["required"], json!(["question"]));
+        assert!(qschema.get("additionalProperties").is_none());
+        assert!(
+            qschema["properties"]["options"]["items"]
+                .get("additionalProperties")
+                .is_none()
+        );
+        assert_eq!(
+            qschema["properties"]["options"]["items"]["required"],
+            json!(["label"])
+        );
+        assert_eq!(
+            qschema["properties"]["allow_freeform"]["type"],
+            json!("boolean")
+        );
     }
 
     #[test]
@@ -5265,6 +5298,11 @@ EOF\n";
             .unwrap();
         assert_eq!(out.metadata["exit"], 0, "{}", out.content);
         assert_eq!(out.metadata["success"], true);
+        assert_eq!(out.metadata["kind"], "file_change");
+        assert_eq!(
+            out.metadata["files"],
+            json!(["A added.txt", "M keep.txt", "D gone.txt"])
+        );
         assert!(out.content.contains("patch applied:"), "{}", out.content);
         assert!(out.metadata["diff"].as_str().is_some());
         assert_eq!(
@@ -5284,6 +5322,8 @@ EOF\n";
             .await
             .unwrap();
         assert_eq!(out2.metadata["exit"], 0, "{}", out2.content);
+        assert_eq!(out2.metadata["kind"], "file_change");
+        assert_eq!(out2.metadata["files"], json!(["A nested.txt"]));
         assert_eq!(
             std::fs::read_to_string(root.join("sub/nested.txt")).unwrap(),
             "inside sub\n"

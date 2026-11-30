@@ -1191,8 +1191,8 @@ fn try_fast_path(mut args: impl Iterator<Item = std::ffi::OsString>) -> FastPath
     };
     match s {
         "--version" | "-V" => FastPath::Print(STATIC_VERSION),
-        "-h" => FastPath::Print(STATIC_ROOT_HELP_SHORT),
-        "--help" | "help" => FastPath::Print(STATIC_ROOT_HELP_LONG),
+        "-h" | "help" => FastPath::Print(STATIC_ROOT_HELP_SHORT),
+        "--help" => FastPath::Print(STATIC_ROOT_HELP_LONG),
         "-" => FastPath::Cli(Box::new(Cli {
             project: Some("-".to_string()),
             ..Cli::default()
@@ -1300,6 +1300,27 @@ mod tests {
         let mut cmd = Cli::command();
         assert_eq!(STATIC_ROOT_HELP_SHORT, cmd.render_help().to_string());
         assert_eq!(STATIC_ROOT_HELP_LONG, cmd.render_long_help().to_string());
+
+        assert!(matches!(
+            try_fast_path(["freedas", "-h"].into_iter().map(std::ffi::OsString::from)),
+            FastPath::Print(text) if text == STATIC_ROOT_HELP_SHORT
+        ));
+        assert!(matches!(
+            try_fast_path(["freedas", "help"].into_iter().map(std::ffi::OsString::from)),
+            FastPath::Print(text) if text == STATIC_ROOT_HELP_SHORT
+        ));
+        assert!(matches!(
+            try_fast_path(["freedas", "--help"].into_iter().map(std::ffi::OsString::from)),
+            FastPath::Print(text) if text == STATIC_ROOT_HELP_LONG
+        ));
+        assert!(matches!(
+            try_fast_path(
+                ["freedas", "help", "run"]
+                    .into_iter()
+                    .map(std::ffi::OsString::from)
+            ),
+            FastPath::Fallback
+        ));
     }
 
     #[test]

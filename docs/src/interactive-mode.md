@@ -5,16 +5,25 @@ argument chooses the project (`freedas path/to/project`) if it is an existing
 directory, or prefills the composer as an initial prompt (`freedas "fix bug"`
 or `freedas -` from stdin); `fd` does the same when the installer added the
 shell function. Pass `--no-alt-screen` (or set `tui.no_alt_screen: true`) to
-render inline without entering the alternate screen, and `-i <path>` to attach
-images on launch.
+render inline below existing terminal output instead of entering the alternate
+screen, and `-i <path>` to attach images on launch. Inline mode clamps completion
+popups inside the viewport, expands dynamically for modals, falls back cleanly
+to the alternate screen if cursor-position detection times out, and leaves the
+shell cursor below the last viewport row on exit.
 
 ## Onboarding and directory trust
 
 On first launch in an undecided repository containing `.freedas/`, MCP server
 definitions, or `AGENTS*` instruction files, Freedas opens an explicit directory
 trust modal requiring `Enter` to trust or choose untrusted read-only mode
-(persisted via `trust_project_code`). Resuming or forking a session recorded in
-a different working directory opens a directory-mismatch chooser before loading.
+(persisted via `trust_project_code`). Once trust is resolved, if no provider
+credentials are active (`!signed_in`), Freedas opens the provider sign-in picker
+(`LoginPicker`) where you can sign in immediately or press `Esc` to skip for now.
+Any initial positional or piped prompt stays deferred until onboarding modals
+finish so masked API key entry never collides with the composer. Resuming or
+forking a session recorded in a different working directory opens a
+directory-mismatch chooser before loading (`Esc` cancels CLI `resume`/`fork`
+cleanly).
 
 ## Layout
 
@@ -71,8 +80,8 @@ moves, `Tab`/`Enter` completes, `Esc` dismisses.
 
 - `Ctrl+K` (or `freedas resume` / `freedas fork` / `/sessions` / `/resume` / `/fork` with no arguments): `Cwd`/`Repo`/`All` scope cycling (`Tab`), active/archived view (`Ctrl+O`), pagination, live transcript preview (`Ctrl+T`), `[Alt+F]`/`[Ctrl+F]` fork, `[Alt+R]`/`[F2]` rename, `[Alt+A]`/`[Ctrl+A]` archive, `[Alt+D]`/`[Del]` delete.
 - `Ctrl+L` models: pick a model; `Tab`/`Shift+Tab` inside the picker cycles reasoning variants.
-- `Ctrl+O` agents (or `/agents` with no arguments): switch the primary agent.
-- `Alt+M` MCP servers (or `/mcps` with no arguments): toggle each server for the session.
+- `Ctrl+O` agents (or `/agents` with no arguments): switch the primary agent (filters out `subagent`-only entries and marks the active agent).
+- `Alt+M` MCP servers (or `/mcps` with no arguments): toggle each server for the session (shows pre-connect status before the first turn, or setup instructions when none are configured).
 - `/login` opens an interactive provider/method picker with masked secret input; `/logout` removes stored provider credentials.
 - `/config` opens the settings browser: grouped effective-config rows (`permission_mode`, `sandbox.mode`, `variant`, `trust_project_code`, `max_steps`, `notify`), search with `/`, cursor-edited JSONC save at mode `0600`.
 
