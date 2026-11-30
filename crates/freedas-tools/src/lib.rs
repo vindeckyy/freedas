@@ -4719,12 +4719,46 @@ mod parity_tests {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))
             .is_some_and(|p| p.exists());
-        if has_rustup {
+        let cargo_in_path = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("cargo"))
+                .find(|cand| is_executable(cand))
+        });
+        let cargo_from_env = std::env::var_os("CARGO")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && is_executable(p));
+        let cargo_cmd = if cargo_in_path
+            .as_deref()
+            .is_some_and(|p| has_rustup || p.starts_with("/usr") || p.starts_with("/bin"))
+        {
+            Some("cargo --version".to_string())
+        } else if has_rustup
+            && let Some(bin) = cargo_from_env.as_ref()
+            && let Some(s) = bin.to_str()
+            && !s.contains('\'')
+        {
+            Some(format!("'{s}' --version"))
+        } else {
+            None
+        };
+        if let Some(cmd) = cargo_cmd {
+            let mut c_cargo = c.clone();
+            let mut extra_env = serde_json::Map::new();
+            for var in ["CARGO_HOME", "RUSTUP_HOME"] {
+                if let Ok(val) = std::env::var(var)
+                    && !val.is_empty()
+                {
+                    extra_env.insert(var.into(), Value::String(val));
+                }
+            }
+            if !extra_env.is_empty() {
+                c_cargo
+                    .config
+                    .extra
+                    .insert("environment".into(), Value::Object(extra_env));
+            }
             let cargo_out = Bash
-                .execute(
-                    &json!({"command": "cargo --version", "timeout_ms": 5000}),
-                    &c,
-                )
+                .execute(&json!({"command": cmd, "timeout_ms": 5000}), &c_cargo)
                 .await
                 .unwrap();
             assert!(

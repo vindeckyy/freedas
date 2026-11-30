@@ -201,53 +201,61 @@ fn network_allowed(network: &str) -> bool {
     network == "allow"
 }
 
-fn toolchain_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        let canon = std::fs::canonicalize(&p).ok();
-        if !paths.contains(&p) {
-            paths.push(p);
-        }
-        if let Some(canon) = canon
-            && !paths.contains(&canon)
-        {
-            paths.push(canon);
-        }
-    };
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
+fn push_unique_with_canon(paths: &mut Vec<PathBuf>, p: PathBuf) {
+    let canon = std::fs::canonicalize(&p).ok();
+    if !paths.contains(&p) {
+        paths.push(p);
+    }
+    if let Some(canon) = canon
+        && !paths.contains(&canon)
     {
-        let home_path = PathBuf::from(&home);
-        let canon_home = std::fs::canonicalize(&home_path).unwrap_or_else(|_| home_path.clone());
+        paths.push(canon);
+    }
+}
+
+fn toolchain_paths_from(
+    home: Option<&Path>,
+    cargo_home: Option<&Path>,
+    rustup_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home_path) = home.filter(|h| !h.as_os_str().is_empty()) {
+        let canon_home =
+            std::fs::canonicalize(home_path).unwrap_or_else(|_| home_path.to_path_buf());
         for sub in [".cargo", ".rustup", ".local/bin"] {
-            push_unique(home_path.join(sub));
+            push_unique_with_canon(&mut paths, home_path.join(sub));
             if canon_home != home_path {
-                push_unique(canon_home.join(sub));
+                push_unique_with_canon(&mut paths, canon_home.join(sub));
             }
         }
     }
-    for var in ["CARGO_HOME", "RUSTUP_HOME"] {
-        if let Ok(val) = std::env::var(var)
-            && !val.is_empty()
-        {
-            push_unique(PathBuf::from(val));
+    for val in [cargo_home, rustup_home].into_iter().flatten() {
+        if !val.as_os_str().is_empty() {
+            push_unique_with_canon(&mut paths, val.to_path_buf());
         }
     }
     paths
 }
 
-fn git_user_read_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn toolchain_paths() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+    toolchain_paths_from(
+        home.as_deref(),
+        cargo_home.as_deref(),
+        rustup_home.as_deref(),
+    )
+}
+
+fn git_user_read_paths_from(home: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut literals = Vec::new();
     let mut subpaths = Vec::new();
-    let Ok(home) = std::env::var("HOME") else {
+    let Some(home_path) = home.filter(|h| !h.as_os_str().is_empty()) else {
         return (literals, subpaths);
     };
-    if home.is_empty() {
-        return (literals, subpaths);
-    }
-    let home_path = PathBuf::from(&home);
-    let canon_home = std::fs::canonicalize(&home_path).unwrap_or_else(|_| home_path.clone());
-    let mut homes = vec![home_path];
+    let canon_home = std::fs::canonicalize(home_path).unwrap_or_else(|_| home_path.to_path_buf());
+    let mut homes = vec![home_path.to_path_buf()];
     if !homes.contains(&canon_home) {
         homes.push(canon_home);
     }
@@ -264,6 +272,11 @@ fn git_user_read_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
         }
     }
     (literals, subpaths)
+}
+
+fn git_user_read_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    git_user_read_paths_from(home.as_deref())
 }
 
 /// Generate a macOS sandbox profile.
@@ -375,7 +388,46 @@ pub fn macos_profile(policy: &SandboxPolicy) -> String {
     s
 }
 
+fn bwrap_ro_covered(p: &Path, policy: &SandboxPolicy, write_canons: &[PathBuf]) -> bool {
+    let p_canon = std::fs::canonicalize(p).ok();
+    policy
+        .write
+        .iter()
+        .chain(write_canons.iter())
+        .any(|w| p.starts_with(w) || p_canon.as_ref().is_some_and(|c| c.starts_with(w)))
+        || p == Path::new("/tmp")
+        || p.starts_with("/usr")
+        || p.starts_with("/bin")
+        || p.starts_with("/sbin")
+        || p.starts_with("/lib")
+        || p.starts_with("/lib64")
+        || p.starts_with("/etc")
+        || p.starts_with("/proc")
+        || p.starts_with("/dev")
+}
+
 fn bwrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Vec<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+    bwrap_command_with(
+        policy,
+        program,
+        args,
+        home.as_deref(),
+        cargo_home.as_deref(),
+        rustup_home.as_deref(),
+    )
+}
+
+fn bwrap_command_with(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[&str],
+    home: Option<&Path>,
+    cargo_home: Option<&Path>,
+    rustup_home: Option<&Path>,
+) -> Vec<String> {
     let mut out = vec![
         "bwrap".to_string(),
         "--die-with-parent".to_string(),
@@ -395,7 +447,7 @@ fn bwrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Vec<St
         out.push(base.to_string());
         out.push(base.to_string());
     }
-    // /etc is needed for nsswitch.conf, passwd, and TLS certs.
+    // /etc is needed for nsswitch.conf, passwd, TLS certs, and /etc/gitconfig.
     out.push("--ro-bind".to_string());
     out.push("/etc".to_string());
     out.push("/etc".to_string());
@@ -408,26 +460,55 @@ fn bwrap_command(policy: &SandboxPolicy, program: &str, args: &[&str]) -> Vec<St
         out.push("--tmpfs".to_string());
         out.push("/tmp".to_string());
     }
-    for p in &policy.read {
-        let covered = policy.write.iter().any(|w| p.starts_with(w))
-            || p == Path::new("/tmp")
-            || p.starts_with("/usr")
-            || p.starts_with("/bin")
-            || p.starts_with("/sbin")
-            || p.starts_with("/lib")
-            || p == Path::new("/etc")
-            || p == Path::new("/proc")
-            || p == Path::new("/dev");
-        if !covered {
-            out.push("--ro-bind-try".to_string());
-            out.push(p.to_string_lossy().to_string());
-            out.push(p.to_string_lossy().to_string());
+    let write_canons: Vec<PathBuf> = policy
+        .write
+        .iter()
+        .map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.clone()))
+        .collect();
+    let mut ro_binds: Vec<PathBuf> = Vec::new();
+    let mut push_ro = |p: PathBuf| {
+        if !p.is_absolute() || bwrap_ro_covered(&p, policy, &write_canons) || ro_binds.contains(&p)
+        {
+            return;
         }
+        if ro_binds.iter().any(|r| p.starts_with(r)) {
+            if p.is_symlink()
+                && let Ok(canon) = std::fs::canonicalize(&p)
+                && !bwrap_ro_covered(&canon, policy, &write_canons)
+                && !ro_binds.contains(&canon)
+                && !ro_binds.iter().any(|r| canon.starts_with(r))
+            {
+                ro_binds.push(canon);
+            }
+            return;
+        }
+        ro_binds.push(p);
+    };
+    for p in &policy.read {
+        push_ro(p.clone());
+    }
+    let toolchains = toolchain_paths_from(home, cargo_home, rustup_home);
+    let (git_literals, git_subpaths) = git_user_read_paths_from(home);
+    for p in toolchains
+        .into_iter()
+        .chain(git_subpaths)
+        .chain(git_literals)
+    {
+        push_ro(p);
+    }
+    for p in &ro_binds {
+        out.push("--ro-bind-try".to_string());
+        out.push(p.to_string_lossy().to_string());
+        out.push(p.to_string_lossy().to_string());
     }
     for p in &policy.write {
         out.push("--bind".to_string());
         out.push(p.to_string_lossy().to_string());
         out.push(p.to_string_lossy().to_string());
+    }
+    // Protect `.git` inside all writable roots after binding them so a later
+    // overlapping writable root cannot re-expose an earlier `.git` directory.
+    for p in &policy.write {
         let git_dir = p.join(".git");
         if git_dir.exists() {
             out.push("--ro-bind".to_string());
@@ -998,6 +1079,132 @@ mod tests {
     }
 
     #[test]
+    fn bwrap_binds_toolchains_and_git_user_paths_without_masking_writable_roots() {
+        let has_ro_bind_try = |args: &[String], path: &str| {
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind-try" && w[1] == path && w[2] == path)
+        };
+        let has_bind = |args: &[String], path: &str| {
+            args.windows(3)
+                .any(|w| w[0] == "--bind" && w[1] == path && w[2] == path)
+        };
+        let ro_pos = |args: &[String], path: &str| {
+            args.windows(3)
+                .position(|w| w[0] == "--ro-bind-try" && w[1] == path && w[2] == path)
+        };
+        let rw_pos = |args: &[String], path: &str| {
+            args.windows(3)
+                .position(|w| w[0] == "--bind" && w[1] == path && w[2] == path)
+        };
+
+        // 1. Standard workspace: HOME toolchains, custom CARGO_HOME/RUSTUP_HOME, and
+        // user git configs are bound read-only before `--bind /proj /proj`.
+        let out = bwrap_command_with(
+            &policy("deny"),
+            "/bin/bash",
+            &["-lc", "true"],
+            Some(Path::new("/home/ci")),
+            Some(Path::new("/opt/cargo")),
+            Some(Path::new("/usr/local/rustup")),
+        );
+        for expected in [
+            "/home/ci/.cargo",
+            "/home/ci/.rustup",
+            "/home/ci/.local/bin",
+            "/opt/cargo",
+            "/home/ci/.config/git",
+            "/home/ci/.gitconfig",
+            "/home/ci/.gitignore",
+        ] {
+            assert!(
+                has_ro_bind_try(&out, expected),
+                "missing --ro-bind-try {expected}: {out:?}"
+            );
+            assert!(
+                ro_pos(&out, expected).unwrap() < rw_pos(&out, "/proj").unwrap(),
+                "{expected} must precede writable --bind /proj: {out:?}"
+            );
+        }
+        // Already covered by `--ro-bind /usr /usr` (not duplicated as --ro-bind-try).
+        assert!(!has_ro_bind_try(&out, "/usr/local/rustup"), "{out:?}");
+        assert!(has_bind(&out, "/proj"), "{out:?}");
+
+        // 2. When HOME is inside writable_roots, skip --ro-bind-try so writable_roots
+        // is not masked as read-only.
+        let mut home_writable = policy("deny");
+        home_writable.write.push(PathBuf::from("/home/ci"));
+        let out_home_rw = bwrap_command_with(
+            &home_writable,
+            "/bin/bash",
+            &[],
+            Some(Path::new("/home/ci")),
+            Some(Path::new("/home/ci/.cargo")),
+            Some(Path::new("/home/ci/.rustup")),
+        );
+        for skipped in [
+            "/home/ci/.cargo",
+            "/home/ci/.rustup",
+            "/home/ci/.local/bin",
+            "/home/ci/.config/git",
+            "/home/ci/.gitconfig",
+            "/home/ci/.gitignore",
+        ] {
+            assert!(
+                !has_ro_bind_try(&out_home_rw, skipped),
+                "writable HOME child {skipped} must not be masked read-only: {out_home_rw:?}"
+            );
+        }
+        assert!(has_bind(&out_home_rw, "/home/ci"), "{out_home_rw:?}");
+
+        // 3. When a writable root is a subdir of a toolchain dir, the ro-bind-try
+        // parent must appear BEFORE the rw --bind subdir so the subdir stays writable.
+        let mut sub_writable = policy("deny");
+        sub_writable
+            .write
+            .push(PathBuf::from("/home/ci/.cargo/registry"));
+        let out_sub_rw = bwrap_command_with(
+            &sub_writable,
+            "/bin/bash",
+            &[],
+            Some(Path::new("/home/ci")),
+            None,
+            None,
+        );
+        assert!(
+            ro_pos(&out_sub_rw, "/home/ci/.cargo").unwrap()
+                < rw_pos(&out_sub_rw, "/home/ci/.cargo/registry").unwrap(),
+            "{out_sub_rw:?}"
+        );
+
+        // 4. `.git` inside writable roots stays `--ro-bind` AFTER `--bind`, even with
+        // HOME toolchains present.
+        let dir = std::env::temp_dir().join(format!("freedas-bwrap-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let pol = SandboxPolicy::for_mode("workspace-write", &root, &[], "deny", 5000).unwrap();
+        let out_git = bwrap_command_with(
+            &pol,
+            "/bin/bash",
+            &[],
+            Some(Path::new("/home/ci")),
+            None,
+            None,
+        );
+        let root_s = root.to_string_lossy();
+        let git_s = root.join(".git").to_string_lossy().to_string();
+        let git_ro_pos = out_git
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == git_s && w[2] == git_s)
+            .expect("missing --ro-bind for .git");
+        assert!(
+            rw_pos(&out_git, &root_s).unwrap() < git_ro_pos,
+            "{out_git:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sandbox_modes_and_git_protection() {
         let dir = std::env::temp_dir().join(format!("freedas-sbx-mode-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -1222,5 +1429,94 @@ mod tests {
 
         let all = parse_seatbelt_denials(log, None);
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn sandbox_executes_git_and_cargo_read_exec_only() {
+        if !available() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("freedas-sbx-cross-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let root = dir.canonicalize().unwrap();
+        let pol = SandboxPolicy::for_mode("workspace-write", &root, &[], "deny", 5000).unwrap();
+
+        let wrapped_git = wrap_command(
+            &pol,
+            "/bin/bash",
+            &[
+                "--noprofile",
+                "--norc",
+                "-c",
+                "echo ok && git status --short",
+            ],
+        )
+        .unwrap();
+        let out_git = std::process::Command::new(&wrapped_git[0])
+            .args(&wrapped_git[1..])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            out_git.status.success(),
+            "git status failed: stderr={}",
+            String::from_utf8_lossy(&out_git.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out_git.stdout).trim(), "ok");
+
+        let git_file = root.join(".git").join("pwn");
+        let wrapped_git_write = wrap_command(
+            &pol,
+            "/bin/sh",
+            &["-c", &format!("echo bad > '{}'", git_file.display())],
+        )
+        .unwrap();
+        let st_git = std::process::Command::new(&wrapped_git_write[0])
+            .args(&wrapped_git_write[1..])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            !st_git.status.success(),
+            ".git write must be denied by sandbox"
+        );
+        assert!(!git_file.exists());
+
+        let has_rustup = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))
+            .is_some_and(|p| p.exists());
+        if which("cargo").is_some() && has_rustup {
+            let wrapped_cargo = wrap_command(
+                &pol,
+                "/bin/bash",
+                &["--noprofile", "--norc", "-c", "cargo --version"],
+            )
+            .unwrap();
+            let out_cargo = std::process::Command::new(&wrapped_cargo[0])
+                .args(&wrapped_cargo[1..])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                out_cargo.status.success(),
+                "cargo --version failed: stderr={}",
+                String::from_utf8_lossy(&out_cargo.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&out_cargo.stdout).contains("cargo "),
+                "unexpected cargo stdout: {}",
+                String::from_utf8_lossy(&out_cargo.stdout)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
