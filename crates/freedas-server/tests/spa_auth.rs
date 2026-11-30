@@ -49,6 +49,16 @@ async fn freedas_server_token_serves_spa_shell_and_protects_api_and_sse() {
     // Static SPA shell routes and health succeed without bearer auth.
     let root_resp = client.get(format!("{base}/")).send().await.expect("GET /");
     assert_eq!(root_resp.status(), StatusCode::OK);
+    let csp = root_resp
+        .headers()
+        .get(reqwest::header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .expect("Content-Security-Policy header on GET /")
+        .to_string();
+    assert!(csp.contains("style-src 'self' 'sha256-"), "{csp}");
+    assert!(csp.contains("script-src 'self' 'sha256-"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert!(!csp.contains("'unsafe-inline'"), "{csp}");
     let root_html = root_resp.text().await.expect("HTML body");
     assert!(root_html.contains("<main "), "expected SPA HTML");
 

@@ -4,9 +4,9 @@ pub mod oauth;
 
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult,
-    Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequestParams,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, ElicitRequestParams,
+    ElicitResult, GetPromptRequestParams, GetPromptResult, Implementation, ListToolsResult,
+    PaginatedRequestParams, PromptArgument, ProtocolVersion, ReadResourceRequestParams, Role,
 };
 use rmcp::service::{
     ClientLifecycleMode, RequestContext, RoleClient, RunningService, serve_client_with_lifecycle,
@@ -783,6 +783,217 @@ pub async fn list_prompts(server: &McpServer) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Resolve and expand an MCP slash prompt (`<server>:<prompt>`) via
+/// `prompts/get`. Returns `Ok(None)` when `command_name` does not refer to a
+/// known enabled server/prompt so callers can fall back to 404.
+pub async fn get_slash_prompt_with_paths(
+    paths: &freedas_core::paths::Paths,
+    configs: &std::collections::BTreeMap<String, freedas_core::config::McpServerConfig>,
+    allow_project_code: bool,
+    command_name: &str,
+    raw_args: &str,
+) -> Result<Option<String>, String> {
+    let Some((server_name, prompt_name)) = command_name.split_once(':') else {
+        return Ok(None);
+    };
+    let Some(cfg) = configs.get(server_name).filter(|c| !c.disabled) else {
+        return Ok(None);
+    };
+    let server =
+        cached_connect_with_approval_in(paths, server_name, cfg, allow_project_code, None).await?;
+    let ckey = cache_key(paths, server_name);
+    let listed = match guarded_call(
+        server.as_ref(),
+        "prompts/list",
+        server.client.list_prompts(None),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            cache().lock().expect("mcp cache").remove(&ckey);
+            return Err(e);
+        }
+    };
+    let Some(prompt) = listed.prompts.into_iter().find(|p| p.name == prompt_name) else {
+        return Ok(None);
+    };
+    let declared = prompt.arguments.unwrap_or_default();
+    let declared_empty = declared.is_empty();
+    let arguments = build_prompt_arguments(command_name, &declared, raw_args)?;
+    let mut params = GetPromptRequestParams::new(prompt_name.to_string());
+    if let Some(args) = arguments {
+        params = params.with_arguments(args);
+    }
+    let result = match guarded_call(
+        server.as_ref(),
+        "prompts/get",
+        server.client.get_prompt(params),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            cache().lock().expect("mcp cache").remove(&ckey);
+            return Err(e);
+        }
+    };
+    Ok(Some(render_prompt_result(result, declared_empty, raw_args)))
+}
+
+fn split_prompt_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut has_token = false;
+    for ch in input.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            has_token = true;
+            continue;
+        }
+        match quote {
+            Some('"') if ch == '\\' => escape = true,
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                has_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if has_token || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if has_token || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn build_prompt_arguments(
+    command_name: &str,
+    declared: &[PromptArgument],
+    raw_args: &str,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+    let trimmed = raw_args.trim();
+    let mut map = serde_json::Map::new();
+    if !trimmed.is_empty() {
+        if trimmed.starts_with('{')
+            && let Ok(obj) =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed)
+        {
+            for (k, v) in obj {
+                let s = match v {
+                    serde_json::Value::Null => continue,
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                map.insert(k, serde_json::Value::String(s));
+            }
+        } else if !declared.is_empty() {
+            let tokens = split_prompt_tokens(trimmed);
+            let mut positional = Vec::new();
+            let mut used_kv = false;
+            for tok in tokens {
+                if let Some((k, v)) = tok.split_once('=')
+                    && declared.iter().any(|a| a.name == k)
+                {
+                    map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+                    used_kv = true;
+                } else {
+                    positional.push(tok);
+                }
+            }
+            if declared.len() == 1 && !used_kv {
+                let value = if positional.len() == 1 {
+                    positional.remove(0)
+                } else {
+                    trimmed.to_string()
+                };
+                map.insert(declared[0].name.clone(), serde_json::Value::String(value));
+            } else {
+                let mut pos_idx = 0usize;
+                for arg in declared {
+                    if map.contains_key(&arg.name) {
+                        continue;
+                    }
+                    if pos_idx < positional.len() {
+                        map.insert(
+                            arg.name.clone(),
+                            serde_json::Value::String(positional[pos_idx].clone()),
+                        );
+                        pos_idx += 1;
+                    }
+                }
+            }
+        }
+    }
+    for arg in declared {
+        if arg.required.unwrap_or(false) && !map.contains_key(&arg.name) {
+            return Err(format!(
+                "missing required argument '{}' for /{command_name}",
+                arg.name
+            ));
+        }
+    }
+    Ok((!map.is_empty()).then_some(map))
+}
+
+fn render_prompt_result(result: GetPromptResult, declared_empty: bool, raw_args: &str) -> String {
+    let multi = result.messages.len() > 1;
+    let mut blocks = Vec::new();
+    for msg in result.messages {
+        let body = match msg.content {
+            ContentBlock::Text(t) => t.text,
+            ContentBlock::Resource(emb) => match emb.resource {
+                ResourceContents::TextResourceContents { uri, text, .. } => {
+                    format!("[resource {uri}]\n{text}")
+                }
+                ResourceContents::BlobResourceContents { uri, .. } => format!("[resource {uri}]"),
+                _ => String::new(),
+            },
+            ContentBlock::ResourceLink(r) => format!("[resource {}]", r.uri),
+            ContentBlock::Image(img) => format!("[image {}]", img.mime_type),
+            ContentBlock::Audio(aud) => format!("[audio {}]", aud.mime_type),
+            _ => String::new(),
+        };
+        if body.is_empty() {
+            continue;
+        }
+        if multi && msg.role == Role::Assistant {
+            blocks.push(format!("[assistant]\n{body}"));
+        } else {
+            blocks.push(body);
+        }
+    }
+    let mut out = blocks.join("\n\n");
+    if out.trim().is_empty()
+        && let Some(desc) = result.description
+    {
+        out = desc;
+    }
+    let extra = raw_args.trim();
+    if declared_empty && !extra.is_empty() {
+        if out.is_empty() {
+            out = extra.to_string();
+        } else {
+            out.push_str("\n\n");
+            out.push_str(extra);
+        }
+    }
+    out
+}
+
 /// List resources exposed by an MCP server.
 pub async fn list_resources(server: &McpServer) -> Result<ListResourcesResult, String> {
     list_resources_with_cursor(server, None).await
@@ -996,6 +1207,14 @@ for line in sys.stdin:
             "description": os.environ.get("MCP_TEST_ENV", "missing"),
             "arguments": [{"name": "who", "description": "recipient", "required": True}],
         }]}
+    elif method == "prompts/get":
+        name = msg["params"]["name"]
+        args = msg["params"].get("arguments") or {}
+        who = args.get("who", "nobody")
+        result = {
+            "description": "greeting",
+            "messages": [{"role": "user", "content": {"type": "text", "text": f"hello {who} from {name}"}}],
+        }
     else:
         if ident is None:
             continue
@@ -1050,6 +1269,39 @@ for line in sys.stdin:
         assert_eq!(prompts[0].arguments.len(), 1);
         assert_eq!(prompts[0].arguments[0].name, "who");
         assert!(prompts[0].arguments[0].required);
+
+        let dir = unique_dir("get-prompt");
+        let paths = freedas_core::paths::Paths {
+            home: dir.join("home"),
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            bin_dir: dir.join("bin"),
+            project_root: dir.clone(),
+        };
+        let rendered = get_slash_prompt_with_paths(&paths, &configs, true, "mock:greet", "world")
+            .await
+            .unwrap()
+            .expect("prompt resolved");
+        assert_eq!(rendered, "hello world from greet");
+
+        let kv = get_slash_prompt_with_paths(&paths, &configs, true, "mock:greet", "who=\"Ada\"")
+            .await
+            .unwrap()
+            .expect("kv prompt resolved");
+        assert_eq!(kv, "hello Ada from greet");
+
+        let missing = get_slash_prompt_with_paths(&paths, &configs, true, "mock:unknown", "world")
+            .await
+            .unwrap();
+        assert_eq!(missing, None);
+
+        let err = get_slash_prompt_with_paths(&paths, &configs, true, "mock:greet", "")
+            .await
+            .unwrap_err();
+        assert!(err.contains("missing required argument"), "got {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

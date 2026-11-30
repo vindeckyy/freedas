@@ -4,14 +4,28 @@
 //
 // The SPA is one static HTML file with no build step and no test runner, so
 // this loads the script into a stubbed DOM and drives the event handler.
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const html = readFileSync(join(root, "crates/freedas-web/assets/index.html"), "utf8");
+const style = html.split("<style>")[1]?.split("</style>")[0];
+if (!style) throw new Error("no inline style in index.html");
 const script = html.split("<script>")[1]?.split("</script>")[0];
 if (!script) throw new Error("no inline script in index.html");
+const styleHash = createHash("sha256").update(style, "utf8").digest("base64");
+const scriptHash = createHash("sha256").update(script, "utf8").digest("base64");
+const metaLine = html.split("\n").find((line) => line.includes('http-equiv="Content-Security-Policy"')) || "";
+if (!metaLine) throw new Error("missing <meta http-equiv=\"Content-Security-Policy\">");
+if (metaLine.includes("frame-ancestors")) throw new Error("<meta> CSP must not include frame-ancestors");
+if (!metaLine.includes(`style-src 'self' 'sha256-${styleHash}'`)) {
+  throw new Error(`<meta> CSP style-src hash mismatch (expected sha256-${styleHash})`);
+}
+if (!metaLine.includes(`script-src 'self' 'sha256-${scriptHash}'`)) {
+  throw new Error(`<meta> CSP script-src hash mismatch (expected sha256-${scriptHash})`);
+}
 
 const STRINGS = new Set(["value", "placeholder", "title", "type", "className", "id", "name"]);
 const LISTS = new Set(["children", "options", "files"]);
@@ -128,6 +142,20 @@ for (const type of ["server.lagged", "server.gap"]) {
   if (!urls.some((url) => url.includes("/session"))) {
     throw new Error(`a ${type} event must refetch the session list, got ${JSON.stringify(urls)}`);
   }
+}
+
+// Empty reasoning delta must not pop #live open.
+element("live").hidden = true;
+element("live-text").textContent = "";
+await source.onmessage({
+  data: JSON.stringify({
+    type: "message.part.delta",
+    sessionID: "ses_1",
+    part: { type: "reasoning", text: "" },
+  }),
+});
+if (!element("live").hidden) {
+  throw new Error("empty reasoning delta must keep #live hidden");
 }
 
 // Streamed text lands in the live area.

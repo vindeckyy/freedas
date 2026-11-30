@@ -94,11 +94,22 @@ mod tests {
             "auth-token-input",
             "slash-hints",
             "theme-toggle",
+            "compact-session",
+            "fork-session",
+            "rename-session",
+            "export-session",
+            "delete-session",
+            "rename-dialog",
+            "delete-dialog",
+            "export-dialog",
         ] {
             assert!(INDEX_HTML.contains(id), "missing widget id {id}");
         }
         assert!(INDEX_HTML.contains("sessionStorage"));
         assert!(INDEX_HTML.contains("refreshAll"));
+        assert!(INDEX_HTML.contains("100dvh"));
+        assert!(INDEX_HTML.contains("--control-line"));
+        assert!(INDEX_HTML.contains("overflow-x: auto"));
         // Strict antislop check
         assert!(!INDEX_HTML.contains('\u{2014}'), "em dash forbidden");
         assert!(!INDEX_HTML.contains("linear-gradient"));
@@ -121,16 +132,19 @@ mod tests {
             .and_then(|s| s.split("</script>").next())
             .expect("inline script in INDEX_HTML");
 
-        let harness = r##"
+        let harness = r###"
 const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
 const storage = new Map();
 const sessionMap = new Map();
 const elements = new Map();
+const docListeners = new Map();
+const winListeners = new Map();
 let activeId = null;
 
 function makeElement(id) {
   const listeners = new Map();
   const children = [];
+  const attrs = new Map();
   const state = {
     id,
     textContent: "",
@@ -146,11 +160,14 @@ function makeElement(id) {
     options: [],
     className: "",
     submitted: 0,
+    selectionStart: null,
+    selectionEnd: null,
   };
   const base = {
     dataset: {},
     style: {},
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    __resetListeners() { listeners.clear(); },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
@@ -171,8 +188,12 @@ function makeElement(id) {
       for (const n of nodes) if (n) children.push(n);
       state.options = children;
     },
-    setAttribute() {},
-    removeAttribute() {},
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    setSelectionRange(a, b) { state.selectionStart = a; state.selectionEnd = b; },
+    select() {},
+    contains: (node) => Boolean(node && (node === base || children.includes(node))),
     querySelectorAll: () => [],
     closest: () => null,
     focus() { activeId = state.id; },
@@ -184,17 +205,22 @@ function makeElement(id) {
     get children() { return children; },
     get childNodes() { return children; },
   };
-  return new Proxy(base, {
+  const proxy = new Proxy(base, {
     get(target, prop) {
       if (prop in target) return target[prop];
       if (prop in state) return state[prop];
       return () => undefined;
     },
     set(target, prop, value) {
-      state[prop] = value;
+      if (prop in target) {
+        target[prop] = value;
+      } else {
+        state[prop] = value;
+      }
       return true;
     },
   });
+  return proxy;
 }
 
 function element(id) {
@@ -207,7 +233,14 @@ globalThis.document = {
   getElementById: element,
   createElement: (tag) => makeElement(tag + "_" + (++createdCounter)),
   querySelectorAll: () => [],
-  addEventListener() {},
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  dispatchEvent(type, ev = {}) {
+    for (const fn of docListeners.get(type) || []) fn(ev);
+  },
+  get activeElement() { return activeId ? element(activeId) : null; },
   title: "",
   body: makeElement("body"),
   documentElement: makeElement("html"),
@@ -224,8 +257,14 @@ globalThis.sessionStorage = {
 };
 globalThis.location = { hash: "#/", pathname: "/" };
 globalThis.window = {
-  addEventListener() {},
+  addEventListener(type, fn) {
+    if (!winListeners.has(type)) winListeners.set(type, []);
+    winListeners.get(type).push(fn);
+  },
   removeEventListener() {},
+  dispatchEvent(type, ev = {}) {
+    for (const fn of winListeners.get(type) || []) fn(ev);
+  },
   location: globalThis.location,
   localStorage: globalThis.localStorage,
   sessionStorage: globalThis.sessionStorage,
@@ -252,12 +291,16 @@ globalThis.EventSource = class {
 };
 
 function runSpa() {
+  docListeners.clear();
+  winListeners.clear();
+  for (const node of elements.values()) node.__resetListeners?.();
   new Function(`${SPA_SCRIPT}
     globalThis.__testSpa = {
-      state, connect, closeEventStream, probeEvents, loadDiff, submitPrompt, route, PAGES,
-      syncComposerModelForSession, renderToolPart, loadSessionModels,
+      state, connect, closeEventStream, probeEvents, loadDiff, closeDiff, submitPrompt, route, PAGES,
+      syncComposerModelForSession, renderToolPart, loadSessionModels, createSession,
       selectSession, revertLastTurn, redoLastTurn, askQuestion, setStatus,
-      refreshAll, controlToken
+      refreshAll, controlToken, renameSession, forkSession, deleteSession,
+      compactSession, buildSessionExport, stopRun, apiErrorMessage, loadSessions
     };`)();
   return globalThis.__testSpa;
 }
@@ -296,7 +339,7 @@ function runSpa() {
   assert(!apiCalls.some((c) => c.url.includes("perm_guard")), "expected no API call during 300ms guard");
 
   const flush = async () => {
-    for (let i = 0; i < 8; i++) await Promise.resolve();
+    for (let i = 0; i < 32; i++) await Promise.resolve();
   };
 
   nowMs += 350;
@@ -584,24 +627,269 @@ function runSpa() {
   globalThis.fetch = origFetch;
   globalThis.setTimeout = origSetTimeout;
 
-  // 15. Slash-command autocomplete hints in #prompt.
+  // 15. Slash-command autocomplete hints in #prompt: default active index 0, Enter completes, no DOM rebuild on ArrowDown/ArrowUp.
   const promptEl = element("prompt");
   const hintsEl = element("slash-hints");
   promptEl.value = "/mo";
   promptEl.dispatchEvent("input", {});
   assert(hintsEl.hidden === false, "expected slash-hints visible when typing /mo");
   assert(hintsEl.children.length >= 2, "expected /model and /models suggestions");
-  promptEl.dispatchEvent("keydown", { key: "Tab", preventDefault() {} });
-  assert(promptEl.value === "/model ", "expected Tab to complete '/model ', got " + promptEl.value);
-  assert(hintsEl.hidden === true, "expected slash-hints hidden after Tab completion");
+  assert(promptEl.getAttribute("aria-expanded") === "true", "expected aria-expanded=true");
+  assert(promptEl.getAttribute("aria-activedescendant") === "slash-hint-0", "expected default top suggestion active");
+  const firstNodeRef = hintsEl.children[0];
+  promptEl.dispatchEvent("keydown", { key: "ArrowDown", preventDefault() {} });
+  assert(hintsEl.children[0] === firstNodeRef, "ArrowDown must not rebuild slash-hint DOM nodes");
+  assert(promptEl.getAttribute("aria-activedescendant") === "slash-hint-1", "expected ArrowDown to move activedescendant");
+  assert(hintsEl.children[1].getAttribute("aria-selected") === "true", "expected second option selected");
+  promptEl.dispatchEvent("keydown", { key: "ArrowUp", preventDefault() {} });
+  assert(promptEl.getAttribute("aria-activedescendant") === "slash-hint-0", "expected ArrowUp to return to top");
+  promptEl.dispatchEvent("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault() {} });
+  assert(promptEl.value === "/model ", "expected Enter to complete '/model ', got " + promptEl.value);
+  assert(hintsEl.hidden === true, "expected slash-hints hidden after Enter completion");
+  assert(promptEl.getAttribute("aria-expanded") === "false", "expected aria-expanded=false when closed");
   promptEl.value = "plain message";
   promptEl.dispatchEvent("input", {});
   assert(hintsEl.hidden === true, "expected slash-hints hidden for non-slash input");
+
+  // 16. Stale pre-auth 401 race (authGeneration), skip probeEvents when authRequired, and deduplicated 401 banners.
+  let resolveDelayed401 = null;
+  let probeCalledWhileAuthRequired = false;
+  globalThis.fetch = (url, options = {}) => {
+    const u = String(url);
+    const auth = (options.headers && options.headers.authorization) || "";
+    if (u === "/global/health") {
+      return Promise.resolve({
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({ healthy: true, version: "0.1.0" }),
+      });
+    }
+    if (auth === "Bearer tok_valid_after_race") {
+      if (u === "/event") {
+        return Promise.resolve({
+          ok: true, status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/event-stream" : null) },
+          body: { getReader() { return { async read() { return { value: undefined, done: true }; }, cancel() {} }; }, cancel() {} },
+        });
+      }
+      return Promise.resolve({
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [],
+      });
+    }
+    if (u === "/event") {
+      probeCalledWhileAuthRequired = true;
+    }
+    if (u.startsWith("/model") && !resolveDelayed401) {
+      return new Promise((resolve) => {
+        resolveDelayed401 = () => resolve({
+          ok: false, status: 401, statusText: "Unauthorized",
+          headers: { get: () => "application/json" },
+          text: async () => "{\"error\":\"unauthorized\"}",
+        });
+      });
+    }
+    return Promise.resolve({
+      ok: false, status: 401, statusText: "Unauthorized",
+      headers: { get: () => "application/json" },
+      text: async () => "{\"error\":\"unauthorized\"}",
+    });
+  };
+  globalThis.setTimeout = () => 1;
+  sessionMap.delete("freedas.token");
+  element("auth-dialog").open = false;
+  element("banners").replaceChildren();
+  const raceSpa = runSpa();
+  await flush();
+  assert(element("auth-dialog").open === true, "expected 401 to open auth-dialog");
+  assert(probeCalledWhileAuthRequired === false, "expected probeEvents skipped while authRequired is true");
+  assert(element("banners").children.length === 0, "expected zero duplicate 401 banners behind open auth-dialog");
+  element("auth-token-input").value = "tok_valid_after_race";
+  element("auth-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush();
+  assert(element("auth-dialog").open === false, "expected valid login to close auth-dialog");
+  assert(raceSpa.state.authRequired === false, "expected authRequired=false after login");
+  assert(typeof resolveDelayed401 === "function", "expected delayed pre-auth request");
+  resolveDelayed401();
+  await flush();
+  assert(element("auth-dialog").open === false, "stale pre-auth 401 must NOT reopen auth-dialog");
+  assert(raceSpa.state.authRequired === false, "stale pre-auth 401 must NOT reset authRequired=true");
+  raceSpa.closeEventStream();
+  sessionMap.delete("freedas.token");
+  globalThis.fetch = origFetch;
+  globalThis.setTimeout = origSetTimeout;
+
+  // 17. @ file autocomplete, Alt+Enter newline, whitespace /cmd args regex, 409 resync, #stop re-enable, #undo disabled while running.
+  const wave9Calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    const method = options.method || "GET";
+    wave9Calls.push({ url: u, method, body: options.body });
+    if (u.startsWith("/find/file")) {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [{ path: "crates/freedas-web/src/lib.rs", name: "lib.rs" }],
+      };
+    }
+    if (u === "/session/ses_1/message" && method === "POST") {
+      return {
+        ok: false, status: 409, statusText: "Conflict",
+        headers: { get: () => "application/json" },
+        text: async () => "{\"error\":\"session already running\"}",
+      };
+    }
+    if (u === "/session/ses_1/status") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({ sessionID: "ses_1", status: "busy", can_redo: true }),
+      };
+    }
+    if (u === "/session/ses_1/abort") {
+      return {
+        ok: false, status: 500, statusText: "Internal Server Error",
+        headers: { get: () => "application/json" },
+        text: async () => "{\"error\":\"abort failed\"}",
+      };
+    }
+    if (u === "/session?limit=40") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [{ id: "ses_1", title: "One", agent: "build", status: "idle", can_redo: true }],
+      };
+    }
+    if (u === "/session/ses_1/message" && method === "GET") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [{ info: { id: "m1", role: "user" }, parts: [{ type: "text", data: { text: "hi" } }] }],
+      };
+    }
+    if (u === "/session/ses_1") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({ id: "ses_1", title: "One", agent: "build", status: "idle", can_redo: true }),
+      };
+    }
+    if (u === "/session/ses_forked" || u === "/session/ses_forked/usage" || u === "/session/ses_forked/message") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => (u.endsWith("/message") ? [] : { id: "ses_forked", title: "Forked" }),
+      };
+    }
+    if (u === "/session/ses_1/fork") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({ id: "ses_forked" }),
+      };
+    }
+    if (u === "/session" && method === "POST") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({ id: "ses_created" }),
+      };
+    }
+    return {
+      ok: true, status: 200, headers: { get: () => "application/json" },
+      json: async () => ({ ok: true }),
+    };
+  };
+  const w9 = runSpa();
+  await flush();
+  // can_redo hydrated from /session?limit=40 on load
+  assert(w9.state.sessionCanRedo.ses_1 === true, "expected can_redo hydrated on reload");
+  await w9.selectSession("ses_1");
+  assert(element("redo").disabled === false, "expected redo button enabled on reload from can_redo");
+
+  // @ file autocomplete
+  promptEl.value = "check @lib";
+  promptEl.selectionStart = promptEl.value.length;
+  promptEl.dispatchEvent("input", {});
+  await flush();
+  assert(hintsEl.hidden === false, "expected file hints visible for @lib");
+  promptEl.dispatchEvent("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault() {} });
+  assert(promptEl.value === "check @crates/freedas-web/src/lib.rs ", "expected @ completion, got " + promptEl.value);
+
+  // Alt+Enter inserts newline instead of submitting
+  const prevSubmitted = element("composer").submitted;
+  promptEl.value = "line1";
+  promptEl.selectionStart = 5;
+  promptEl.selectionEnd = 5;
+  promptEl.dispatchEvent("keydown", { key: "Enter", altKey: true, shiftKey: false, isComposing: false, preventDefault() {} });
+  assert(element("composer").submitted === prevSubmitted, "Alt+Enter must not submit");
+  assert(promptEl.value === "line1\n", "Alt+Enter must insert newline");
+
+  // Slash whitespace regex preserves multiline/tabbed args
+  w9.setStatus("idle");
+  await w9.submitPrompt("/custom\targ1\narg2");
+  const cmdReq = wave9Calls.find((c) => c.url === "/session/ses_1/command" && c.method === "POST");
+  assert(cmdReq && JSON.parse(cmdReq.body).name === "custom" && JSON.parse(cmdReq.body).args === "arg1\narg2",
+    "expected whitespace regex to parse command and multiline args, got " + JSON.stringify(cmdReq));
+
+  // 409 session already running resyncs instead of leaving error state
+  w9.setStatus("idle");
+  await w9.submitPrompt("hello while busy");
+  assert(w9.state.sessionStatus === "running", "409 must resync status to running, got " + w9.state.sessionStatus);
+  assert(element("undo").disabled === true, "expected #undo disabled while running");
+
+  // stopRun re-enables #stop on error and shows clean apiErrorMessage
+  await w9.stopRun();
+  assert(element("stop").disabled === false, "expected #stop re-enabled when abort errors");
+  const lastBannerText = element("banners").children[element("banners").children.length - 1]?.children?.[0]?.textContent || "";
+  assert(lastBannerText.includes("abort failed") && !lastBannerText.includes("{\"error\""), "expected apiErrorMessage without raw JSON: " + lastBannerText);
+
+  // 18. #diff-panel focus trap (Tab/Shift+Tab) and Esc restore focus; workspace Esc aborts active run after overlays.
+  const b1 = element("diff-scope");
+  const b2 = element("close-diff");
+  element("diff-panel").querySelectorAll = () => [b1, b2];
+  element("diff-panel").hidden = true;
+  element("show-diff").hidden = false;
+  element("show-diff").focus();
+  await w9.loadDiff();
+  assert(element("diff-panel").hidden === false, "expected diff-panel open");
+  b2.focus();
+  let tabPrevented = false;
+  element("diff-panel").dispatchEvent("keydown", { key: "Tab", shiftKey: false, preventDefault() { tabPrevented = true; } });
+  assert(tabPrevented && activeId === "diff-scope", "Tab at last focusable must wrap to first");
+  let shiftTabPrevented = false;
+  element("diff-panel").dispatchEvent("keydown", { key: "Tab", shiftKey: true, preventDefault() { shiftTabPrevented = true; } });
+  assert(shiftTabPrevented && activeId === "close-diff", "Shift+Tab at first focusable must wrap to last");
+  element("workspace").hidden = false;
+  w9.setStatus("running");
+  const abortCountBeforeEsc = wave9Calls.filter((c) => c.url.includes("/abort")).length;
+  globalThis.document.dispatchEvent("keydown", { key: "Escape", preventDefault() {} });
+  assert(element("diff-panel").hidden === true, "first Esc must close diff-panel");
+  assert(activeId === "show-diff", "Esc closing diff-panel must restore opener focus, got " + activeId);
+  assert(wave9Calls.filter((c) => c.url.includes("/abort")).length === abortCountBeforeEsc, "first Esc must only close overlay");
+  globalThis.document.dispatchEvent("keydown", { key: "Escape", preventDefault() {} });
+  assert(wave9Calls.filter((c) => c.url.includes("/abort")).length === abortCountBeforeEsc + 1, "second Esc on workspace must abort active run");
+
+  // 19. Session actions: Rename, Fork, Compact [focus], Export MD/JSON, Delete, and single route() in createSession.
+  w9.setStatus("idle");
+  await w9.renameSession("ses_1", "Renamed Title");
+  assert(wave9Calls.some((c) => c.url === "/session/ses_1" && c.method === "PATCH" && JSON.parse(c.body).title === "Renamed Title"), "expected PATCH rename");
+  await w9.compactSession("ses_1", "auth token");
+  assert(wave9Calls.some((c) => c.url === "/session/ses_1/summarize" && JSON.parse(c.body).focus === "auth token"), "expected /summarize with focus");
+  const mdOut = w9.buildSessionExport({ id: "ses_1", title: "Renamed Title", agent: "build" }, [{ info: { role: "user" }, parts: [{ type: "text", data: { text: "hi" } }] }], { inputTokens: 10, outputTokens: 20, costUsd: 0.01 }, "markdown");
+  assert(mdOut.filename === "ses_1.md" && mdOut.content.includes("# Renamed Title") && mdOut.content.includes("## user"), "expected markdown export");
+  const jsonOut = w9.buildSessionExport({ id: "ses_1", title: "Renamed Title" }, [], null, "json");
+  assert(jsonOut.filename === "ses_1.json" && JSON.parse(jsonOut.content).session.id === "ses_1", "expected json export");
+  await w9.forkSession("ses_1");
+  assert(wave9Calls.some((c) => c.url === "/session/ses_1/fork" && c.method === "POST") && w9.state.current === "ses_forked", "expected fork navigation");
+  const routeMark = wave9Calls.length;
+  await w9.createSession("build");
+  // Simulate browser firing hashchange right after location.hash assignment in createSession: must not trigger duplicate route()!
+  globalThis.window.dispatchEvent("hashchange", {});
+  await flush();
+  const createdMsgGets = wave9Calls.slice(routeMark).filter((c) => c.url === "/session/ses_created/message" && c.method === "GET");
+  assert(createdMsgGets.length === 1, "expected exactly 1 loadMessages call from createSession, got " + createdMsgGets.length);
+  await w9.deleteSession("ses_1");
+  assert(wave9Calls.some((c) => c.url === "/session/ses_1" && c.method === "DELETE"), "expected DELETE /session/ses_1");
+
+  globalThis.fetch = origFetch;
+  globalThis.setTimeout = origSetTimeout;
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
-"##;
+"###;
         let full_js = format!(
             "const SPA_SCRIPT = {};\n{}",
             serde_json::to_string(script).unwrap(),

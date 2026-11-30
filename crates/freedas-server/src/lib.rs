@@ -753,14 +753,48 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         })
 }
 
+/// Compute the base64 SHA-256 CSP source token (`'sha256-...'`) for an inline
+/// style or script block.
+fn sha256_csp_source(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    format!(
+        "'sha256-{}'",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    )
+}
+
+/// Extract the exact text between `<{tag}>` and `</{tag}>` from embedded HTML.
+fn extract_inline_block<'a>(html: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = html.find(&open)? + open.len();
+    let end = html[start..].find(&close)? + start;
+    Some(&html[start..end])
+}
+
+/// Exact HTTP Content-Security-Policy header for the embedded SPA, computed once
+/// from the inline `<style>` and `<script>` SHA-256 digests.
+fn spa_csp_header() -> &'static str {
+    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CSP.get_or_init(|| {
+        let style_hash = extract_inline_block(freedas_web::INDEX_HTML, "style")
+            .map(|s| sha256_csp_source(s.as_bytes()))
+            .expect("embedded index.html must contain <style>...</style>");
+        let script_hash = extract_inline_block(freedas_web::INDEX_HTML, "script")
+            .map(|s| sha256_csp_source(s.as_bytes()))
+            .expect("embedded index.html must contain <script>...</script>");
+        format!(
+            "default-src 'self'; style-src 'self' {style_hash}; script-src 'self' {script_hash}; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        )
+    })
+}
+
 /// The SPA with hardening headers: no framing, no sniffing, no referer, no
 /// cache (the page embeds session views that should not persist on disk).
 async fn spa(headers: HeaderMap) -> axum::response::Response {
     let base_headers = [
-        (
-            header::CONTENT_SECURITY_POLICY.as_str(),
-            "default-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-        ),
+        (header::CONTENT_SECURITY_POLICY.as_str(), spa_csp_header()),
         (header::X_CONTENT_TYPE_OPTIONS.as_str(), "nosniff"),
         (header::REFERRER_POLICY.as_str(), "no-referrer"),
         (header::CACHE_CONTROL.as_str(), "no-store"),
@@ -909,23 +943,23 @@ async fn list_sessions(State(s): State<AppState>, Query(q): Query<PageQuery>) ->
     let rows =
         s.db.list_sessions_filtered(&pid, q.limit.unwrap_or(50).min(500), q.all, q.archived)
             .map_err(internal)?;
-    let aborts = s.aborts.lock().expect("aborts");
-    Ok(Json(json!(
-        rows.iter()
-            .map(|r| {
-                let status = if aborts.contains_key(&r.id) {
-                    "busy"
-                } else {
-                    r.status.as_str()
-                };
-                json!({
-                "id": r.id, "title": r.title, "agent": r.agent, "status": status,
-                "parentID": r.parent_id,
-                "createdAt": r.created_at, "updatedAt": r.updated_at
-                })
-            })
-            .collect::<Vec<_>>()
-    )))
+    let aborts = s.aborts.lock().expect("aborts").clone();
+    let mut items = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let status = if aborts.contains_key(&r.id) {
+            "busy"
+        } else {
+            r.status.as_str()
+        };
+        let can_redo = s.db.has_redo(&r.id).map_err(internal)?;
+        items.push(json!({
+            "id": r.id, "title": r.title, "agent": r.agent, "status": status,
+            "parentID": r.parent_id,
+            "can_redo": can_redo,
+            "createdAt": r.created_at, "updatedAt": r.updated_at
+        }));
+    }
+    Ok(Json(json!(items)))
 }
 
 #[derive(Deserialize)]
@@ -964,6 +998,8 @@ async fn get_session(State(s): State<AppState>, AxumPath(id): AxumPath<String>) 
     let Some(full) = session_for(&s, &id)? else {
         return Err(missing(format!("session {id} not found")));
     };
+    let can_redo = s.db.has_redo(&id).map_err(internal)?;
+    let busy = s.aborts.lock().expect("aborts").contains_key(&id);
     Ok(Json(json!({
         "id": full.id,
         "projectID": full.project_id,
@@ -976,8 +1012,9 @@ async fn get_session(State(s): State<AppState>, AxumPath(id): AxumPath<String>) 
             "variant": full.model_variant,
         },
         "workspaceID": full.workspace_id,
-        "status": full.status,
+        "status": if busy { "busy" } else { full.status.as_str() },
         "archived": full.archived,
+        "can_redo": can_redo,
         "metadata": serde_json::from_str::<Value>(&full.metadata).unwrap_or_default(),
         "createdAt": full.created_at,
         "updatedAt": full.updated_at,
@@ -1617,15 +1654,18 @@ async fn revert_session(State(s): State<AppState>, AxumPath(id): AxumPath<String
         .await
     {
         Ok(sha) => {
+            let can_redo = s.db.has_redo(&id).unwrap_or(true);
             s.emit(json!({
                 "type": "session.reverted",
                 "sessionID": id,
                 "restored": sha,
                 "removedMessages": removed,
+                "can_redo": can_redo,
             }));
             Ok(Json(json!({
                 "restored": sha,
                 "removedMessages": removed,
+                "can_redo": can_redo,
                 "note": "files created after the snapshot were removed; redo restores them until the next message",
             })))
         }
@@ -1641,14 +1681,16 @@ async fn unrevert_session(State(s): State<AppState>, AxumPath(id): AxumPath<Stri
     let runner = runner_for(&s);
     match runner.redo(&s.paths.project_root, &id).await {
         Ok(sha) => {
+            let can_redo = s.db.has_redo(&id).unwrap_or(false);
             // Same event as revert: either direction changes the message
             // list, so clients just reload.
             s.emit(json!({
                 "type": "session.reverted",
                 "sessionID": id,
                 "restored": sha,
+                "can_redo": can_redo,
             }));
-            Ok(Json(json!({"restored": sha})))
+            Ok(Json(json!({"restored": sha, "can_redo": can_redo})))
         }
         Err(e) => Err(internal(e)),
     }
@@ -2030,7 +2072,7 @@ async fn list_commands(State(s): State<AppState>) -> Json<Value> {
     });
     if let Ok(prompts) = tokio::time::timeout(
         std::time::Duration::from_secs(4),
-        freedas_mcp::discover_slash_commands(&cfg.mcp),
+        freedas_mcp::discover_slash_commands_with_paths(&s.paths, &cfg.mcp, cfg.trust_project_code),
     )
     .await
     {
@@ -2072,8 +2114,12 @@ async fn post_command(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<CommandBody>,
 ) -> ApiResult {
+    if session_for(&s, &id)?.is_none() {
+        return Err(missing(format!("session {id} not found")));
+    }
     // Resolve the named command the same way /command lists it.
     let mut resolved: Option<ResolvedCommand> = None;
+    let mut expand_with_args = true;
     let trusted = project_content_trusted(&s);
     let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_default();
     for dir in [
@@ -2128,13 +2174,46 @@ async fn post_command(
             subtask: false,
         });
     }
+    if resolved.is_none() && body.name.contains(':') {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            freedas_mcp::get_slash_prompt_with_paths(
+                &s.paths,
+                &cfg.mcp,
+                cfg.trust_project_code,
+                &body.name,
+                &body.args,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(Some(prompt_text))) => {
+                expand_with_args = false;
+                resolved = Some(ResolvedCommand {
+                    body: prompt_text,
+                    agent: None,
+                    model: None,
+                    subtask: false,
+                });
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => return Err(bad_request(err)),
+            Err(_) => {
+                return Err(bad_request(format!(
+                    "timed out loading MCP prompt {}",
+                    body.name
+                )));
+            }
+        }
+    }
     let Some(command) = resolved else {
         return Err(missing(format!("unknown command {}", body.name)));
     };
-    if session_for(&s, &id)?.is_none() {
-        return Err(missing(format!("session {id} not found")));
-    }
-    let text = freedas_skill::expand_args(&command.body, &body.args);
+    let text = if expand_with_args {
+        freedas_skill::expand_args(&command.body, &body.args)
+    } else {
+        command.body
+    };
     // `subtask: true` runs in a child session, like the TUI does.
     let target = if command.subtask {
         let pid =
@@ -3390,6 +3469,274 @@ mod tests {
         let r4 = h4.await.unwrap();
         assert_eq!(r4.action, freedas_mcp::ElicitationAction::Decline);
     }
+
+    #[tokio::test]
+    async fn spa_csp_header_matches_embedded_style_and_script_hashes() {
+        let (_dir, db, paths) = setup();
+        let router = app(db, paths);
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("Content-Security-Policy header");
+        let style =
+            extract_inline_block(freedas_web::INDEX_HTML, "style").expect("embedded <style> block");
+        let script = extract_inline_block(freedas_web::INDEX_HTML, "script")
+            .expect("embedded <script> block");
+        let style_src = sha256_csp_source(style.as_bytes());
+        let script_src = sha256_csp_source(script.as_bytes());
+        assert!(
+            csp.contains(&format!("style-src 'self' {style_src}")),
+            "expected style-src hash {style_src} in {csp}"
+        );
+        assert!(
+            csp.contains(&format!("script-src 'self' {script_src}")),
+            "expected script-src hash {script_src} in {csp}"
+        );
+        assert!(
+            csp.contains("frame-ancestors 'none'"),
+            "expected frame-ancestors 'none' in {csp}"
+        );
+        assert!(!csp.contains("'unsafe-inline'"), "unexpected unsafe-inline");
+
+        let meta_line = freedas_web::INDEX_HTML
+            .lines()
+            .find(|l| l.contains("http-equiv=\"Content-Security-Policy\""))
+            .expect("<meta http-equiv=\"Content-Security-Policy\">");
+        assert!(
+            !meta_line.contains("frame-ancestors"),
+            "frame-ancestors must not appear in <meta>: {meta_line}"
+        );
+        assert!(
+            meta_line.contains(&format!("style-src 'self' {style_src}")),
+            "expected <meta> style-src hash {style_src} in {meta_line}"
+        );
+        assert!(
+            meta_line.contains(&format!("script-src 'self' {script_src}")),
+            "expected <meta> script-src hash {script_src} in {meta_line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn can_redo_hydrates_on_session_and_status_responses() {
+        let (_dir, db, paths) = setup();
+        let pid = db.ensure_project(&paths.project_root).expect("project");
+        let sid = db
+            .create_session(&pid, "build", "redo test", None)
+            .expect("session");
+        let mid = db
+            .add_message(&sid, "user", &json!({}))
+            .expect("user message");
+        db.add_part(&sid, &mid, 0, "text", &json!({"text": "hello"}))
+            .expect("part");
+        let server = app_with_auth(db.clone(), paths, Auth::default());
+
+        let (status, list) = send(&server, "GET", "/session", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list[0]["can_redo"], json!(false));
+
+        let (status, one) = send(&server, "GET", &format!("/session/{sid}"), None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(one["can_redo"], json!(false));
+
+        let (_removed, redo_id) = db
+            .undo_messages(&sid, &mid, "0000000000000000000000000000000000000000")
+            .expect("undo messages");
+
+        let (status, list_after) = send(&server, "GET", "/session", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list_after[0]["can_redo"], json!(true));
+
+        let (status, one_after) = send(&server, "GET", &format!("/session/{sid}"), None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(one_after["can_redo"], json!(true));
+
+        let (status, st_after) =
+            send(&server, "GET", &format!("/session/{sid}/status"), None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(st_after["can_redo"], json!(true));
+
+        let row = db.pop_redo(&sid).expect("pop").expect("redo row");
+        db.apply_redo(&sid, redo_id, &row.removed).expect("apply");
+
+        let (status, one_cleared) =
+            send(&server, "GET", &format!("/session/{sid}"), None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(one_cleared["can_redo"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn summarize_session_accepts_empty_body_and_optional_focus() {
+        let (_dir, db, paths) = setup();
+        let pid = db.ensure_project(&paths.project_root).expect("project");
+        let sid = db
+            .create_session(&pid, "build", "compact test", None)
+            .expect("session");
+        let mid1 = db.add_message(&sid, "user", &json!({})).expect("m1");
+        db.add_part(
+            &sid,
+            &mid1,
+            0,
+            "text",
+            &json!({"text": "investigate auth token rollback steps"}),
+        )
+        .expect("p1");
+        let mid2 = db.add_message(&sid, "assistant", &json!({})).expect("m2");
+        db.add_part(
+            &sid,
+            &mid2,
+            0,
+            "text",
+            &json!({"text": "preserved auth token check"}),
+        )
+        .expect("p2");
+
+        let server = app_with_auth(db, paths, Auth::default());
+        let (status, body) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/summarize"),
+            None,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["summary"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let (status, focused) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/summarize"),
+            Some(r#"{"focus":"rollback steps"}"#),
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = focused["summary"].as_str().expect("summary string");
+        assert!(summary.contains("rollback steps"), "got {summary}");
+    }
+
+    #[tokio::test]
+    async fn post_command_resolves_and_expands_mcp_prompts() {
+        let have_python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !have_python {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let (_dir, db, paths) = setup();
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        let mock_server = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"prompts": {"listChanged": False}, "tools": {}},
+            "serverInfo": {"name": "mock", "version": "1.0"},
+        }
+    elif method == "prompts/list":
+        result = {"prompts": [{
+            "name": "greet",
+            "description": "Greet a target",
+            "arguments": [{"name": "who", "description": "recipient", "required": True}],
+        }]}
+    elif method == "prompts/get":
+        who = (msg["params"].get("arguments") or {}).get("who", "nobody")
+        result = {
+            "description": "greeting",
+            "messages": [{"role": "user", "content": {"type": "text", "text": f"MCP_EXPANDED:{who}"}}],
+        }
+    else:
+        if ident is None:
+            continue
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+"#;
+        let cfg = json!({
+            "trust_project_code": true,
+            "mcp": {
+                "mock": {
+                    "command": ["python3", "-c", mock_server.trim()],
+                    "timeout_ms": 10000
+                }
+            }
+        });
+        std::fs::write(paths.global_config(), serde_json::to_vec(&cfg).unwrap())
+            .expect("write global config");
+
+        let pid = db.ensure_project(&paths.project_root).expect("project");
+        let sid = db
+            .create_session(&pid, "build", "mcp prompt test", None)
+            .expect("session");
+        let server = app_with_auth(db.clone(), paths, Auth::default());
+
+        let (status, commands) = send(&server, "GET", "/command", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            commands.as_array().is_some_and(|arr| arr
+                .iter()
+                .any(|c| c["name"] == "mock:greet" && c["mcp"] == true)),
+            "expected mock:greet in /command: {commands}"
+        );
+
+        let (status, missing_resp) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/command"),
+            Some(r#"{"name":"mock:nonexistent","args":"Ada"}"#),
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing_resp}");
+
+        let (status, resp) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/command"),
+            Some(r#"{"name":"mock:greet","args":"Ada"}"#),
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["ok"], json!(true));
+        assert_eq!(resp["accepted"], json!(true));
+
+        let mut found = false;
+        for _ in 0..40 {
+            let msgs = db.list_messages(&sid).expect("messages");
+            for m in msgs {
+                for p in db.list_parts(&sid, &m.id).expect("parts") {
+                    if p.data.contains("MCP_EXPANDED:Ada") {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(found, "expected MCP prompt text persisted as user message");
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -3538,8 +3885,9 @@ async fn session_status(State(s): State<AppState>, AxumPath(id): AxumPath<String
         return Err(missing(format!("session {id} not found")));
     }
     let busy = s.aborts.lock().expect("aborts").contains_key(&id);
+    let can_redo = s.db.has_redo(&id).map_err(internal)?;
     Ok(Json(
-        json!({"sessionID": id, "status": if busy { "busy" } else { "idle" }}),
+        json!({"sessionID": id, "status": if busy { "busy" } else { "idle" }, "can_redo": can_redo}),
     ))
 }
 
@@ -3740,13 +4088,33 @@ async fn list_todos(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -
     )))
 }
 
-async fn summarize_session(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
+#[derive(Deserialize, Default)]
+struct SummarizeBody {
+    #[serde(default)]
+    focus: Option<String>,
+}
+
+async fn summarize_session(
+    State(s): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
     if session_for(&s, &id)?.is_none() {
         return Err(missing(format!("session {id} not found")));
     }
     // Compaction appends a system message to the transcript.
     ensure_idle(&s, &id)?;
-    let summary = runner_for(&s).compact(&id).await.map_err(internal)?;
+    let parsed: SummarizeBody = if body.is_empty() {
+        SummarizeBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| bad_request(format!("invalid summarize body: {e}")))?
+    };
+    let summary = runner_for(&s)
+        .compact_with_focus(&id, parsed.focus.as_deref())
+        .await
+        .map_err(internal)?;
+    s.emit(json!({"type": "message.updated", "sessionID": id}));
     Ok(Json(json!({"sessionID": id, "summary": summary})))
 }
 
@@ -3946,19 +4314,21 @@ async fn find_text(State(s): State<AppState>, Query(q): Query<FindQuery>) -> Jso
 
 async fn find_file(State(s): State<AppState>, Query(q): Query<FileFindQuery>) -> Json<Value> {
     let query = q.query.unwrap_or_default().to_lowercase();
-    if query.is_empty() {
-        return Json(json!([]));
-    }
     let root = &s.paths.project_root;
+    let (walk_cap, hit_cap) = if query.is_empty() {
+        (100, 20)
+    } else {
+        (20000, 200)
+    };
     let mut hits = Vec::new();
-    for path in walk_files(root, 20000) {
+    for path in walk_files(root, walk_cap) {
         let rel = relative(root, &path);
-        if rel.to_lowercase().contains(&query) {
+        if query.is_empty() || rel.to_lowercase().contains(&query) {
             hits.push(json!({
                 "path": rel,
                 "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             }));
-            if hits.len() >= 200 {
+            if hits.len() >= hit_cap {
                 break;
             }
         }

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-JO95rZZqhQ4WvPt5P/uk/3FVQ5WDkDgLPCdEQJlBJBg='; script-src 'self' 'sha256-A43P8vPwK2Nw/C7XiXbAPEXTIYNBSDAruLvixlwU8BE='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -14,6 +14,7 @@
     --panel: #161917;
     --panel-2: #1c201d;
     --line: #2b302c;
+    --control-line: #646d66;
     --text: #e7e4dd;
     --muted: #9aa096;
     --accent: #8fbf8a;
@@ -32,6 +33,7 @@
       --panel: #fffefb;
       --panel-2: #efede6;
       --line: #ddd8cd;
+      --control-line: #858074;
       --text: #23241f;
       --muted: #5a5d54;
       --accent: #3f7a44;
@@ -48,6 +50,7 @@
     --panel: #fffefb;
     --panel-2: #efede6;
     --line: #ddd8cd;
+    --control-line: #858074;
     --text: #23241f;
     --muted: #5a5d54;
     --accent: #3f7a44;
@@ -62,9 +65,11 @@
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  html, body { height: 100%; }
+  html, body { height: 100%; height: 100dvh; }
   body {
     margin: 0;
+    min-height: 100dvh;
+    overflow: hidden;
     background: var(--ink);
     color: var(--text);
     font: 14px/1.55 var(--sans);
@@ -78,11 +83,12 @@
     outline-offset: 2px;
   }
   button, select, input, textarea { font: inherit; color: inherit; }
+  ::placeholder { color: var(--muted); opacity: 1; }
   select:not(:disabled), input[type="checkbox"]:not(:disabled), label.check { cursor: pointer; }
   button {
     cursor: pointer;
     background: var(--panel-2);
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius);
     padding: 6px 12px;
     min-height: 32px;
@@ -159,7 +165,7 @@
   .session-item:hover { background: var(--panel-2); }
   .session-item[aria-current="true"] {
     background: var(--panel-2);
-    border-color: var(--line);
+    border-color: var(--control-line);
   }
   .session-item .title {
     display: block;
@@ -332,8 +338,9 @@
   .main-shell {
     display: flex;
     flex-direction: column;
-    flex: 1 1 auto;
+    flex: 1 1 0;
     min-height: 0;
+    overflow: hidden;
   }
   #main-content:focus:not(:focus-visible),
   #diff-panel:focus:not(:focus-visible),
@@ -351,6 +358,8 @@
     color: var(--muted);
   }
   .live .role { color: var(--accent-text); }
+  .live .live-body { min-width: 0; }
+  .live .live-reasoning { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 4px; font-size: 12px; }
   .live .live-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
   .relay-transcript { max-height: 360px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius); }
   .relay-transcript p { margin: 0 0 6px; font: 13px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -371,8 +380,9 @@
   .empty-main h3 { margin: 0 0 6px; font-size: 15px; color: var(--text); }
   .empty-main p { margin: 0 0 14px; color: var(--muted); max-width: 42ch; }
 
-  .head-actions { display: flex; gap: 8px; margin-left: auto; }
+  .head-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
   .head-actions button { min-height: 28px; padding: 4px 10px; font-size: 12px; }
+  .head-actions button.danger:hover:not(:disabled) { color: var(--err); border-color: var(--err); }
   .agent-badge {
     font: 11px var(--mono);
     color: var(--muted);
@@ -409,7 +419,7 @@
     padding: 4px 8px;
     min-height: 28px;
     background: var(--ink);
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius);
     font: 12px var(--mono);
   }
@@ -474,7 +484,7 @@
     padding: 7px 9px;
     background: var(--ink);
     color: var(--text);
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius);
     font: 13px/1.5 var(--mono);
   }
@@ -502,7 +512,7 @@
     align-items: flex-start;
     gap: 8px;
     padding: 8px 10px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius);
     background: var(--ink);
     cursor: pointer;
@@ -536,7 +546,7 @@
     padding: 2px 8px;
     font: 12px/1.4 var(--mono);
     background: var(--panel);
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: 4px;
     color: var(--text);
     text-align: left;
@@ -557,7 +567,7 @@
     padding: 10px 12px;
     background: var(--ink);
     color: var(--text);
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius);
     font: 13px/1.55 var(--mono);
   }
@@ -582,7 +592,7 @@
     max-width: 240px;
     background: var(--ink);
     color: var(--text);
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius);
     font: 12px var(--mono);
   }
@@ -616,13 +626,13 @@
     border-radius: var(--radius);
   }
   .routes a:hover { color: var(--text); background: var(--panel-2); }
-  .routes a[aria-current="page"] { color: var(--text); background: var(--panel-2); border-color: var(--line); }
+  .routes a[aria-current="page"] { color: var(--text); background: var(--panel-2); border-color: var(--control-line); }
 
   .page { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 18px 20px 40px; }
   .page-head { margin-bottom: 14px; }
   .page-title { font-size: 16px; color: var(--text); margin: 0 0 4px; }
   .page-head p { margin: 0; max-width: 72ch; font-size: 13px; }
-  .page-body { display: grid; gap: 14px; max-width: 1100px; }
+  .page-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; max-width: 1100px; }
   .muted { color: var(--muted); }
   .note-box {
     border: 1px solid var(--line);
@@ -636,6 +646,7 @@
   .note-box p + p { margin-top: 8px; }
   .note-box code { font: 12px var(--mono); }
   .note-box .row { display: flex; gap: 8px; margin-top: 10px; }
+  .table-wrap { width: 100%; max-width: 100%; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .data { border-collapse: collapse; width: 100%; font-size: 13px; }
   .data th, .data td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
   .data th { color: var(--muted); font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; }
@@ -660,7 +671,7 @@
     padding: 7px 9px;
     background: var(--ink);
     color: var(--text);
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius);
     font: 13px/1.5 var(--mono);
   }
@@ -672,7 +683,7 @@
     padding: 10px 12px;
     background: var(--ink);
     color: var(--text);
-    border: 1px solid var(--line);
+    border: 1px solid var(--control-line);
     border-radius: var(--radius);
     font: 12px/1.55 var(--mono);
     resize: vertical;
@@ -684,21 +695,57 @@
   .kv dt { color: var(--muted); font: 12px var(--mono); }
   .kv dd { margin: 0; font: 12px var(--mono); overflow-wrap: anywhere; }
   .stat-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0 24px; align-items: start; }
+  .stat-pair > div { min-width: 0; }
+  .export-preview { min-height: 180px; resize: vertical; font: 12px/1.5 var(--mono); }
 
   @media (max-width: 880px) {
-    .workspace { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); height: auto; min-height: calc(100% - 49px); }
-    .top nav.routes { justify-content: flex-start; }
-    .page { padding: 14px 14px 32px; }
-    .rail { border-right: 0; border-bottom: 1px solid var(--line); max-height: 34vh; }
-    .session { min-height: 60vh; }
-    .transcript { padding: 4px 14px 16px; }
+    .top { padding: 6px 12px; gap: 4px 10px; }
+    .top nav.routes {
+      order: 3;
+      flex: 1 0 100%;
+      flex-wrap: nowrap;
+      justify-content: flex-start;
+      overflow-x: auto;
+      white-space: nowrap;
+      -webkit-overflow-scrolling: touch;
+      padding-bottom: 2px;
+    }
+    .routes a { flex: 0 0 auto; white-space: nowrap; }
+    .workspace {
+      grid-template-columns: 1fr;
+      grid-template-rows: auto minmax(0, 1fr);
+      flex: 1 1 0;
+      height: 100%;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .page { padding: 12px 12px 32px; }
+    .rail { border-right: 0; border-bottom: 1px solid var(--line); max-height: 16dvh; }
+    .rail-head { padding: 6px 12px; }
+    .rail-head button { min-height: 26px; padding: 3px 9px; font-size: 12px; }
+    .session-item { padding: 5px 8px; }
+    .session { min-height: 0; height: 100%; overflow: hidden; }
+    .transcript { flex: 1 1 0; min-height: 48px; overflow-y: auto; padding: 4px 12px 12px; }
     .turn { grid-template-columns: 56px minmax(0, 1fr); gap: 10px; }
-    .session-head, .composer { padding-left: 14px; padding-right: 14px; }
-    .banners { padding: 0 14px; }
+    .session-head { padding: 6px 12px; gap: 4px 8px; }
+    .head-actions { width: 100%; margin-left: 0; flex-wrap: wrap; gap: 4px; }
+    .head-actions button { min-height: 24px; padding: 2px 7px; font-size: 11px; }
+    .composer { flex: 0 0 auto; padding: 6px 12px 8px; }
+    .composer label.field { font-size: 11px; margin-bottom: 2px; }
+    .composer textarea { min-height: 40px; padding: 6px 9px; }
+    .composer-controls { gap: 6px 10px; margin-top: 6px; }
+    .picker-group { max-width: 100%; min-width: 0; font-size: 11px; }
+    .picker-group select { max-width: 100%; min-width: 0; min-height: 24px; padding: 2px 6px; font-size: 11px; }
+    .composer-foot { gap: 8px; margin-top: 6px; }
+    .composer-foot .hint { font-size: 11px; }
+    .banners { padding: 0 12px; max-height: 16dvh; overflow-y: auto; flex: 0 0 auto; }
+    .banner { margin-top: 6px; padding: 6px 10px; font-size: 12px; }
     .session-head .usage { margin-left: 0; }
-    .live { grid-template-columns: 56px minmax(0, 1fr); gap: 10px; padding: 8px 14px; }
-    .head-actions { width: 100%; margin-left: 0; flex-wrap: wrap; }
+    .live { grid-template-columns: 56px minmax(0, 1fr); gap: 10px; padding: 6px 12px; }
     .diff-drawer { inset: 0; width: 100%; border-left: 0; }
+  }
+  @media (max-width: 640px) {
+    .composer-foot .hint { display: none; }
   }
 </style>
 </head>
@@ -749,8 +796,13 @@
       <span class="usage" id="usage"></span>
       <div class="head-actions">
         <button type="button" id="show-diff" aria-expanded="false" hidden>Diff</button>
-        <button type="button" id="undo" hidden>Undo last turn</button>
+        <button type="button" id="undo" hidden>Undo</button>
         <button type="button" id="redo" hidden>Redo</button>
+        <button type="button" id="compact-session" hidden>Compact</button>
+        <button type="button" id="fork-session" hidden>Fork</button>
+        <button type="button" id="rename-session" hidden>Rename</button>
+        <button type="button" id="export-session" hidden>Export</button>
+        <button type="button" id="delete-session" class="danger" hidden>Delete</button>
       </div>
     </div>
 
@@ -765,7 +817,7 @@
     </div>
 
     <ol class="transcript" id="transcript" hidden role="log" aria-live="polite" aria-relevant="additions"></ol>
-    <div class="live" id="live" hidden><span class="role">freedas</span><span class="live-text" id="live-text"></span></div>
+    <div class="live" id="live" hidden><span class="role">freedas</span><div class="live-body"><div class="live-reasoning" id="live-reasoning" hidden></div><span class="live-text" id="live-text"></span></div></div>
 
     <aside class="diff-drawer" id="diff-panel" tabindex="-1" hidden role="region" aria-labelledby="diff-title">
       <div class="diff-head">
@@ -788,7 +840,7 @@
     <form class="composer" id="composer" hidden data-mode="send">
       <label class="field" id="prompt-label" for="prompt">Message</label>
       <div class="slash-hints" id="slash-hints" role="listbox" aria-label="Slash command suggestions" hidden></div>
-      <textarea id="prompt" name="prompt" rows="3" placeholder="Describe the change, ask about the repo, or type /diff." aria-autocomplete="list" aria-controls="slash-hints" required></textarea>
+      <textarea id="prompt" name="prompt" rows="3" placeholder="Describe the change, ask about the repo, type / for commands, or @ for files." aria-autocomplete="list" aria-controls="slash-hints" aria-expanded="false" required></textarea>
       <div class="composer-controls">
         <span class="picker-group">
           <label for="model-select">Model</label>
@@ -808,7 +860,7 @@
         </label>
       </div>
       <div class="composer-foot">
-        <span class="hint" id="composer-hint">Enter sends, Shift+Enter adds a line</span>
+        <span class="hint" id="composer-hint">Enter or Cmd/Ctrl+Enter sends, Shift+Enter or Alt+Enter adds a line</span>
         <div class="actions">
           <button type="button" id="stop" disabled>Stop run</button>
           <button type="submit" class="primary" id="send">Send</button>
@@ -889,6 +941,45 @@
   </form>
 </dialog>
 
+<dialog id="rename-dialog" aria-labelledby="rename-title">
+  <form id="rename-form">
+    <h2 id="rename-title">Rename session</h2>
+    <label for="rename-input">Title</label>
+    <input type="text" id="rename-input" name="title" autocomplete="off" placeholder="Session title" required>
+    <p id="rename-error" class="banner error" role="alert" hidden></p>
+    <div class="row">
+      <button type="button" id="rename-cancel">Cancel</button>
+      <button type="submit" class="primary" id="rename-save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-desc">
+  <form id="delete-form">
+    <h2 id="delete-title">Delete session</h2>
+    <p id="delete-desc">Delete this session and its stored transcript? This cannot be undone.</p>
+    <p id="delete-error" class="banner error" role="alert" hidden></p>
+    <div class="row">
+      <button type="button" id="delete-cancel">Cancel</button>
+      <button type="submit" class="primary" id="delete-confirm">Delete</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="export-dialog" aria-labelledby="export-title" aria-describedby="export-desc">
+  <h2 id="export-title">Export session</h2>
+  <p id="export-desc">Markdown or JSON generated from the server session, messages, and usage.</p>
+  <label for="export-preview">Preview</label>
+  <textarea id="export-preview" class="export-preview" rows="8" readonly></textarea>
+  <p id="export-status" class="muted"></p>
+  <div class="row">
+    <button type="button" id="export-close">Close</button>
+    <button type="button" id="export-copy">Copy</button>
+    <button type="button" id="export-json">Download JSON</button>
+    <button type="button" class="primary" id="export-md">Download Markdown</button>
+  </div>
+</dialog>
+
 <script>
 const $ = (id) => document.getElementById(id);
 function loadSessionModels() {
@@ -928,6 +1019,7 @@ const state = {
   current: null,
   running: false,
   live: "",
+  liveReasoning: "",
   usage: null,
   sessionStatus: "idle",
   lastPrompt: "",
@@ -938,6 +1030,8 @@ const state = {
   commands: [],
   authRequired: false,
 };
+let authGeneration = 0;
+let suppressHashRoute = "";
 
 const THEME_MODES = ["auto", "dark", "light"];
 function applyTheme(mode) {
@@ -990,22 +1084,36 @@ function setStatus(status) {
   $("prompt").disabled = false;
   $("prompt").placeholder = isRunning
     ? "Send steering guidance while the run is active..."
-    : "Describe the change, ask about the repo, or type /diff.";
+    : "Describe the change, ask about the repo, type / for commands, or @ for files.";
   $("send").disabled = false;
   $("send").textContent = isRunning ? "Steer" : "Send";
   $("composer-hint").textContent = isRunning
-    ? "Enter steers run after the current step, Shift+Enter adds a line"
-    : "Enter sends, Shift+Enter adds a line";
+    ? "Enter steers run after the current step, Shift+Enter or Alt+Enter adds a line"
+    : "Enter or Cmd/Ctrl+Enter sends, Shift+Enter or Alt+Enter adds a line";
   $("stop").disabled = !isRunning;
+  $("undo").disabled = isRunning || !state.hasMessages;
+  $("redo").disabled = isRunning || !state.current || !state.sessionCanRedo[state.current];
+  if ($("compact-session")) {
+    $("compact-session").disabled = isRunning || !state.hasMessages;
+  }
   $("model-select").disabled = isRunning;
   $("variant-select").disabled = isRunning || $("variant-select").options.length <= 1;
 }
 
 function clearBanners() { $("banners").replaceChildren(); }
 
-function banner(kind, text, actionLabel, action) {
+function banner(kind, text, actionLabel, action, dedupeKey) {
+  const host = $("banners");
+  if (dedupeKey && host) {
+    for (const child of Array.from(host.children || [])) {
+      if (child && child.dataset && child.dataset.key === dedupeKey) {
+        child.remove();
+      }
+    }
+  }
   const box = document.createElement("div");
   box.className = "banner " + kind;
+  if (dedupeKey) box.dataset.key = dedupeKey;
   const p = document.createElement("p");
   p.textContent = text;
   box.append(p);
@@ -1016,7 +1124,19 @@ function banner(kind, text, actionLabel, action) {
     b.addEventListener("click", action);
     box.append(b);
   }
-  $("banners").append(box);
+  host.append(box);
+}
+
+function showAuthBanner() {
+  const dlg = $("auth-dialog");
+  if (dlg && dlg.open) return;
+  banner(
+    "error",
+    "Bearer token required to load sessions and live events.",
+    "Enter token",
+    () => promptForAuth(""),
+    "auth"
+  );
 }
 
 // A malformed percent escape must not leave a stale view; an empty result
@@ -1077,7 +1197,8 @@ function promptForAuth(message) {
   }
 }
 
-function handleUnauthorized() {
+function handleUnauthorized(gen = authGeneration) {
+  if (gen !== authGeneration) return;
   const hadToken = Boolean(controlToken());
   promptForAuth(
     hadToken
@@ -1094,16 +1215,18 @@ function authHeaders(extra = {}) {
 }
 
 async function api(path, options = {}) {
+  const gen = authGeneration;
   const headers = authHeaders({ "content-type": "application/json" });
   const res = await fetch(path, { ...options, headers: { ...headers, ...(options.headers || {}) } });
   if (!res.ok) {
     if (res.status === 401) {
-      handleUnauthorized();
+      handleUnauthorized(gen);
     }
     const body = await res.text();
     const error = new Error(res.status + " " + (body || res.statusText));
     error.status = res.status;
     error.body = body;
+    error.authGen = gen;
     throw error;
   }
   return res.json();
@@ -1158,9 +1281,10 @@ function svgEl(tag, attrs = {}, ...kids) {
 }
 
 function dataTable(headers, rows) {
-  return el("table", { class: "data" },
-    el("thead", {}, el("tr", {}, headers.map((h) => el("th", { text: h })))),
-    el("tbody", {}, rows.map((cells) => el("tr", {}, cells.map((c) => el("td", {}, c))))));
+  return el("div", { class: "table-wrap" },
+    el("table", { class: "data" },
+      el("thead", {}, el("tr", {}, headers.map((h) => el("th", { text: h })))),
+      el("tbody", {}, rows.map((cells) => el("tr", {}, cells.map((c) => el("td", {}, c)))))));
 }
 
 function badge(text) {
@@ -1186,7 +1310,7 @@ function pageFailure(root, title, err, retry) {
   root.replaceChildren(
     el("div", { class: "page-head" }, el("h2", { class: "page-title", text: title })),
     el("div", { class: "note-box" },
-      el("p", { text: "Could not load this page: " + err.message }),
+      el("p", { text: "Could not load this page: " + apiErrorMessage(err) }),
       el("div", { class: "row" }, el("button", { type: "button", text: "Retry", onclick: retry }))));
 }
 
@@ -1205,6 +1329,7 @@ function tokenBar(root) {
         status.textContent = "This browser blocked storage: " + err.message;
         return;
       }
+      authGeneration += 1;
       status.textContent = "Token stored; reloading.";
       route();
     } }),
@@ -1217,6 +1342,7 @@ function tokenBar(root) {
         status.textContent = "This browser blocked storage: " + err.message;
         return;
       }
+      authGeneration += 1;
       status.textContent = "Signed out; reloading.";
       location.reload();
     } })));
@@ -1226,20 +1352,21 @@ function tokenBar(root) {
 // One failing section must not take the page down with it.
 function endpointNote(err) {
   return el("div", { class: "note-box" },
-    el("p", { text: "This endpoint answered " + err.message + "." }),
+    el("p", { text: "This endpoint answered " + apiErrorMessage(err) + "." }),
     el("p", { text: "On the local server these pages need `freedas-control`; start it and open its URL instead." }));
 }
 
 // freedas-control reports failures as {"error": "..."}; show that sentence
 // rather than the JSON wrapper.
 function apiErrorMessage(err) {
+  if (!err) return "unknown error";
   try {
     const parsed = JSON.parse(err.body);
     if (parsed && typeof parsed.error === "string") return parsed.error;
   } catch (_) {
     // Not JSON: fall through to the status line.
   }
-  return err.message;
+  return err.message || String(err);
 }
 
 function orDash(value) {
@@ -1279,7 +1406,7 @@ async function orgSection(box, title, path, columns, row, pick) {
       ? dataTable(columns, list.map(row))
       : el("p", { class: "muted", text: "No " + title.toLowerCase() + " for this workspace yet." }));
   } catch (err) {
-    box.append(el("p", { class: "muted", text: "Could not load " + title.toLowerCase() + ": " + err.message }));
+    box.append(el("p", { class: "muted", text: "Could not load " + title.toLowerCase() + ": " + apiErrorMessage(err) }));
   }
 }
 
@@ -1292,7 +1419,7 @@ async function tokenSection(box) {
     try {
       tokens = await api("/tokens");
     } catch (err) {
-      section.append(el("p", { class: "muted", text: "Could not load tokens: " + err.message }));
+      section.append(el("p", { class: "muted", text: "Could not load tokens: " + apiErrorMessage(err) }));
       return;
     }
     const list = Array.isArray(tokens) ? tokens : (tokens && tokens.rows) || [];
@@ -1317,7 +1444,7 @@ async function tokenSection(box) {
                 try {
                   await api("/tokens/" + encodeURIComponent(t.id), { method: "DELETE" });
                 } catch (err) {
-                  section.append(el("p", { class: "muted", text: "Could not revoke " + t.id + ": " + err.message }));
+                  section.append(el("p", { class: "muted", text: "Could not revoke " + t.id + ": " + apiErrorMessage(err) }));
                   return;
                 }
                 await draw();
@@ -1393,14 +1520,24 @@ async function loadSessions() {
   try {
     const rows = await api("/session?limit=40");
     state.sessions = Array.isArray(rows) ? rows : [];
+    for (const s of state.sessions) {
+      if (s && s.id && typeof s.can_redo === "boolean") {
+        if (s.can_redo) state.sessionCanRedo[s.id] = true;
+        else delete state.sessionCanRedo[s.id];
+      }
+    }
+    if (state.current && $("redo")) {
+      $("redo").disabled = state.sessionStatus === "running" || !state.sessionCanRedo[state.current];
+    }
     renderSessions();
   } catch (err) {
-    state.sessionsError = err.message;
+    if (err && err.authGen !== undefined && err.authGen !== authGeneration) return;
+    state.sessionsError = apiErrorMessage(err);
     renderSessions();
     if (err.status === 401) {
-      banner("error", "Authentication required to load sessions.", "Enter token", () => promptForAuth(""));
+      showAuthBanner();
     } else {
-      banner("error", "Could not load sessions: " + err.message, "Retry", loadSessions);
+      banner("error", "Could not load sessions: " + apiErrorMessage(err), "Retry", loadSessions);
     }
   }
 }
@@ -1420,12 +1557,17 @@ async function loadMessages(id) {
     const res = await api(`/session/${id}/message`);
     messages = Array.isArray(res) ? res : [];
   } catch (err) {
+    if (err && err.authGen !== undefined && err.authGen !== authGeneration) return;
     if (state.current !== id) return;
+    if (err.status === 401) {
+      showAuthBanner();
+      return;
+    }
     if (isNewSession || !transcript.children.length) {
       const fail = document.createElement("li");
       fail.className = "empty";
       const p = document.createElement("p");
-      p.textContent = "Could not load this transcript: " + err.message;
+      p.textContent = "Could not load this transcript: " + apiErrorMessage(err);
       const retry = document.createElement("button");
       retry.type = "button";
       retry.textContent = "Retry";
@@ -1433,7 +1575,7 @@ async function loadMessages(id) {
       fail.append(p, retry);
       transcript.replaceChildren(fail);
     }
-    banner("error", "Could not load this transcript: " + err.message, "Retry", () => loadMessages(id));
+    banner("error", "Could not load this transcript: " + apiErrorMessage(err), "Retry", () => loadMessages(id));
     return;
   }
   // The user may have switched sessions while this fetch was in flight: a
@@ -1441,7 +1583,9 @@ async function loadMessages(id) {
   if (state.current !== id) return;
   transcript.replaceChildren();
   state.hasMessages = messages.some((m) => m.info.role === "user");
-  $("undo").disabled = !state.hasMessages;
+  const isRunning = state.sessionStatus === "running";
+  $("undo").disabled = isRunning || !state.hasMessages;
+  if ($("compact-session")) $("compact-session").disabled = isRunning || !state.hasMessages;
   if (!messages.length) {
     const empty = document.createElement("li");
     empty.className = "empty";
@@ -1664,6 +1808,10 @@ async function resyncSession() {
   if (!state.current) return;
   try {
     const status = await api(`/session/${state.current}/status`);
+    if (typeof status.can_redo === "boolean") {
+      if (status.can_redo) state.sessionCanRedo[state.current] = true;
+      else delete state.sessionCanRedo[state.current];
+    }
     setStatus(status.status === "busy" ? "running" : "idle");
   } catch {
     // Status is advisory; the transcript refetch below matters more.
@@ -1671,31 +1819,105 @@ async function resyncSession() {
   await Promise.all([loadMessages(state.current), loadUsage(state.current)]);
 }
 
+function clearLiveStream() {
+  state.live = "";
+  state.liveReasoning = "";
+  $("live").hidden = true;
+  $("live-text").textContent = "";
+  if ($("live-reasoning")) {
+    $("live-reasoning").hidden = true;
+    $("live-reasoning").textContent = "";
+  }
+}
+
+function renderLiveStream() {
+  const hasReasoning = Boolean(state.liveReasoning);
+  const hasText = Boolean(state.live);
+  if (!hasReasoning && !hasText) {
+    clearLiveStream();
+    return;
+  }
+  $("live").hidden = false;
+  $("live-text").textContent = state.live;
+  if ($("live-reasoning")) {
+    $("live-reasoning").hidden = !hasReasoning;
+    $("live-reasoning").textContent = hasReasoning ? "thinking: " + state.liveReasoning : "";
+  }
+}
+
+function setSessionHeaderActionsVisible(visible) {
+  for (const id of [
+    "show-diff", "undo", "redo", "compact-session",
+    "fork-session", "rename-session", "export-session", "delete-session"
+  ]) {
+    const btn = $(id);
+    if (btn) btn.hidden = !visible;
+  }
+}
+
+function clearSelectedSessionView() {
+  state.current = null;
+  state.hasMessages = false;
+  clearLiveStream();
+  $("session-title").textContent = "No session selected";
+  $("session-id").textContent = "";
+  $("session-agent").hidden = true;
+  $("session-agent").textContent = "";
+  $("usage").textContent = "";
+  setSessionHeaderActionsVisible(false);
+  $("diff-panel").hidden = true;
+  $("show-diff").setAttribute("aria-expanded", "false");
+  $("transcript").hidden = true;
+  $("transcript").replaceChildren();
+  $("composer").hidden = true;
+  $("session-empty").hidden = false;
+  setStatus("idle");
+}
+
 async function selectSession(id) {
   state.current = id;
   $("session-empty").hidden = true;
   $("transcript").hidden = false;
   $("composer").hidden = false;
-  state.live = "";
+  clearLiveStream();
   clearBanners();
   renderSessions();
   const s = state.sessions.find((x) => x.id === id);
+  if (s && typeof s.can_redo === "boolean") {
+    if (s.can_redo) state.sessionCanRedo[id] = true;
+    else delete state.sessionCanRedo[id];
+  }
   $("session-title").textContent = s ? s.title || "(untitled)" : id;
   $("session-id").textContent = id;
   const agentBadge = $("session-agent");
   agentBadge.hidden = !s;
   agentBadge.textContent = s ? s.agent : "";
-  $("show-diff").hidden = false;
-  $("undo").hidden = false;
-  $("redo").hidden = false;
-  $("redo").disabled = !state.sessionCanRedo[id];
+  setSessionHeaderActionsVisible(true);
   $("diff-panel").hidden = true;
   $("show-diff").setAttribute("aria-expanded", "false");
   syncComposerModelForSession(id);
-  setStatus(s && s.status === "running" ? "running" : "idle");
-  $("live").hidden = true;
-  $("live-text").textContent = "";
-  await Promise.all([loadMessages(id), loadUsage(id)]);
+  setStatus(s && (s.status === "running" || s.status === "busy") ? "running" : "idle");
+  await Promise.all([
+    loadMessages(id),
+    loadUsage(id),
+    api(`/session/${encodeURIComponent(id)}`).then((detail) => {
+      if (state.current !== id || !detail || typeof detail !== "object") return;
+      if (detail.title) $("session-title").textContent = detail.title;
+      if (detail.agent) {
+        agentBadge.hidden = false;
+        agentBadge.textContent = detail.agent;
+      }
+      if (typeof detail.can_redo === "boolean") {
+        if (detail.can_redo) state.sessionCanRedo[id] = true;
+        else delete state.sessionCanRedo[id];
+      }
+      if (detail.status === "busy" || detail.status === "running") {
+        setStatus("running");
+      } else {
+        $("redo").disabled = state.sessionStatus === "running" || !state.sessionCanRedo[id];
+      }
+    }).catch(() => {}),
+  ]);
 }
 
 function modelVariantsFor(fullId) {
@@ -1830,6 +2052,27 @@ function handleModelCommand(text, isRunning) {
   banner("note", resolved ? "Session model set to " + resolved + (validVariant ? " (" + validVariant + ")" : "") + "." : "Session model set to auto (router).");
 }
 
+async function navigateToSession(id) {
+  await loadSessions();
+  const targetHash = "#/session/" + id;
+  if (location.hash !== targetHash) {
+    suppressHashRoute = targetHash;
+    location.hash = targetHash;
+    if (typeof setTimeout === "function") {
+      setTimeout(() => {
+        if (suppressHashRoute === targetHash) suppressHashRoute = "";
+      }, 100);
+    }
+  }
+  await route();
+}
+
+function parseSlashCommand(text) {
+  const m = text.match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
+  if (!m) return null;
+  return { name: m[1], args: (m[2] || "").trim() };
+}
+
 async function sendPrompt(event) {
   event.preventDefault();
   hideSlashHints();
@@ -1845,21 +2088,44 @@ async function submitPrompt(text) {
     if (!state.current) return;
   }
   clearBanners();
+  const slash = parseSlashCommand(text);
   // Active runs accept mid-turn steering from the same composer.
   if (state.sessionStatus === "running") {
-    if (text === "/stop") {
-      $("prompt").value = "";
-      await stopRun();
-      return;
-    }
-    if (text === "/diff") {
-      $("prompt").value = "";
-      await loadDiff();
-      return;
-    }
-    if (isModelCommand(text)) {
-      handleModelCommand(text, true);
-      return;
+    if (slash) {
+      if (slash.name === "stop") {
+        $("prompt").value = "";
+        await stopRun();
+        return;
+      }
+      if (slash.name === "diff") {
+        $("prompt").value = "";
+        await loadDiff();
+        return;
+      }
+      if (slash.name === "model" || slash.name === "models") {
+        handleModelCommand(text, true);
+        return;
+      }
+      if (slash.name === "fork") {
+        $("prompt").value = "";
+        await forkSession(state.current, slash.args || undefined);
+        return;
+      }
+      if (slash.name === "rename") {
+        $("prompt").value = "";
+        if (slash.args) await renameSession(state.current, slash.args);
+        else openRenameDialog();
+        return;
+      }
+      if (slash.name === "export") {
+        $("prompt").value = "";
+        await handleExportCommand(slash.args);
+        return;
+      }
+      if (["undo", "redo", "compact", "summarize", "delete", "new"].includes(slash.name)) {
+        banner("note", "Wait for or stop the active run before running /" + slash.name + ".");
+        return;
+      }
     }
     $("send").disabled = true;
     try {
@@ -1881,44 +2147,69 @@ async function submitPrompt(text) {
     return;
   }
   // Handle workspace-local slash actions before hitting custom /command.
-  if (text === "/diff") {
-    $("prompt").value = "";
-    await loadDiff();
-    return;
-  }
-  if (text === "/undo") {
-    $("prompt").value = "";
-    await revertLastTurn();
-    return;
-  }
-  if (text === "/redo") {
-    $("prompt").value = "";
-    await redoLastTurn();
-    return;
-  }
-  if (text === "/new") {
-    $("prompt").value = "";
-    openNewDialog();
-    return;
-  }
-  if (isModelCommand(text)) {
-    handleModelCommand(text, false);
-    return;
+  if (slash) {
+    if (slash.name === "diff") {
+      $("prompt").value = "";
+      await loadDiff();
+      return;
+    }
+    if (slash.name === "undo") {
+      $("prompt").value = "";
+      await revertLastTurn();
+      return;
+    }
+    if (slash.name === "redo") {
+      $("prompt").value = "";
+      await redoLastTurn();
+      return;
+    }
+    if (slash.name === "new") {
+      $("prompt").value = "";
+      openNewDialog();
+      return;
+    }
+    if (slash.name === "compact" || slash.name === "summarize") {
+      $("prompt").value = "";
+      await compactSession(state.current, slash.args);
+      return;
+    }
+    if (slash.name === "fork") {
+      $("prompt").value = "";
+      await forkSession(state.current, slash.args || undefined);
+      return;
+    }
+    if (slash.name === "rename") {
+      $("prompt").value = "";
+      if (slash.args) await renameSession(state.current, slash.args);
+      else openRenameDialog();
+      return;
+    }
+    if (slash.name === "delete") {
+      $("prompt").value = "";
+      await deleteSession(slash.args || state.current);
+      return;
+    }
+    if (slash.name === "export") {
+      $("prompt").value = "";
+      await handleExportCommand(slash.args);
+      return;
+    }
+    if (slash.name === "model" || slash.name === "models") {
+      handleModelCommand(text, false);
+      return;
+    }
   }
   const activeSession = state.current;
   setStatus("running");
-  state.live = "";
-  $("live").hidden = false;
-  $("live-text").textContent = "";
+  clearLiveStream();
   const chosenModel = $("model-select").value || undefined;
   const chosenVariant = $("variant-select").value || undefined;
   try {
     // Slash commands route to the command endpoint; plain text to /message.
-    if (text.startsWith("/")) {
-      const [name, ...rest] = text.slice(1).split(" ");
+    if (slash) {
       await api(`/session/${activeSession}/command`, {
         method: "POST",
-        body: JSON.stringify({ name, args: rest.join(" ") }),
+        body: JSON.stringify({ name: slash.name, args: slash.args }),
       });
     } else {
       delete state.sessionCanRedo[activeSession];
@@ -1937,8 +2228,13 @@ async function submitPrompt(text) {
     await loadMessages(activeSession);
     await loadSessions();
   } catch (err) {
+    if (err && err.status === 409) {
+      await resyncSession();
+      banner("note", "Session already has an active run; synced view. Send again to steer.");
+      return;
+    }
     setStatus("error");
-    banner("error", "Send failed: " + err.message, "Retry", () => submitPrompt(text));
+    banner("error", "Send failed: " + apiErrorMessage(err), "Retry", () => submitPrompt(text));
   }
 }
 
@@ -1948,7 +2244,8 @@ async function stopRun() {
   try {
     await api(`/session/${state.current}/abort`, { method: "POST" });
   } catch (err) {
-    banner("error", "Stop failed: " + err.message);
+    if (state.sessionStatus === "running") $("stop").disabled = false;
+    banner("error", "Stop failed: " + apiErrorMessage(err));
   }
 }
 
@@ -1999,19 +2296,292 @@ async function createSession(agent, modelChoice, variantChoice) {
     if (modelChoice) {
       setSessionModel(created.id, modelChoice, variantChoice || "");
     }
-    await loadSessions();
-    location.hash = "#/session/" + created.id;
-    await route();
+    await navigateToSession(created.id);
     $("prompt").focus();
   } catch (err) {
-    banner("error", "Could not start a session: " + err.message, "Retry", () => openNewDialog());
+    banner("error", "Could not start a session: " + apiErrorMessage(err), "Retry", () => openNewDialog());
   }
+}
+
+function openRenameDialog() {
+  if (!state.current) return;
+  const dlg = $("rename-dialog");
+  const cur = state.sessions.find((s) => s.id === state.current);
+  $("rename-input").value = (cur && cur.title) || $("session-title").textContent || "";
+  $("rename-error").hidden = true;
+  $("rename-error").textContent = "";
+  if (dlg && !dlg.open) {
+    dlg.showModal();
+    $("rename-input").focus();
+    if (typeof $("rename-input").select === "function") $("rename-input").select();
+  }
+}
+
+async function renameSession(id, rawTitle) {
+  const title = String(rawTitle || "").trim();
+  if (!id || !title) {
+    banner("error", "Rename requires a non-empty title.");
+    return false;
+  }
+  try {
+    await api(`/session/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    });
+    const entry = state.sessions.find((s) => s.id === id);
+    if (entry) entry.title = title;
+    if (state.current === id) $("session-title").textContent = title;
+    renderSessions();
+    await loadSessions();
+    banner("note", "Renamed session to \"" + title + "\".");
+    return true;
+  } catch (err) {
+    banner("error", "Rename failed: " + apiErrorMessage(err));
+    return false;
+  }
+}
+
+async function forkSession(id, messageId) {
+  if (!id) return null;
+  clearBanners();
+  try {
+    const payload = messageId ? { message_id: messageId } : {};
+    const forked = await api(`/session/${encodeURIComponent(id)}/fork`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const savedModel = state.sessionModels[id];
+    if (savedModel && (savedModel.model || savedModel.variant)) {
+      setSessionModel(forked.id, savedModel.model, savedModel.variant);
+    }
+    await navigateToSession(forked.id);
+    banner("note", "Forked session to " + forked.id + ".");
+    return forked.id;
+  } catch (err) {
+    banner("error", "Fork failed: " + apiErrorMessage(err));
+    return null;
+  }
+}
+
+function openDeleteDialog() {
+  if (!state.current) return;
+  const dlg = $("delete-dialog");
+  const title = $("session-title").textContent || state.current;
+  $("delete-desc").textContent = "Delete session \"" + title + "\" (" + state.current + ") and its stored transcript? This cannot be undone.";
+  $("delete-error").hidden = true;
+  $("delete-error").textContent = "";
+  if (dlg && !dlg.open) {
+    dlg.showModal();
+    $("delete-confirm").focus();
+  }
+}
+
+const deletingSessionIds = new Set();
+
+async function deleteSession(id) {
+  if (!id) return false;
+  const wasCurrent = state.current === id;
+  deletingSessionIds.add(id);
+  try {
+    await api(`/session/${encodeURIComponent(id)}`, { method: "DELETE" });
+    delete state.sessionCanRedo[id];
+    if (state.sessionModels[id]) {
+      delete state.sessionModels[id];
+      saveSessionModels();
+    }
+    if (wasCurrent) state.current = null;
+    await loadSessions();
+    if (wasCurrent) {
+      if (state.sessions.length) {
+        await navigateToSession(state.sessions[0].id);
+      } else {
+        clearSelectedSessionView();
+        if (location.hash !== "#/") {
+          suppressHashRoute = "#/";
+          location.hash = "#/";
+        }
+      }
+    }
+    banner("note", "Deleted session " + id + ".");
+    return true;
+  } catch (err) {
+    banner("error", "Delete failed: " + apiErrorMessage(err));
+    return false;
+  } finally {
+    deletingSessionIds.delete(id);
+  }
+}
+
+async function compactSession(id, focus) {
+  if (!id) return null;
+  clearBanners();
+  try {
+    const cleanFocus = typeof focus === "string" ? focus.trim() : "";
+    const res = await api(`/session/${encodeURIComponent(id)}/summarize`, {
+      method: "POST",
+      body: JSON.stringify(cleanFocus ? { focus: cleanFocus } : {}),
+    });
+    if (state.current === id) {
+      await Promise.all([loadMessages(id), loadUsage(id)]);
+    }
+    await loadSessions();
+    banner("note", cleanFocus ? "Compacted session context (focus: " + cleanFocus + ")." : "Compacted session context.");
+    return res;
+  } catch (err) {
+    banner("error", "Compact failed: " + apiErrorMessage(err));
+    return null;
+  }
+}
+
+function buildSessionExport(session, messages, usage, format) {
+  const safeId = (session && session.id) || state.current || "session";
+  if (format === "json") {
+    return {
+      filename: safeId + ".json",
+      mime: "application/json;charset=utf-8",
+      content: JSON.stringify({ session, usage, messages }, null, 2),
+    };
+  }
+  const lines = [];
+  lines.push("# " + ((session && session.title) || safeId));
+  lines.push("");
+  lines.push("- Session: `" + safeId + "`");
+  if (session && session.agent) lines.push("- Agent: `" + session.agent + "`");
+  if (session && session.status) lines.push("- Status: `" + session.status + "`");
+  if (usage && (usage.inputTokens || usage.outputTokens || usage.costUsd)) {
+    lines.push(
+      "- Usage: in " + (usage.inputTokens || 0) +
+      ", out " + (usage.outputTokens || 0) +
+      ", cost $" + Number(usage.costUsd || 0).toFixed(4)
+    );
+  }
+  lines.push("");
+  for (const m of Array.isArray(messages) ? messages : []) {
+    const role = m && m.info && m.info.role ? (m.info.role === "assistant" ? "freedas" : m.info.role) : "message";
+    lines.push("## " + role);
+    lines.push("");
+    for (const part of (m && m.parts) || []) {
+      const data = part.data || {};
+      if (part.type === "text" && data.text) {
+        lines.push(data.text);
+        lines.push("");
+      } else if (part.type === "reasoning" && data.text) {
+        lines.push("<details><summary>reasoning</summary>\n\n" + data.text + "\n\n</details>");
+        lines.push("");
+      } else if (part.type === "tool") {
+        lines.push("```json\n" + JSON.stringify(data, null, 2) + "\n```");
+        lines.push("");
+      } else if (part.type === "tool_result") {
+        lines.push("```text\n" + (data.output || JSON.stringify(data, null, 2)) + "\n```");
+        lines.push("");
+      } else if (part.type === "compaction") {
+        lines.push("Context compacted: " + (data.summary || ""));
+        lines.push("");
+      }
+    }
+  }
+  return {
+    filename: safeId + ".md",
+    mime: "text/markdown;charset=utf-8",
+    content: lines.join("\n"),
+  };
+}
+
+function triggerDownload(filename, mime, content) {
+  if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return false;
+  }
+  const blob = new Blob([content], { type: mime });
+  const href = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
+  return true;
+}
+
+let exportCache = null;
+
+async function fetchExportData(id) {
+  const [session, messages, usage] = await Promise.all([
+    api(`/session/${encodeURIComponent(id)}`),
+    api(`/session/${encodeURIComponent(id)}/message`),
+    api(`/session/${encodeURIComponent(id)}/usage`).catch(() => null),
+  ]);
+  return { session, messages, usage };
+}
+
+async function openExportDialog() {
+  if (!state.current) return;
+  const id = state.current;
+  const dlg = $("export-dialog");
+  $("export-status").textContent = "Loading session export...";
+  $("export-preview").value = "";
+  if (dlg && !dlg.open) dlg.showModal();
+  try {
+    exportCache = await fetchExportData(id);
+    const md = buildSessionExport(exportCache.session, exportCache.messages, exportCache.usage, "markdown");
+    $("export-preview").value = md.content;
+    $("export-status").textContent = "Ready (" + md.content.length.toLocaleString() + " chars).";
+    $("export-md").focus();
+  } catch (err) {
+    exportCache = null;
+    $("export-status").textContent = "Export failed: " + apiErrorMessage(err);
+  }
+}
+
+async function exportSession(id, format) {
+  if (!id) return null;
+  try {
+    const data = (exportCache && exportCache.session && exportCache.session.id === id)
+      ? exportCache
+      : await fetchExportData(id);
+    exportCache = data;
+    const out = buildSessionExport(data.session, data.messages, data.usage, format);
+    triggerDownload(out.filename, out.mime, out.content);
+    banner("note", "Exported " + out.filename + ".");
+    return out;
+  } catch (err) {
+    banner("error", "Export failed: " + apiErrorMessage(err));
+    return null;
+  }
+}
+
+async function handleExportCommand(rawArg) {
+  const arg = String(rawArg || "").trim().toLowerCase();
+  if (arg === "json") {
+    await exportSession(state.current, "json");
+  } else if (arg === "md" || arg === "markdown") {
+    await exportSession(state.current, "markdown");
+  } else if (!arg) {
+    await openExportDialog();
+  } else {
+    banner("error", "Unknown export format: " + arg + ". Use /export md or /export json.");
+  }
+}
+
+let diffOpener = null;
+
+function diffFocusable() {
+  const panel = $("diff-panel");
+  if (!panel || panel.hidden) return [];
+  const list = panel.querySelectorAll(
+    'button:not([disabled]), select:not([disabled]), input:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+  );
+  return Array.from(list || []).filter((n) => !n.hidden);
 }
 
 function closeDiff() {
   $("diff-panel").hidden = true;
   $("show-diff").setAttribute("aria-expanded", "false");
-  if ($("show-diff") && !$("show-diff").hidden) $("show-diff").focus();
+  const target = diffOpener && typeof diffOpener.focus === "function" && !diffOpener.hidden && !diffOpener.disabled
+    ? diffOpener
+    : $("show-diff");
+  diffOpener = null;
+  if (target && !target.hidden && typeof target.focus === "function") target.focus();
 }
 
 async function loadDiff() {
@@ -2020,6 +2590,12 @@ async function loadDiff() {
   const scope = ($("diff-scope") && $("diff-scope").value) || "auto";
   const body = $("diff-body");
   const wasHidden = $("diff-panel").hidden;
+  if (wasHidden) {
+    const active = document.activeElement;
+    diffOpener = active && active !== document.body && active !== document.documentElement
+      ? active
+      : $("show-diff");
+  }
   $("diff-count").textContent = "loading...";
   body.replaceChildren(el("p", { class: "muted", text: "Loading diff..." }));
   $("diff-panel").hidden = false;
@@ -2079,7 +2655,7 @@ async function loadDiff() {
     $("diff-count").textContent = "error";
     body.replaceChildren(
       el("div", { class: "note-box" },
-        el("p", { text: "Could not read the diff: " + err.message }),
+        el("p", { text: "Could not read the diff: " + apiErrorMessage(err) }),
         el("div", { class: "row" }, el("button", { type: "button", text: "Retry", onclick: loadDiff }))));
   }
 }
@@ -2093,9 +2669,11 @@ async function revertLastTurn() {
       banner("error", "Undo failed: " + result.error);
       return;
     }
-    state.sessionCanRedo[sessionId] = true;
+    const canRedo = typeof result.can_redo === "boolean" ? result.can_redo : true;
+    if (canRedo) state.sessionCanRedo[sessionId] = true;
+    else delete state.sessionCanRedo[sessionId];
     if (state.current === sessionId) {
-      $("redo").disabled = false;
+      $("redo").disabled = state.sessionStatus === "running" || !canRedo;
       if (!$("diff-panel").hidden) await loadDiff();
     }
     banner(
@@ -2111,7 +2689,7 @@ async function revertLastTurn() {
       loadSessions(),
     ]);
   } catch (err) {
-    banner("error", "Undo failed: " + err.message);
+    banner("error", "Undo failed: " + apiErrorMessage(err));
   }
 }
 
@@ -2125,9 +2703,11 @@ async function redoLastTurn() {
       return;
     }
     clearBanners();
-    delete state.sessionCanRedo[sessionId];
+    const canRedo = typeof result.can_redo === "boolean" ? result.can_redo : false;
+    if (canRedo) state.sessionCanRedo[sessionId] = true;
+    else delete state.sessionCanRedo[sessionId];
     if (state.current === sessionId) {
-      $("redo").disabled = true;
+      $("redo").disabled = state.sessionStatus === "running" || !canRedo;
       if (!$("diff-panel").hidden) await loadDiff();
     }
     banner("note", "Files restored. The transcript stays reverted; send a message to continue.");
@@ -2136,7 +2716,7 @@ async function redoLastTurn() {
       loadSessions(),
     ]);
   } catch (err) {
-    banner("error", "Redo failed: " + err.message);
+    banner("error", "Redo failed: " + apiErrorMessage(err));
   }
 }
 
@@ -2148,14 +2728,23 @@ function isNearBottom(container, threshold = 48) {
 }
 
 async function probeEvents() {
+  if (state.authRequired) {
+    state.hasEvents = false;
+    return false;
+  }
+  const gen = authGeneration;
   try {
     const res = await fetch("/event", {
       method: "GET",
       headers: authHeaders({ accept: "text/event-stream" }),
     });
+    if (gen !== authGeneration) {
+      res.body?.cancel();
+      return state.hasEvents;
+    }
     if (res.status === 401) {
       state.hasEvents = false;
-      handleUnauthorized();
+      handleUnauthorized(gen);
       return false;
     }
     state.hasEvents = res.ok && (res.headers.get("content-type") || "").includes("text/event-stream");
@@ -2225,6 +2814,9 @@ async function handleSseMessage(rawData) {
   ) {
     if (event.type === "session.deleted" && event.sessionID) {
       delete state.sessionCanRedo[event.sessionID];
+      if (state.current === event.sessionID && !deletingSessionIds.has(event.sessionID)) {
+        clearSelectedSessionView();
+      }
     }
     await loadSessions();
     return;
@@ -2246,38 +2838,41 @@ async function handleSseMessage(rawData) {
     return;
   }
   if (event.type === "message.part.delta") {
+    const isReasoning = event.part && event.part.type === "reasoning";
+    const delta = isReasoning
+      ? (typeof event.part.text === "string" ? event.part.text : "")
+      : (typeof event.text === "string" ? event.text : "");
+    if (!delta) return;
     const t = $("transcript");
     const shouldScroll = isNearBottom(t);
-    state.live += event.text || "";
-    $("live").hidden = false;
-    $("live-text").textContent = state.live;
+    if (isReasoning) state.liveReasoning += delta;
+    else state.live += delta;
+    renderLiveStream();
     if (shouldScroll) t.scrollTop = t.scrollHeight;
   } else if (event.type === "session.steered") {
-    state.live += "\n[steer] " + (event.text || "") + "\n";
-    $("live").hidden = false;
-    $("live-text").textContent = state.live;
+    if (event.text) {
+      state.live += "\n[steer] " + event.text + "\n";
+      renderLiveStream();
+    }
   } else if (event.type === "permission.prefix_persisted") {
     const words = Array.isArray(event.prefix) ? event.prefix.join(" ") : "";
     if (words) {
       state.live += "\n[allow prefix saved] " + words + "\n";
-      $("live").hidden = false;
-      $("live-text").textContent = state.live;
+      renderLiveStream();
     }
   } else if (event.type === "session.marker") {
-    state.live += "\n" + (event.marker || "") + "\n";
-    $("live").hidden = false;
-    $("live-text").textContent = state.live;
+    if (event.marker) {
+      state.live += "\n" + event.marker + "\n";
+      renderLiveStream();
+    }
   } else if (event.type === "tool.result") {
     if (event.ok === false) {
       const out = (event.output || "").slice(0, 500);
       state.live += "\n" + (event.tool || "tool") + " failed: " + out + "\n";
-      $("live").hidden = false;
-      $("live-text").textContent = state.live;
+      renderLiveStream();
     }
   } else if (event.type === "message.part.updated") {
-    state.live = "";
-    $("live").hidden = true;
-    $("live-text").textContent = "";
+    clearLiveStream();
     setStatus(event.completed === false ? "error" : "idle");
     if (event.blocked && event.blocked.length) {
       banner(
@@ -2300,17 +2895,27 @@ async function handleSseMessage(rawData) {
   } else if (event.type === "session.status") {
     setStatus(event.status === "busy" ? "running" : "idle");
   } else if (event.type === "session.idle") {
+    clearLiveStream();
     setStatus("idle");
     // The prompt is written by the runner, so it may only appear now.
     if (state.current) await loadMessages(state.current);
   } else if (event.type === "session.reverted") {
+    if (typeof event.can_redo === "boolean" && event.sessionID) {
+      if (event.can_redo) state.sessionCanRedo[event.sessionID] = true;
+      else delete state.sessionCanRedo[event.sessionID];
+      if (state.current === event.sessionID) {
+        $("redo").disabled = state.sessionStatus === "running" || !event.can_redo;
+      }
+    }
     if (state.current) {
       await Promise.all([loadMessages(state.current), loadUsage(state.current)]);
     }
   } else if (event.type === "session.stopped") {
+    clearLiveStream();
     setStatus("idle");
     if (state.current) await loadMessages(state.current);
   } else if (event.type === "session.error") {
+    clearLiveStream();
     setStatus("error");
     const error = event.error || "unknown error";
     if (error.includes("permission denied") && error.includes("plan mode")) {
@@ -2333,6 +2938,7 @@ async function pumpFetchEvents(seq) {
   let backoffMs = 1000;
   const maxBackoffMs = 15000;
   while (seq === eventStreamSeq) {
+    const gen = authGeneration;
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     eventStreamAbort = controller;
     try {
@@ -2343,10 +2949,10 @@ async function pumpFetchEvents(seq) {
         headers,
         signal: controller ? controller.signal : undefined,
       });
-      if (seq !== eventStreamSeq) return;
+      if (seq !== eventStreamSeq || gen !== authGeneration) return;
       if (res.status === 401) {
         closeEventStream();
-        handleUnauthorized();
+        handleUnauthorized(gen);
         return;
       }
       const contentType = (res.headers && res.headers.get("content-type")) || "";
@@ -2454,11 +3060,32 @@ function connect() {
   }
   const es = new EventSource("/event");
   eventSource = es;
+  let probingAuth = false;
   es.onopen = async () => {
     setConn("live");
     await resyncSession();
   };
-  es.onerror = () => setConn("reconnecting");
+  es.onerror = async () => {
+    setConn("reconnecting");
+    if (probingAuth || state.authRequired) return;
+    probingAuth = true;
+    const gen = authGeneration;
+    try {
+      const res = await fetch("/event", {
+        method: "GET",
+        headers: authHeaders({ accept: "text/event-stream" }),
+      });
+      res.body?.cancel();
+      if (res.status === 401 && gen === authGeneration && seq === eventStreamSeq) {
+        closeEventStream();
+        handleUnauthorized(gen);
+      }
+    } catch {
+      // Network drop; EventSource retries.
+    } finally {
+      probingAuth = false;
+    }
+  };
   es.onmessage = (msg) => handleSseMessage(msg.data);
 }
 
@@ -2466,6 +3093,11 @@ const BUILTIN_SLASH_HINTS = [
   { name: "diff", desc: "open session diff", arg: "" },
   { name: "undo", desc: "revert last turn", arg: "" },
   { name: "redo", desc: "restore reverted files", arg: "" },
+  { name: "compact", desc: "summarize older turns", arg: "[focus]" },
+  { name: "fork", desc: "fork current session", arg: "" },
+  { name: "rename", desc: "rename current session", arg: "<title>" },
+  { name: "export", desc: "export markdown or json", arg: "[md|json]" },
+  { name: "delete", desc: "delete current session", arg: "" },
   { name: "new", desc: "start a new session", arg: "" },
   { name: "model", desc: "switch model", arg: "<provider/model>" },
   { name: "models", desc: "switch model", arg: "<provider/model>" },
@@ -2473,6 +3105,9 @@ const BUILTIN_SLASH_HINTS = [
 ];
 let slashMatches = [];
 let slashActiveIndex = -1;
+let hintMode = "";
+let hintReplaceRange = null;
+let atSearchSeq = 0;
 
 async function loadSlashCommands() {
   try {
@@ -2488,16 +3123,18 @@ function allSlashCandidates() {
   const out = [];
   for (const item of BUILTIN_SLASH_HINTS) {
     seen.add(item.name);
-    out.push(item);
+    out.push({ ...item, kind: "slash" });
   }
   for (const cmd of state.commands || []) {
     const name = cmd && typeof cmd.name === "string" ? cmd.name.trim() : "";
     if (!name || seen.has(name)) continue;
     seen.add(name);
+    const hasArgs = Array.isArray(cmd.arguments) && cmd.arguments.length > 0;
     out.push({
+      kind: "slash",
       name,
       desc: typeof cmd.description === "string" ? cmd.description.trim() : "",
-      arg: "",
+      arg: hasArgs ? cmd.arguments.map((a) => (a.required ? `<${a.name}>` : `[${a.name}]`)).join(" ") : "",
     });
   }
   return out;
@@ -2506,19 +3143,60 @@ function allSlashCandidates() {
 function hideSlashHints() {
   slashMatches = [];
   slashActiveIndex = -1;
+  hintMode = "";
+  hintReplaceRange = null;
   const box = $("slash-hints");
   if (box) {
     box.hidden = true;
     box.replaceChildren();
   }
+  const promptEl = $("prompt");
+  if (promptEl) {
+    promptEl.setAttribute("aria-expanded", "false");
+    promptEl.removeAttribute("aria-activedescendant");
+  }
+}
+
+function updateSlashHintSelection() {
+  const box = $("slash-hints");
+  const promptEl = $("prompt");
+  if (!box) return;
+  const items = Array.from(box.children || []);
+  items.forEach((btn, idx) => {
+    btn.setAttribute("aria-selected", idx === slashActiveIndex ? "true" : "false");
+  });
+  if (promptEl) {
+    if (!box.hidden && slashActiveIndex >= 0 && slashActiveIndex < items.length) {
+      promptEl.setAttribute("aria-expanded", "true");
+      promptEl.setAttribute("aria-activedescendant", "slash-hint-" + slashActiveIndex);
+    } else {
+      promptEl.setAttribute("aria-expanded", box.hidden ? "false" : "true");
+      promptEl.removeAttribute("aria-activedescendant");
+    }
+  }
 }
 
 function applySlashHint(entry) {
   if (!entry) return;
+  const promptEl = $("prompt");
+  if (entry.kind === "file") {
+    const val = promptEl.value || "";
+    const range = hintReplaceRange || { start: val.length, end: val.length };
+    const token = /\s/.test(entry.name) ? '@"' + entry.name + '" ' : "@" + entry.name + " ";
+    const next = val.slice(0, range.start) + token + val.slice(range.end);
+    promptEl.value = next;
+    const caret = range.start + token.length;
+    if (typeof promptEl.setSelectionRange === "function") {
+      promptEl.setSelectionRange(caret, caret);
+    }
+    hideSlashHints();
+    promptEl.focus();
+    return;
+  }
   const suffix = entry.arg ? " " : "";
-  $("prompt").value = "/" + entry.name + suffix;
+  promptEl.value = "/" + entry.name + suffix;
   hideSlashHints();
-  $("prompt").focus();
+  promptEl.focus();
 }
 
 function renderSlashHints() {
@@ -2528,39 +3206,117 @@ function renderSlashHints() {
     hideSlashHints();
     return;
   }
+  box.setAttribute(
+    "aria-label",
+    hintMode === "file" ? "File mention suggestions" : "Slash command suggestions"
+  );
   box.replaceChildren();
   slashMatches.forEach((entry, idx) => {
+    const label = entry.kind === "file"
+      ? "@" + entry.name
+      : "/" + entry.name + (entry.arg ? " " + entry.arg : "");
     const btn = el("button", {
+      id: "slash-hint-" + idx,
       type: "button",
       class: "slash-hint",
       role: "option",
       "aria-selected": idx === slashActiveIndex ? "true" : "false",
       onclick: () => applySlashHint(entry),
     },
-    "/" + entry.name + (entry.arg ? " " + entry.arg : ""),
+    label,
     entry.desc ? el("span", { class: "cmd-desc", text: entry.desc }) : null);
     box.append(btn);
   });
   box.hidden = false;
+  updateSlashHintSelection();
+}
+
+function insertNewlineInPrompt(textarea) {
+  const val = textarea.value || "";
+  const start = typeof textarea.selectionStart === "number" ? textarea.selectionStart : val.length;
+  const end = typeof textarea.selectionEnd === "number" ? textarea.selectionEnd : start;
+  textarea.value = val.slice(0, start) + "\n" + val.slice(end);
+  if (typeof textarea.setSelectionRange === "function") {
+    textarea.setSelectionRange(start + 1, start + 1);
+  }
+  updateSlashHints();
+}
+
+function bindModEnterSubmit(textarea, onSubmit) {
+  if (!textarea) return;
+  textarea.addEventListener("keydown", (e) => {
+    if (
+      e.key === "Enter" &&
+      (e.metaKey || e.ctrlKey) &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.isComposing &&
+      e.keyCode !== 229
+    ) {
+      e.preventDefault();
+      onSubmit();
+    }
+  });
+}
+
+async function updateAtHints(val) {
+  const promptEl = $("prompt");
+  const cursor = typeof promptEl.selectionStart === "number" ? promptEl.selectionStart : val.length;
+  const before = val.slice(0, cursor);
+  const quoted = before.match(/(?:^|\s)(@"([^"\n]*))$/);
+  const plain = quoted ? null : before.match(/(?:^|\s)(@([^\s@"]*))$/);
+  const match = quoted || plain;
+  if (!match) {
+    if (hintMode === "file") hideSlashHints();
+    else if (hintMode !== "slash") hideSlashHints();
+    return;
+  }
+  const token = match[1];
+  const query = match[2] || "";
+  const start = before.length - token.length;
+  const seq = ++atSearchSeq;
+  try {
+    const rows = await api("/find/file?query=" + encodeURIComponent(query));
+    if (seq !== atSearchSeq) return;
+    if (($("prompt").value || "") !== val) return;
+    const files = Array.isArray(rows) ? rows.slice(0, 8) : [];
+    if (!files.length) {
+      hideSlashHints();
+      return;
+    }
+    hintMode = "file";
+    hintReplaceRange = { start, end: cursor };
+    slashMatches = files.map((f) => ({
+      kind: "file",
+      name: String((f && f.path) || ""),
+      desc: "",
+    })).filter((f) => f.name);
+    slashActiveIndex = slashMatches.length ? 0 : -1;
+    renderSlashHints();
+  } catch {
+    if (seq === atSearchSeq && hintMode === "file") hideSlashHints();
+  }
 }
 
 function updateSlashHints() {
   const val = $("prompt").value || "";
-  if (val.includes("\n")) {
-    hideSlashHints();
-    return;
+  if (!val.includes("\n")) {
+    const m = val.match(/^\/([^\s]*)$/);
+    if (m) {
+      atSearchSeq += 1;
+      const q = m[1].toLowerCase();
+      hintMode = "slash";
+      hintReplaceRange = null;
+      slashMatches = allSlashCandidates()
+        .filter((item) => !q || item.name.toLowerCase().startsWith(q))
+        .slice(0, 8);
+      slashActiveIndex = slashMatches.length ? 0 : -1;
+      renderSlashHints();
+      return;
+    }
   }
-  const m = val.match(/^\/([^\s]*)$/);
-  if (!m) {
-    hideSlashHints();
-    return;
-  }
-  const q = m[1].toLowerCase();
-  slashMatches = allSlashCandidates()
-    .filter((item) => !q || item.name.toLowerCase().startsWith(q))
-    .slice(0, 8);
-  slashActiveIndex = -1;
-  renderSlashHints();
+  if (hintMode === "slash") hideSlashHints();
+  updateAtHints(val);
 }
 
 $("composer").addEventListener("submit", sendPrompt);
@@ -2570,13 +3326,13 @@ $("prompt").addEventListener("keydown", (e) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
       slashActiveIndex = (slashActiveIndex + 1) % slashMatches.length;
-      renderSlashHints();
+      updateSlashHintSelection();
       return;
     }
     if (e.key === "ArrowUp") {
       e.preventDefault();
       slashActiveIndex = slashActiveIndex <= 0 ? slashMatches.length - 1 : slashActiveIndex - 1;
-      renderSlashHints();
+      updateSlashHintSelection();
       return;
     }
     if (e.key === "Tab") {
@@ -2591,15 +3347,34 @@ $("prompt").addEventListener("keydown", (e) => {
       hideSlashHints();
       return;
     }
-    if (e.key === "Enter" && slashActiveIndex >= 0 && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-      e.preventDefault();
-      applySlashHint(slashMatches[slashActiveIndex]);
-      return;
+    if (
+      e.key === "Enter" &&
+      slashActiveIndex >= 0 &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.isComposing &&
+      e.keyCode !== 229
+    ) {
+      const entry = slashMatches[slashActiveIndex];
+      const exactArglessSlash = entry.kind === "slash" && !entry.arg && ($("prompt").value || "").trim() === "/" + entry.name;
+      if (!exactArglessSlash) {
+        e.preventDefault();
+        applySlashHint(entry);
+        return;
+      }
+      hideSlashHints();
     }
   }
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-    e.preventDefault();
-    $("composer").requestSubmit();
+  if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      e.preventDefault();
+      insertNewlineInPrompt($("prompt"));
+      return;
+    }
+    if (!e.shiftKey) {
+      e.preventDefault();
+      $("composer").requestSubmit();
+    }
   }
 });
 $("auth-form").addEventListener("submit", async (event) => {
@@ -2612,6 +3387,7 @@ $("auth-form").addEventListener("submit", async (event) => {
     $("auth-token-input").focus();
     return;
   }
+  authGeneration += 1;
   writeSessionToken(token);
   state.authRequired = false;
   $("auth-error").hidden = true;
@@ -2629,12 +3405,7 @@ $("auth-form").addEventListener("submit", async (event) => {
 $("auth-cancel").addEventListener("click", () => {
   if ($("auth-dialog").open) $("auth-dialog").close();
   clearBanners();
-  banner(
-    "error",
-    "Bearer token required to load sessions and live events.",
-    "Enter token",
-    () => promptForAuth("")
-  );
+  showAuthBanner();
 });
 $("auth-dialog").addEventListener("cancel", (event) => {
   event.preventDefault();
@@ -2653,9 +3424,64 @@ $("new-model-select").addEventListener("change", () => {
   updateVariantSelect($("new-model-select"), $("new-variant-select"), "");
 });
 $("diff-scope").addEventListener("change", loadDiff);
+$("diff-panel").addEventListener("keydown", (e) => {
+  if (e.key !== "Tab" || $("diff-panel").hidden) return;
+  const focusables = diffFocusable();
+  if (!focusables.length) {
+    e.preventDefault();
+    $("diff-panel").focus();
+    return;
+  }
+  const idx = focusables.indexOf(document.activeElement);
+  if (e.shiftKey) {
+    if (idx <= 0) {
+      e.preventDefault();
+      focusables[focusables.length - 1].focus();
+    }
+  } else if (idx === -1 || idx === focusables.length - 1) {
+    e.preventDefault();
+    focusables[0].focus();
+  }
+});
+function anyDialogOpen() {
+  return Boolean(
+    $("perm-dialog")?.open ||
+    $("question-dialog")?.open ||
+    $("new-dialog")?.open ||
+    $("auth-dialog")?.open ||
+    $("rename-dialog")?.open ||
+    $("delete-dialog")?.open ||
+    $("export-dialog")?.open
+  );
+}
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("diff-panel").hidden && !$("perm-dialog").open && !$("question-dialog").open && !$("new-dialog").open && !$("auth-dialog").open) {
+  if (anyDialogOpen()) return;
+  if (e.key === "Tab" && !$("diff-panel").hidden) {
+    const panel = $("diff-panel");
+    const inside = panel && typeof panel.contains === "function" && panel.contains(document.activeElement);
+    if (!inside) {
+      const focusables = diffFocusable();
+      if (focusables.length) {
+        e.preventDefault();
+        (e.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus();
+      }
+    }
+    return;
+  }
+  if (e.key !== "Escape") return;
+  if (!$("slash-hints").hidden) {
+    e.preventDefault();
+    hideSlashHints();
+    return;
+  }
+  if (!$("diff-panel").hidden) {
+    e.preventDefault();
     closeDiff();
+    return;
+  }
+  if (!$("workspace").hidden && state.sessionStatus === "running" && !$("stop").disabled) {
+    e.preventDefault();
+    stopRun();
   }
 });
 
@@ -2906,6 +3732,8 @@ $("question-dialog").addEventListener("keydown", (event) => {
   }
 });
 
+bindModEnterSubmit($("question-text"), () => $("question-form").requestSubmit());
+
 $("new-cancel").addEventListener("click", () => $("new-dialog").close());
 $("agent-select").addEventListener("change", updateAgentDesc);
 $("new-form").addEventListener("submit", (event) => {
@@ -2917,6 +3745,58 @@ $("refresh-diff").addEventListener("click", loadDiff);
 $("close-diff").addEventListener("click", closeDiff);
 $("undo").addEventListener("click", revertLastTurn);
 $("redo").addEventListener("click", redoLastTurn);
+$("compact-session").addEventListener("click", () => compactSession(state.current, ""));
+$("fork-session").addEventListener("click", () => forkSession(state.current));
+$("rename-session").addEventListener("click", openRenameDialog);
+$("export-session").addEventListener("click", openExportDialog);
+$("delete-session").addEventListener("click", openDeleteDialog);
+
+$("rename-cancel").addEventListener("click", () => $("rename-dialog").close());
+$("rename-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const title = $("rename-input").value.trim();
+  if (!title) {
+    $("rename-error").textContent = "Enter a session title.";
+    $("rename-error").hidden = false;
+    $("rename-input").focus();
+    return;
+  }
+  $("rename-save").disabled = true;
+  const ok = await renameSession(state.current, title);
+  $("rename-save").disabled = false;
+  if (ok && $("rename-dialog").open) $("rename-dialog").close();
+});
+
+$("delete-cancel").addEventListener("click", () => $("delete-dialog").close());
+$("delete-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("delete-confirm").disabled = true;
+  const ok = await deleteSession(state.current);
+  $("delete-confirm").disabled = false;
+  if (ok && $("delete-dialog").open) $("delete-dialog").close();
+});
+
+$("export-close").addEventListener("click", () => $("export-dialog").close());
+$("export-copy").addEventListener("click", async () => {
+  const text = $("export-preview").value || "";
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      $("export-status").textContent = "Copied Markdown to clipboard.";
+    } else {
+      $("export-preview").focus();
+      $("export-status").textContent = "Select preview text to copy.";
+    }
+  } catch (err) {
+    $("export-status").textContent = "Copy failed: " + (err && err.message ? err.message : String(err));
+  }
+});
+$("export-md").addEventListener("click", async () => {
+  await exportSession(state.current, "markdown");
+});
+$("export-json").addEventListener("click", async () => {
+  await exportSession(state.current, "json");
+});
 
 const PAGES = {};
 const ROUTE_NAMES = [
@@ -2964,7 +3844,7 @@ PAGES["/new"] = async (root) => {
   const modelLine = cfg && cfg.model
     ? "Default model: " + cfg.model + (cfg.small_model ? " (small: " + cfg.small_model + ")" : "")
     : "No default model pinned; router picks from connected providers.";
-  box.append(el("form", { class: "grid-form", onsubmit: async (event) => {
+  const form = el("form", { class: "grid-form", onsubmit: async (event) => {
     event.preventDefault();
     const text = prompt.value.trim();
     if (!text) { prompt.focus(); return; }
@@ -2987,7 +3867,7 @@ PAGES["/new"] = async (root) => {
       await loadSessions();
       location.hash = "#/session/" + created.id;
     } catch (err) {
-      status.textContent = "Could not start the session: " + err.message;
+      status.textContent = "Could not start the session: " + apiErrorMessage(err);
       submit.disabled = false;
     }
   } },
@@ -2999,7 +3879,9 @@ PAGES["/new"] = async (root) => {
       el("p", { class: "muted", text: modelLine }),
       el("p", { class: "muted", text: connected.length ? "Connected providers: " + connected.join(", ") : "No provider credential detected." })),
     el("div", {}, el("label", { for: "new-prompt", text: "First prompt" }), prompt),
-    el("div", { class: "actions" }, submit, status)));
+    el("div", { class: "actions" }, submit, status));
+  bindModEnterSubmit(prompt, () => form.requestSubmit());
+  box.append(form);
   prompt.focus();
 };
 
@@ -3045,7 +3927,7 @@ PAGES["/settings"] = async (root) => {
           status.textContent = "Saved " + Object.keys(patch).join(", ") + " to the global config. Effective model: " + (res.model || "unset") + ".";
           editor.value = JSON.stringify(res, null, 2);
         } catch (err) {
-          status.textContent = "Save failed: " + err.message;
+          status.textContent = "Save failed: " + apiErrorMessage(err);
         }
       } }),
       status));
@@ -3263,7 +4145,7 @@ PAGES["/mcp"] = async (root) => {
       result.textContent = "Saved to " + (res.path || "the project config") + ". Reloading…";
       await route();
     } catch (err) {
-      result.textContent = "Add failed: " + err.message;
+      result.textContent = "Add failed: " + apiErrorMessage(err);
     }
   } },
     el("div", {}, el("label", { for: "mcp-name", text: "Name" }), name),
@@ -3426,9 +4308,10 @@ PAGES["/history"] = async (root) => {
       el("td", {}, toggle)),
       detail);
   }
-  box.append(el("table", { class: "data" },
-    el("thead", {}, el("tr", {}, ["Started", "Project", "Model", "Tokens in", "Tokens out", "Cost", "Files read", "Prompt excerpt", ""].map((h) => el("th", { text: h })))),
-    tbody));
+  box.append(el("div", { class: "table-wrap" },
+    el("table", { class: "data" },
+      el("thead", {}, el("tr", {}, ["Started", "Project", "Model", "Tokens in", "Tokens out", "Cost", "Files read", "Prompt excerpt", ""].map((h) => el("th", { text: h })))),
+      tbody)));
   box.append(el("div", { class: "note-box" },
     el("p", { text: "GET /sessions?limit=50 returns the 50 most recent sessions for this workspace. The excerpt is truncated by freedas-control; open the session for the full transcript." })));
 };
@@ -3544,11 +4427,12 @@ PAGES["/reviews"] = async (root) => {
         el("td", {}, badge(p.state || "unknown"), p.draft ? badge("draft") : null, isReviewed(p) ? badge("reviewed") : null),
         el("td", {}, el("code", { text: p.headSha ? String(p.headSha).slice(0, 7) : "-" }))));
     }
-    results.append(el("table", { class: "data" },
-      el("thead", {}, el("tr", {},
-        el("th", {}, all),
-        ["PR", "Title", "Author", "State", "Head"].map((h) => el("th", { text: h })))),
-      tbody));
+    results.append(el("div", { class: "table-wrap" },
+      el("table", { class: "data" },
+        el("thead", {}, el("tr", {},
+          el("th", {}, all),
+          ["PR", "Title", "Author", "State", "Head"].map((h) => el("th", { text: h })))),
+        tbody)));
   };
 
   loadButton.addEventListener("click", async () => {
@@ -3711,7 +4595,7 @@ PAGES["/sandboxes"] = async (root) => {
     const status = el("p", { class: "muted", text: "" });
     const submit = el("button", { type: "submit", class: "primary", text: "Start sandbox" });
     box.append(el("h3", { class: "section-title", text: "Start a sandbox" }));
-    box.append(el("form", { class: "grid-form", onsubmit: async (event) => {
+    const form = el("form", { class: "grid-form", onsubmit: async (event) => {
       event.preventDefault();
       submit.disabled = true;
       status.textContent = "Starting…";
@@ -3738,7 +4622,9 @@ PAGES["/sandboxes"] = async (root) => {
       el("div", {}, el("label", { for: "sandbox-repo", text: "Repository" }), repo),
       el("div", {}, el("label", { for: "sandbox-base", text: "Base branch" }), base),
       el("div", {}, el("label", { for: "sandbox-task", text: "Task" }), task),
-      el("div", { class: "actions" }, submit, status)));
+      el("div", { class: "actions" }, submit, status));
+    bindModEnterSubmit(task, () => form.requestSubmit());
+    box.append(form);
   }
 
   await draw();
@@ -4103,7 +4989,7 @@ PAGES["/relay"] = async (root) => {
         await api("/sessions/" + encodeURIComponent(s.sessionID) + "/abort", { method: "POST", body: "{}" });
         status.textContent = "Stop sent.";
       } catch (err) {
-        status.textContent = "Stop failed: " + err.message;
+        status.textContent = "Stop failed: " + apiErrorMessage(err);
         stop.disabled = false;
       }
     } });
@@ -4118,7 +5004,7 @@ PAGES["/relay"] = async (root) => {
         input.value = "";
         status.textContent = "Prompt sent.";
       } catch (err) {
-        status.textContent = "Send failed: " + err.message;
+        status.textContent = "Send failed: " + apiErrorMessage(err);
       }
       send.disabled = false;
     } },
@@ -4294,18 +5180,32 @@ async function route() {
   }
 }
 
-window.addEventListener("hashchange", () => { route(); });
+window.addEventListener("hashchange", () => {
+  if (suppressHashRoute && location.hash === suppressHashRoute) {
+    suppressHashRoute = "";
+    return;
+  }
+  suppressHashRoute = "";
+  route();
+});
 window.addEventListener("pagehide", () => {
   closeRelayStream();
   closeEventStream();
 });
 
 async function refreshAll() {
+  const gen = authGeneration;
   clearBanners();
   state.authRequired = false;
   await Promise.all([loadAgents(), loadModels(), loadSessions(), loadSlashCommands()]);
+  if (gen !== authGeneration) return;
   await route();
+  if (gen !== authGeneration || state.authRequired) {
+    if (state.authRequired) setConn("auth required");
+    return;
+  }
   await probeEvents();
+  if (gen !== authGeneration || state.authRequired) return;
   connect();
 }
 

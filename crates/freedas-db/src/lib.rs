@@ -1285,6 +1285,18 @@ impl Db {
         }))
     }
 
+    /// Whether at least one redo entry is stored for `session_id`.
+    pub fn has_redo(&self, session_id: &str) -> Result<bool> {
+        let conn = self.lock();
+        ensure_redo_table(&conn)?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM redo_stack WHERE session_id = ?1)",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// Restore a popped redo set and drop its entry in one transaction.
     /// `session_id` is the caller's session: the redo row must belong to it
     /// and must exist, failing closed rather than letting payload rows pick
@@ -2518,7 +2530,9 @@ mod tests {
         let mid = db
             .add_message(&sid, "assistant", &serde_json::json!({}))
             .unwrap();
+        assert!(!db.has_redo(&sid).unwrap());
         let (removed, redo_id) = db.delete_messages_from(&sid, &mid, "abc123").unwrap();
+        assert!(db.has_redo(&sid).unwrap());
         // The redo entry is created in the delete transaction; the threaded id
         // points at the same row `pop_redo` returns.
         let row = db.pop_redo(&sid).unwrap().expect("redo row");
@@ -2530,6 +2544,7 @@ mod tests {
         assert!(db.pop_redo(&sid).unwrap().is_some());
         db.apply_redo(&sid, row.id, &row.removed).unwrap();
         assert!(db.pop_redo(&sid).unwrap().is_none());
+        assert!(!db.has_redo(&sid).unwrap());
     }
 
     #[test]
