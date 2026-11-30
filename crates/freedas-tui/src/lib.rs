@@ -2103,7 +2103,7 @@ fn expand_skill_mentions(prompt: &str, commands: &[SlashCommand]) -> String {
 fn project_file_rows_with_cap(root: &std::path::Path) -> FileIndexResult {
     const SKIP: [&str; 4] = [".git", "target", "node_modules", ".freedas"];
     const MAX_FILES: usize = 10_000;
-    let mut paths = Vec::new();
+    let mut rows = Vec::new();
     let mut truncated = false;
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
@@ -2119,18 +2119,14 @@ fn project_file_rows_with_cap(root: &std::path::Path) -> FileIndexResult {
         if entry.file_type().is_some_and(|t| t.is_file())
             && let Ok(relative) = entry.path().strip_prefix(root)
         {
-            if paths.len() >= MAX_FILES {
+            if rows.len() >= MAX_FILES {
                 truncated = true;
                 break;
             }
-            paths.push(relative.to_string_lossy().replace('\\', "/"));
+            let path = relative.to_string_lossy().replace('\\', "/");
+            rows.push(popup::row(path.clone(), path.clone(), path));
         }
     }
-    paths.sort();
-    let rows = paths
-        .into_iter()
-        .map(|path| popup::row(path.clone(), path.clone(), path))
-        .collect();
     FileIndexResult { rows, truncated }
 }
 

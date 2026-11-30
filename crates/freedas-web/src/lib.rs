@@ -144,6 +144,8 @@ mod tests {
         assert!(INDEX_HTML.contains("100dvh"));
         assert!(INDEX_HTML.contains("--control-line"));
         assert!(INDEX_HTML.contains("overflow-x: auto"));
+        assert!(INDEX_HTML.contains("/session/usage?limit=40"));
+        assert!(INDEX_HTML.contains("white-space: nowrap"));
         // Strict antislop check
         assert!(!INDEX_HTML.contains('\u{2014}'), "em dash forbidden");
         assert!(!INDEX_HTML.contains("linear-gradient"));
@@ -276,6 +278,7 @@ let createdCounter = 0;
 globalThis.document = {
   getElementById: element,
   createElement: (tag) => makeElement(tag + "_" + (++createdCounter)),
+  createElementNS: (_ns, tag) => makeElement(tag + "_" + (++createdCounter)),
   querySelectorAll: () => [],
   addEventListener(type, fn) {
     if (!docListeners.has(type)) docListeners.set(type, []);
@@ -1358,6 +1361,48 @@ function runSpa() {
   await flush();
   assert(patchCalls.length === 2, "expected revert edit to issue PATCH /config instead of No changes");
   assert(patchCalls[1].model === "openai/gpt-4o", "expected reverted model in second PATCH");
+
+  // 28. #/usage uses a single batched GET /session/usage request instead of N+1 per-session fetches.
+  const usageUrls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    usageUrls.push(u);
+    if (u === "/session/status") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ses_u1: "idle", ses_u2: "busy" }) };
+    }
+    if (u === "/session?limit=40") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [
+          { id: "ses_u1", title: "Alpha", agent: "build", status: "idle" },
+          { id: "ses_u2", title: "Beta", agent: "build", status: "busy" },
+        ],
+      };
+    }
+    if (u === "/session/usage?limit=40") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({
+          ses_u1: { sessionID: "ses_u1", inputTokens: 1000, outputTokens: 250, costUsd: 0.125 },
+          ses_u2: { sessionID: "ses_u2", inputTokens: 500, outputTokens: 100, costUsd: 0.05 },
+        }),
+      };
+    }
+    return origFetch(url, options);
+  };
+  globalThis.location.hash = "#/usage";
+  await mdSpa.route();
+  assert(
+    usageUrls.filter((u) => u === "/session/usage?limit=40").length === 1,
+    "expected exactly 1 batched /session/usage?limit=40 request, got: " + JSON.stringify(usageUrls)
+  );
+  assert(
+    !usageUrls.some((u) => /^\/session\/ses_u\d+\/usage$/.test(u)),
+    "must not fire N+1 per-session usage requests: " + JSON.stringify(usageUrls)
+  );
+  const usageText = collectAllText(element("page"));
+  assert(usageText.includes("$0.1750"), "expected summed cost $0.1750 on #/usage, got: " + usageText);
+  assert(usageText.includes("Alpha") && usageText.includes("Beta"), "expected session rows on #/usage");
 
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
   else delete globalThis.navigator;

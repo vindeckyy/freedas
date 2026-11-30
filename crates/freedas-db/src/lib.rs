@@ -744,6 +744,38 @@ impl Db {
         Ok(row)
     }
 
+    /// Batched token and cost totals for recent sessions in one project.
+    pub fn sessions_usage(
+        &self,
+        project_id: &str,
+        limit: usize,
+        include_archived: bool,
+        only_archived: bool,
+    ) -> Result<Vec<(String, i64, i64, f64)>> {
+        let conn = self.lock();
+        let filter = if only_archived {
+            "project_id = ?1 AND archived = 1"
+        } else if include_archived {
+            "project_id = ?1"
+        } else {
+            "project_id = ?1 AND archived = 0"
+        };
+        let sql = format!(
+            "SELECT s.id, COALESCE(SUM(u.input_tokens),0), COALESCE(SUM(u.output_tokens),0), COALESCE(SUM(u.cost_usd),0) \
+             FROM (SELECT id, updated_at FROM sessions WHERE {filter} ORDER BY updated_at DESC LIMIT ?2) s \
+             LEFT JOIN usage u ON u.session_id = s.id \
+             GROUP BY s.id \
+             ORDER BY s.updated_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![project_id, limit_i64(limit)], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, SqlError>>()?;
+        Ok(rows)
+    }
+
     /// Metadata of the most recent assistant message, which carries the
     /// router decision for that step.
     pub fn last_router_decision(&self, project_id: &str) -> Result<Option<String>> {
@@ -1507,7 +1539,7 @@ impl Db {
         let conn = self.lock();
         Ok(conn
             .query_row(
-                "SELECT id, project_id, parent_id, title, agent, model_provider, model_id, model_variant, workspace_id, status, archived, metadata, created_at, updated_at FROM sessions WHERE id = ?1",
+                "SELECT id, project_id, parent_id, title, agent, model_provider, model_id, model_variant, workspace_id, status, archived, cwd, metadata, created_at, updated_at FROM sessions WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok(SessionFull {
@@ -1522,9 +1554,10 @@ impl Db {
                         workspace_id: r.get(8)?,
                         status: r.get(9)?,
                         archived: r.get::<_, i64>(10)? != 0,
-                        metadata: r.get(11)?,
-                        created_at: r.get(12)?,
-                        updated_at: r.get(13)?,
+                        cwd: r.get(11)?,
+                        metadata: r.get(12)?,
+                        created_at: r.get(13)?,
+                        updated_at: r.get(14)?,
                     })
                 },
             )
@@ -2336,6 +2369,7 @@ pub struct SessionFull {
     pub workspace_id: Option<String>,
     pub status: String,
     pub archived: bool,
+    pub cwd: Option<String>,
     pub metadata: String,
     pub created_at: i64,
     pub updated_at: i64,

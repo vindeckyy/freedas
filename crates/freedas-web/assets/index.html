@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-89LET8ejBCBDcPH3UhqvDMZdnxdvgLlesfoImdGQv7g='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-mI5OParSTLuSnmhz3ft5plbhS2bWX30EyVHcsgSc8PQ='; script-src 'self' 'sha256-uULBJ1xhTNXq8h8z6Q7BWax+kYnu7m4gFC5pEQH+6AE='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -264,10 +264,17 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
+    justify-content: space-between;
     gap: 6px 12px;
-    margin-top: 6px;
+    margin-top: 10px;
+    padding-top: 2px;
   }
-  .turn-meta .stamp { margin-top: 0; }
+  .turn-meta .stamp {
+    margin-top: 0;
+    flex: 1 1 160px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   .copy-btn {
     min-height: 24px;
     padding: 2px 8px;
@@ -277,7 +284,11 @@
     border: 1px solid var(--control-line);
     border-radius: 4px;
   }
-  .turn-meta .copy-btn { margin-left: auto; }
+  .turn-meta .copy-btn {
+    margin-left: auto;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
   .md { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
   .md > :first-child { margin-top: 0; }
   .md > :last-child { margin-bottom: 0; }
@@ -5514,19 +5525,20 @@ const barChart = (items, ariaLabel) => {
 
 PAGES["/usage"] = async (root) => {
   const box = page(root, "Usage", "Token and cost totals recorded per session in the local database.");
-  let statusMap, sessions;
+  let statusMap, sessions, usageMap;
   try {
-    [statusMap, sessions] = await Promise.all([api("/session/status"), api("/session?limit=40")]);
+    [statusMap, sessions, usageMap] = await Promise.all([
+      api("/session/status"),
+      api("/session?limit=40"),
+      api("/session/usage?limit=40"),
+    ]);
   } catch (err) {
     pageFailure(root, "Usage", err, () => route());
     return;
   }
-  const rows = await Promise.all(sessions.map(async (s) => {
-    try {
-      return { session: s, usage: await api(`/session/${s.id}/usage`) };
-    } catch {
-      return { session: s, usage: null };
-    }
+  const rows = sessions.map((s) => ({
+    session: s,
+    usage: (usageMap && Object.prototype.hasOwnProperty.call(usageMap, s.id)) ? usageMap[s.id] : null,
   }));
   let input = 0, output = 0, cost = 0;
   const tableRows = rows.map(({ session, usage }) => {
@@ -5576,7 +5588,7 @@ PAGES["/usage"] = async (root) => {
   }
   box.append(dataTable(["Session", "Status", "Input tokens", "Output tokens", "Cost"], tableRows));
   box.append(el("div", { class: "note-box" },
-    el("p", { text: "This server has no day-bucketed usage endpoint. Totals above are summed from GET /session/{id}/usage for the 40 most recent sessions, and the chart is per session, not per day." })));
+    el("p", { text: "This server has no day-bucketed usage endpoint. Totals above are summed from GET /session/usage for the 40 most recent sessions, and the chart is per session, not per day." })));
 };
 
 PAGES["/history"] = async (root) => {

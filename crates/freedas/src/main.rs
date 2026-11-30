@@ -250,7 +250,14 @@ pub(crate) struct RunArgs {
     #[arg(long, short = 'f', value_name = "FILE")]
     pub file: Vec<String>,
     /// Image(s) to attach to the prompt (png, jpeg, webp, gif)
-    #[arg(long = "image", short = 'i', global = true, value_delimiter = ',')]
+    #[arg(
+        id = "run_image",
+        long = "image",
+        short = 'i',
+        global = true,
+        value_delimiter = ',',
+        value_name = "IMAGE"
+    )]
     pub image: Vec<String>,
     /// Path to a JSON Schema file enforcing the final response shape
     #[arg(long = "output-schema", global = true, value_name = "FILE")]
@@ -282,7 +289,13 @@ pub(crate) struct RunArgs {
     #[arg(long, global = true, value_name = "TITLE", value_hint = clap::ValueHint::Other)]
     pub title: Option<String>,
     /// Run inside a git worktree (optional branch/worktree name)
-    #[arg(long, global = true, value_name = "NAME", value_hint = clap::ValueHint::Other)]
+    #[arg(
+        id = "run_worktree",
+        long = "worktree",
+        global = true,
+        value_name = "NAME",
+        value_hint = clap::ValueHint::Other
+    )]
     pub worktree: Option<Option<String>>,
     /// Continue the most recent session in this project
     #[arg(long, short = 'c')]
@@ -294,24 +307,48 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     pub fork: bool,
     /// Pin the model as `provider/model`
-    #[arg(long, short = 'm', global = true, value_name = "MODEL", value_hint = clap::ValueHint::Other)]
+    #[arg(
+        id = "run_model",
+        long = "model",
+        short = 'm',
+        global = true,
+        value_name = "MODEL",
+        value_hint = clap::ValueHint::Other
+    )]
     pub model: Option<String>,
     /// Reasoning variant for the model
-    #[arg(long, global = true, value_name = "VARIANT", value_hint = clap::ValueHint::Other)]
+    #[arg(
+        id = "run_variant",
+        long = "variant",
+        global = true,
+        value_name = "VARIANT",
+        value_hint = clap::ValueHint::Other
+    )]
     pub variant: Option<String>,
     /// Approve permission asks automatically (excludes explicit deny rules)
-    #[arg(long, global = true, conflicts_with = "manual")]
+    #[arg(
+        id = "run_auto",
+        long = "auto",
+        global = true,
+        conflicts_with = "run_manual"
+    )]
     pub auto: bool,
     /// Disable all permission approvals and OS sandbox isolation
     #[arg(
+        id = "run_dangerously_bypass_approvals_and_sandbox",
         long = "dangerously-bypass-approvals-and-sandbox",
         visible_alias = "yolo",
         global = true,
-        conflicts_with = "manual"
+        conflicts_with = "run_manual"
     )]
     pub dangerously_bypass_approvals_and_sandbox: bool,
     /// Prompt before every permissioned action
-    #[arg(long, global = true, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox"])]
+    #[arg(
+        id = "run_manual",
+        long = "manual",
+        global = true,
+        conflicts_with_all = ["run_auto", "run_dangerously_bypass_approvals_and_sandbox"]
+    )]
     pub manual: bool,
 }
 

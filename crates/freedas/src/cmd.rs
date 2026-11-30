@@ -4030,13 +4030,15 @@ async fn execute_headless_run(
                 events: Some(make_run_event_sink(json_mode, sid_for_events)),
                 headless: true,
                 mcp_disabled: Vec::new(),
-                approver: if auto || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    None
+                approver: if should_prompt_stdin_approver(
+                    auto,
+                    json_mode,
+                    std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                    std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                ) {
+                    Some(Arc::new(StdinApprover) as Arc<dyn freedas_tools::PermissionApprover>)
                 } else {
-                    Some(Arc::new(StdinApprover {
-                        json_events: json_mode.then(|| session_id.clone().unwrap_or_default()),
-                    })
-                        as Arc<dyn freedas_tools::PermissionApprover>)
+                    None
                 },
                 session_rules: Default::default(),
                 image_paths,
@@ -4394,6 +4396,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
                 progress: Some(make_progress_sink(json_mode, created.clone(), use_color)),
                 events: Some(make_run_event_sink(json_mode, created)),
                 headless: true,
+                approver: None,
                 image_paths,
                 output_schema: parsed_schema,
                 ephemeral,
@@ -5321,31 +5324,25 @@ fn remove_path_lines(home: &std::path::Path, bin: &std::path::Path) {
     }
 }
 
-/// Minimal stdin approver for interactive/headless `run` (not `--auto`).
-#[derive(Debug)]
-struct StdinApprover {
-    /// Session ID when the run uses `--format json`: asked/replied are then
-    /// emitted as JSONL events so scripted consumers see the same schema the
-    /// SSE stream produces.
-    json_events: Option<String>,
+/// Only prompt on stdin when running interactively in plain text mode with
+/// both stdin and stderr attached to terminals; JSON output and redirected
+/// stderr never hang waiting for a human answer.
+fn should_prompt_stdin_approver(
+    auto: bool,
+    json_mode: bool,
+    stdin_is_tty: bool,
+    stderr_is_tty: bool,
+) -> bool {
+    !auto && !json_mode && stdin_is_tty && stderr_is_tty
 }
+
+/// Minimal stdin approver for interactive text `run` (not `--auto` or JSON).
+#[derive(Debug)]
+struct StdinApprover;
 
 impl freedas_tools::PermissionApprover for StdinApprover {
     fn ask(&self, action: &str, resource: &str) -> freedas_tools::PermissionReply {
         use std::io::{BufRead, Write};
-        let perm_id = format!("perm_{}", ulid::Ulid::new());
-        if let Some(sid) = &self.json_events {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "type": "permission.asked",
-                    "sessionID": sid,
-                    "permissionID": perm_id,
-                    "action": action,
-                    "resource": resource,
-                })
-            );
-        }
         // Model-written commands can carry newlines and control chars that
         // would spoof extra prompt lines; flatten and cap before printing.
         let clean = |s: &str| -> String {
@@ -5358,23 +5355,11 @@ impl freedas_tools::PermissionApprover for StdinApprover {
         let _ = std::io::stderr().flush();
         let mut line = String::new();
         let _ = std::io::stdin().lock().read_line(&mut line);
-        let reply = match line.trim().to_ascii_lowercase().as_str() {
+        match line.trim().to_ascii_lowercase().as_str() {
             "y" | "yes" => freedas_tools::PermissionReply::Once,
             "a" | "always" => freedas_tools::PermissionReply::Always,
             _ => freedas_tools::PermissionReply::Reject,
-        };
-        if let Some(sid) = &self.json_events {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "type": "permission.replied",
-                    "sessionID": sid,
-                    "permissionID": perm_id,
-                    "response": format!("{reply:?}").to_lowercase(),
-                })
-            );
         }
-        reply
     }
 }
 
@@ -5636,7 +5621,13 @@ fn format_attach_event(event: &serde_json::Value, target: Option<&str>) -> Attac
 
 /// Run one prompt against a server and stream its events until idle.
 async fn attach_run(opts: AttachRun) -> Result<i32, Box<dyn std::error::Error>> {
-    let interactive_tty = !opts.auto && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let json_mode = opts.format == "json";
+    let interactive_tty = should_prompt_stdin_approver(
+        opts.auto,
+        json_mode,
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        std::io::IsTerminal::is_terminal(&std::io::stderr()),
+    );
     attach_run_inner(opts, interactive_tty).await
 }
 
@@ -5902,7 +5893,7 @@ async fn attach_run_inner(
                             }
                             return Err(msg.into());
                         }
-                        let response = if interactive_tty && !opts.auto {
+                        let response = if interactive_tty && !opts.auto && !json_mode {
                             let act = flat(&action);
                             let res = flat(&resource);
                             tokio::task::spawn_blocking(move || {
@@ -7879,7 +7870,53 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(err.contains("permission asked"), "{err}");
+
+            // Even if `interactive_tty` is passed as true, `--format json`
+            // must auto-reject instead of blocking on stdin.
+            let (base_json, reqs_json) = run_mock_attach_server(false).await;
+            let json_code = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                attach_run_inner(
+                    AttachRun {
+                        base: base_json,
+                        task: "run git push".into(),
+                        session: Some("ses_perm".into()),
+                        resume_latest: false,
+                        fork: false,
+                        auto: false,
+                        manual: false,
+                        format: "json".into(),
+                        output_last_message: None,
+                        title: None,
+                        agent: None,
+                        model: None,
+                        variant: None,
+                    },
+                    true,
+                ),
+            )
+            .await
+            .expect("attach_run in json mode must not hang waiting for stdin")
+            .expect("attach_run in json mode should return blocked exit 3");
+            assert_eq!(json_code, 3);
+            assert!(
+                reqs_json
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.starts_with("POST /session/ses_perm/permissions/perm_1 "))
+            );
         });
+    }
+
+    #[test]
+    fn should_prompt_stdin_approver_requires_text_non_auto_tty_stdin_and_stderr() {
+        assert!(should_prompt_stdin_approver(false, false, true, true));
+        assert!(!should_prompt_stdin_approver(true, false, true, true));
+        assert!(!should_prompt_stdin_approver(false, true, true, true));
+        assert!(!should_prompt_stdin_approver(false, false, false, true));
+        assert!(!should_prompt_stdin_approver(false, false, true, false));
+        assert!(!should_prompt_stdin_approver(false, true, true, false));
     }
 
     #[test]
@@ -8526,6 +8563,49 @@ mod tests {
         // 6. Conflicting before/after subcommand values are rejected clearly instead of silently dropped.
         for conflict_argv in [
             vec!["freedas", "-S", "ses_a", "exec", "-S", "ses_b", "hi"],
+            vec![
+                "freedas",
+                "-m",
+                "openai/gpt-4o",
+                "exec",
+                "-m",
+                "anthropic/claude-sonnet-4-5",
+                "hi",
+            ],
+            vec![
+                "freedas",
+                "--variant",
+                "low",
+                "exec",
+                "--variant",
+                "high",
+                "hi",
+            ],
+            vec![
+                "freedas",
+                "--worktree=wt-a",
+                "exec",
+                "--worktree=wt-b",
+                "hi",
+            ],
+            vec![
+                "freedas",
+                "--worktree",
+                "--auto",
+                "exec",
+                "--worktree=wt-b",
+                "hi",
+            ],
+            vec![
+                "freedas",
+                "-m",
+                "openai/gpt-4o",
+                "exec",
+                "resume",
+                "--last",
+                "-m",
+                "anthropic/claude-sonnet-4-5",
+            ],
             vec!["freedas", "--auto", "exec", "--manual", "hi"],
             vec!["freedas", "--manual", "exec", "--auto", "hi"],
             vec!["freedas", "--full-auto", "exec", "--manual", "hi"],
@@ -8539,6 +8619,52 @@ mod tests {
                 resolve_run_args(&parsed, *r).is_err(),
                 "expected conflict error for {conflict_argv:?}"
             );
+        }
+
+        // Non-conflicting exec and exec resume forms still propagate cleanly.
+        for (argv, exp_model, exp_variant, exp_imgs) in [
+            (
+                vec!["freedas", "-m", "openai/gpt-4o", "exec", "hi"],
+                Some("openai/gpt-4o"),
+                None,
+                vec![],
+            ),
+            (
+                vec!["freedas", "exec", "-m", "openai/gpt-4o", "hi"],
+                Some("openai/gpt-4o"),
+                None,
+                vec![],
+            ),
+            (
+                vec![
+                    "freedas",
+                    "exec",
+                    "resume",
+                    "--last",
+                    "-m",
+                    "openai/gpt-4o",
+                    "--variant",
+                    "high",
+                ],
+                Some("openai/gpt-4o"),
+                Some("high"),
+                vec![],
+            ),
+            (
+                vec!["freedas", "-i", "a.png", "exec", "-i", "b.png", "hi"],
+                None,
+                None,
+                vec!["a.png", "b.png"],
+            ),
+        ] {
+            let parsed = Cli::parse_from(&argv);
+            let Some(Commands::Run(r)) = parsed.command.clone() else {
+                panic!("expected Run for {argv:?}");
+            };
+            let merged = resolve_run_args(&parsed, *r).unwrap();
+            assert_eq!(merged.model.as_deref(), exp_model, "{argv:?}");
+            assert_eq!(merged.variant.as_deref(), exp_variant, "{argv:?}");
+            assert_eq!(merged.image, exp_imgs, "{argv:?}");
         }
 
         for rev_conflict_argv in [

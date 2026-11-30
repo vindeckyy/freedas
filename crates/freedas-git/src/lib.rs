@@ -478,6 +478,304 @@ pub fn branch(cwd: &Path) -> String {
         .unwrap_or_default()
 }
 
+struct TempIndexDir(PathBuf);
+
+impl TempIndexDir {
+    fn create() -> std::io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = base.join(format!("freedas-shadow-idx-{pid}-{nanos}-{seq}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp index directory",
+        ))
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.0.join("index")
+    }
+}
+
+impl Drop for TempIndexDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Check that a git revision token cannot be misinterpreted as a CLI option or
+/// inject whitespace/control characters.
+pub fn is_valid_git_rev(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Diff a shadow-git `commit` against `work_tree` using an isolated temporary
+/// index and optional `excludes` file (`snapshots/<pid>/excludes`).
+pub fn shadow_diff_against_worktree(
+    repo_git: &Path,
+    excludes: &Path,
+    commit: &str,
+    work_tree: &Path,
+) -> Result<String, String> {
+    if !is_valid_git_rev(commit) || !work_tree.is_dir() || !repo_git.exists() {
+        return Ok(String::new());
+    }
+    let tmp = TempIndexDir::create().map_err(|e| e.to_string())?;
+    let idx = tmp.index_path();
+    let run_shadow = |args: &[&str]| -> Result<std::process::Output, String> {
+        let mut cmd = std::process::Command::new("git");
+        if excludes.is_file() {
+            cmd.args(["-c", &format!("core.excludesFile={}", excludes.display())]);
+        }
+        cmd.args(args)
+            .current_dir(work_tree)
+            .env("GIT_DIR", repo_git)
+            .env("GIT_WORK_TREE", work_tree)
+            .env("GIT_INDEX_FILE", &idx)
+            .output()
+            .map_err(|e| e.to_string())
+    };
+
+    if !run_shadow(&["read-tree", "--", commit])?.status.success() {
+        return Ok(String::new());
+    }
+    if !run_shadow(&["add", "-N", "-A"])?.status.success() {
+        return Ok(String::new());
+    }
+    let out = run_shadow(&["diff", "--no-color", "--no-ext-diff", commit, "--"])?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+    }
+    Ok(String::new())
+}
+
+/// Async wrapper over [`shadow_diff_against_worktree`] for server handlers.
+pub async fn shadow_diff_against_worktree_async(
+    repo_git: &Path,
+    excludes: &Path,
+    commit: &str,
+    work_tree: &Path,
+) -> Result<String, String> {
+    let repo_git = repo_git.to_path_buf();
+    let excludes = excludes.to_path_buf();
+    let commit = commit.to_string();
+    let work_tree = work_tree.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        shadow_diff_against_worktree(&repo_git, &excludes, &commit, &work_tree)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn unquote_git_path(token: &str) -> String {
+    if !(token.starts_with('"') && token.ends_with('"') && token.len() >= 2) {
+        return token.to_string();
+    }
+    let inner = &token.as_bytes()[1..token.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] != b'\\' || i + 1 >= inner.len() {
+            out.push(inner[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match inner[i] {
+            b'\\' => out.push(b'\\'),
+            b'"' => out.push(b'"'),
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'v' => out.push(0x0b),
+            b'0'..=b'7' => {
+                let mut val = inner[i] - b'0';
+                let mut consumed = 1;
+                while consumed < 3 && i + consumed < inner.len() {
+                    let b = inner[i + consumed];
+                    if (b'0'..=b'7').contains(&b) {
+                        val = val.wrapping_mul(8).wrapping_add(b - b'0');
+                        consumed += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push(val);
+                i += consumed;
+                continue;
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn take_quoted_git_token(s: &str) -> Option<(&str, &str)> {
+    if !s.starts_with('"') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((&s[..=i], s[i + 1..].trim_start()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_diff_prefix(raw: &str, prefix: &str) -> String {
+    let unquoted = unquote_git_path(raw.trim());
+    if unquoted == "/dev/null" {
+        return unquoted;
+    }
+    unquoted
+        .strip_prefix(prefix)
+        .unwrap_or(&unquoted)
+        .to_string()
+}
+
+fn parse_diff_git_b_path(rest: &str) -> Option<String> {
+    let trimmed = rest.trim();
+    if let Some((_first, after)) = take_quoted_git_token(trimmed) {
+        let second = if let Some((tok, _)) = take_quoted_git_token(after) {
+            tok
+        } else {
+            after
+        };
+        if second.is_empty() {
+            return None;
+        }
+        return Some(strip_diff_prefix(second, "b/"));
+    }
+    if trimmed.starts_with("a/") {
+        if let Some(pos) = trimmed.find(" \"b/") {
+            let quoted = trimmed[pos + 1..].trim();
+            return Some(strip_diff_prefix(quoted, "b/"));
+        }
+        // Prefer the split where a/<X> == b/<X> so paths containing " b/" or spaces parse cleanly.
+        for (idx, _) in trimmed.match_indices(" b/") {
+            let left = &trimmed[2..idx];
+            let right = &trimmed[idx + 3..];
+            if left == right {
+                return Some(right.to_string());
+            }
+        }
+        if let Some((_, right)) = trimmed.split_once(" b/") {
+            return Some(right.to_string());
+        }
+    }
+    None
+}
+
+/// Extract the unquoted, prefix-stripped path from a `--- ` or `+++ ` unified
+/// diff header line value.
+pub fn parse_diff_header_path(rest: &str, prefix: &str) -> String {
+    let raw = if rest.starts_with('"') {
+        take_quoted_git_token(rest)
+            .map(|(tok, _)| tok)
+            .unwrap_or(rest)
+    } else {
+        rest.split('\t').next().unwrap_or(rest).trim()
+    };
+    strip_diff_prefix(raw, prefix)
+}
+
+/// Summarize unified diff file additions and deletions (`(path, added, removed)`),
+/// recording deleted files (`+++ /dev/null`) using their `--- a/...` path.
+pub fn summarize_diff(diff: &str) -> Vec<(String, u32, u32)> {
+    let mut files = Vec::new();
+    let mut current: Option<(String, u32, u32)> = None;
+    let mut pending_old: Option<String> = None;
+    let mut header_from_diff_git = false;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(done) = current.take() {
+                files.push(done);
+            }
+            pending_old = None;
+            current = parse_diff_git_b_path(rest).map(|p| (p, 0, 0));
+            header_from_diff_git = current.is_some();
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            let path = strip_diff_prefix(rest, "");
+            if !path.is_empty() {
+                if header_from_diff_git && let Some((cur_path, 0, 0)) = current.as_mut() {
+                    *cur_path = path;
+                } else {
+                    if let Some(done) = current.take() {
+                        files.push(done);
+                    }
+                    current = Some((path, 0, 0));
+                }
+                header_from_diff_git = false;
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let path = parse_diff_header_path(rest, "a/");
+            pending_old = (path != "/dev/null" && !path.is_empty()).then_some(path);
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            let path = parse_diff_header_path(rest, "b/");
+            let resolved = if path != "/dev/null" {
+                Some(path)
+            } else {
+                pending_old.take()
+            };
+            if let Some(resolved_path) = resolved {
+                match current.as_mut() {
+                    Some((cur_path, 0, 0)) if *cur_path == resolved_path => {
+                        header_from_diff_git = false;
+                    }
+                    Some((cur_path, 0, 0)) if header_from_diff_git => {
+                        *cur_path = resolved_path;
+                        header_from_diff_git = false;
+                    }
+                    _ => {
+                        if let Some(done) = current.take() {
+                            files.push(done);
+                        }
+                        current = Some((resolved_path, 0, 0));
+                        header_from_diff_git = false;
+                    }
+                }
+            }
+        } else if let Some(file) = current.as_mut() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                header_from_diff_git = false;
+                file.1 += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                header_from_diff_git = false;
+                file.2 += 1;
+            }
+        }
+    }
+    if let Some(done) = current {
+        files.push(done);
+    }
+    files
+}
+
 #[cfg(test)]
 mod restore_tests {
     use super::*;
@@ -635,5 +933,79 @@ mod restore_tests {
         token.cancel();
         let err = store.snapshot(&project, &token).await.unwrap_err();
         assert_eq!(err, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn shadow_diff_respects_excludes_tracks_new_edited_deleted_and_keeps_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(project.join("target/debug")).unwrap();
+        std::fs::write(project.join("keep.txt"), "unchanged\n").unwrap();
+        std::fs::write(project.join("edit.txt"), "v1\n").unwrap();
+        std::fs::write(project.join("gone.txt"), "bye1\nbye2\n").unwrap();
+        std::fs::write(project.join("target/debug/out.bin"), b"ignored").unwrap();
+
+        let data = dir.path().join("data");
+        let store = SnapshotStore::open(&data, "prj_diff").await.unwrap();
+        let sha = store
+            .snapshot(&project, &tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+
+        std::fs::write(project.join("edit.txt"), "v2\n").unwrap();
+        std::fs::write(project.join("added.txt"), "new\n").unwrap();
+        std::fs::remove_file(project.join("gone.txt")).unwrap();
+        std::fs::write(project.join("target/debug/other.bin"), b"still ignored").unwrap();
+
+        let repo_git = store.dir.join("repo.git");
+        let excludes = store.dir.join("excludes");
+        let diff = shadow_diff_against_worktree_async(&repo_git, &excludes, &sha, &project)
+            .await
+            .unwrap();
+
+        assert!(
+            !diff.contains("keep.txt"),
+            "untouched tracked file must not appear as deleted: {diff}"
+        );
+        assert!(
+            !diff.contains("target/"),
+            "excluded directory must not appear in diff: {diff}"
+        );
+        assert!(diff.contains("+++ b/edit.txt"), "{diff}");
+        assert!(diff.contains("+++ b/added.txt"), "{diff}");
+        assert!(
+            diff.contains("deleted file mode 100644") && diff.contains("--- a/gone.txt"),
+            "deleted file diff missing: {diff}"
+        );
+
+        let files = summarize_diff(&diff);
+        assert!(
+            files.contains(&("edit.txt".into(), 1, 1)),
+            "expected modified file summary: {files:?}"
+        );
+        assert!(
+            files.contains(&("added.txt".into(), 1, 0)),
+            "expected added file summary: {files:?}"
+        );
+        assert!(
+            files.contains(&("gone.txt".into(), 0, 2)),
+            "expected deleted file summary: {files:?}"
+        );
+        assert!(
+            !files.iter().any(|(p, _, _)| p == "keep.txt"),
+            "untouched file must not appear in summary: {files:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_diff_records_deleted_files_without_diff_git_header() {
+        let raw = concat!(
+            "--- a/removed.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,2 +0,0 @@\n",
+            "-fn old() {}\n",
+            "-fn gone() {}\n",
+        );
+        assert_eq!(summarize_diff(raw), vec![("removed.rs".into(), 0, 2)]);
     }
 }

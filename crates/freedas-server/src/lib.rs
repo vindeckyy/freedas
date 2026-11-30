@@ -1058,6 +1058,7 @@ fn router(state: AppState, auth: Auth) -> Router {
         .route("/vcs", get(vcs_info))
         .route("/session", get(list_sessions).post(create_session))
         .route("/session/status", get(sessions_status))
+        .route("/session/usage", get(sessions_usage))
         .route(
             "/session/{id}",
             get(get_session)
@@ -2094,13 +2095,34 @@ async fn working_tree_diff(root: &std::path::Path) -> (String, Vec<String>) {
     if !inside {
         return (String::new(), Vec::new());
     }
-    let diff =
-        match freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff", "HEAD"], root).await {
-            Ok(text) => text,
-            Err(_) => freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff"], root)
+    let diff = match freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff", "HEAD"], root)
+        .await
+    {
+        Ok(text) => text,
+        Err(_) => {
+            // Fresh repo without HEAD: match TUI git_diff_lines cached + unstaged fallback.
+            let staged =
+                freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff", "--cached"], root)
+                    .await
+                    .unwrap_or_default();
+            let unstaged = freedas_git::git_text(&["diff", "--no-color", "--no-ext-diff"], root)
                 .await
-                .unwrap_or_default(),
-        };
+                .unwrap_or_default();
+            match (staged.is_empty(), unstaged.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => staged,
+                (true, false) => unstaged,
+                (false, false) => {
+                    let mut combined = staged;
+                    if !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&unstaged);
+                    combined
+                }
+            }
+        }
+    };
     let status =
         freedas_git::git_text(&["status", "--porcelain", "--untracked-files=normal"], root)
             .await
@@ -2125,17 +2147,27 @@ async fn session_diff(
     let Some(full) = session_for(&s, &id)? else {
         return Err(missing(format!("session {id} not found")));
     };
+    let work_tree = full
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| s.paths.project_root.clone());
     let scope = q.scope.as_deref().unwrap_or("auto");
     let mut diff = String::new();
     let mut untracked: Vec<String> = Vec::new();
     let mut source = "snapshot";
 
     if scope == "working" {
-        (diff, untracked) = working_tree_diff(&s.paths.project_root).await;
+        (diff, untracked) = working_tree_diff(&work_tree).await;
         source = "working_tree";
     } else {
         let snapshots = s.db.list_snapshot_rows(&id).map_err(internal)?;
-        let repo = s.paths.snapshot_dir(&full.project_id).join("repo.git");
+        let snap_dir = s.paths.snapshot_dir(&full.project_id);
+        let repo = snap_dir.join("repo.git");
+        let excludes = snap_dir.join("excludes");
         if !snapshots.is_empty() && repo.exists() {
             let repo_str = repo.to_string_lossy().to_string();
             let first = snapshots[0].commit_sha.as_str();
@@ -2151,30 +2183,20 @@ async fn session_diff(
                         first,
                         last,
                     ],
-                    &s.paths.project_root,
+                    &work_tree,
                 )
                 .await
                 .unwrap_or_default();
             } else {
                 // Compare the session's initial snapshot against the working
-                // tree when in `auto` mode (so 1-turn and latest-turn edits
-                // are included), or fall back to `first..last` if needed.
-                let wt_arg = format!("--work-tree={}", s.paths.project_root.display());
-                diff = freedas_git::git_text(
-                    &[
-                        "--git-dir",
-                        repo_str.as_str(),
-                        wt_arg.as_str(),
-                        "diff",
-                        "--no-color",
-                        "--no-ext-diff",
-                        first,
-                    ],
-                    &s.paths.project_root,
+                // tree via an isolated shadow index so snapshot excludes and
+                // untracked files work without a persistent repo.git/index.
+                diff = freedas_git::shadow_diff_against_worktree_async(
+                    &repo, &excludes, first, &work_tree,
                 )
                 .await
                 .unwrap_or_default();
-                if diff.is_empty() && snapshots.len() >= 2 {
+                if diff.trim().is_empty() && snapshots.len() >= 2 {
                     let last = snapshots[snapshots.len() - 1].commit_sha.as_str();
                     diff = freedas_git::git_text(
                         &[
@@ -2186,7 +2208,7 @@ async fn session_diff(
                             first,
                             last,
                         ],
-                        &s.paths.project_root,
+                        &work_tree,
                     )
                     .await
                     .unwrap_or_default();
@@ -2194,45 +2216,49 @@ async fn session_diff(
             }
         }
         if scope == "auto" {
-            let (wt_diff, wt_untracked) = working_tree_diff(&s.paths.project_root).await;
-            if diff.is_empty() && !wt_diff.is_empty() {
+            let (wt_diff, wt_untracked) = working_tree_diff(&work_tree).await;
+            if diff.trim().is_empty() && !wt_diff.is_empty() {
                 diff = wt_diff;
                 source = "working_tree";
             }
             if !wt_untracked.is_empty() {
                 untracked = wt_untracked;
-                if diff.is_empty() {
+                if diff.trim().is_empty() {
                     source = "working_tree";
                 }
             }
         }
     }
 
-    let mut files = Vec::new();
-    let mut current: Option<(String, u32, u32)> = None;
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            if let Some(done) = current.take() {
-                files.push(done);
-            }
-            current = Some((rest.to_string(), 0, 0));
-        } else if let Some(file) = current.as_mut() {
-            if line.starts_with('+') && !line.starts_with("+++") {
-                file.1 += 1;
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                file.2 += 1;
-            }
-        }
-    }
-    if let Some(done) = current {
-        files.push(done);
-    }
+    let files = freedas_git::summarize_diff(&diff);
     Ok(Json(json!({
         "diff": diff,
         "files": files.iter().map(|(p, a, d)| json!({"path": p, "added": a, "removed": d})).collect::<Vec<_>>(),
         "untracked": untracked,
         "source": source,
     })))
+}
+
+async fn sessions_usage(State(s): State<AppState>, Query(q): Query<PageQuery>) -> ApiResult {
+    let pid =
+        s.db.ensure_project(&s.paths.project_root)
+            .map_err(internal)?;
+    let rows =
+        s.db.sessions_usage(&pid, q.limit.unwrap_or(50).min(500), q.all, q.archived)
+            .map_err(internal)?;
+    let mut map = serde_json::Map::with_capacity(rows.len());
+    for (id, input, output, cost) in rows {
+        map.insert(
+            id.clone(),
+            json!({
+                "sessionID": id,
+                "inputTokens": input,
+                "outputTokens": output,
+                "costUsd": cost,
+            }),
+        );
+    }
+    Ok(Json(Value::Object(map)))
 }
 
 async fn session_usage(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
@@ -5139,6 +5165,178 @@ for line in sys.stdin:
             .expect("builtin gpt-4o");
         assert_eq!(builtin_gpt["context"], 250_000);
     }
+
+    #[tokio::test]
+    async fn session_diff_uses_shadow_index_records_deletes_worktree_cwd_and_cached_without_head() {
+        let (_dir, db, paths) = setup();
+        let root = &paths.project_root;
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("keep.txt"), "untouched\n").unwrap();
+        std::fs::write(root.join("app.txt"), "v1\n").unwrap();
+        std::fs::write(root.join("gone.txt"), "drop1\ndrop2\n").unwrap();
+        std::fs::write(root.join("target/debug/ignored.bin"), b"ignored").unwrap();
+
+        let pid = db.ensure_project(root).unwrap();
+        let sid = db.create_session(&pid, "build", "diff-test", None).unwrap();
+        let msg = db.add_message(&sid, "user", &json!({})).unwrap();
+        let store = freedas_git::SnapshotStore::open(&paths.data_dir, &pid)
+            .await
+            .unwrap();
+        let sha = store
+            .snapshot(root, &tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        db.record_snapshot(&sid, &msg, &sha).unwrap();
+
+        // Edit app.txt, add fresh.txt, delete gone.txt; leave keep.txt unchanged.
+        std::fs::write(root.join("app.txt"), "v2\n").unwrap();
+        std::fs::write(root.join("fresh.txt"), "added\n").unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        std::fs::write(root.join("target/debug/new.bin"), b"still ignored").unwrap();
+
+        let server = app_with_auth(db.clone(), paths.clone(), Auth::default());
+        let (status, res) = send(
+            &server,
+            "GET",
+            &format!("/session/{sid}/diff?scope=auto"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["source"], "snapshot");
+        let diff_str = res["diff"].as_str().unwrap();
+        assert!(
+            !diff_str.contains("keep.txt"),
+            "untouched tracked file must not show deleted: {diff_str}"
+        );
+        assert!(
+            !diff_str.contains("target/"),
+            "excluded directory must not appear in diff: {diff_str}"
+        );
+        let files = res["files"].as_array().unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == "app.txt" && f["added"] == 1 && f["removed"] == 1),
+            "expected modified app.txt in files: {files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == "fresh.txt" && f["added"] == 1 && f["removed"] == 0),
+            "expected added fresh.txt in files: {files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == "gone.txt" && f["added"] == 0 && f["removed"] == 2),
+            "expected deleted gone.txt in files: {files:?}"
+        );
+
+        // Worktree session (`full.cwd` pointing at another valid directory) diffs against cwd.
+        let wt_dir = _dir.path().join("worktree-cwd");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join("wt_only.txt"), "from worktree\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init"])
+                .current_dir(&wt_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "wt_only.txt"])
+                .current_dir(&wt_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let wt_sid = db
+            .create_session_with(
+                &pid,
+                "build",
+                "wt-diff",
+                None,
+                Some(wt_dir.to_str().unwrap()),
+                true,
+            )
+            .unwrap();
+        let (status, wt_res) = send(
+            &server,
+            "GET",
+            &format!("/session/{wt_sid}/diff?scope=working"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{wt_res}");
+        assert_eq!(wt_res["source"], "working_tree");
+        let wt_files = wt_res["files"].as_array().unwrap();
+        assert!(
+            wt_files
+                .iter()
+                .any(|f| f["path"] == "wt_only.txt" && f["added"] == 1),
+            "expected staged file in repo without HEAD via --cached fallback: {wt_res}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_sessions_usage_returns_project_totals_and_respects_filters() {
+        let (_dir, db, paths) = setup();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let s1 = db.create_session(&pid, "build", "s1", None).unwrap();
+        let s2 = db.create_session(&pid, "build", "s2", None).unwrap();
+        let s_arch = db.create_session(&pid, "build", "archived", None).unwrap();
+        db.archive_session(&s_arch).unwrap();
+
+        let other_root = _dir.path().join("other-proj");
+        std::fs::create_dir_all(&other_root).unwrap();
+        let other_pid = db.ensure_project(&other_root).unwrap();
+        let s_other = db
+            .create_session(&other_pid, "build", "foreign", None)
+            .unwrap();
+
+        db.record_usage(Some(&s1), "openai", "gpt-4o", 120, 45, 0, 0, 0.25, "turn")
+            .unwrap();
+        db.record_usage(Some(&s1), "openai", "gpt-4o", 30, 15, 0, 0, 0.10, "turn")
+            .unwrap();
+        db.record_usage(
+            Some(&s_other),
+            "openai",
+            "gpt-4o",
+            999,
+            999,
+            0,
+            0,
+            9.9,
+            "turn",
+        )
+        .unwrap();
+
+        let server = app_with_auth(db, paths, Auth::default());
+        let (status, body) = send(&server, "GET", "/session/usage?limit=40", None, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[&s1]["sessionID"], s1);
+        assert_eq!(body[&s1]["inputTokens"], 150);
+        assert_eq!(body[&s1]["outputTokens"], 60);
+        assert!((body[&s1]["costUsd"].as_f64().unwrap() - 0.35).abs() < 1e-9);
+        assert_eq!(body[&s2]["inputTokens"], 0);
+        assert_eq!(body[&s2]["outputTokens"], 0);
+        assert!(body.get(&s_arch).is_none(), "archived hidden by default");
+        assert!(
+            body.get(&s_other).is_none(),
+            "foreign project session must not appear"
+        );
+
+        let (status, arch_body) =
+            send(&server, "GET", "/session/usage?archived=true", None, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{arch_body}");
+        assert!(arch_body.get(&s_arch).is_some());
+        assert!(arch_body.get(&s1).is_none());
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -5294,7 +5492,7 @@ async fn session_status(State(s): State<AppState>, AxumPath(id): AxumPath<String
 }
 
 async fn openapi_doc() -> Json<Value> {
-    let routes: [(&str, &[&str]); 47] = [
+    let routes: [(&str, &[&str]); 48] = [
         ("/global/health", &["get"]),
         ("/global/event", &["get"]),
         ("/event", &["get"]),
@@ -5309,6 +5507,7 @@ async fn openapi_doc() -> Json<Value> {
         ("/auth/{id}", &["put"]),
         ("/session", &["get", "post"]),
         ("/session/status", &["get"]),
+        ("/session/usage", &["get"]),
         ("/session/{id}", &["get", "delete", "patch"]),
         ("/session/{id}/message", &["get", "post"]),
         ("/session/{id}/prompt_async", &["post"]),
