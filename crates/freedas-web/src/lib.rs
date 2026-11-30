@@ -1551,6 +1551,39 @@ function runSpa() {
   assert(collectAllText(children[2]).includes("kept prompt"), "expected keepFromMessageID turn immediately after compaction anchor");
   assert(collectAllText(children[4]).includes("post prompt"), "expected post-compaction turn last");
 
+  // 35. Repeated compactions keep every earlier summary in the collapsed history.
+  reloaded.state.current = "ses_compact2";
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u === "/session/ses_compact2/message") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [
+          { info: { id: "n_old_u", role: "user" }, parts: [{ type: "text", data: { text: "very old prompt" } }] },
+          { info: { id: "n_comp1", role: "system", compaction: true }, parts: [{ type: "compaction", data: { summary: "First summary kept." } }] },
+          { info: { id: "n_mid_u", role: "user" }, parts: [{ type: "text", data: { text: "middle prompt" } }] },
+          { info: { id: "n_keep_u", role: "user" }, parts: [{ type: "text", data: { text: "second kept prompt" } }] },
+          { info: { id: "n_comp2", role: "system", compaction: true, keepFromMessageID: "n_keep_u" }, parts: [{ type: "compaction", data: { summary: "Second summary." } }] },
+        ],
+      };
+    }
+    return origFetch(url, options);
+  };
+  await reloaded.loadMessages("ses_compact2");
+  const multi = element("transcript").children;
+  const multiHistory = collectAllText(multi[0]);
+  assert(String(multi[0].className).includes("compaction-history"), "expected compacted history first");
+  assert(multiHistory.includes("First summary kept."), "earlier compaction summary must stay in history: " + multiHistory);
+  assert(multiHistory.includes("very old prompt") && multiHistory.includes("middle prompt"), "expected old turns in history: " + multiHistory);
+  assert(collectAllText(multi[1]).includes("Second summary."), "expected latest compaction anchor");
+
+  // 36. #/mcp Add form exposes a project/global scope selector.
+  globalThis.location.hash = "#/mcp";
+  await reloaded.route();
+  const scopeSelect = element("page").querySelector("#mcp-scope");
+  assert(Boolean(scopeSelect), "expected #mcp-scope selector on the MCP add form");
+  assert(collectAllText(scopeSelect).includes("global") && collectAllText(scopeSelect).includes("project"), "expected project and global scope options");
+
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
   else delete globalThis.navigator;
   globalThis.fetch = origFetch;

@@ -5198,6 +5198,39 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn post_mcp_global_scope_writes_global_config_and_rejects_unknown_scope() {
+        let (_dir, db, paths) = setup();
+        let global = paths.global_config();
+        let project_cfg = paths.project_root.join(".freedas").join("freedas.jsonc");
+        let server = app_with_auth(db, paths, Auth::default());
+        let hdr = [("content-type", "application/json")];
+        let (st, resp) = send(
+            &server,
+            "POST",
+            "/mcp",
+            Some(
+                r#"{"name":"glob","scope":"global","config":{"type":"local","command":["echo","g"]}}"#,
+            ),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert_eq!(resp["scope"], json!("global"));
+        let on_disk = std::fs::read_to_string(&global).expect("global config written");
+        assert!(on_disk.contains("\"glob\""), "{on_disk}");
+        assert!(!project_cfg.exists(), "project config must stay untouched");
+        let (st, _) = send(
+            &server,
+            "POST",
+            "/mcp",
+            Some(r#"{"name":"x","scope":"galaxy","config":{"type":"local","command":["echo"]}}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn post_mcp_rejects_unknown_fields_and_wrong_types_without_writing_config() {
         let (_dir, db, paths) = setup();
         let jsonc_path = paths.project_root.join(".freedas").join("freedas.jsonc");
@@ -6978,6 +7011,9 @@ struct AddMcp {
     name: String,
     #[serde(default)]
     config: Value,
+    /// `"project"` (default) or `"global"`: which config file receives the server.
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 fn validate_mcp_server_name(raw: &str) -> Result<&str, String> {
@@ -7026,6 +7062,16 @@ async fn validate_mcp_url(url: &str) -> Result<(), String> {
 /// Merge one server into the project config's `mcp` map while preserving
 /// existing JSONC comments and enforcing `0600` permissions.
 async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResult {
+    let target_scope = match body
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        None | Some("project") => "project",
+        Some("global") => "global",
+        Some(_) => return Err(bad_request("scope must be \"project\" or \"global\"")),
+    };
     let name = validate_mcp_server_name(&body.name).map_err(bad_request)?;
     if !body.config.is_object() {
         return Err(bad_request("config must be a JSON object"));
@@ -7093,18 +7139,32 @@ async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResu
         },
     }
     let _guard = s.config_lock.lock().await;
-    let root = &s.paths.project_root;
-    let candidates = [
-        root.join(".freedas").join("freedas.jsonc"),
-        root.join(".freedas").join("freedas.json"),
-        root.join("freedas.jsonc"),
-        root.join("freedas.json"),
-    ];
+    let (candidates, default_path): (Vec<std::path::PathBuf>, std::path::PathBuf) =
+        if target_scope == "global" {
+            (
+                vec![
+                    s.paths.config_dir.join("freedas.jsonc"),
+                    s.paths.global_config(),
+                ],
+                s.paths.global_config(),
+            )
+        } else {
+            let root = &s.paths.project_root;
+            (
+                vec![
+                    root.join(".freedas").join("freedas.jsonc"),
+                    root.join(".freedas").join("freedas.json"),
+                    root.join("freedas.jsonc"),
+                    root.join("freedas.json"),
+                ],
+                root.join(".freedas").join("freedas.jsonc"),
+            )
+        };
     let path = candidates
         .iter()
         .find(|p| p.exists())
         .cloned()
-        .unwrap_or_else(|| root.join(".freedas").join("freedas.jsonc"));
+        .unwrap_or(default_path);
     let (source, existing_root): (String, Value) = match tokio::fs::read_to_string(&path).await {
         Ok(text) => {
             let parsed: Option<Value> =
@@ -7133,7 +7193,9 @@ async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResu
         .await
         .map_err(internal)?;
     s.invalidate_config_cache();
-    Ok(Json(json!({"ok": true, "path": path})))
+    Ok(Json(
+        json!({"ok": true, "path": path, "scope": target_scope}),
+    ))
 }
 
 /// Static AGENTS.md block for `/session/{id}/init`.

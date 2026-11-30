@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-DLeRW3VIWVXkMj9vr8SEiCpRkxyaki4AVaL0KbbZdTg='; script-src 'self' 'sha256-BtMzm9G4Gqz3l3CFXeG/EEHpJK9fsj1ubO+vWhlJ11I='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-DLeRW3VIWVXkMj9vr8SEiCpRkxyaki4AVaL0KbbZdTg='; script-src 'self' 'sha256-WVaj04cpa3JiOARg8XUE9TNndxIAtHbnR44JVRpTxs8='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -2774,7 +2774,9 @@ async function loadMessages(id) {
     const keepId = (compMsg.info && (compMsg.info.keepFromMessageID || compMsg.info.keep_from_message_id)) || "";
     const keepIdx = keepId ? messages.findIndex((m) => m.info && m.info.id === keepId) : -1;
     const splitIdx = keepIdx >= 0 ? keepIdx : compIdx;
-    const compactedMsgs = messages.slice(0, splitIdx).filter((m) => !isCompactionMessage(m));
+    // Keep every earlier compaction summary (not only the latest) in the
+    // collapsed history so repeated compactions never drop context.
+    const compactedMsgs = messages.slice(0, splitIdx);
     const keptMsgs = messages.slice(splitIdx).filter((m) => !isCompactionMessage(m));
     if (compactedMsgs.length) {
       const wrapLi = document.createElement("li");
@@ -2785,7 +2787,7 @@ async function loadMessages(id) {
       summary.textContent = "Older turns compacted (" + compactedMsgs.length + " messages)";
       const list = document.createElement("ol");
       list.className = "compacted-list";
-      for (const m of compactedMsgs) list.append(renderTurn(m));
+      for (const m of compactedMsgs) list.append(renderTurn(m, isCompactionMessage(m)));
       details.append(summary, list);
       wrapLi.append(details);
       transcript.append(wrapLi);
@@ -5724,6 +5726,9 @@ PAGES["/mcp"] = async (root) => {
   const command = el("input", { id: "mcp-command", placeholder: "npx -y @acme/mcp-server" });
   const commandRow = el("div", { hidden: true }, el("label", { for: "mcp-command", text: "Command" }), command);
   const urlRow = el("div", {}, el("label", { for: "mcp-url", text: "URL" }), url);
+  const scope = el("select", { id: "mcp-scope" },
+    el("option", { value: "project", text: "project (.freedas config)" }),
+    el("option", { value: "global", text: "global (user config)" }));
   const result = el("p", { class: "muted", text: "" });
   const toggle = () => {
     urlRow.hidden = type.value !== "remote";
@@ -5738,9 +5743,9 @@ PAGES["/mcp"] = async (root) => {
     if (type.value === "remote" && !config.url) { result.textContent = "A remote server needs a URL."; return; }
     if (type.value === "local" && !config.command.length) { result.textContent = "A local server needs a command."; return; }
     try {
-      const res = await api("/mcp", { method: "POST", body: JSON.stringify({ name: name.value.trim(), config }) });
+      const res = await api("/mcp", { method: "POST", body: JSON.stringify({ name: name.value.trim(), config, scope: scope.value }) });
       if (res.ok === false) { result.textContent = "Add failed: " + (res.error || "unknown error"); return; }
-      result.textContent = "Saved to " + (res.path || "the project config") + ". Reloading…";
+      result.textContent = "Saved to " + (res.path || (scope.value === "global" ? "the global config" : "the project config")) + ". Reloading…";
       await route();
     } catch (err) {
       result.textContent = "Add failed: " + apiErrorMessage(err);
@@ -5748,6 +5753,7 @@ PAGES["/mcp"] = async (root) => {
   } },
     el("div", {}, el("label", { for: "mcp-name", text: "Name" }), name),
     el("div", {}, el("label", { for: "mcp-type", text: "Type" }), type),
+    el("div", {}, el("label", { for: "mcp-scope", text: "Scope" }), scope),
     urlRow,
     commandRow,
     el("div", { class: "actions" }, el("button", { type: "submit", class: "primary", text: "Add server" }), result)));
