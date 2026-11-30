@@ -1,10 +1,12 @@
 //! Lightweight Chrome DevTools Protocol client over `tokio-tungstenite`.
 
+use freedas_core::FreedasError;
+use futures::stream::FuturesUnordered;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -45,6 +47,8 @@ struct CdpEvent {
 }
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type BlockedNav = Arc<StdMutex<Option<(Option<String>, FreedasError)>>>;
+type PendingCheckFut = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 struct CdpClient {
     next_id: AtomicU64,
@@ -194,11 +198,48 @@ struct ElementRect {
     height: f64,
 }
 
+async fn check_fetch_request_ssrf(url: &str, is_doc: bool) -> crate::Result<()> {
+    if url == "about:blank" {
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| FreedasError::PermissionDenied {
+        action: "webfetch".into(),
+        resource: url.to_string(),
+    })?;
+    match parsed.scheme() {
+        "http" | "https" => crate::check_ssrf(url).await,
+        "data" | "blob" if !is_doc => Ok(()),
+        _ => Err(FreedasError::PermissionDenied {
+            action: "webfetch".into(),
+            resource: url.to_string(),
+        }),
+    }
+}
+
+fn clone_ssrf_error(err: &FreedasError) -> FreedasError {
+    match err {
+        FreedasError::PermissionDenied { action, resource } => FreedasError::PermissionDenied {
+            action: action.clone(),
+            resource: resource.clone(),
+        },
+        other => FreedasError::Tool(other.to_string()),
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CdpPage {
     client: Arc<CdpClient>,
     target_id: String,
     session_id: String,
+    _dialog_guard: Arc<AbortOnDrop>,
 }
 
 impl CdpPage {
@@ -226,14 +267,39 @@ impl CdpPage {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "open page: missing sessionId".to_string())?
             .to_string();
+        let mut dlg_events = client.events.subscribe();
         client
             .call(Some(&session_id), "Page.enable", json!({}))
             .await
             .map_err(|e| format!("open page: {e}"))?;
+        let client_dlg = client.clone();
+        let sid_dlg = session_id.clone();
+        let dialog_task = tokio::spawn(async move {
+            loop {
+                match dlg_events.recv().await {
+                    Ok(ev)
+                        if ev.session_id.as_deref() == Some(sid_dlg.as_str())
+                            && ev.method == "Page.javascriptDialogOpening" =>
+                    {
+                        let _ = client_dlg
+                            .call(
+                                Some(&sid_dlg),
+                                "Page.handleJavaScriptDialog",
+                                json!({"accept": false}),
+                            )
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
         Ok(Self {
             client,
             target_id,
             session_id,
+            _dialog_guard: Arc::new(AbortOnDrop(dialog_task)),
         })
     }
 
@@ -243,43 +309,171 @@ impl CdpPage {
             .await
     }
 
-    pub async fn navigate(&self, url: &str) -> Result<(), String> {
+    pub async fn navigate(&self, url: &str) -> crate::Result<()> {
         let mut events = self.client.events.subscribe();
-        let res = self.call("Page.navigate", json!({"url": url})).await?;
-        if let Some(err_text) = res["errorText"].as_str().filter(|s| !s.is_empty()) {
-            return Err(err_text.to_string());
-        }
-        let frame_id = res["frameId"].as_str().map(str::to_string);
-        let has_loader = res["loaderId"].as_str().is_some_and(|s| !s.is_empty());
-        if !has_loader {
-            return Ok(());
-        }
+        self.call(
+            "Fetch.enable",
+            json!({
+                "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
+            }),
+        )
+        .await
+        .map_err(FreedasError::Tool)?;
+        let res = self.navigate_inner(url, &mut events).await;
+        let _ = self.call("Fetch.disable", json!({})).await;
+        res
+    }
+
+    async fn navigate_inner(
+        &self,
+        url: &str,
+        events: &mut broadcast::Receiver<CdpEvent>,
+    ) -> crate::Result<()> {
+        let nav_fut = self.call("Page.navigate", json!({"url": url}));
+        tokio::pin!(nav_fut);
+
+        let mut nav_done = false;
+        let mut main_frame_id: Option<String> = None;
+        let mut load_seen = false;
+        let mut stopped_frames: HashSet<String> = HashSet::new();
+        let blocked_nav: BlockedNav = Arc::default();
+        let mut pending_checks: FuturesUnordered<PendingCheckFut> = FuturesUnordered::new();
+
+        let take_blocked_main = |main_fid: Option<&str>| -> Option<FreedasError> {
+            let guard = blocked_nav.lock().unwrap();
+            let (bfid, err) = guard.as_ref()?;
+            if bfid.is_none() || main_fid.is_none() || bfid.as_deref() == main_fid {
+                Some(clone_ssrf_error(err))
+            } else {
+                None
+            }
+        };
+
         loop {
-            match events.recv().await {
-                Ok(ev) if ev.session_id.as_deref() == Some(self.session_id.as_str()) => {
-                    if ev.method == "Page.loadEventFired" {
-                        break;
-                    }
-                    if ev.method == "Page.frameStoppedLoading"
-                        && frame_id
-                            .as_deref()
-                            .is_some_and(|fid| ev.params["frameId"].as_str() == Some(fid))
-                    {
-                        break;
+            tokio::select! {
+                nav_res = &mut nav_fut, if !nav_done => {
+                    nav_done = true;
+                    match nav_res {
+                        Err(e) => {
+                            if let Some(err) = take_blocked_main(main_frame_id.as_deref()) {
+                                return Err(err);
+                            }
+                            return Err(FreedasError::Tool(e));
+                        }
+                        Ok(res) => {
+                            main_frame_id = res["frameId"].as_str().map(str::to_string);
+                            if let Some(err_text) = res["errorText"].as_str().filter(|s| !s.is_empty()) {
+                                if let Some(err) = take_blocked_main(main_frame_id.as_deref()) {
+                                    return Err(err);
+                                }
+                                return Err(FreedasError::Tool(err_text.to_string()));
+                            }
+                            let has_loader = res["loaderId"].as_str().is_some_and(|s| !s.is_empty());
+                            if !has_loader
+                                || load_seen
+                                || main_frame_id.as_ref().is_some_and(|fid| stopped_frames.contains(fid))
+                            {
+                                if let Some(err) = take_blocked_main(main_frame_id.as_deref()) {
+                                    return Err(err);
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if matches!(
-                        self.evaluate("document.readyState").await,
-                        Ok(Value::String(ref s)) if s == "complete"
-                    ) {
-                        break;
+                ev_res = events.recv() => {
+                    match ev_res {
+                        Ok(ev) if ev.session_id.as_deref() == Some(self.session_id.as_str()) => {
+                            if ev.method == "Fetch.requestPaused" {
+                                if let Some(request_id) = ev.params["requestId"].as_str().map(str::to_string) {
+                                    let req_url = ev.params["request"]["url"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let resource_type = ev.params["resourceType"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let req_frame_id = ev.params["frameId"].as_str().map(str::to_string);
+                                    let client = self.client.clone();
+                                    let sid = self.session_id.clone();
+                                    let blocked = blocked_nav.clone();
+                                    pending_checks.push(Box::pin(async move {
+                                        let is_doc = resource_type.is_empty() || resource_type == "Document";
+                                        match check_fetch_request_ssrf(&req_url, is_doc).await {
+                                            Ok(()) => {
+                                                let _ = client
+                                                    .call(
+                                                        Some(&sid),
+                                                        "Fetch.continueRequest",
+                                                        json!({"requestId": request_id}),
+                                                    )
+                                                    .await;
+                                            }
+                                            Err(err) => {
+                                                if is_doc {
+                                                    let mut guard = blocked.lock().unwrap();
+                                                    if guard.is_none() {
+                                                        *guard = Some((req_frame_id, err));
+                                                    }
+                                                }
+                                                let _ = client
+                                                    .call(
+                                                        Some(&sid),
+                                                        "Fetch.failRequest",
+                                                        json!({
+                                                            "requestId": request_id,
+                                                            "errorReason": "AccessDenied",
+                                                        }),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }));
+                                }
+                            } else if ev.method == "Page.loadEventFired" {
+                                load_seen = true;
+                                if nav_done {
+                                    if let Some(err) = take_blocked_main(main_frame_id.as_deref()) {
+                                        return Err(err);
+                                    }
+                                    break;
+                                }
+                            } else if ev.method == "Page.frameStoppedLoading"
+                                && let Some(fid) = ev.params["frameId"].as_str().map(str::to_string)
+                            {
+                                if nav_done && main_frame_id.as_deref() == Some(fid.as_str()) {
+                                    if let Some(err) = take_blocked_main(main_frame_id.as_deref()) {
+                                        return Err(err);
+                                    }
+                                    break;
+                                }
+                                stopped_frames.insert(fid);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(err) = take_blocked_main(main_frame_id.as_deref()) {
+                                return Err(err);
+                            }
+                            if nav_done
+                                && matches!(
+                                    self.evaluate("document.readyState").await,
+                                    Ok(Value::String(ref s)) if s == "complete"
+                                )
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            if let Some(err) = take_blocked_main(main_frame_id.as_deref()) {
+                                return Err(err);
+                            }
+                            return Err(FreedasError::Tool("cdp connection closed".to_string()));
+                        }
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err("cdp connection closed".to_string());
-                }
+                Some(()) = pending_checks.next(), if !pending_checks.is_empty() => {}
             }
         }
         Ok(())
@@ -525,8 +719,10 @@ pub(crate) mod tests {
         let (ws_url, log) = start_mock_cdp(|method, req, events| match method {
             "Target.createTarget" => Ok(json!({"targetId": "tgt_1"})),
             "Target.attachToTarget" => Ok(json!({"sessionId": "ses_1"})),
-            "Page.enable" | "Runtime.releaseObject" | "Input.dispatchMouseEvent"
-            | "Input.insertText" | "Target.closeTarget" => Ok(json!({})),
+            "Page.enable" | "Fetch.enable" | "Fetch.disable" | "Runtime.releaseObject"
+            | "Input.dispatchMouseEvent" | "Input.insertText" | "Target.closeTarget" => {
+                Ok(json!({}))
+            }
             "Page.navigate" => {
                 events.push(json!({
                     "method": "Page.loadEventFired",
@@ -617,5 +813,118 @@ pub(crate) mod tests {
         let page = CdpPage::connect_new(&ws_url).await.unwrap();
         let err = page.evaluate("nope").await.unwrap_err();
         assert!(err.contains("ReferenceError: nope is not defined"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn cdp_fetch_blocks_redirect_ssrf_pre_connect_and_allows_public() {
+        let (ws_url, log) = start_mock_cdp(|method, req, events| match method {
+            "Target.createTarget" => Ok(json!({"targetId": "tgt_fetch"})),
+            "Target.attachToTarget" => Ok(json!({"sessionId": "ses_fetch"})),
+            "Page.enable" | "Fetch.enable" | "Fetch.disable" | "Target.closeTarget" => {
+                Ok(json!({}))
+            }
+            "Page.navigate" => {
+                events.push(json!({
+                    "method": "Fetch.requestPaused",
+                    "sessionId": "ses_fetch",
+                    "params": {
+                        "requestId": "req_1",
+                        "frameId": "frm_1",
+                        "resourceType": "Document",
+                        "request": {"url": "https://8.8.8.8/start"}
+                    }
+                }));
+                Ok(json!({"frameId": "frm_1", "loaderId": "ldr_1"}))
+            }
+            "Fetch.continueRequest" => {
+                assert_eq!(req["params"]["requestId"].as_str(), Some("req_1"));
+                events.push(json!({
+                    "method": "Fetch.requestPaused",
+                    "sessionId": "ses_fetch",
+                    "params": {
+                        "requestId": "req_2",
+                        "frameId": "frm_1",
+                        "redirectedRequestId": "req_1",
+                        "resourceType": "Document",
+                        "request": {"url": "http://127.0.0.1:9000/admin"}
+                    }
+                }));
+                Ok(json!({}))
+            }
+            "Fetch.failRequest" => {
+                assert_eq!(req["params"]["requestId"].as_str(), Some("req_2"));
+                assert_eq!(req["params"]["errorReason"].as_str(), Some("AccessDenied"));
+                events.push(json!({
+                    "method": "Page.frameStoppedLoading",
+                    "sessionId": "ses_fetch",
+                    "params": {"frameId": "frm_1"}
+                }));
+                Ok(json!({}))
+            }
+            _ => Ok(json!({})),
+        })
+        .await;
+
+        let page = CdpPage::connect_new(&ws_url).await.unwrap();
+        let err = page.navigate("https://8.8.8.8/start").await.unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { ref resource, .. } if resource.contains("127.0.0.1:9000")),
+            "expected pre-connect PermissionDenied, got {err:?}"
+        );
+        let recorded = log.lock().unwrap();
+        let methods: Vec<&str> = recorded
+            .iter()
+            .filter_map(|v| v["method"].as_str())
+            .collect();
+        assert!(methods.contains(&"Fetch.enable"), "{methods:?}");
+        assert!(methods.contains(&"Fetch.continueRequest"), "{methods:?}");
+        assert!(methods.contains(&"Fetch.failRequest"), "{methods:?}");
+        assert!(methods.contains(&"Fetch.disable"), "{methods:?}");
+    }
+
+    #[tokio::test]
+    async fn cdp_auto_dismisses_javascript_dialog_so_navigate_does_not_stall() {
+        let (ws_url, log) = start_mock_cdp(|method, req, events| match method {
+            "Target.createTarget" => Ok(json!({"targetId": "tgt_dlg"})),
+            "Target.attachToTarget" => Ok(json!({"sessionId": "ses_dlg"})),
+            "Page.enable" | "Fetch.enable" | "Fetch.disable" => Ok(json!({})),
+            "Page.navigate" => {
+                events.push(json!({
+                    "method": "Page.javascriptDialogOpening",
+                    "sessionId": "ses_dlg",
+                    "params": {"message": "blocked?", "type": "alert"}
+                }));
+                Ok(json!({"frameId": "frm_dlg", "loaderId": "ldr_dlg"}))
+            }
+            "Page.handleJavaScriptDialog" => {
+                assert_eq!(req["params"]["accept"].as_bool(), Some(false));
+                events.push(json!({
+                    "method": "Page.loadEventFired",
+                    "sessionId": "ses_dlg",
+                    "params": {"timestamp": 2.0}
+                }));
+                Ok(json!({}))
+            }
+            _ => Ok(json!({})),
+        })
+        .await;
+
+        let page = CdpPage::connect_new(&ws_url).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            page.navigate("https://8.8.8.8/alert"),
+        )
+        .await
+        .expect("dialog dismissal must prevent navigate stall")
+        .unwrap();
+
+        let recorded = log.lock().unwrap();
+        assert!(
+            recorded.iter().any(|v| {
+                v["method"].as_str() == Some("Page.handleJavaScriptDialog")
+                    && v["params"]["accept"].as_bool() == Some(false)
+            }),
+            "expected Page.handleJavaScriptDialog accept=false in {recorded:?}"
+        );
     }
 }

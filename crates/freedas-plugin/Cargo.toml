@@ -20,10 +20,10 @@ wasmtime = { version = "51", default-features = false, features = [
     "cranelift",
     "runtime",
     "std",
-    "wat",
 ] }
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
+wasmtime = { version = "51", default-features = false, features = ["wat"] }
 wiremock = "0.6"

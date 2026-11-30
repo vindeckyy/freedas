@@ -3723,16 +3723,23 @@ async fn browser_operation(
         "navigate" => {
             let url = input["url"].as_str().unwrap_or_default();
             check_ssrf(url).await?;
-            page.navigate(url)
-                .await
-                .map_err(|e| FreedasError::Tool(format!("navigate {url}: {e}")))?;
+            if let Err(err) = page.navigate(url).await {
+                return match err {
+                    FreedasError::PermissionDenied { .. } => {
+                        let _ = page.close().await;
+                        Err(err)
+                    }
+                    FreedasError::Tool(msg) => {
+                        Err(FreedasError::Tool(format!("navigate {url}: {msg}")))
+                    }
+                    other => Err(other),
+                };
+            }
             let (title, actual_url) = page.title_and_url().await;
             let final_url = actual_url.unwrap_or_else(|| url.to_string());
-            // A navigation may redirect; the final hop is checked too. The
-            // page has already loaded by then, so a blocked target closes the
-            // page instead of leaving attacker content in the shared browser.
-            // CDP request interception is the upgrade path for a pre-connect
-            // block.
+            // Fetch.enable blocks SSRF targets pre-connect on every navigation
+            // and redirect hop; keep this final-URL check as defense-in-depth
+            // against client-side history/location changes.
             if let Err(e) = check_ssrf(&final_url).await {
                 let _ = page.close().await;
                 return Err(e);
@@ -3963,7 +3970,7 @@ impl reqwest::dns::Resolve for SsrfResolver {
 
 /// DNS-resolve the host and reject private/loopback/link-local addresses;
 /// literal IPs skip resolution. Every redirect hop re-runs this check.
-async fn check_ssrf(url: &str) -> Result<()> {
+pub(crate) async fn check_ssrf(url: &str) -> Result<()> {
     // `Url` parsing handles IPv6 (`[::1]:8080`), userinfo, and default ports;
     // string splits misparsed both and could let a blocked host through.
     let parsed = reqwest::Url::parse(url).map_err(|_| FreedasError::PermissionDenied {

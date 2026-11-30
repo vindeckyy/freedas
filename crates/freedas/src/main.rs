@@ -31,14 +31,21 @@ pub(crate) struct Cli {
     #[arg(long = "cd", short = 'C', global = true, value_name = "DIR")]
     pub cd: Option<String>,
     /// Named configuration profile from freedas.jsonc
-    #[arg(long, short = 'p', global = true, value_name = "PROFILE")]
+    #[arg(
+        long,
+        short = 'p',
+        global = true,
+        value_name = "PROFILE",
+        value_hint = clap::ValueHint::Other
+    )]
     pub profile: Option<String>,
     /// Inline config override as `key=value` (repeatable, dot-separated paths)
     #[arg(
         long = "config",
         visible_alias = "set",
         global = true,
-        value_name = "KEY=VALUE"
+        value_name = "KEY=VALUE",
+        value_hint = clap::ValueHint::Other
     )]
     pub config_overrides: Vec<String>,
     /// Sandbox filesystem posture: read-only, workspace-write, or full-access
@@ -415,7 +422,7 @@ pub(crate) enum Commands {
     /// Run a command inside Freedas's OS sandbox
     Sandbox {
         /// Sandbox posture: read-only, workspace-write, or full-access
-        #[arg(long)]
+        #[arg(long, value_parser = ["read-only", "workspace-write", "full-access"])]
         mode: Option<String>,
         /// Network posture: deny or allow
         #[arg(long)]
@@ -694,7 +701,7 @@ pub(crate) enum AgentCommands {
         id: Option<String>,
         #[arg(long)]
         description: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = ["primary", "subagent", "all"])]
         mode: Option<String>,
         #[arg(long, value_hint = clap::ValueHint::Other)]
         model: Option<String>,
@@ -1643,5 +1650,32 @@ mod tests {
             Some(Commands::Completion { shell, bin_name })
                 if shell == "bash" && bin_name == vec!["freedas", "fd"]
         ));
+    }
+
+    #[test]
+    fn completion_profile_config_and_sandbox_mode_hints() {
+        let zsh = static_completion_for("zsh").unwrap();
+        assert!(
+            zsh.contains("--profile=[Named configuration profile from freedas.jsonc]:PROFILE: "),
+            "expected --profile to suppress _files in zsh"
+        );
+        assert!(
+            zsh.contains("*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: "),
+            "expected --config to suppress _files in zsh"
+        );
+        assert!(
+            zsh.contains("--mode=[Sandbox posture: read-only, workspace-write, or full-access]:MODE:(read-only workspace-write full-access)"),
+            "expected sandbox --mode possible values in zsh"
+        );
+        assert!(
+            zsh.contains("--mode=:MODE:(primary subagent all)"),
+            "expected agent create --mode possible values in zsh"
+        );
+
+        let fish = static_completion_for("fish").unwrap();
+        assert!(
+            fish.contains("sandbox; and not __fish_seen_subcommand_from help' -l mode -d 'Sandbox posture: read-only, workspace-write, or full-access' -xa 'read-only workspace-write full-access'"),
+            "expected sandbox --mode values in fish"
+        );
     }
 }

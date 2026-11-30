@@ -595,9 +595,9 @@ fn load_into(
     layer: Layer,
     project_trusted: bool,
     strict: bool,
-) -> Result<(), FreedasError> {
+) -> Result<Vec<String>, FreedasError> {
     if !cand.exists() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     warn_permissive_config(cand, layer);
     let text = std::fs::read_to_string(cand)
@@ -609,15 +609,16 @@ fn load_into(
             cand.display()
         )));
     }
-    if strict {
-        let unknown = check_unknown_fields(&json);
-        if !unknown.is_empty() {
-            return Err(FreedasError::Config(format!(
-                "{}: unknown config field(s): {}",
-                cand.display(),
-                unknown.join(", ")
-            )));
+    let mut warnings = Vec::new();
+    let unknown = check_unknown_fields(&json);
+    if !unknown.is_empty() {
+        let msg = format!("unknown config field(s): {}", unknown.join(", "));
+        if strict {
+            return Err(FreedasError::Config(format!("{}: {msg}", cand.display())));
         }
+        eprintln!("warning: {}: {msg}", cand.display());
+        tracing::warn!(layer = ?layer, path = %cand.display(), "{msg}");
+        warnings.push(msg);
     }
     tracing::info!(layer = ?layer, path = %cand.display(), "loaded config layer");
     missing_env_vars_error(&json, cand)?;
@@ -628,7 +629,7 @@ fn load_into(
     // merge can append them instead of replacing the ones below.
     normalize_permission_rules(&mut substituted);
     if layer == Layer::Project {
-        sanitize_project_layer(&mut substituted, cand, project_trusted, strict);
+        sanitize_project_layer(&mut substituted, cand, project_trusted);
         // A checked-out repository may narrow the operator's posture, never
         // widen it. The tag lets the permission engine keep that boundary:
         // a project rule can deny or ask, it cannot allow.
@@ -645,7 +646,7 @@ fn load_into(
         }
     }
     deep_merge(merged, substituted);
-    Ok(())
+    Ok(warnings)
 }
 
 /// Tag the rules of an untrusted project layer so the permission engine can
@@ -739,7 +740,7 @@ fn warn_permissive_config(_cand: &Path, _layer: Layer) {}
 /// execution trust or sandbox/permission posture, so letting a repo set them
 /// would make the gates they control meaningless. The user can still set
 /// them in global config, `FREEDAS_CONFIG`, or CLI flags.
-fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bool, strict: bool) {
+fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bool) {
     // trust_project_code is always stripped from the project layer: the gate
     // cannot be opened by the very code it gates.
     if json
@@ -827,22 +828,6 @@ fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bo
             }
         }
     }
-    // Unknown keys ride through `extra` silently; name them for project files.
-    if !strict {
-        let top_known = top_level_known_keys();
-        let unknown: Vec<&str> = obj
-            .keys()
-            .map(|k| k.as_str())
-            .filter(|k| !top_known.contains(*k))
-            .collect();
-        if !unknown.is_empty() {
-            eprintln!(
-                "warning: {}: unknown config keys (ignored unless consumed downstream): {}",
-                cand.display(),
-                unknown.join(", ")
-            );
-        }
-    }
 }
 
 fn struct_keys<T: serde::Serialize + Default>() -> std::collections::BTreeSet<String> {
@@ -863,6 +848,72 @@ fn top_level_known_keys() -> &'static std::collections::BTreeSet<String> {
     })
 }
 
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let bc: Vec<char> = b.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let n = ac.len();
+    let m = bc.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[n][m]
+}
+
+fn closest_known_key<'a>(
+    key: &str,
+    known: &'a std::collections::BTreeSet<String>,
+) -> Option<&'a str> {
+    let len = key.chars().count();
+    if len == 0 {
+        return None;
+    }
+    let max_dist = (len / 2).clamp(1, 3);
+    let mut best: Option<(usize, &'a str)> = None;
+    for cand in known {
+        let dist = damerau_levenshtein(key, cand);
+        if dist <= max_dist
+            && best
+                .is_none_or(|(best_dist, best_cand)| (dist, cand.as_str()) < (best_dist, best_cand))
+        {
+            best = Some((dist, cand.as_str()));
+        }
+    }
+    best.map(|(_, cand)| cand)
+}
+
+fn format_unknown_field(
+    field_path: &str,
+    leaf_key: &str,
+    known: &std::collections::BTreeSet<String>,
+) -> String {
+    match closest_known_key(leaf_key, known) {
+        Some(closest) => format!("{field_path} (did you mean '{closest}'?)"),
+        None => field_path.to_string(),
+    }
+}
+
 fn check_object_keys(
     obj: &serde_json::Map<String, serde_json::Value>,
     prefix: &str,
@@ -876,7 +927,7 @@ fn check_object_keys(
             } else {
                 format!("{prefix}.{k}")
             };
-            out.push(path);
+            out.push(format_unknown_field(&path, k, known));
         }
     }
 }
@@ -895,7 +946,7 @@ fn validate_config_object(
             format!("{prefix}.{k}")
         };
         if !top_known.contains(k) {
-            out.push(field_path);
+            out.push(format_unknown_field(&field_path, k, top_known));
             continue;
         }
         if !allow_profile_fields && matches!(k.as_str(), "profile" | "profiles") {
@@ -1485,6 +1536,8 @@ pub struct ConfigLayerInfo {
     pub layer: String,
     pub source: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Apply one dotted `key=value` CLI override onto the merged JSON object.
@@ -1564,6 +1617,17 @@ pub fn load_detailed_strict(
     load_detailed_with_strict(paths, opts, true)
 }
 
+pub fn validate_router_budget(budget_usd: Option<f64>) -> Result<(), FreedasError> {
+    if let Some(budget) = budget_usd
+        && (!budget.is_finite() || budget < 0.0)
+    {
+        return Err(FreedasError::Config(format!(
+            "router.budget_usd: expected a finite non-negative number, got {budget}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn load_detailed_with_strict(
     paths: &Paths,
     opts: &LoadOptions,
@@ -1577,11 +1641,12 @@ pub fn load_detailed_with_strict(
         tracing::warn!("FREEDAS_CONFIG={explicit}: this file replaces all config layers");
         let path = Path::new(&explicit);
         let existed = path.exists();
-        load_into(path, &mut merged, Layer::Global, true, strict)?;
+        let warnings = load_into(path, &mut merged, Layer::Global, true, strict)?;
         layers.push(ConfigLayerInfo {
             layer: "explicit".into(),
             source: explicit,
             status: if existed { "loaded" } else { "missing" }.into(),
+            warnings,
         });
     } else {
         for cand in global_candidates(paths) {
@@ -1591,7 +1656,7 @@ pub fn load_detailed_with_strict(
                 Layer::Global
             };
             let existed = cand.exists();
-            load_into(&cand, &mut merged, layer, false, strict)?;
+            let warnings = load_into(&cand, &mut merged, layer, false, strict)?;
             if existed {
                 layers.push(ConfigLayerInfo {
                     layer: match layer {
@@ -1601,6 +1666,7 @@ pub fn load_detailed_with_strict(
                     .into(),
                     source: cand.display().to_string(),
                     status: "loaded".into(),
+                    warnings,
                 });
             }
         }
@@ -1614,6 +1680,7 @@ pub fn load_detailed_with_strict(
                 layer: "org".into(),
                 source: org_cache.display().to_string(),
                 status: "ignored (unsafe permissions)".into(),
+                warnings: Vec::new(),
             });
         } else if let Ok(text) = std::fs::read_to_string(&org_cache)
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
@@ -1642,15 +1709,19 @@ pub fn load_detailed_with_strict(
                     && let Some(settings) = obj.get("settings")
                     && settings.is_object()
                 {
-                    if strict {
-                        let unknown = check_unknown_fields(settings);
-                        if !unknown.is_empty() {
+                    let mut warnings = Vec::new();
+                    let unknown = check_unknown_fields(settings);
+                    if !unknown.is_empty() {
+                        let msg = format!("unknown config field(s): {}", unknown.join(", "));
+                        if strict {
                             return Err(FreedasError::Config(format!(
-                                "{}: unknown config field(s): {}",
-                                org_cache.display(),
-                                unknown.join(", ")
+                                "{}: {msg}",
+                                org_cache.display()
                             )));
                         }
+                        eprintln!("warning: {}: {msg}", org_cache.display());
+                        tracing::warn!(path = %org_cache.display(), "{msg}");
+                        warnings.push(msg);
                     }
                     tracing::info!(path = %org_cache.display(), "loaded org settings cache layer");
                     let mut layer = settings.clone();
@@ -1662,6 +1733,7 @@ pub fn load_detailed_with_strict(
                         layer: "org".into(),
                         source: org_cache.display().to_string(),
                         status: "loaded".into(),
+                        warnings,
                     });
                 }
             }
@@ -1671,7 +1743,7 @@ pub fn load_detailed_with_strict(
                 project_trust_enabled(&merged) || is_project_trusted(paths, &paths.project_root);
             for cand in project_candidates(paths, ancestors_enabled()) {
                 let existed = cand.exists();
-                load_into(&cand, &mut merged, Layer::Project, trusted, strict)?;
+                let warnings = load_into(&cand, &mut merged, Layer::Project, trusted, strict)?;
                 if existed {
                     layers.push(ConfigLayerInfo {
                         layer: "project".into(),
@@ -1682,6 +1754,7 @@ pub fn load_detailed_with_strict(
                             "loaded (sanitized)"
                         }
                         .into(),
+                        warnings,
                     });
                 }
             }
@@ -1690,6 +1763,7 @@ pub fn load_detailed_with_strict(
                 layer: "project".into(),
                 source: paths.project_root.display().to_string(),
                 status: "disabled".into(),
+                warnings: Vec::new(),
             });
         }
     }
@@ -1726,6 +1800,7 @@ pub fn load_detailed_with_strict(
                     layer: "profile".into(),
                     source: profile_name,
                     status: "loaded".into(),
+                    warnings: Vec::new(),
                 });
             }
             Some(_) => {
@@ -1751,6 +1826,7 @@ pub fn load_detailed_with_strict(
             layer: "env".into(),
             source: "FREEDAS_MODEL".into(),
             status: "applied".into(),
+            warnings: Vec::new(),
         });
     }
 
@@ -1758,13 +1834,24 @@ pub fn load_detailed_with_strict(
         let mut override_tree = serde_json::json!({});
         for expr in &opts.overrides {
             apply_override(&mut merged, expr)?;
-            if strict {
-                apply_override(&mut override_tree, expr)?;
+            apply_override(&mut override_tree, expr)?;
+            let mut single_tree = serde_json::json!({});
+            apply_override(&mut single_tree, expr)?;
+            let mut warnings = Vec::new();
+            let unknown_single = check_unknown_fields(&single_tree);
+            if !unknown_single.is_empty() {
+                let msg = format!("unknown config field(s): {}", unknown_single.join(", "));
+                if !strict {
+                    eprintln!("warning: cli override `{expr}`: {msg}");
+                    tracing::warn!(override_expr = %expr, "{msg}");
+                }
+                warnings.push(msg);
             }
             layers.push(ConfigLayerInfo {
                 layer: "override".into(),
                 source: expr.clone(),
                 status: "applied".into(),
+                warnings,
             });
         }
         if strict {
@@ -1781,6 +1868,7 @@ pub fn load_detailed_with_strict(
     let user_permission = merged.get("permission").is_some();
     let mut config: Config =
         serde_json::from_value(merged).map_err(|e| FreedasError::Config(format!("{e}")))?;
+    validate_router_budget(config.router.budget_usd)?;
     for (key, value) in [
         ("model", &config.model),
         ("small_model", &config.small_model),
@@ -3217,6 +3305,82 @@ mod tests {
         };
         let err = load_detailed_strict(&paths, &opts).unwrap_err().to_string();
         assert!(err.contains("sandbox.polcy"), "{err}");
+        assert!(err.contains("did you mean 'policy'?"), "{err}");
+
+        // Non-strict mode warns cleanly on unknown keys in Global and CLI override layers
+        // with edit-distance suggestions, while preserving permissive load compatibility.
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{"modle": "openai/gpt-4o", "tui": {"no_alt_scren": true}}"#,
+        )
+        .unwrap();
+        let (cfg, layers) = load_detailed(&paths, &opts).unwrap();
+        assert_eq!(cfg.model.as_deref(), Some("freedas/auto"));
+        let global_layer = layers
+            .iter()
+            .find(|l| l.layer == "global")
+            .expect("global layer recorded");
+        assert!(
+            global_layer
+                .warnings
+                .iter()
+                .any(|w| w.contains("modle (did you mean 'model'?)")
+                    && w.contains("tui.no_alt_scren (did you mean 'no_alt_screen'?)")),
+            "expected global warnings with suggestions, got {global_layer:?}"
+        );
+        let override_layer = layers
+            .iter()
+            .find(|l| l.layer == "override")
+            .expect("override layer recorded");
+        assert!(
+            override_layer
+                .warnings
+                .iter()
+                .any(|w| w.contains("sandbox.polcy (did you mean 'policy'?)")),
+            "expected override warning with suggestion, got {override_layer:?}"
+        );
+
+        // Unrelated unknown keys do not emit bogus suggestions.
+        let unrelated = check_unknown_fields(&serde_json::json!({
+            "totally_unrelated_custom_key": 123
+        }));
+        assert_eq!(unrelated, vec!["totally_unrelated_custom_key".to_string()]);
+    }
+
+    #[test]
+    fn budget_usd_rejects_negative_and_non_finite_at_load() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{"router": {"budget_usd": -0.5}}"#,
+        )
+        .unwrap();
+        let err = load_detailed(&paths, &LoadOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("router.budget_usd"), "{err}");
+
+        std::fs::write(paths.config_dir.join("freedas.jsonc"), "{}").unwrap();
+        let opts = LoadOptions {
+            disable_project: true,
+            profile: None,
+            overrides: vec!["router.budget_usd=-1".into()],
+        };
+        let err = load_detailed(&paths, &opts).unwrap_err().to_string();
+        assert!(err.contains("router.budget_usd"), "{err}");
+
+        assert!(validate_router_budget(Some(f64::NAN)).is_err());
+        assert!(validate_router_budget(Some(f64::INFINITY)).is_err());
+        assert!(validate_router_budget(Some(f64::NEG_INFINITY)).is_err());
+        assert!(validate_router_budget(Some(-0.001)).is_err());
+        assert!(validate_router_budget(Some(0.0)).is_ok());
+        assert!(validate_router_budget(Some(2.5)).is_ok());
+        assert!(validate_router_budget(None).is_ok());
     }
 
     #[test]

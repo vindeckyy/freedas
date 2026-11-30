@@ -793,14 +793,9 @@ impl Runner {
             .db
             .session_full(session_id)?
             .and_then(|s| Some(format!("{}/{}", s.model_provider?, s.model_id?)));
-        let (summary, usage) = summarize_messages_with_focus(
-            &chat,
-            model.as_deref(),
-            &self.config,
-            &self.paths.data_dir,
-            clean_focus,
-        )
-        .await;
+        let (summary, usage) = self
+            .summarize_messages_with_focus(&chat, model.as_deref(), clean_focus)
+            .await;
         if summary.trim().is_empty() {
             return Err(FreedasError::Other("compaction produced no summary".into()));
         }
@@ -1616,13 +1611,7 @@ impl Runner {
                     }
                     // An empty head is not worth a model call.
                     if !pre_compact.blocked && head.iter().any(|m| !m.content.trim().is_empty()) {
-                        let (summary, usage) = summarize_messages(
-                            &head,
-                            Some(&chosen),
-                            &self.config,
-                            &self.paths.data_dir,
-                        )
-                        .await;
+                        let (summary, usage) = self.summarize_messages(&head, Some(&chosen)).await;
                         if !summary.trim().is_empty() {
                             messages.drain(..keep);
                             // A tool result whose assistant turn was summarized
@@ -3522,6 +3511,15 @@ impl Runner {
     /// Name a fresh session from its first exchange using `small_model`.
     /// Leaves the title alone when the provider fails.
     pub async fn generate_title(&self, session_id: &str) -> Result<String> {
+        let spent_usd = self
+            .db
+            .session_usage(session_id)
+            .map(|(_, _, cost)| cost)
+            .unwrap_or(0.0);
+        let remaining_usd = remaining_budget_usd(&self.config.router, spent_usd);
+        if remaining_usd.is_some_and(|rem| rem <= 0.0) {
+            return Err(FreedasError::BudgetExceeded);
+        }
         let messages = self.db.list_messages(session_id)?;
         let text_of = |m: &freedas_db::MessageRow| -> String {
             let mut out = String::new();
@@ -3576,6 +3574,18 @@ impl Runner {
         } else {
             model_id
         };
+        if let Some(rem) = remaining_usd
+            && let Some(m) = self
+                .catalog
+                .iter()
+                .find(|m| m.provider == provider_id && m.id == model_id)
+        {
+            let est_in = (source.chars().take(4000).count() / 4) as f64 + 32.0;
+            let est_cost = (est_in * m.cost_input + 24.0 * m.cost_output) / 1_000_000.0;
+            if est_cost > rem + 1e-9 {
+                return Err(FreedasError::BudgetExceeded);
+            }
+        }
         self.ensure_provider_credential(&provider_id).await?;
         let request = ChatRequest {
             model: ModelRef {
@@ -4412,13 +4422,174 @@ fn title_model(configured: &str, has_gateway: bool, session_model: Option<String
     configured.to_string()
 }
 
-async fn summarize_messages(
-    messages: &[ChatMessage],
-    model: Option<&str>,
-    config: &Config,
-    data_dir: &std::path::Path,
-) -> (String, UsageTotals) {
-    summarize_messages_with_focus(messages, model, config, data_dir, None).await
+impl Runner {
+    async fn summarize_messages(
+        &self,
+        messages: &[ChatMessage],
+        model: Option<&str>,
+    ) -> (String, UsageTotals) {
+        self.summarize_messages_with_focus(messages, model, None)
+            .await
+    }
+
+    async fn summarize_messages_with_focus(
+        &self,
+        messages: &[ChatMessage],
+        model: Option<&str>,
+        focus: Option<&str>,
+    ) -> (String, UsageTotals) {
+        let clean_focus = focus.map(str::trim).filter(|s| !s.is_empty());
+        // Include tool results under a shared budget: they carry most of the
+        // context a summary must preserve.
+        let mut budget = 80_000usize;
+        let transcript: String = messages
+            .iter()
+            .map(|m| {
+                let body = m.content.trim();
+                let body = if body.is_empty() {
+                    m.tool_calls
+                        .iter()
+                        .map(|c| format!("{}({})", c.name, c.arguments))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                } else {
+                    clamp_chars(body, 4_000)
+                };
+                let line = format!("{}: {body}", m.role);
+                let line = clamp_chars(&line, budget.min(8_000));
+                budget = budget.saturating_sub(line.len());
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Best-effort secret scrub of the summary input: tool outputs may hold
+        // raw .env/key contents, which must never reach small_model.
+        let transcript = freedas_core::redact::redact(&transcript);
+        let small = model
+            .or(self.config.small_model.as_deref())
+            .unwrap_or("freedas/auto-cheap");
+        if small != "freedas/auto-cheap" {
+            let (provider_id, _) = split_model(small);
+            if provider_id != "fake"
+                && self.config.provider_enabled(&provider_id)
+                && let Some((sum, usage)) = self
+                    .summarize_with_provider(&transcript, small, clean_focus)
+                    .await
+            {
+                return (sum, usage);
+            }
+        }
+        let fallback = match clean_focus {
+            Some(f) => offline_focused_summary(&transcript, f),
+            None => format!("Summary of earlier turns:\n{transcript}"),
+        };
+        (fallback, UsageTotals::default())
+    }
+
+    async fn summarize_with_provider(
+        &self,
+        transcript: &str,
+        model: &str,
+        focus: Option<&str>,
+    ) -> Option<(String, UsageTotals)> {
+        let (provider_id, split_model_id) = split_model(model);
+        if provider_id == "fake" || !self.config.provider_enabled(&provider_id) {
+            return None;
+        }
+        let is_custom = self.config.providers.contains_key(&provider_id);
+        if !is_custom
+            && matches!(provider_id.as_str(), "ollama" | "lmstudio")
+            && !freedas_provider::is_provider_configured(
+                &self.paths.data_dir,
+                Some(&self.config),
+                &provider_id,
+            )
+        {
+            return None;
+        }
+        let key =
+            freedas_provider::oauth::access_token_for(&self.paths.data_dir, &provider_id).await;
+        let requires_key = !matches!(provider_id.as_str(), "ollama" | "lmstudio");
+        if !is_custom && requires_key && key.is_none() {
+            return None;
+        }
+        let custom = self.config.providers.get(&provider_id);
+        freedas_provider::AuthSnapshot::load(&self.paths.data_dir).provider_for_auth(
+            &provider_id,
+            Some(&split_model_id),
+            &gateway_base(),
+            custom,
+        )?;
+        // The gateway routes the full `freedas/...` id.
+        let model_id = if provider_id == "freedas" {
+            model.to_string()
+        } else {
+            split_model_id
+        };
+        let (system_prompt, user_prompt) = match focus {
+            Some(f) => (
+                "You summarize transcripts. Keep goals, decisions, files, and errors. Prioritize details relevant to the requested focus directive."
+                    .to_string(),
+                format!("Focus instructions: {f}\n\nTranscript:\n{transcript}"),
+            ),
+            None => (
+                "You summarize transcripts. Keep goals, decisions, files, and errors.".to_string(),
+                transcript.to_string(),
+            ),
+        };
+        let request = freedas_provider::ChatRequest {
+            model: freedas_provider::ModelRef {
+                provider: provider_id.clone(),
+                id: model_id.clone(),
+                variant: None,
+            },
+            system: vec![system_prompt],
+            messages: vec![freedas_provider::ChatMessage::new("user", user_prompt)],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: Some(1000),
+            metadata: Default::default(),
+            output_schema: None,
+        };
+        let mut stream = self
+            .stream_with_oauth_retry(
+                &provider_id,
+                &model_id,
+                request,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .ok()?;
+        let mut out = String::new();
+        let mut usage = UsageTotals::default();
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(ChatEvent::TextDelta(t)) => out.push_str(&t),
+                Ok(ChatEvent::Usage {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    cost,
+                    ..
+                }) => {
+                    usage = UsageTotals {
+                        input,
+                        output,
+                        cache_read,
+                        cache_write,
+                        cost,
+                    }
+                }
+                _ => {}
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some((out, usage))
+        }
+    }
 }
 
 fn offline_focused_summary(transcript: &str, focus: &str) -> String {
@@ -4449,60 +4620,6 @@ fn offline_focused_summary(transcript: &str, focus: &str) -> String {
         out.push_str(transcript);
     }
     out
-}
-
-async fn summarize_messages_with_focus(
-    messages: &[ChatMessage],
-    model: Option<&str>,
-    config: &Config,
-    data_dir: &std::path::Path,
-    focus: Option<&str>,
-) -> (String, UsageTotals) {
-    let clean_focus = focus.map(str::trim).filter(|s| !s.is_empty());
-    // Include tool results under a shared budget: they carry most of the
-    // context a summary must preserve.
-    let mut budget = 80_000usize;
-    let transcript: String = messages
-        .iter()
-        .map(|m| {
-            let body = m.content.trim();
-            let body = if body.is_empty() {
-                m.tool_calls
-                    .iter()
-                    .map(|c| format!("{}({})", c.name, c.arguments))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            } else {
-                clamp_chars(body, 4_000)
-            };
-            let line = format!("{}: {body}", m.role);
-            let line = clamp_chars(&line, budget.min(8_000));
-            budget = budget.saturating_sub(line.len());
-            line
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    // Best-effort secret scrub of the summary input: tool outputs may hold
-    // raw .env/key contents, which must never reach small_model.
-    let transcript = freedas_core::redact::redact(&transcript);
-    let small = model
-        .or(config.small_model.as_deref())
-        .unwrap_or("freedas/auto-cheap");
-    if small != "freedas/auto-cheap" {
-        let (provider_id, _) = split_model(small);
-        if provider_id != "fake"
-            && config.provider_enabled(&provider_id)
-            && let Some((sum, usage)) =
-                summarize_with_provider(&transcript, small, config, data_dir, clean_focus).await
-        {
-            return (sum, usage);
-        }
-    }
-    let fallback = match clean_focus {
-        Some(f) => offline_focused_summary(&transcript, f),
-        None => format!("Summary of earlier turns:\n{transcript}"),
-    };
-    (fallback, UsageTotals::default())
 }
 
 /// Bridges synchronous `PermissionApprover` asks to async `PermissionRequest`
@@ -4597,102 +4714,6 @@ impl freedas_tools::PermissionApprover for HookApprover {
             Some(inner) => inner.ask_question(prompt),
             None => freedas_tools::QuestionReply::Declined,
         }
-    }
-}
-
-async fn summarize_with_provider(
-    transcript: &str,
-    model: &str,
-    config: &Config,
-    data_dir: &std::path::Path,
-    focus: Option<&str>,
-) -> Option<(String, UsageTotals)> {
-    let (provider_id, model_id) = split_model(model);
-    if provider_id == "fake" || !config.provider_enabled(&provider_id) {
-        return None;
-    }
-    let is_custom = config.providers.contains_key(&provider_id);
-    if !is_custom
-        && matches!(provider_id.as_str(), "ollama" | "lmstudio")
-        && !freedas_provider::is_provider_configured(data_dir, Some(config), &provider_id)
-    {
-        return None;
-    }
-    let key = freedas_provider::oauth::access_token_for(data_dir, &provider_id).await;
-    let requires_key = !matches!(provider_id.as_str(), "ollama" | "lmstudio");
-    if !is_custom && requires_key && key.is_none() {
-        return None;
-    }
-    let custom = config.providers.get(&provider_id);
-    let provider = freedas_provider::AuthSnapshot::load(data_dir).provider_for_auth(
-        &provider_id,
-        Some(&model_id),
-        &gateway_base(),
-        custom,
-    )?;
-    // The gateway routes the full `freedas/...` id.
-    let model_id = if provider_id == "freedas" {
-        model.to_string()
-    } else {
-        model_id
-    };
-    let (system_prompt, user_prompt) = match focus {
-        Some(f) => (
-            "You summarize transcripts. Keep goals, decisions, files, and errors. Prioritize details relevant to the requested focus directive."
-                .to_string(),
-            format!("Focus instructions: {f}\n\nTranscript:\n{transcript}"),
-        ),
-        None => (
-            "You summarize transcripts. Keep goals, decisions, files, and errors.".to_string(),
-            transcript.to_string(),
-        ),
-    };
-    let request = freedas_provider::ChatRequest {
-        model: freedas_provider::ModelRef {
-            provider: provider_id,
-            id: model_id,
-            variant: None,
-        },
-        system: vec![system_prompt],
-        messages: vec![freedas_provider::ChatMessage::new("user", user_prompt)],
-        tools: Vec::new(),
-        temperature: None,
-        max_tokens: Some(1000),
-        metadata: Default::default(),
-        output_schema: None,
-    };
-    let mut stream = provider
-        .stream(request, tokio_util::sync::CancellationToken::new())
-        .await
-        .ok()?;
-    let mut out = String::new();
-    let mut usage = UsageTotals::default();
-    while let Some(event) = stream.next().await {
-        match event {
-            Ok(ChatEvent::TextDelta(t)) => out.push_str(&t),
-            Ok(ChatEvent::Usage {
-                input,
-                output,
-                cache_read,
-                cache_write,
-                cost,
-                ..
-            }) => {
-                usage = UsageTotals {
-                    input,
-                    output,
-                    cache_read,
-                    cache_write,
-                    cost,
-                }
-            }
-            _ => {}
-        }
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some((out, usage))
     }
 }
 
@@ -7965,5 +7986,207 @@ mod tests {
             matches!(err2, FreedasError::BudgetExceeded),
             "expected FreedasError::BudgetExceeded, got {err2:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_401_triggers_forced_oauth_refresh_and_retries() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let refresh_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_count_srv = refresh_count.clone();
+        let (base, log) = start_mock_http(move |req| {
+            if req.path == "/api/oauth/token" {
+                let n = refresh_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    200,
+                    "application/json",
+                    format!(
+                        r#"{{"access_token":"fresh-compact-{}","refresh_token":"rt-next","expires_in":3600}}"#,
+                        n + 2
+                    ),
+                )
+            } else if req.path == "/v1/chat/completions" {
+                match req.headers.get("authorization").map(String::as_str) {
+                    Some("Bearer fresh-compact-2") => (
+                        200,
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"LLM refreshed summary\"}}]}\n\ndata: [DONE]\n\n"
+                            .to_string(),
+                    ),
+                    _ => (401, "application/json", r#"{"error":"expired"}"#.to_string()),
+                }
+            } else {
+                (404, "text/plain", "unexpected".to_string())
+            }
+        })
+        .await;
+        let _env = ScopedEnv::set(&[("KIMI_CODE_OAUTH_HOST", Some(&base))]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config {
+            small_model: Some("kimi-code/kimi-for-coding".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "kimi-code".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::oauth::store_oauth(
+            &paths.data_dir,
+            "kimi-code",
+            &freedas_provider::oauth::OAuthCredentials {
+                access: "stale-compact-tok".into(),
+                refresh: "rt-initial".into(),
+                expires: freedas_core::paths::now_ms() + 3_600_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = Arc::new(Db::memory().unwrap());
+        let pid = db.ensure_project(&root).unwrap();
+        let sid = db
+            .create_session(&pid, "build", "compact-401", None)
+            .unwrap();
+        db.set_session_model(&sid, "kimi-code", "kimi-for-coding", None)
+            .unwrap();
+        let mid = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &mid,
+            0,
+            "text",
+            &serde_json::json!({"text": "hello world"}),
+        )
+        .unwrap();
+
+        let runner = Runner::new(db, paths.clone(), cfg, freedas_catalog::builtin_catalog());
+        let summary = runner.compact(&sid).await.unwrap();
+        assert_eq!(summary, "LLM refreshed summary");
+        assert_eq!(refresh_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            freedas_provider::oauth::credential_key_for(&paths.data_dir, "kimi-code").as_deref(),
+            Some("fresh-compact-2")
+        );
+        let reqs = log.lock().unwrap();
+        let auths: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .filter_map(|r| r.headers.get("authorization").cloned())
+            .collect();
+        assert_eq!(
+            auths,
+            vec![
+                "Bearer stale-compact-tok".to_string(),
+                "Bearer fresh-compact-2".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_title_skips_llm_call_when_budget_exhausted() {
+        let (base, log) = start_mock_http(|_req| {
+            (
+                200,
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Should Not Run\"}}]}\n\ndata: [DONE]\n\n"
+                    .to_string(),
+            )
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config {
+            small_model: Some("mockprov/mock-small".into()),
+            ..Default::default()
+        };
+        cfg.router.budget_usd = Some(0.02);
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-title").unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let pid = db.ensure_project(&root).unwrap();
+        let sid = db
+            .create_session(&pid, "build", "original-title", None)
+            .unwrap();
+        let mid = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &mid,
+            0,
+            "text",
+            &serde_json::json!({"text": "summarize this repo"}),
+        )
+        .unwrap();
+        db.record_usage(
+            Some(&sid),
+            "mockprov",
+            "mock-small",
+            1000,
+            500,
+            0,
+            0,
+            0.05,
+            "primary",
+        )
+        .unwrap();
+
+        let runner = Runner::new(
+            db.clone(),
+            paths.clone(),
+            cfg.clone(),
+            freedas_catalog::builtin_catalog(),
+        );
+        let err = runner.generate_title(&sid).await.unwrap_err();
+        assert!(
+            matches!(err, FreedasError::BudgetExceeded),
+            "expected BudgetExceeded, got {err:?}"
+        );
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "exhausted budget must fire zero LLM requests"
+        );
+        assert_eq!(
+            db.session_full(&sid).unwrap().unwrap().title,
+            "original-title"
+        );
+
+        // When budget still has room, generate_title runs and renames the session.
+        cfg.router.budget_usd = Some(1.0);
+        let runner_ok = Runner::new(db.clone(), paths, cfg, freedas_catalog::builtin_catalog());
+        let title = runner_ok.generate_title(&sid).await.unwrap();
+        assert_eq!(title, "Should Not Run");
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 }

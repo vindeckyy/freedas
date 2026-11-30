@@ -86,16 +86,6 @@ impl PasteBurst {
         self.active
     }
 
-    /// True if combining `draft` with any currently buffered burst text forms
-    /// a leading `/` slash command.
-    pub(crate) fn combined_starts_with_slash(&self, draft: &str) -> bool {
-        let trimmed = draft.trim_start();
-        if !trimmed.is_empty() {
-            return trimmed.starts_with('/');
-        }
-        self.buffer.trim_start().starts_with('/')
-    }
-
     /// Process a typed character at timestamp `now`.
     pub(crate) fn on_char(&mut self, ch: char, now: Instant) -> BurstAction {
         let ch = if ch == '\r' { '\n' } else { ch };

@@ -1737,6 +1737,12 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '33:--mode' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '33:--sandbox' {
                 $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
                 $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
@@ -2077,6 +2083,12 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '63:--mode' {
+                $completions += [System.Management.Automation.CompletionResult]::new('primary', 'primary', 'ParameterValue', 'primary')
+                $completions += [System.Management.Automation.CompletionResult]::new('subagent', 'subagent', 'ParameterValue', 'subagent')
+                $completions += [System.Management.Automation.CompletionResult]::new('all', 'all', 'ParameterValue', 'all')
                 break
             }
             '63:--sandbox' {
@@ -3580,6 +3592,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '33:--mode' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '33:--sandbox' {
                 if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
@@ -4033,6 +4057,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '63:--mode' {
+                if ('primary'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'primary', 'primary', 'ParameterValue', 'primary')
+                }
+                if ('subagent'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'subagent', 'subagent', 'ParameterValue', 'subagent')
+                }
+                if ('all'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'all', 'all', 'ParameterValue', 'all')
                 }
                 break
             }

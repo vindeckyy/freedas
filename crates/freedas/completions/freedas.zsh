@@ -1088,10 +1088,10 @@ _freedas_cmd_165() {
         '--yes[Delete without the interactive confirmation]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1111,10 +1111,10 @@ _freedas_cmd_164() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1135,10 +1135,10 @@ _freedas_cmd_163() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1207,10 +1207,10 @@ _freedas_cmd_159() {
         '--json' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1232,10 +1232,10 @@ _freedas_cmd_158() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1274,10 +1274,10 @@ _freedas_cmd_157() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1366,10 +1366,10 @@ _freedas_cmd_150() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1390,10 +1390,10 @@ _freedas_cmd_149() {
         '--global' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1415,10 +1415,10 @@ _freedas_cmd_148() {
         '--global' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1440,10 +1440,10 @@ _freedas_cmd_147() {
         '--global[Include every project'\''s memories, not just this project'\''s]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1465,10 +1465,10 @@ _freedas_cmd_146() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1564,10 +1564,10 @@ _freedas_cmd_141() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1588,10 +1588,10 @@ _freedas_cmd_140() {
         '--last' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1613,10 +1613,10 @@ _freedas_cmd_139() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1735,10 +1735,10 @@ _freedas_cmd_131() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1758,10 +1758,10 @@ _freedas_cmd_130() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1782,10 +1782,10 @@ _freedas_cmd_129() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1806,10 +1806,10 @@ _freedas_cmd_128() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1830,10 +1830,10 @@ _freedas_cmd_127() {
         '--foreground' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1855,10 +1855,10 @@ _freedas_cmd_126() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1905,10 +1905,10 @@ _freedas_cmd_125() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1932,10 +1932,10 @@ _freedas_cmd_124() {
         '--allow-remote[Bind a non-loopback address. Requires FREEDAS_SERVER_TOKEN]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -1956,10 +1956,10 @@ _freedas_cmd_123() {
         '--port=:PORT:_files' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2030,10 +2030,10 @@ _freedas_cmd_118() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2054,10 +2054,10 @@ _freedas_cmd_117() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2079,10 +2079,10 @@ _freedas_cmd_116() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2183,10 +2183,10 @@ _freedas_cmd_110() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2208,10 +2208,10 @@ _freedas_cmd_109() {
         '--json' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2233,10 +2233,10 @@ _freedas_cmd_108() {
         '--device-auth[Use OAuth device-code authorization flow when supported]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2259,10 +2259,10 @@ _freedas_cmd_107() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2306,10 +2306,10 @@ _freedas_cmd_106() {
         '--json' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2389,10 +2389,10 @@ _freedas_cmd_100() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2413,10 +2413,10 @@ _freedas_cmd_99() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2437,10 +2437,10 @@ _freedas_cmd_98() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2463,10 +2463,10 @@ _freedas_cmd_97() {
         '--global' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2605,10 +2605,10 @@ _freedas_cmd_87() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2629,10 +2629,10 @@ _freedas_cmd_86() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2658,10 +2658,10 @@ _freedas_cmd_85() {
         '--device-auth' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2683,10 +2683,10 @@ _freedas_cmd_84() {
         '--global[Remove from user global config instead of project config]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2711,10 +2711,10 @@ _freedas_cmd_83() {
         '--global[Write to user global config instead of project config]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2737,10 +2737,10 @@ _freedas_cmd_82() {
         '--json' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2762,10 +2762,10 @@ _freedas_cmd_81() {
         '--json' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2787,10 +2787,10 @@ _freedas_cmd_80() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2911,10 +2911,10 @@ _freedas_cmd_73() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2937,10 +2937,10 @@ _freedas_cmd_72() {
         '--force' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2962,10 +2962,10 @@ _freedas_cmd_71() {
         '--dir=:DIR:_files -/' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -2988,10 +2988,10 @@ _freedas_cmd_70() {
         '--auto' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3013,10 +3013,10 @@ _freedas_cmd_69() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3112,10 +3112,10 @@ _freedas_cmd_64() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3136,15 +3136,15 @@ _freedas_cmd_63() {
         '--global' \
         '--id=:ID:_files' \
         '--description=:DESCRIPTION:_files' \
-        '--mode=:MODE:_files' \
+        '--mode=:MODE:(primary subagent all)' \
         '--model=:MODEL: ' \
         '*--permission=[Extra rule as `action:resource=effect` (repeatable)]:PERMISSION:_files' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3166,10 +3166,10 @@ _freedas_cmd_62() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3214,10 +3214,10 @@ _freedas_cmd_61() {
         '--global[Store imported memories globally (user scope) instead of the current project]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3242,10 +3242,10 @@ _freedas_cmd_60() {
         '--project=:PROJECT:_files' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3265,10 +3265,10 @@ _freedas_cmd_59() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3291,10 +3291,10 @@ _freedas_cmd_58() {
         '--output=:OUTPUT:_files' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3402,10 +3402,10 @@ _freedas_cmd_49() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3428,10 +3428,10 @@ _freedas_cmd_48() {
         '--at=[Optional message ID to fork at]:AT:_files' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3452,10 +3452,10 @@ _freedas_cmd_47() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3476,10 +3476,10 @@ _freedas_cmd_46() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3500,10 +3500,10 @@ _freedas_cmd_45() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3527,10 +3527,10 @@ _freedas_cmd_44() {
         '--json[Emit sessions as JSON]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3552,10 +3552,10 @@ _freedas_cmd_43() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3604,10 +3604,10 @@ _freedas_cmd_42() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3628,10 +3628,10 @@ _freedas_cmd_41() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3697,10 +3697,10 @@ _freedas_cmd_37() {
         '--json' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3723,10 +3723,10 @@ _freedas_cmd_36() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3767,10 +3767,10 @@ _freedas_cmd_35() {
         '--json' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3793,10 +3793,10 @@ _freedas_cmd_34() {
         '*--bin-name=[Binary name(s) to register completions for (defaults to `freedas`)]:NAME:_files' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3815,15 +3815,15 @@ _freedas_cmd_34() {
 _freedas_cmd_33() {
     local ret=1
     _arguments -s -S \
-        '--mode=[Sandbox posture: read-only, workspace-write, or full-access]:MODE:_files' \
+        '--mode=[Sandbox posture: read-only, workspace-write, or full-access]:MODE:(read-only workspace-write full-access)' \
         '--network=[Network posture: deny or allow]:NETWORK:_files' \
         '--print-profile[Print the generated sandbox policy instead of executing]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3846,10 +3846,10 @@ _freedas_cmd_32() {
         '--summary' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3871,10 +3871,10 @@ _freedas_cmd_31() {
         '(--yes -y)-y[Skip interactive confirmation]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3895,10 +3895,10 @@ _freedas_cmd_30() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -3919,10 +3919,10 @@ _freedas_cmd_29() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4004,10 +4004,10 @@ _freedas_cmd_23() {
         '--project[Update project config instead of global user config]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4029,10 +4029,10 @@ _freedas_cmd_22() {
         '--project[Update project config instead of global user config]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4054,10 +4054,10 @@ _freedas_cmd_21() {
         '--json' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4079,10 +4079,10 @@ _freedas_cmd_20() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4125,10 +4125,10 @@ _freedas_cmd_19() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4191,10 +4191,10 @@ _freedas_cmd_15() {
     _arguments -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4218,10 +4218,10 @@ _freedas_cmd_14() {
         '--device-auth[Use OAuth device-code authorization flow when supported]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4262,10 +4262,10 @@ _freedas_cmd_13() {
         '--3way[Allow 3-way merge when applying conflicting hunks]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4298,10 +4298,10 @@ _freedas_cmd_12() {
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4335,10 +4335,10 @@ _freedas_cmd_11() {
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4377,10 +4377,10 @@ _freedas_cmd_10() {
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4486,10 +4486,10 @@ _freedas_cmd_4() {
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4535,10 +4535,10 @@ _freedas_cmd_3() {
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4585,10 +4585,10 @@ _freedas_cmd_2() {
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4642,10 +4642,10 @@ _freedas_cmd_1() {
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
@@ -4690,10 +4690,10 @@ _freedas() {
     _arguments -C -s -S \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
-        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
-        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
+        '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE: ' \
+        '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
+        '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE: ' \
         '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \

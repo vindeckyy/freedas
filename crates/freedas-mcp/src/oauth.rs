@@ -348,15 +348,33 @@ pub async fn authorize_with_options(
 async fn resolve_redirect_and_listener(
     opts: &OAuthOptions,
 ) -> Result<(Option<tokio::net::TcpListener>, String), String> {
+    resolve_redirect_with_listener(opts, None).await
+}
+
+async fn resolve_redirect_with_listener(
+    opts: &OAuthOptions,
+    listener_override: Option<tokio::net::TcpListener>,
+) -> Result<(Option<tokio::net::TcpListener>, String), String> {
     if let Some(custom_uri) = opts.redirect_uri.as_deref().filter(|s| !s.is_empty()) {
         require_https("redirect_uri", custom_uri)?;
         let parsed = reqwest::Url::parse(custom_uri)
             .map_err(|e| format!("invalid redirect_uri `{custom_uri}`: {e}"))?;
         if is_loopback(&parsed) {
             let bind_port = opts.callback_port.or_else(|| parsed.port()).unwrap_or(0);
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
-                .await
-                .map_err(|e| format!("callback listener on port {bind_port}: {e}"))?;
+            let listener = match listener_override {
+                Some(listener) => {
+                    let actual = listener.local_addr().map_err(|e| e.to_string())?.port();
+                    if bind_port != 0 && actual != bind_port {
+                        return Err(format!(
+                            "callback listener port {actual} does not match requested port {bind_port}"
+                        ));
+                    }
+                    listener
+                }
+                None => tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
+                    .await
+                    .map_err(|e| format!("callback listener on port {bind_port}: {e}"))?,
+            };
             if parsed.port().is_none() && opts.callback_port.is_none() {
                 let actual = listener.local_addr().map_err(|e| e.to_string())?.port();
                 let mut rebuilt = parsed;
@@ -375,9 +393,20 @@ async fn resolve_redirect_and_listener(
     }
 
     let bind_port = opts.callback_port.unwrap_or(0);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
-        .await
-        .map_err(|e| format!("callback listener: {e}"))?;
+    let listener = match listener_override {
+        Some(listener) => {
+            let actual = listener.local_addr().map_err(|e| e.to_string())?.port();
+            if bind_port != 0 && actual != bind_port {
+                return Err(format!(
+                    "callback listener port {actual} does not match requested port {bind_port}"
+                ));
+            }
+            listener
+        }
+        None => tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
+            .await
+            .map_err(|e| format!("callback listener: {e}"))?,
+    };
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     Ok((Some(listener), format!("http://127.0.0.1:{port}/callback")))
 }
@@ -806,6 +835,7 @@ mod tests {
 
     #[tokio::test]
     async fn authorize_without_dcr_works_with_fixed_redirect_and_pkce_callback() {
+        use std::sync::{Arc, OnceLock};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -813,12 +843,8 @@ mod tests {
         let base = format!("http://127.0.0.1:{srv_port}");
         let base_srv = base.clone();
 
-        // Reserve a free port for the fixed redirect_uri test, then drop so
-        // authorize_with_options can bind it.
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cb_port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let fixed_redirect = format!("http://127.0.0.1:{cb_port}/cb");
+        let cb_port_cell: Arc<OnceLock<u16>> = Arc::new(OnceLock::new());
+        let cb_port_srv = cb_port_cell.clone();
 
         let srv = tokio::spawn(async move {
             loop {
@@ -840,6 +866,7 @@ mod tests {
                         "token_endpoint": format!("{base_srv}/token"),
                     })
                 } else if path == "/token" {
+                    let cb_port = *cb_port_srv.get().expect("cb_port set before /token");
                     assert!(body_part.contains("code=auth-code-9"), "{body_part}");
                     assert!(body_part.contains("client_id=fixed-id"), "{body_part}");
                     assert!(body_part.contains("client_secret=fixed-sec"), "{body_part}");
@@ -869,19 +896,22 @@ mod tests {
             }
         });
 
-        // Verify resolve_redirect_and_listener binds the fixed port and preserves redirect_uri.
+        // Bind `127.0.0.1:0` directly via `resolve_redirect_and_listener` without any drop(probe) race.
         let opts = OAuthOptions {
             client_id: Some("fixed-id".into()),
             client_secret: Some("fixed-sec".into()),
             scopes: vec!["tools".into()],
             no_browser: true,
-            redirect_uri: Some(fixed_redirect.clone()),
-            callback_port: Some(cb_port),
+            redirect_uri: Some("http://127.0.0.1/cb".into()),
+            callback_port: None,
             ..Default::default()
         };
         let (listener_opt, resolved_redirect) = resolve_redirect_and_listener(&opts).await.unwrap();
-        assert_eq!(resolved_redirect, fixed_redirect);
         let listener = listener_opt.unwrap();
+        let cb_port = listener.local_addr().unwrap().port();
+        cb_port_cell.set(cb_port).unwrap();
+        assert_eq!(resolved_redirect, format!("http://127.0.0.1:{cb_port}/cb"));
+
         let state = "fixed-state-42";
         let cb_sender = tokio::spawn(async move {
             let client = reqwest::Client::new();
@@ -912,5 +942,22 @@ mod tests {
             .unwrap();
         assert_eq!(tok_res["access_token"].as_str(), Some("pkce-tok"));
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_redirect_with_explicit_callback_port_uses_bound_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cb_port = listener.local_addr().unwrap().port();
+        let fixed_redirect = format!("http://127.0.0.1:{cb_port}/cb");
+        let opts = OAuthOptions {
+            redirect_uri: Some(fixed_redirect.clone()),
+            callback_port: Some(cb_port),
+            ..Default::default()
+        };
+        let (listener_opt, resolved) = resolve_redirect_with_listener(&opts, Some(listener))
+            .await
+            .unwrap();
+        assert_eq!(resolved, fixed_redirect);
+        assert_eq!(listener_opt.unwrap().local_addr().unwrap().port(), cb_port);
     }
 }

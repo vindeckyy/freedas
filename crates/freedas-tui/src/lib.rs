@@ -4607,7 +4607,6 @@ fn flush_burst_for_key(
         && !shift
         && !login_or_sync_pending
         && paste_burst.is_active()
-        && !paste_burst.combined_starts_with_slash(composer.text())
         && more_input_follows;
     let is_plain_char = matches!(key.code, KeyCode::Char(_)) && !ctrl && !alt && !vim_normal_active;
     if !is_plain_char
@@ -6748,9 +6747,15 @@ fn event_loop(
                         event["ok"].as_bool().unwrap_or(true),
                         event["output"].as_str().unwrap_or(""),
                         event["diff"].as_str().map(str::to_string),
-                        kind,
-                        files,
+                        kind.clone(),
+                        files.clone(),
                     );
+                    if !files.is_empty()
+                        || event["diff"].is_string()
+                        || matches!(kind.as_deref(), Some("write" | "edit" | "patch" | "bash"))
+                    {
+                        hyperlinks::invalidate_file_cache();
+                    }
                 } else if let Some(steered_preview) = marker.strip_prefix("steered: ") {
                     transcript.push_user(steered_preview.to_string());
                 } else {
@@ -6820,6 +6825,7 @@ fn event_loop(
                         notify::emit(&cfg.tui, notify::NotifyEvent::TurnComplete, &summary);
                     }
                     slash_arg_cache.invalidate();
+                    hyperlinks::invalidate_file_cache();
                     let marker = project_root.join(".freedas").join(".sync-offered");
                     if !marker.exists() {
                         let entries = freedas_sync::detect(&project_root);
@@ -6961,6 +6967,7 @@ fn event_loop(
                                         &sha,
                                     );
                                     slash_arg_cache.invalidate();
+                                    hyperlinks::invalidate_file_cache();
                                 }
                                 Err(e) => {
                                     last_error = Some(format!("undo failed: {e}"));
@@ -6980,6 +6987,7 @@ fn event_loop(
                                         &sha,
                                     );
                                     slash_arg_cache.invalidate();
+                                    hyperlinks::invalidate_file_cache();
                                 }
                                 Err(e) => {
                                     last_error = Some(format!("redo failed: {e}"));
@@ -7095,6 +7103,7 @@ fn event_loop(
                                         }
                                     }
                                 }
+                                hyperlinks::invalidate_file_cache();
                             }
                             BgDone::Diff { generation, lines } => {
                                 if generation == diff_generation
@@ -7136,6 +7145,7 @@ fn event_loop(
                                         slash_items = None;
                                         skill_items = None;
                                         slash_arg_cache.invalidate();
+                                        hyperlinks::invalidate_file_cache();
                                         help_text = None;
                                         file_items.clear();
                                         file_index_rx = None;
@@ -7524,6 +7534,7 @@ fn event_loop(
                                             slash_items = None;
                                             skill_items = None;
                                             slash_arg_cache.invalidate();
+                                            hyperlinks::invalidate_file_cache();
                                             help_text = None;
                                             file_items.clear();
                                             file_index_rx = None;
@@ -8761,7 +8772,6 @@ fn event_loop(
                         && !key.modifiers.contains(KeyModifiers::SHIFT)
                         && !login_or_sync
                         && paste_burst.is_active()
-                        && !paste_burst.combined_starts_with_slash(composer.text())
                         && event::poll(Duration::from_millis(2)).unwrap_or(false);
                     if flush_burst_for_key(
                         key,
@@ -8782,6 +8792,7 @@ fn event_loop(
                     // Esc dismisses and keeps the text, Up/Down move.
                     if pending_login.is_none()
                         && pending_sync.is_none()
+                        && !more_input_follows
                         && matches!(
                             {
                                 let had_at_token =
@@ -12744,7 +12755,7 @@ mod keymap_tests {
             enter_key,
             false,
             false,
-            true,
+            false,
             &mut paste_burst,
             &mut composer,
             &mut large_pastes,
@@ -12962,6 +12973,77 @@ mod keymap_tests {
         assert_eq!(composer.text(), "/image /tmp/test.png");
 
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn unbracketed_multiline_slash_paste_defers_first_newline_while_input_follows() {
+        let mut composer = Composer::default();
+        let mut paste_burst = paste::PasteBurst::new();
+        let mut large_pastes = paste::LargePasteStore::default();
+        let mut attached_images = AttachedImageStore::default();
+        let mut transcript = Transcript::new();
+        let mut shell_mode = false;
+        let t0 = Instant::now();
+
+        for (i, ch) in "/usr/local/bin/foo".chars().enumerate() {
+            let _ = apply_paste_burst_char(
+                &mut paste_burst,
+                ch,
+                t0 + Duration::from_millis(i as u64 * 2),
+                &mut composer,
+                &mut large_pastes,
+                &mut attached_images,
+                &mut transcript,
+                &mut shell_mode,
+            );
+        }
+        assert!(paste_burst.is_active());
+        assert_eq!(composer.text(), "");
+
+        // First `\n` arrives while `--arg` follows in the terminal buffer (`more_input_follows = true`).
+        let enter_key =
+            crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+        assert!(
+            !flush_burst_for_key(
+                enter_key,
+                false,
+                false,
+                true,
+                &mut paste_burst,
+                &mut composer,
+                &mut large_pastes,
+                &mut attached_images,
+                &mut transcript,
+            ),
+            "Enter must defer while buffered multiline paste input follows"
+        );
+        assert!(paste_burst.on_enter(t0 + Duration::from_millis(40)));
+        assert_eq!(composer.text(), "");
+
+        for (i, ch) in "--arg".chars().enumerate() {
+            let _ = apply_paste_burst_char(
+                &mut paste_burst,
+                ch,
+                t0 + Duration::from_millis(42 + i as u64 * 2),
+                &mut composer,
+                &mut large_pastes,
+                &mut attached_images,
+                &mut transcript,
+                &mut shell_mode,
+            );
+        }
+        let flushed = paste_burst
+            .tick(t0 + Duration::from_millis(500))
+            .expect("multiline slash paste flushes after burst timeout");
+        apply_pasted_text(
+            &flushed,
+            &mut composer,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut transcript,
+        );
+        assert_eq!(composer.text(), "/usr/local/bin/foo\n--arg");
+        assert!(transcript.entries.is_empty());
     }
 
     #[test]

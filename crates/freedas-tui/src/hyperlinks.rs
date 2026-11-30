@@ -1,12 +1,18 @@
 //! Safe terminal OSC 8 clickable hyperlinks applied at the Ratatui `Buffer`
 //! level without mutating `Span` strings or wrapping widths.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::IsTerminal;
 use std::num::NonZeroU16;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
 use ratatui::layout::Rect;
+
+const FILE_URI_CACHE_MAX_ENTRIES: usize = 2048;
+const FILE_URI_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LinkSpan {
@@ -23,10 +29,114 @@ struct CellPos {
     width: u16,
 }
 
+#[derive(Debug, Clone)]
+struct CachedFileUri {
+    uri: Option<String>,
+    cached_at: Instant,
+}
+
+struct FileUriCache {
+    by_root: HashMap<PathBuf, HashMap<String, CachedFileUri>>,
+    order: VecDeque<(PathBuf, String)>,
+    ttl: Duration,
+    max_entries: usize,
+    #[cfg(test)]
+    stat_calls: usize,
+}
+
+impl FileUriCache {
+    fn with_limits(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            by_root: HashMap::new(),
+            order: VecDeque::new(),
+            ttl,
+            max_entries: max_entries.max(1),
+            #[cfg(test)]
+            stat_calls: 0,
+        }
+    }
+
+    fn new() -> Self {
+        Self::with_limits(FILE_URI_CACHE_TTL, FILE_URI_CACHE_MAX_ENTRIES)
+    }
+
+    fn invalidate(&mut self) {
+        self.by_root.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_root.values().map(HashMap::len).sum()
+    }
+
+    fn get_or_resolve(&mut self, root: &Path, path_part: &str, now: Instant) -> Option<String> {
+        if let Some(entry) = self.by_root.get(root).and_then(|m| m.get(path_part))
+            && now.saturating_duration_since(entry.cached_at) < self.ttl
+        {
+            return entry.uri.clone();
+        }
+        #[cfg(test)]
+        {
+            self.stat_calls += 1;
+        }
+        let uri = resolve_uncached_file_uri(path_part, root);
+        let root_buf = root.to_path_buf();
+        let key_str = path_part.to_string();
+        let existed = self
+            .by_root
+            .get(&root_buf)
+            .is_some_and(|m| m.contains_key(&key_str));
+        if !existed {
+            let current_len: usize = self.by_root.values().map(HashMap::len).sum();
+            if current_len >= self.max_entries {
+                while let Some((old_root, old_key)) = self.order.pop_front() {
+                    let removed = if let Some(map) = self.by_root.get_mut(&old_root) {
+                        let was_present = map.remove(&old_key).is_some();
+                        if map.is_empty() {
+                            self.by_root.remove(&old_root);
+                        }
+                        was_present
+                    } else {
+                        false
+                    };
+                    if removed {
+                        break;
+                    }
+                }
+            }
+            self.order.push_back((root_buf.clone(), key_str.clone()));
+        }
+        self.by_root.entry(root_buf).or_default().insert(
+            key_str,
+            CachedFileUri {
+                uri: uri.clone(),
+                cached_at: now,
+            },
+        );
+        uri
+    }
+}
+
+fn file_uri_cache() -> &'static Mutex<FileUriCache> {
+    static CACHE: OnceLock<Mutex<FileUriCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FileUriCache::new()))
+}
+
+/// Clear cached file existence/canonicalization entries after filesystem mutations.
+pub(crate) fn invalidate_file_cache() {
+    if let Ok(mut cache) = file_uri_cache().lock() {
+        cache.invalidate();
+    }
+}
+
 /// True when stdout is a capable interactive TTY and not `TERM=dumb`.
 pub(crate) fn osc8_supported() -> bool {
-    std::io::stdout().is_terminal()
-        && std::env::var("TERM").is_ok_and(|t| !t.trim().is_empty() && t.trim() != "dumb")
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::io::stdout().is_terminal()
+            && std::env::var("TERM").is_ok_and(|t| !t.trim().is_empty() && t.trim() != "dumb")
+    })
 }
 
 /// Annotate cells matching `http(s)://` URLs and existing file references
@@ -36,13 +146,15 @@ pub(crate) fn apply_osc8_to_buffer(buf: &mut Buffer, area: Rect, project_root: O
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let mut cache_guard = project_root.and_then(|_| file_uri_cache().lock().ok());
+    let now = Instant::now();
     for dy in 0..area.height {
         let y = area.y + dy;
         let (row_text, cells) = collect_row_cells(buf, area.x, y, area.width);
         if row_text.trim().is_empty() {
             continue;
         }
-        let links = find_links_in_line(&row_text, project_root);
+        let links = find_links_in_line(&row_text, project_root, cache_guard.as_deref_mut(), now);
         if links.is_empty() {
             continue;
         }
@@ -94,11 +206,16 @@ fn collect_row_cells(buf: &Buffer, start_x: u16, y: u16, width: u16) -> (String,
     (row_text, cells)
 }
 
-fn find_links_in_line(line: &str, project_root: Option<&Path>) -> Vec<LinkSpan> {
+fn find_links_in_line(
+    line: &str,
+    project_root: Option<&Path>,
+    cache: Option<&mut FileUriCache>,
+    now: Instant,
+) -> Vec<LinkSpan> {
     let mut spans = Vec::new();
     collect_http_urls(line, &mut spans);
     if let Some(root) = project_root {
-        collect_file_refs(line, root, &mut spans);
+        collect_file_refs(line, root, cache, now, &mut spans);
     }
     spans.sort_by_key(|s| (s.start_byte, s.end_byte));
     spans
@@ -191,7 +308,13 @@ fn overlaps_existing(existing: &[LinkSpan], start: usize, end: usize) -> bool {
         .any(|s| start < s.end_byte && end > s.start_byte)
 }
 
-fn collect_file_refs(line: &str, root: &Path, out: &mut Vec<LinkSpan>) {
+fn collect_file_refs(
+    line: &str,
+    root: &Path,
+    mut cache: Option<&mut FileUriCache>,
+    now: Instant,
+    out: &mut Vec<LinkSpan>,
+) {
     let mut i = 0usize;
     while i < line.len() {
         let Some(ch) = line[i..].chars().next() else {
@@ -223,7 +346,7 @@ fn collect_file_refs(line: &str, root: &Path, out: &mut Vec<LinkSpan>) {
         if overlaps_existing(out, span_start, span_end) {
             continue;
         }
-        if let Some(uri) = resolve_existing_file_uri(trimmed, root) {
+        if let Some(uri) = resolve_existing_file_uri(trimmed, root, cache.as_deref_mut(), now) {
             out.push(LinkSpan {
                 start_byte: span_start,
                 end_byte: span_end,
@@ -242,7 +365,12 @@ fn is_path_token_char(ch: char) -> bool {
         )
 }
 
-fn resolve_existing_file_uri(token: &str, root: &Path) -> Option<String> {
+fn resolve_existing_file_uri(
+    token: &str,
+    root: &Path,
+    cache: Option<&mut FileUriCache>,
+    now: Instant,
+) -> Option<String> {
     if token.contains("://") {
         return None;
     }
@@ -253,6 +381,13 @@ fn resolve_existing_file_uri(token: &str, root: &Path) -> Option<String> {
     if !path_part.contains('/') && !path_part.contains('.') {
         return None;
     }
+    match cache {
+        Some(c) => c.get_or_resolve(root, path_part, now),
+        None => resolve_uncached_file_uri(path_part, root),
+    }
+}
+
+fn resolve_uncached_file_uri(path_part: &str, root: &Path) -> Option<String> {
     let p = Path::new(path_part);
     let candidate = if p.is_absolute() {
         p.to_path_buf()
@@ -464,6 +599,78 @@ mod tests {
             "trailing cell of wide char should be skipped: {xs:?}"
         );
         assert!(xs.contains(&7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_uri_cache_memoizes_repeats_invalidates_and_bounds_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "freedas-osc8-cache-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_file = dir.join("a.rs");
+        let b_file = dir.join("b.rs");
+        std::fs::write(&a_file, "fn a() {}\n").unwrap();
+        std::fs::write(&b_file, "fn b() {}\n").unwrap();
+
+        let t0 = Instant::now();
+        let mut cache = FileUriCache::with_limits(Duration::from_millis(80), 2);
+        let uri1 = resolve_existing_file_uri("a.rs:10", &dir, Some(&mut cache), t0).unwrap();
+        assert_eq!(cache.stat_calls, 1);
+        let uri2 = resolve_existing_file_uri("a.rs:25", &dir, Some(&mut cache), t0).unwrap();
+        assert_eq!(uri1, uri2);
+        assert_eq!(cache.stat_calls, 1, "repeat lookup must hit cache");
+
+        // Negative lookups are cached too.
+        assert!(resolve_existing_file_uri("missing.rs", &dir, Some(&mut cache), t0).is_none());
+        assert_eq!(cache.stat_calls, 2);
+        assert!(resolve_existing_file_uri("missing.rs", &dir, Some(&mut cache), t0).is_none());
+        assert_eq!(cache.stat_calls, 2);
+
+        // Inserting a 3rd distinct path evicts the oldest entry (`a.rs`).
+        assert!(resolve_existing_file_uri("b.rs", &dir, Some(&mut cache), t0).is_some());
+        assert_eq!(cache.stat_calls, 3);
+        assert_eq!(cache.len(), 2);
+
+        // Delete b.rs; within TTL the cached result holds, after invalidate() it updates.
+        std::fs::remove_file(&b_file).unwrap();
+        assert!(
+            resolve_existing_file_uri(
+                "b.rs",
+                &dir,
+                Some(&mut cache),
+                t0 + Duration::from_millis(10)
+            )
+            .is_some()
+        );
+        assert_eq!(cache.stat_calls, 3);
+        cache.invalidate();
+        assert!(
+            resolve_existing_file_uri(
+                "b.rs",
+                &dir,
+                Some(&mut cache),
+                t0 + Duration::from_millis(10)
+            )
+            .is_none()
+        );
+        assert_eq!(cache.stat_calls, 4);
+
+        // TTL expiration triggers fresh stat.
+        assert!(
+            resolve_existing_file_uri(
+                "b.rs",
+                &dir,
+                Some(&mut cache),
+                t0 + Duration::from_millis(200)
+            )
+            .is_none()
+        );
+        assert_eq!(cache.stat_calls, 5);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
