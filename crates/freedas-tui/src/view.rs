@@ -2299,14 +2299,16 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
     max_offset.min(u16::MAX as usize) as u16
 }
 
-/// Centered Esc-Esc backtrack modal letting the user recall the last prompt
-/// or undo the previous turn and edit it.
+/// Centered Esc-Esc backtrack modal letting the user step through prior
+/// user turns, recall a prompt into the composer, or undo to that turn.
 pub(crate) fn draw_backtrack(
     f: &mut Frame,
     area: Rect,
     can_undo: bool,
     preview: &str,
     selected: usize,
+    turn_idx: usize,
+    total_turns: usize,
 ) {
     let width = 64u16.min(area.width);
     let height = if can_undo { 10u16 } else { 9u16 }.min(area.height);
@@ -2320,33 +2322,39 @@ pub(crate) fn draw_backtrack(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(style::accent())
-        .title(" Backtrack (Esc Esc) ");
+        .title(if total_turns > 1 {
+            format!(" Backtrack ({}/{total_turns}) ", turn_idx + 1)
+        } else {
+            " Backtrack (Esc Esc) ".to_string()
+        });
     let inner = block.inner(rect);
     f.render_widget(block, rect);
 
-    let snippet = wrap(preview, inner.width.max(1) as usize)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
+    let prefix = if total_turns > 1 {
+        format!("Turn {}/{total_turns}: ", turn_idx + 1)
+    } else {
+        "Last prompt: ".to_string()
+    };
+    let avail = (inner.width as usize)
+        .saturating_sub(prefix.chars().count())
+        .max(1);
+    let snippet = wrap(preview, avail).into_iter().next().unwrap_or_default();
     let mut lines = vec![
-        Line::styled(format!("Last prompt: {snippet}"), style::dim()),
+        Line::styled(format!("{prefix}{snippet}"), style::dim()),
         Line::raw(""),
     ];
     let opts = if can_undo {
         vec![
-            ("r", "Recall last prompt into composer"),
-            ("u", "Undo last turn and recall prompt"),
+            ("r", "Recall prompt into composer"),
+            ("u", "Undo to this turn and recall prompt"),
         ]
     } else {
-        vec![("r", "Recall last prompt into composer")]
+        vec![("r", "Recall prompt into composer")]
     };
+    let clamped_sel = selected.min(opts.len().saturating_sub(1));
     for (idx, (key, desc)) in opts.iter().enumerate() {
-        let marker = if idx == selected.min(opts.len().saturating_sub(1)) {
-            ">"
-        } else {
-            " "
-        };
-        let row_style = if idx == selected.min(opts.len().saturating_sub(1)) {
+        let marker = if idx == clamped_sel { ">" } else { " " };
+        let row_style = if idx == clamped_sel {
             style::selected()
         } else {
             Style::default()
@@ -2354,10 +2362,14 @@ pub(crate) fn draw_backtrack(
         lines.push(Line::styled(format!("{marker} [{key}] {desc}"), row_style));
     }
     lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        "Enter confirm · r recall · u undo+recall · Esc cancel",
-        style::dim(),
-    ));
+    let hint = if total_turns > 1 {
+        "Enter confirm · Esc/Left/Right turn · r recall · u undo"
+    } else if can_undo {
+        "Enter confirm · r recall · u undo+recall · Esc cancel"
+    } else {
+        "Enter confirm · r recall · Esc cancel"
+    };
+    lines.push(Line::styled(hint, style::dim()));
     f.render_widget(Paragraph::new(lines), inner);
 }
 

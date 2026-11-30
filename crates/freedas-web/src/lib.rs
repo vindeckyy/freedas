@@ -1456,6 +1456,10 @@ function runSpa() {
       mcpServers = mcpServers.filter((s) => s.name !== "docs");
       return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true, removed: true }) };
     }
+    if (u === "/mcp/user_mcp?scope=global" && method === "DELETE") {
+      mcpServers = mcpServers.filter((s) => s.name !== "user_mcp");
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true, removed: true, scope: "global" }) };
+    }
     if (u === "/plugin") {
       return {
         ok: true, status: 200, headers: { get: () => "application/json" },
@@ -1487,13 +1491,18 @@ function runSpa() {
   await reloaded.route();
   const mcpScopeText = collectAllText(element("page"));
   assert(mcpScopeText.includes("docs") && mcpScopeText.includes("project"), "expected project MCP scope badge: " + mcpScopeText);
-  assert(mcpScopeText.includes("user_mcp") && mcpScopeText.includes("global") && mcpScopeText.includes("Global config"), "expected global MCP scope badge without Remove: " + mcpScopeText);
-  const removeMcpBtns = collectTags(element("page"), "button").filter((b) => b.textContent === "Remove");
-  assert(removeMcpBtns.length === 1, "expected Remove button only for project MCP server, got " + removeMcpBtns.length);
-  removeMcpBtns[0].dispatchEvent("click", {});
+  assert(mcpScopeText.includes("user_mcp") && mcpScopeText.includes("global"), "expected global MCP scope badge: " + mcpScopeText);
+  const removeMcpBtn = collectTags(element("page"), "button").find((b) => b.textContent === "Remove");
+  const removeGlobalMcpBtn = collectTags(element("page"), "button").find((b) => b.textContent === "Remove global");
+  assert(Boolean(removeMcpBtn) && Boolean(removeGlobalMcpBtn), "expected Remove and Remove global MCP buttons");
+  removeMcpBtn.dispatchEvent("click", {});
   await flush();
   assert(pageApiCalls.some((c) => c.u === "/mcp/docs" && c.method === "DELETE"), "expected DELETE /mcp/docs");
-  assert(!pageApiCalls.some((c) => c.u.includes("user_mcp") && c.method === "DELETE"), "must not DELETE global MCP server");
+  const removeGlobalAfterReload = collectTags(element("page"), "button").find((b) => b.textContent === "Remove global");
+  assert(Boolean(removeGlobalAfterReload), "expected Remove global button to remain after project delete");
+  removeGlobalAfterReload.dispatchEvent("click", {});
+  await flush();
+  assert(pageApiCalls.some((c) => c.u === "/mcp/user_mcp?scope=global" && c.method === "DELETE"), "expected DELETE /mcp/user_mcp?scope=global");
 
   globalThis.location.hash = "#/plugins";
   await reloaded.route();
@@ -1511,6 +1520,36 @@ function runSpa() {
   forgetBtn.dispatchEvent("click", {});
   await flush();
   assert(pageApiCalls.some((c) => c.u === "/memory/mem_1" && c.method === "DELETE"), "expected DELETE /memory/mem_1");
+
+  // 34. Compaction timeline collapses pre-boundary messages and anchors summary at keepFromMessageID.
+  reloaded.state.current = "ses_compact";
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u === "/session/ses_compact/message") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [
+          { info: { id: "m_old_u", role: "user" }, parts: [{ type: "text", data: { text: "old compacted prompt" } }] },
+          { info: { id: "m_old_a", role: "assistant" }, parts: [{ type: "text", data: { text: "old compacted answer" } }] },
+          { info: { id: "m_keep_u", role: "user" }, parts: [{ type: "text", data: { text: "kept prompt" } }] },
+          { info: { id: "m_keep_a", role: "assistant" }, parts: [{ type: "text", data: { text: "kept answer" } }] },
+          { info: { id: "m_comp", role: "system", compaction: true, keepFromMessageID: "m_keep_u" }, parts: [{ type: "compaction", data: { summary: "Earlier steps summarized." } }] },
+          { info: { id: "m_post_u", role: "user" }, parts: [{ type: "text", data: { text: "post prompt" } }] },
+        ],
+      };
+    }
+    return origFetch(url, options);
+  };
+  await reloaded.loadMessages("ses_compact");
+  const children = element("transcript").children;
+  assert(children.length === 5, "expected [compaction-history, compaction-turn, m_keep_u, m_keep_a, m_post_u], got " + children.length);
+  assert(String(children[0].className).includes("compaction-history"), "expected compacted history first");
+  assert(collectAllText(children[0]).includes("Older turns compacted (2 messages)"), "expected 2 collapsed pre-boundary turns");
+  assert(collectAllText(children[0]).includes("old compacted answer"), "expected pre-boundary turns inside collapsible history");
+  assert(String(children[1].className).includes("compaction-turn"), "expected compaction anchor right before kept tail");
+  assert(collectAllText(children[1]).includes("Context compacted: Earlier steps summarized."), "expected anchored compaction summary text");
+  assert(collectAllText(children[2]).includes("kept prompt"), "expected keepFromMessageID turn immediately after compaction anchor");
+  assert(collectAllText(children[4]).includes("post prompt"), "expected post-compaction turn last");
 
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
   else delete globalThis.navigator;

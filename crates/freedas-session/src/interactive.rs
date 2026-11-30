@@ -186,15 +186,28 @@ pub enum ApprovalDecision {
     Once,
     Always,
     Reject,
+    RejectWithFeedback(String),
     AllowPrefix(Vec<String>),
 }
 
 impl ApprovalDecision {
     /// Parse a wire/keyboard reply: `once`/`y`, `always`/`a`, `reject`/`n`,
-    /// `p`/`prefix` (the request's suggested prefix), or `prefix:<words>`.
+    /// `reject:<feedback>`, `p`/`prefix` (the request's suggested prefix), or `prefix:<words>`.
     pub fn parse(raw: &str, request: Option<&PermissionRequest>) -> Self {
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("reject:")
+            .or_else(|| lower.strip_prefix("deny:"))
+        {
+            let start = trimmed.len() - rest.len();
+            let fb = trimmed[start..].trim();
+            return if fb.is_empty() {
+                Self::Reject
+            } else {
+                Self::RejectWithFeedback(fb.to_string())
+            };
+        }
         if let Some(rest) = lower
             .strip_prefix("prefix:")
             .or_else(|| lower.strip_prefix("allow_prefix:"))
@@ -227,7 +240,17 @@ impl ApprovalDecision {
         match self {
             Self::Once | Self::AllowPrefix(_) => PermissionReply::Once,
             Self::Always => PermissionReply::Always,
-            Self::Reject => PermissionReply::Reject,
+            Self::Reject | Self::RejectWithFeedback(_) => PermissionReply::Reject,
+        }
+    }
+
+    pub fn feedback(&self) -> Option<&str> {
+        match self {
+            Self::RejectWithFeedback(fb) => {
+                let trimmed = fb.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
         }
     }
 
@@ -235,7 +258,7 @@ impl ApprovalDecision {
         match self {
             Self::Once => "once",
             Self::Always => "always",
-            Self::Reject => "reject",
+            Self::Reject | Self::RejectWithFeedback(_) => "reject",
             Self::AllowPrefix(_) => "allow_prefix",
         }
     }
@@ -334,6 +357,8 @@ pub enum RunEvent {
         decision: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         persisted_prefix: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
     },
     QuestionAsked {
         prompt: QuestionPrompt,
@@ -589,6 +614,15 @@ impl PermissionApprover for SessionApprover {
     }
 
     fn ask_preview(&self, action: &str, resource: &str, preview: Option<&str>) -> PermissionReply {
+        self.ask_preview_with_feedback(action, resource, preview).0
+    }
+
+    fn ask_preview_with_feedback(
+        &self,
+        action: &str,
+        resource: &str,
+        preview: Option<&str>,
+    ) -> (PermissionReply, Option<String>) {
         let request = PermissionRequest::new(action, resource, preview);
         emit(
             &self.events,
@@ -599,11 +633,12 @@ impl PermissionApprover for SessionApprover {
         let decision = if let Some(i) = &self.interactive {
             i.ask_permission(&request)
         } else if let Some(l) = &self.legacy {
-            l.ask_preview(action, resource, preview).into()
+            return l.ask_preview_with_feedback(action, resource, preview);
         } else {
             ApprovalDecision::Reject
         };
         let mut persisted = None;
+        let feedback = decision.feedback().map(str::to_string);
         let reply = match &decision {
             ApprovalDecision::AllowPrefix(prefix) => {
                 persisted = self.apply_prefix(&request, prefix);
@@ -620,9 +655,10 @@ impl PermissionApprover for SessionApprover {
                 resource: resource.to_string(),
                 decision: decision.label().to_string(),
                 persisted_prefix: persisted,
+                feedback: feedback.clone(),
             },
         );
-        reply
+        (reply, feedback)
     }
 
     fn ask_question(&self, prompt: &QuestionPrompt) -> QuestionReply {

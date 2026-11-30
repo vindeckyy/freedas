@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-7WbLOjjp7/fnjgqmy8aEhnncwjJlrL8wKERtrNpOlhM='; script-src 'self' 'sha256-YGHYeZgh2YhdhypAMH+Oo46bK1JL2FhmhGbt7Redv3s='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-DLeRW3VIWVXkMj9vr8SEiCpRkxyaki4AVaL0KbbZdTg='; script-src 'self' 'sha256-BtMzm9G4Gqz3l3CFXeG/EEHpJK9fsj1ubO+vWhlJ11I='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -251,6 +251,36 @@
     border-bottom: 1px solid var(--line);
   }
   .turn:last-child { border-bottom: 0; }
+  .compaction-history {
+    margin: 8px 0 4px;
+    list-style: none;
+  }
+  .compacted-history {
+    border: 1px dashed var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+  }
+  .compacted-history > summary {
+    cursor: pointer;
+    padding: 8px 12px;
+    font: 12px/1.4 var(--mono);
+    color: var(--muted);
+  }
+  .compacted-list {
+    margin: 0;
+    padding: 0 12px 6px;
+    list-style: none;
+    border-top: 1px solid var(--line);
+    opacity: 0.8;
+  }
+  .turn.compaction-turn {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    margin: 6px 0;
+  }
   .role {
     font: 11px/1.7 var(--mono);
     color: var(--muted);
@@ -2732,77 +2762,122 @@ async function loadMessages(id) {
     transcript.append(empty);
     return;
   }
-  for (const message of messages) {
-    const turn = document.createElement("li");
-    turn.className = "turn";
-    turn.dataset.role = message.info.role;
-    const role = document.createElement("span");
-    role.className = "role";
-    role.textContent = message.info.role === "assistant" ? "freedas" : message.info.role;
-    const body = document.createElement("div");
-    body.className = "body";
-    const replyParts = [];
-    for (const part of message.parts || []) {
-      if (part.type === "text" && part.data.text) {
-        if (message.info.role === "assistant") {
-          replyParts.push(part.data.text);
-          body.append(renderMarkdown(part.data.text));
-        } else {
-          const p = document.createElement("p");
-          p.className = "text";
-          p.textContent = part.data.text;
-          body.append(p);
-        }
-      } else if (part.type === "images" && Array.isArray(part.data && part.data.images)) {
-        const gallery = renderTurnImages(part.data.images);
-        if (gallery) body.append(gallery);
-      } else if (part.type === "reasoning" && part.data.text) {
-        body.append(collapsible("reasoning", part.data.text));
-      } else if (part.type === "tool") {
-        body.append(renderToolPart(part.data));
-      } else if (part.type === "tool_result") {
-        const card = renderToolResultPart(part.data);
-        if (card) body.append(card);
-      } else if (part.type === "compaction") {
-        const p = document.createElement("p");
-        p.className = "text";
-        p.textContent = "Context compacted: " + (part.data.summary || "");
-        body.append(p);
-      }
+  let compIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isCompactionMessage(messages[i])) {
+      compIdx = i;
+      break;
     }
-    const replyText = message.info.role === "assistant" ? replyParts.join("\n\n") : "";
-    if (message.info.createdAt || replyText) {
-      const meta = document.createElement("div");
-      meta.className = "turn-meta";
-      if (message.info.createdAt) {
-        const stamp = document.createElement("span");
-        stamp.className = "stamp";
-        const bits = [new Date(message.info.createdAt).toLocaleString()];
-        if (message.info.model && message.info.model.id) {
-          const provider = message.info.model.provider ? message.info.model.provider + "/" : "";
-          bits.push(provider + message.info.model.id);
-        }
-        if (message.info.router && message.info.router.task_class) {
-          bits.push(message.info.router.task_class);
-        }
-        stamp.textContent = bits.join(" · ");
-        meta.append(stamp);
-      }
-      if (replyText) {
-        const copyBtn = document.createElement("button");
-        copyBtn.type = "button";
-        copyBtn.className = "copy-btn";
-        copyBtn.textContent = "Copy";
-        copyBtn.setAttribute("aria-label", "Copy assistant reply");
-        copyBtn.addEventListener("click", () => copyTextWithFeedback(replyText, copyBtn, "Copy"));
-        meta.append(copyBtn);
-      }
-      body.append(meta);
+  }
+  if (compIdx >= 0) {
+    const compMsg = messages[compIdx];
+    const keepId = (compMsg.info && (compMsg.info.keepFromMessageID || compMsg.info.keep_from_message_id)) || "";
+    const keepIdx = keepId ? messages.findIndex((m) => m.info && m.info.id === keepId) : -1;
+    const splitIdx = keepIdx >= 0 ? keepIdx : compIdx;
+    const compactedMsgs = messages.slice(0, splitIdx).filter((m) => !isCompactionMessage(m));
+    const keptMsgs = messages.slice(splitIdx).filter((m) => !isCompactionMessage(m));
+    if (compactedMsgs.length) {
+      const wrapLi = document.createElement("li");
+      wrapLi.className = "compaction-history";
+      const details = document.createElement("details");
+      details.className = "compacted-history";
+      const summary = document.createElement("summary");
+      summary.textContent = "Older turns compacted (" + compactedMsgs.length + " messages)";
+      const list = document.createElement("ol");
+      list.className = "compacted-list";
+      for (const m of compactedMsgs) list.append(renderTurn(m));
+      details.append(summary, list);
+      wrapLi.append(details);
+      transcript.append(wrapLi);
     }
-    turn.append(role, body);
-    transcript.append(turn);
+    transcript.append(renderTurn(compMsg, true));
+    for (const m of keptMsgs) transcript.append(renderTurn(m));
+  } else {
+    for (const message of messages) {
+      transcript.append(renderTurn(message));
+    }
   }
   transcript.scrollTop = transcript.scrollHeight;
+}
+
+function isCompactionMessage(message) {
+  return Boolean(
+    (message && message.info && message.info.compaction === true) ||
+    (message && Array.isArray(message.parts) && message.parts.some((p) => p.type === "compaction"))
+  );
+}
+
+function renderTurn(message, compactionOnly = false) {
+  const turn = document.createElement("li");
+  turn.className = compactionOnly ? "turn compaction-turn" : "turn";
+  turn.dataset.role = message.info.role;
+  const role = document.createElement("span");
+  role.className = "role";
+  role.textContent = compactionOnly
+    ? "compacted"
+    : message.info.role === "assistant" ? "freedas" : message.info.role;
+  const body = document.createElement("div");
+  body.className = "body";
+  const replyParts = [];
+  for (const part of message.parts || []) {
+    if (part.type === "text" && part.data.text) {
+      if (message.info.role === "assistant") {
+        replyParts.push(part.data.text);
+        body.append(renderMarkdown(part.data.text));
+      } else {
+        const p = document.createElement("p");
+        p.className = "text";
+        p.textContent = part.data.text;
+        body.append(p);
+      }
+    } else if (part.type === "images" && Array.isArray(part.data && part.data.images)) {
+      const gallery = renderTurnImages(part.data.images);
+      if (gallery) body.append(gallery);
+    } else if (part.type === "reasoning" && part.data.text) {
+      body.append(collapsible("reasoning", part.data.text));
+    } else if (part.type === "tool") {
+      body.append(renderToolPart(part.data));
+    } else if (part.type === "tool_result") {
+      const card = renderToolResultPart(part.data);
+      if (card) body.append(card);
+    } else if (part.type === "compaction") {
+      const p = document.createElement("p");
+      p.className = "text compaction-summary";
+      p.textContent = "Context compacted: " + (part.data.summary || "");
+      body.append(p);
+    }
+  }
+  const replyText = message.info.role === "assistant" ? replyParts.join("\n\n") : "";
+  if (message.info.createdAt || replyText) {
+    const meta = document.createElement("div");
+    meta.className = "turn-meta";
+    if (message.info.createdAt) {
+      const stamp = document.createElement("span");
+      stamp.className = "stamp";
+      const bits = [new Date(message.info.createdAt).toLocaleString()];
+      if (message.info.model && message.info.model.id) {
+        const provider = message.info.model.provider ? message.info.model.provider + "/" : "";
+        bits.push(provider + message.info.model.id);
+      }
+      if (message.info.router && message.info.router.task_class) {
+        bits.push(message.info.router.task_class);
+      }
+      stamp.textContent = bits.join(" · ");
+      meta.append(stamp);
+    }
+    if (replyText) {
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "copy-btn";
+      copyBtn.textContent = "Copy";
+      copyBtn.setAttribute("aria-label", "Copy assistant reply");
+      copyBtn.addEventListener("click", () => copyTextWithFeedback(replyText, copyBtn, "Copy"));
+      meta.append(copyBtn);
+    }
+    body.append(meta);
+  }
+  turn.append(role, body);
+  return turn;
 }
 
 function collapsible(label, text) {
@@ -5610,28 +5685,26 @@ PAGES["/mcp"] = async (root) => {
             : stateText === "error" || stateText === "failed"
               ? el("span", { class: "badge err", text: stateText })
               : badge(stateText);
-          const actionCell = scope === "global"
-            ? el("span", { class: "muted", text: "Global config" })
-            : (() => {
-              const removeBtn = el("button", {
-                type: "button",
-                class: "danger",
-                "aria-label": "Remove MCP server " + s.name,
-                text: "Remove",
-                onclick: async () => {
-                  removeBtn.disabled = true;
-                  statusMsg.textContent = "Removing " + s.name + "...";
-                  try {
-                    await api("/mcp/" + encodeURIComponent(s.name), { method: "DELETE" });
-                    await route();
-                  } catch (err) {
-                    statusMsg.textContent = "Remove failed: " + apiErrorMessage(err);
-                    removeBtn.disabled = false;
-                  }
-                },
-              });
-              return removeBtn;
-            })();
+          const isGlobal = scope === "global";
+          const removeBtn = el("button", {
+            type: "button",
+            class: "danger",
+            "aria-label": (isGlobal ? "Remove global MCP server " : "Remove MCP server ") + s.name,
+            text: isGlobal ? "Remove global" : "Remove",
+            onclick: async () => {
+              removeBtn.disabled = true;
+              statusMsg.textContent = "Removing " + s.name + (isGlobal ? " from global config" : "") + "...";
+              try {
+                const target = "/mcp/" + encodeURIComponent(s.name) + (isGlobal ? "?scope=global" : "");
+                await api(target, { method: "DELETE" });
+                await route();
+              } catch (err) {
+                statusMsg.textContent = "Remove failed: " + apiErrorMessage(err);
+                removeBtn.disabled = false;
+              }
+            },
+          });
+          const actionCell = removeBtn;
           return [
             el("code", { text: s.name }),
             badge(scope),

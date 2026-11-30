@@ -1,5 +1,6 @@
 //! Composer popups (slash commands, `@` files, `$` skills) and the Ctrl+K/L/O/M pickers.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
@@ -457,7 +458,7 @@ pub(crate) struct Picker {
     pub kind: Kind,
     pub title: &'static str,
     pub rows: Vec<Row>,
-    pub filter: String,
+    pub filter: crate::approval::TextField,
     pub selected: usize,
     /// Reasoning variants per row value (Models only).
     pub variants: std::collections::BTreeMap<String, Vec<String>>,
@@ -479,7 +480,7 @@ impl Picker {
             kind,
             title,
             rows,
-            filter: String::new(),
+            filter: crate::approval::TextField::default(),
             selected: 0,
             variants: std::collections::BTreeMap::new(),
             variant: None,
@@ -491,7 +492,7 @@ impl Picker {
     }
 
     pub(crate) fn picks(&self) -> Vec<usize> {
-        rank(&self.filter, &self.rows, self.rows.len())
+        rank(&self.filter.text, &self.rows, self.rows.len())
     }
 
     pub(crate) fn chosen(&self) -> Option<&Row> {
@@ -554,6 +555,60 @@ impl Picker {
             (index + 1).min(len - 1)
         });
     }
+
+    /// Handle navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`) and
+    /// inline filter cursor editing; returns `true` when consumed.
+    pub(crate) fn handle_key(&mut self, key: KeyEvent, default_variant: Option<&str>) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                self.follow(default_variant);
+                true
+            }
+            KeyCode::Down => {
+                let max = self.picks().len().saturating_sub(1);
+                self.selected = (self.selected + 1).min(max);
+                self.follow(default_variant);
+                true
+            }
+            KeyCode::PageUp => {
+                let picks = self.picks();
+                self.selected = clamp(&picks, self.selected).saturating_sub(10);
+                self.follow(default_variant);
+                true
+            }
+            KeyCode::PageDown => {
+                let picks = self.picks();
+                let max = picks.len().saturating_sub(1);
+                self.selected = (clamp(&picks, self.selected) + 10).min(max);
+                self.follow(default_variant);
+                true
+            }
+            KeyCode::Home if ctrl || self.filter.text.is_empty() => {
+                self.selected = 0;
+                self.follow(default_variant);
+                true
+            }
+            KeyCode::End if ctrl || self.filter.text.is_empty() => {
+                self.selected = self.picks().len().saturating_sub(1);
+                self.follow(default_variant);
+                true
+            }
+            _ => {
+                let prev_len = self.filter.text.len();
+                if self.filter.handle_key(key) {
+                    if self.filter.text.len() != prev_len {
+                        self.selected = 0;
+                        self.follow(default_variant);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
 }
 
 fn block(title: &str) -> Block<'_> {
@@ -561,34 +616,6 @@ fn block(title: &str) -> Block<'_> {
         .borders(Borders::ALL)
         .title(format!(" {title} "))
         .border_style(style::dim())
-}
-
-/// Rows for a bordered list, kept centered on `selected`.
-fn draw_rows(f: &mut Frame, area: Rect, lines: &[Line<'static>], selected: usize) {
-    let height = area.height as usize;
-    if height == 0 || lines.is_empty() {
-        return;
-    }
-    let selected = selected.min(lines.len() - 1);
-    let offset = if lines.len() <= height {
-        0
-    } else {
-        selected
-            .saturating_sub(height / 2)
-            .min(lines.len() - height)
-    };
-    let rows: Vec<Line> = lines[offset..]
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            if offset + i == selected {
-                line.clone().style(style::selected())
-            } else {
-                line.clone()
-            }
-        })
-        .collect();
-    f.render_widget(Paragraph::new(rows), area);
 }
 
 /// Compute the completion popup rectangle above `anchor`, strictly inside
@@ -644,7 +671,29 @@ fn truncate_width(s: &str, max_width: usize) -> String {
     out
 }
 
+/// Compute the viewport start offset so `selected` stays inside `[offset, offset + visible)`.
+pub(crate) fn completion_window_offset(
+    total: usize,
+    visible: usize,
+    selected: usize,
+    prev_offset: usize,
+) -> usize {
+    if total <= visible || visible == 0 {
+        return 0;
+    }
+    let sel = selected.min(total - 1);
+    let max_off = total - visible;
+    let mut off = prev_offset.min(max_off);
+    if sel < off {
+        off = sel;
+    } else if sel >= off + visible {
+        off = sel + 1 - visible;
+    }
+    off
+}
+
 /// Slash and `@` completion list, drawn just above the composer.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn draw_completion(
     f: &mut Frame,
     anchor: Rect,
@@ -652,10 +701,12 @@ pub(crate) fn draw_completion(
     picks: &[usize],
     selected: usize,
 ) {
-    draw_completion_with_hint(f, anchor, rows, picks, selected, None);
+    let mut off = 0usize;
+    draw_completion_scrollable(f, anchor, rows, picks, selected, &mut off, None);
 }
 
 /// Slash and `@` completion list with an optional border hint (e.g. file-index cap).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn draw_completion_with_hint(
     f: &mut Frame,
     anchor: Rect,
@@ -664,14 +715,44 @@ pub(crate) fn draw_completion_with_hint(
     selected: usize,
     hint: Option<&str>,
 ) {
+    let mut off = 0usize;
+    draw_completion_scrollable(f, anchor, rows, picks, selected, &mut off, hint);
+}
+
+/// Scrollable slash/`@`/`$` completion popup keeping `MENU_ROWS` as a viewport
+/// window over all ranked matches and showing a range indicator (`1-8/N`).
+pub(crate) fn draw_completion_scrollable(
+    f: &mut Frame,
+    anchor: Rect,
+    rows: &[Row],
+    picks: &[usize],
+    selected: usize,
+    scroll_offset: &mut usize,
+    hint: Option<&str>,
+) {
     if picks.is_empty() {
+        *scroll_offset = 0;
         return;
     }
     let shown = picks.len().min(MENU_ROWS);
     let Some(rect) = completion_rect(anchor, f.area(), shown) else {
         return;
     };
-    let mut block = block("Complete");
+    let inner_h = rect.height.saturating_sub(2) as usize;
+    if inner_h == 0 {
+        return;
+    }
+    let sel = clamp(picks, selected);
+    let offset = completion_window_offset(picks.len(), inner_h, sel, *scroll_offset);
+    *scroll_offset = offset;
+    let end = (offset + inner_h).min(picks.len());
+
+    let title = if picks.len() > inner_h {
+        format!("Complete ({}-{}/{})", offset + 1, end, picks.len())
+    } else {
+        "Complete".to_string()
+    };
+    let mut block = block(&title);
     if let Some(h) = hint.filter(|s| !s.is_empty())
         && rect.width >= 20
     {
@@ -681,33 +762,38 @@ pub(crate) fn draw_completion_with_hint(
     }
     let inner = block.inner(rect);
     let max_w = inner.width as usize;
-    let lines: Vec<Line> = picks
+    let lines: Vec<Line> = picks[offset..end]
         .iter()
-        .take(shown)
-        .map(|&i| {
+        .enumerate()
+        .map(|(rel, &i)| {
             let row = &rows[i];
-            if row.detail.is_empty() || max_w == 0 {
-                return Line::from(truncate_width(&row.display, max_w));
-            }
-            let disp = truncate_width(&row.display, max_w);
-            let disp_w = UnicodeWidthStr::width(disp.as_str());
-            let rem = max_w.saturating_sub(disp_w + 2);
-            if rem < 4 {
-                Line::from(disp)
+            let mut line = if row.detail.is_empty() || max_w == 0 {
+                Line::from(truncate_width(&row.display, max_w))
             } else {
-                Line::from(vec![
-                    Span::raw(disp),
-                    Span::styled(
-                        format!("  {}", truncate_width(&row.detail, rem)),
-                        style::dim(),
-                    ),
-                ])
+                let disp = truncate_width(&row.display, max_w);
+                let disp_w = UnicodeWidthStr::width(disp.as_str());
+                let rem = max_w.saturating_sub(disp_w + 2);
+                if rem < 4 {
+                    Line::from(disp)
+                } else {
+                    Line::from(vec![
+                        Span::raw(disp),
+                        Span::styled(
+                            format!("  {}", truncate_width(&row.detail, rem)),
+                            style::dim(),
+                        ),
+                    ])
+                }
+            };
+            if offset + rel == sel {
+                line = line.style(style::selected());
             }
+            line
         })
         .collect();
     f.render_widget(Clear, rect);
     f.render_widget(block, rect);
-    draw_rows(f, inner, &lines, clamp(picks, selected));
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Non-interactive loading placeholder for `@` completion while the background
@@ -782,9 +868,23 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
         picks.len().min(10)
     };
     let height = list_rows as u16 + 3 + footer;
+    let sel = clamp(&picks, picker.selected);
+    let list_h = (list_rows).min(area.height as usize);
+    let offset = if picks.len() <= list_rows {
+        0
+    } else {
+        sel.saturating_sub(list_rows / 2)
+            .min(picks.len().saturating_sub(list_rows))
+    };
+    let end = (offset + list_rows).min(picks.len());
+    let title = if picks.len() > list_rows && list_h > 0 {
+        format!("{} ({}-{}/{})", picker.title, offset + 1, end, picks.len())
+    } else {
+        picker.title.to_string()
+    };
     let rect = crate::view::centered(area, 80, height);
     f.render_widget(Clear, rect);
-    let block = block(picker.title);
+    let block = block(&title);
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     if inner.height == 0 {
@@ -797,34 +897,35 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
     ])
     .areas(inner);
     let keep = input_area.width.saturating_sub(4).max(1) as usize;
-    let shown: String = picker
-        .filter
-        .chars()
-        .rev()
-        .take(keep)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let (before, after, _) = picker.filter.visible_parts(keep);
     let input = Line::from(vec![
         Span::styled("> ", style::accent()),
-        Span::raw(shown),
+        Span::raw(before),
         Span::styled("▏", style::dim()),
+        Span::raw(after),
     ]);
     f.render_widget(Paragraph::new(input), input_area);
     if picks.is_empty() {
         if list_area.height > 0 {
             f.render_widget(Paragraph::new(empty_lines), list_area);
         }
-    } else {
+    } else if list_area.height > 0 {
+        let vis_h = list_area.height as usize;
+        let vis_offset = if picks.len() <= vis_h {
+            0
+        } else {
+            sel.saturating_sub(vis_h / 2).min(picks.len() - vis_h)
+        };
+        let vis_end = (vis_offset + vis_h).min(picks.len());
         let show_dot = picker.kind == Kind::Permissions
             || picker.kind == Kind::Agents
             || picker.kind == Kind::Mcp
             || picker.active.is_some()
             || !picker.active_values.is_empty();
-        let lines: Vec<Line> = picks
+        let lines: Vec<Line> = picks[vis_offset..vis_end]
             .iter()
-            .map(|&i| {
+            .enumerate()
+            .map(|(rel, &i)| {
                 let row = &picker.rows[i];
                 let mut spans = Vec::new();
                 if show_dot {
@@ -839,10 +940,15 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
                 if !row.detail.is_empty() {
                     spans.push(Span::styled(format!("  {}", row.detail), style::dim()));
                 }
-                Line::from(spans)
+                let line = Line::from(spans);
+                if vis_offset + rel == sel {
+                    line.style(style::selected())
+                } else {
+                    line
+                }
             })
             .collect();
-        draw_rows(f, list_area, &lines, clamp(&picks, picker.selected));
+        f.render_widget(Paragraph::new(lines), list_area);
     }
     match picker.kind {
         Kind::Models => {
@@ -1364,5 +1470,126 @@ mod tests {
         assert_eq!(p2, rank("corelib", &rows, 8));
         assert_eq!(p1, vec![0]);
         assert_eq!(p2, vec![1]);
+    }
+
+    #[test]
+    fn draw_completion_scrollable_tracks_selection_beyond_eight_items() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        let rows: Vec<Row> = (0..15)
+            .map(|i| {
+                row(
+                    format!("item-{i:02}"),
+                    format!("item-{i:02}"),
+                    format!("item-{i:02}"),
+                )
+            })
+            .collect();
+        let picks: Vec<usize> = (0..15).collect();
+
+        let render_sel =
+            |term: &mut Terminal<TestBackend>, sel: usize, mut off: usize| -> (String, usize) {
+                term.draw(|f| {
+                    let anchor = Rect::new(0, 14, 90, 3);
+                    draw_completion_scrollable(f, anchor, &rows, &picks, sel, &mut off, None);
+                })
+                .unwrap();
+                let text: String = term
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                (text, off)
+            };
+
+        let (top_text, off0) = render_sel(&mut terminal, 0, 0);
+        assert_eq!(off0, 0);
+        assert!(top_text.contains("Complete (1-8/15)"), "{top_text}");
+        assert!(top_text.contains("item-00"), "{top_text}");
+        assert!(!top_text.contains("item-14"), "{top_text}");
+
+        let (mid_text, off1) = render_sel(&mut terminal, 10, off0);
+        assert_eq!(off1, 3);
+        assert!(mid_text.contains("Complete (4-11/15)"), "{mid_text}");
+        assert!(mid_text.contains("item-10"), "{mid_text}");
+
+        let (bot_text, off2) = render_sel(&mut terminal, 14, off1);
+        assert_eq!(off2, 7);
+        assert!(bot_text.contains("Complete (8-15/15)"), "{bot_text}");
+        assert!(bot_text.contains("item-14"), "{bot_text}");
+        assert!(!bot_text.contains("item-00"), "{bot_text}");
+    }
+
+    #[test]
+    fn picker_supports_paging_home_end_and_midstring_filter_cursor() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let kev = |code: KeyCode, mods: KeyModifiers| KeyEvent::new(code, mods);
+        let rows: Vec<Row> = (0..25)
+            .map(|i| {
+                row(
+                    format!("opt-{i:02}"),
+                    format!("Option {i:02}"),
+                    format!("opt-{i:02}"),
+                )
+            })
+            .collect();
+        let mut picker = Picker::new(Kind::Agents, "Agents", rows);
+
+        assert!(picker.handle_key(kev(KeyCode::PageDown, KeyModifiers::NONE), None));
+        assert_eq!(picker.selected, 10);
+        assert!(picker.handle_key(kev(KeyCode::End, KeyModifiers::NONE), None));
+        assert_eq!(picker.selected, 24);
+        assert!(picker.handle_key(kev(KeyCode::PageUp, KeyModifiers::NONE), None));
+        assert_eq!(picker.selected, 14);
+        assert!(picker.handle_key(kev(KeyCode::Home, KeyModifiers::NONE), None));
+        assert_eq!(picker.selected, 0);
+
+        for c in "ac".chars() {
+            assert!(picker.handle_key(kev(KeyCode::Char(c), KeyModifiers::NONE), None));
+        }
+        assert!(picker.handle_key(kev(KeyCode::Left, KeyModifiers::NONE), None));
+        assert!(picker.handle_key(kev(KeyCode::Char('b'), KeyModifiers::NONE), None));
+        assert_eq!(picker.filter.text, "abc");
+        assert_eq!(picker.filter.cursor, 2);
+
+        // Ctrl+End moves list selection when filter is non-empty; plain Home moves filter cursor.
+        picker.filter = "".into();
+        assert!(picker.handle_key(kev(KeyCode::Char('a'), KeyModifiers::NONE), None));
+        assert!(picker.handle_key(kev(KeyCode::Char('c'), KeyModifiers::NONE), None));
+        assert!(picker.handle_key(kev(KeyCode::Left, KeyModifiers::NONE), None));
+        picker.filter.text = "opt".into();
+        picker.filter.cursor = 2;
+        assert!(picker.handle_key(kev(KeyCode::End, KeyModifiers::CONTROL), None));
+        assert_eq!(picker.selected, 24);
+        assert!(picker.handle_key(kev(KeyCode::Home, KeyModifiers::NONE), None));
+        assert_eq!(picker.filter.cursor, 0);
+        assert!(picker.handle_key(kev(KeyCode::Right, KeyModifiers::NONE), None));
+        assert!(picker.handle_key(kev(KeyCode::Char('X'), KeyModifiers::NONE), None));
+        assert_eq!(picker.filter.text, "oXpt");
+
+        picker.filter = crate::approval::TextField {
+            text: "opt".into(),
+            cursor: 1,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal
+            .draw(|f| draw_picker(f, f.area(), &picker))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("> o▏pt"), "{screen}");
+        assert!(screen.contains("(1-10/25)"), "{screen}");
     }
 }

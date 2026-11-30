@@ -263,6 +263,15 @@ pub trait PermissionApprover: Send + Sync + std::fmt::Debug {
     fn ask_preview(&self, action: &str, resource: &str, _preview: Option<&str>) -> PermissionReply {
         self.ask(action, resource)
     }
+    /// Like `ask_preview`, also returning optional user rejection feedback when denied.
+    fn ask_preview_with_feedback(
+        &self,
+        action: &str,
+        resource: &str,
+        preview: Option<&str>,
+    ) -> (PermissionReply, Option<String>) {
+        (self.ask_preview(action, resource, preview), None)
+    }
     /// Ask a structured question; defaults to passing serialized JSON payload via
     /// `ask_preview` so plain Approve/Deny approvers remain compatible.
     fn ask_question(&self, prompt: &QuestionPrompt) -> QuestionReply {
@@ -1007,7 +1016,9 @@ fn finish(
                 return Ok(());
             }
             if let Some(approver) = &ctx.approver {
-                return match approver.ask_preview(&ask_for.0, &ask_for.1, preview) {
+                let (reply, feedback) =
+                    approver.ask_preview_with_feedback(&ask_for.0, &ask_for.1, preview);
+                return match reply {
                     PermissionReply::Once => Ok(()),
                     PermissionReply::Always => {
                         // Broad patterns never become global allows; treat as once.
@@ -1025,10 +1036,17 @@ fn finish(
                         approver.remember(&ask_for.0, &ask_for.1);
                         Ok(())
                     }
-                    PermissionReply::Reject => Err(FreedasError::PermissionDenied {
-                        action: ask_for.0,
-                        resource: ask_for.1,
-                    }),
+                    PermissionReply::Reject => {
+                        let resource =
+                            match feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                Some(fb) => format!("{} (denied with feedback: {fb})", ask_for.1),
+                                None => ask_for.1,
+                            };
+                        Err(FreedasError::PermissionDenied {
+                            action: ask_for.0,
+                            resource,
+                        })
+                    }
                 };
             }
             Err(FreedasError::PermissionAsked {
@@ -6622,5 +6640,47 @@ EOF\n";
             "oversized minified line not capped: {} bytes",
             out.content.len()
         );
+    }
+
+    #[test]
+    fn ask_preview_with_feedback_propagates_deny_reason_to_permission_denied() {
+        #[derive(Debug)]
+        struct FeedbackApprover;
+        impl PermissionApprover for FeedbackApprover {
+            fn ask(&self, _action: &str, _resource: &str) -> PermissionReply {
+                PermissionReply::Reject
+            }
+            fn ask_preview_with_feedback(
+                &self,
+                _action: &str,
+                _resource: &str,
+                _preview: Option<&str>,
+            ) -> (PermissionReply, Option<String>) {
+                (PermissionReply::Reject, Some("use rg instead".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        c.approver = Some(std::sync::Arc::new(FeedbackApprover));
+        let err = finish(
+            &c,
+            freedas_permission::Effect::Ask,
+            ("bash".into(), "grep foo .".into()),
+            Some("grep foo ."),
+            false,
+            false,
+        )
+        .expect_err("expected denied error");
+        match err {
+            FreedasError::PermissionDenied { action, resource } => {
+                assert_eq!(action, "bash");
+                assert!(
+                    resource.contains("denied with feedback: use rg instead"),
+                    "got {resource}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

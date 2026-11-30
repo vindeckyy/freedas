@@ -133,6 +133,18 @@ pub(crate) struct TextField {
     pub cursor: usize,
 }
 
+impl From<&str> for TextField {
+    fn from(s: &str) -> Self {
+        Self::with_text(s)
+    }
+}
+
+impl From<String> for TextField {
+    fn from(s: String) -> Self {
+        Self::with_text(s)
+    }
+}
+
 impl TextField {
     pub(crate) fn with_text(text: impl Into<String>) -> Self {
         let text = text.into();
@@ -800,10 +812,34 @@ fn extract_schema_fields(schema: &serde_json::Value) -> Vec<ElicitationField> {
     fields
 }
 
+/// Scrollable permission approval state with optional deny-with-feedback input.
+#[derive(Debug, Clone)]
+pub(crate) struct PermissionModalState {
+    pub request: PermissionRequest,
+    pub scroll: usize,
+    pub last_max_scroll: std::cell::Cell<usize>,
+    pub feedback_active: bool,
+    pub feedback: TextField,
+    pub notice: Option<String>,
+}
+
+impl PermissionModalState {
+    pub(crate) fn new(request: PermissionRequest) -> Self {
+        Self {
+            request,
+            scroll: 0,
+            last_max_scroll: std::cell::Cell::new(0),
+            feedback_active: false,
+            feedback: TextField::default(),
+            notice: None,
+        }
+    }
+}
+
 /// UI state for a single [`ApprovalRequest`] (usable standalone or via [`ApprovalModal`]).
 #[derive(Debug, Clone)]
 pub(crate) enum ApprovalState {
-    Permission(PermissionRequest),
+    Permission(PermissionModalState),
     Question(QuestionState),
     Elicitation(ElicitationState),
 }
@@ -811,7 +847,9 @@ pub(crate) enum ApprovalState {
 impl ApprovalState {
     pub(crate) fn from_request(req: &ApprovalRequest) -> Self {
         match req {
-            ApprovalRequest::Permission(p) => Self::Permission(p.clone()),
+            ApprovalRequest::Permission(p) => {
+                Self::Permission(PermissionModalState::new(p.clone()))
+            }
             ApprovalRequest::Question(q) => Self::Question(QuestionState::new(q.clone())),
             ApprovalRequest::Elicitation(e) => Self::Elicitation(ElicitationState::new(e.clone())),
         }
@@ -827,10 +865,72 @@ impl ApprovalState {
             return None;
         }
         match self {
-            Self::Permission(req) => {
+            Self::Permission(state) => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                if state.feedback_active {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Tab => {
+                            state.feedback_active = false;
+                            state.notice = None;
+                        }
+                        KeyCode::Enter => {
+                            let fb = state.feedback.text.trim();
+                            if fb.is_empty() {
+                                state.notice = Some(
+                                    "Enter feedback for the model, or Esc to go back".to_string(),
+                                );
+                            } else {
+                                return Some(ApprovalResponse::Permission(
+                                    ApprovalDecision::RejectWithFeedback(fb.to_string()),
+                                ));
+                            }
+                        }
+                        _ => {
+                            if state.feedback.handle_key(key) {
+                                state.notice = None;
+                            }
+                        }
+                    }
+                    return None;
+                }
                 if key.code == KeyCode::Esc {
                     return Some(ApprovalResponse::Permission(ApprovalDecision::Reject));
+                }
+                if !ctrl && !alt {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            state.scroll = state.scroll.saturating_sub(1);
+                            return None;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            state.scroll = state
+                                .scroll
+                                .saturating_add(1)
+                                .min(state.last_max_scroll.get());
+                            return None;
+                        }
+                        KeyCode::PageUp => {
+                            state.scroll = state.scroll.saturating_sub(8);
+                            return None;
+                        }
+                        KeyCode::PageDown => {
+                            state.scroll = state
+                                .scroll
+                                .saturating_add(8)
+                                .min(state.last_max_scroll.get());
+                            return None;
+                        }
+                        KeyCode::Home => {
+                            state.scroll = 0;
+                            return None;
+                        }
+                        KeyCode::End => {
+                            state.scroll = state.last_max_scroll.get();
+                            return None;
+                        }
+                        _ => {}
+                    }
                 }
                 let is_decision = matches!(
                     key.code,
@@ -838,18 +938,30 @@ impl ApprovalState {
                         | KeyCode::Char('A')
                         | KeyCode::Char('p')
                         | KeyCode::Char('d')
+                        | KeyCode::Char('f')
+                        | KeyCode::Char('n')
                         | KeyCode::Char('1')
                         | KeyCode::Char('2')
                         | KeyCode::Char('3')
                         | KeyCode::Char('4')
+                        | KeyCode::Tab
                 );
                 if now.saturating_duration_since(shown_at) < KEYPRESS_GUARD && is_decision && !ctrl
                 {
                     return None;
                 }
-                if ctrl {
+                if ctrl || alt {
                     return None;
                 }
+                if matches!(
+                    key.code,
+                    KeyCode::Char('f') | KeyCode::Char('n') | KeyCode::Tab
+                ) {
+                    state.feedback_active = true;
+                    state.notice = None;
+                    return None;
+                }
+                let req = &state.request;
                 let is_unsandboxed = req.action == "bash_unsandboxed";
                 let decision = match key.code {
                     KeyCode::Char('a') | KeyCode::Char('1') => Some(ApprovalDecision::Once),
@@ -875,15 +987,19 @@ impl ApprovalState {
 
     pub(crate) fn footer_hint(&self) -> &'static str {
         match self {
-            Self::Permission(req) => {
+            Self::Permission(state) => {
+                if state.feedback_active {
+                    return "Type feedback · Enter deny with feedback · Esc/Tab back";
+                }
+                let req = &state.request;
                 if req.action == "bash_unsandboxed" {
                     "a/1 retry unsandboxed · d/4/Esc deny"
                 } else if !req.can_remember() {
-                    "a/1 allow once · d/4/Esc deny"
+                    "a/1 allow once · d/4/Esc deny · f feedback"
                 } else if req.can_allow_prefix() {
-                    "a/1 allow once · A/2 always · p/3 allow prefix · d/4/Esc deny"
+                    "a/1 allow once · A/2 always · p/3 allow prefix · d/4/Esc deny · f feedback"
                 } else {
-                    "a/1 allow once · A/2 always · d/4/Esc deny"
+                    "a/1 allow once · A/2 always · d/4/Esc deny · f feedback"
                 }
             }
             Self::Question(state) => {
@@ -915,7 +1031,7 @@ impl ApprovalState {
 
     pub(crate) fn draw(&self, f: &mut Frame, area: Rect) {
         match self {
-            Self::Permission(req) => draw_permission_modal(f, area, req),
+            Self::Permission(state) => draw_permission_modal(f, area, state),
             Self::Question(state) => draw_question_modal(f, area, state),
             Self::Elicitation(state) => draw_elicitation_modal(f, area, state),
         }
@@ -1101,6 +1217,15 @@ fn summarize_resolution(req: &ApprovalRequest, resp: &ApprovalResponse) -> Resol
                         rejected: true,
                         remember: None,
                     },
+                    ApprovalDecision::RejectWithFeedback(fb) => ResolvedSummary {
+                        summary: format!(
+                            "denied unsandboxed retry ({}): {resource}",
+                            truncate_display(&sanitize_text(fb), 48)
+                        ),
+                        cancel_run: false,
+                        rejected: true,
+                        remember: None,
+                    },
                     ApprovalDecision::Once
                     | ApprovalDecision::Always
                     | ApprovalDecision::AllowPrefix(_) => ResolvedSummary {
@@ -1142,6 +1267,15 @@ fn summarize_resolution(req: &ApprovalRequest, resp: &ApprovalResponse) -> Resol
                 },
                 ApprovalDecision::Reject => ResolvedSummary {
                     summary: format!("denied: {action} {resource}"),
+                    cancel_run: false,
+                    rejected: true,
+                    remember: None,
+                },
+                ApprovalDecision::RejectWithFeedback(fb) => ResolvedSummary {
+                    summary: format!(
+                        "denied ({}): {action} {resource}",
+                        truncate_display(&sanitize_text(fb), 48)
+                    ),
                     cancel_run: false,
                     rejected: true,
                     remember: None,
@@ -1259,10 +1393,11 @@ fn danger_warning_box(reason: &str, box_width: usize) -> Vec<Line<'static>> {
     out
 }
 
-fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
+fn draw_permission_modal(f: &mut Frame, area: Rect, state: &PermissionModalState) {
     if area.width < 4 || area.height < 4 {
         return;
     }
+    let req = &state.request;
     let is_unsandboxed = req.action == "bash_unsandboxed";
     let has_preview = req.preview.is_some();
     let has_danger = req.danger_reason.is_some();
@@ -1325,41 +1460,14 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         } else {
             safe_preview.as_str()
         };
-        let rows: Vec<&str> = stripped_preview.lines().collect();
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             if is_unsandboxed { "Details" } else { "Preview" },
             style::accent(),
         ));
-        const HEAD: usize = 6;
-        const TAIL: usize = 5;
-        if rows.len() <= HEAD + TAIL + 1 {
-            for row in &rows {
-                for wrapped in wrap_words(row, content_width) {
-                    lines.push(preview_row(&wrapped));
-                }
-            }
-        } else {
-            for row in &rows[..HEAD] {
-                for wrapped in wrap_words(row, content_width) {
-                    lines.push(preview_row(&wrapped));
-                }
-            }
-            let hidden = rows.len() - HEAD - TAIL;
-            let warn = rows[HEAD..rows.len() - TAIL]
-                .iter()
-                .any(|r| r.starts_with('-'));
-            lines.push(Line::styled(
-                format!(
-                    "… {hidden} hidden line(s){} …",
-                    if warn { " (includes deletions)" } else { "" }
-                ),
-                style::warning(),
-            ));
-            for row in &rows[rows.len() - TAIL..] {
-                for wrapped in wrap_words(row, content_width) {
-                    lines.push(preview_row(&wrapped));
-                }
+        for row in stripped_preview.lines() {
+            for wrapped in wrap_words(row, content_width) {
+                lines.push(preview_row(&wrapped));
             }
         }
     } else if action == "bash" && !has_danger {
@@ -1396,7 +1504,29 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         + "   [d] Deny".len();
 
     let mut consent: Vec<Line> = Vec::new();
-    if is_unsandboxed {
+    let mut feedback_cursor: Option<(usize, usize)> = None;
+    if state.feedback_active {
+        let prefix = "Feedback> ";
+        let avail = content_width.saturating_sub(prefix.len()).max(1);
+        let (before, after, col) = state.feedback.visible_parts(avail);
+        feedback_cursor = Some((consent.len(), prefix.len() + col));
+        consent.push(Line::from(vec![
+            Span::styled(prefix, style::accent().add_modifier(Modifier::BOLD)),
+            Span::raw(before),
+            Span::styled("▏", style::accent()),
+            Span::raw(after),
+        ]));
+        if let Some(notice) = &state.notice {
+            consent.push(Line::styled(
+                truncate_display(notice, content_width),
+                style::warning(),
+            ));
+        }
+        consent.push(Line::styled(
+            truncate_display("Enter deny with feedback · Esc/Tab back", content_width),
+            style::dim(),
+        ));
+    } else if is_unsandboxed {
         consent.push(Line::from(vec![
             Span::styled(
                 "[a] Retry unsandboxed",
@@ -1404,9 +1534,14 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
             ),
             Span::raw("   "),
             Span::styled("[d] Deny", style::error().add_modifier(Modifier::BOLD)),
+            Span::raw("   "),
+            Span::styled("[f] Feedback", style::dim()),
         ]));
         consent.push(Line::styled(
-            truncate_display("1 retry unsandboxed · 4/Esc deny", content_width),
+            truncate_display(
+                "1 retry unsandboxed · 4/Esc deny · f feedback",
+                content_width,
+            ),
             style::dim(),
         ));
         consent.push(Line::styled(
@@ -1417,7 +1552,31 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
             style::dim(),
         ));
     } else {
-        if single_line_actions_len <= content_width {
+        if single_line_actions_len + "   [f] Feedback".len() <= content_width {
+            let mut action_spans = vec![
+                Span::styled(
+                    "[a] Allow once",
+                    style::success().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("   "),
+                Span::styled(always_label, always_style),
+            ];
+            if let Some(prefix_words) = &prefix_display {
+                action_spans.push(Span::raw("   "));
+                action_spans.push(Span::styled(
+                    format!("[p] Allow prefix ({prefix_words})"),
+                    style::accent().add_modifier(Modifier::BOLD),
+                ));
+            }
+            action_spans.push(Span::raw("   "));
+            action_spans.push(Span::styled(
+                "[d] Deny",
+                style::error().add_modifier(Modifier::BOLD),
+            ));
+            action_spans.push(Span::raw("   "));
+            action_spans.push(Span::styled("[f] Feedback", style::dim()));
+            consent.push(Line::from(action_spans));
+        } else if single_line_actions_len <= content_width {
             let mut action_spans = vec![
                 Span::styled(
                     "[a] Allow once",
@@ -1459,11 +1618,11 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         }
 
         let key_hint = if !req.can_remember() {
-            "1 allow once · 4/Esc deny"
+            "1 allow once · 4/Esc deny · f feedback"
         } else if req.can_allow_prefix() {
-            "1 allow once · 2 always · 3 allow prefix · 4/Esc deny"
+            "1 allow once · 2 always · 3 allow prefix · 4/Esc deny · f feedback"
         } else {
-            "1 allow once · 2 always · 4/Esc deny"
+            "1 allow once · 2 always · 4/Esc deny · f feedback"
         };
         let note_line = if req.action == "mcp_trust" {
             "always saves this server approval hash to trusted_mcp.json"
@@ -1488,7 +1647,19 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         .saturating_add(4)
         .min(area.height);
     let rect = centered(area, width, desired_h);
-    let block = if has_danger {
+    let inner_h = rect.height.saturating_sub(2);
+    let ch = consent_h.min(inner_h);
+    let content_h = inner_h.saturating_sub(ch + 1);
+    let total_lines = lines.len();
+    let max_scroll = if content_h > 0 {
+        total_lines.saturating_sub(content_h as usize)
+    } else {
+        0
+    };
+    state.last_max_scroll.set(max_scroll);
+    let skip = state.scroll.min(max_scroll);
+
+    let mut block = if has_danger {
         Block::new()
             .borders(Borders::ALL)
             .title(" Permission (Danger) ")
@@ -1498,6 +1669,15 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
     } else {
         overlay_block("Permission")
     };
+    if max_scroll > 0 && content_h > 0 && rect.width >= 24 {
+        let end = (skip + content_h as usize).min(total_lines);
+        let label = truncate_display(
+            &format!("lines {}-{end}/{total_lines} · Up/Down scroll", skip + 1),
+            rect.width.saturating_sub(4) as usize,
+        );
+        block =
+            block.title_bottom(Line::styled(format!(" {label} "), style::dim()).right_aligned());
+    }
     let inner = block.inner(rect);
 
     // Clear BEFORE rendering border and content so nothing overwrites our widgets.
@@ -1507,8 +1687,6 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         return;
     }
 
-    let ch = consent_h.min(inner.height);
-    let content_h = inner.height.saturating_sub(ch + 1);
     let content_area = Rect {
         height: content_h,
         ..inner
@@ -1520,21 +1698,22 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
     };
 
     if content_h > 0 {
-        let skip = lines.len().saturating_sub(content_h as usize);
-        let visible: Vec<Line> = lines.into_iter().skip(skip).collect();
-        if skip > 0 && !visible.is_empty() {
-            let trimmed = std::iter::once(Line::styled(
-                format!("… {skip} line(s) above"),
-                style::dim(),
-            ))
-            .chain(visible.into_iter().skip(1))
-            .collect::<Vec<_>>();
-            f.render_widget(Paragraph::new(trimmed), content_area);
-        } else {
-            f.render_widget(Paragraph::new(visible), content_area);
-        }
+        let end = (skip + content_h as usize).min(total_lines);
+        let visible: Vec<Line> = lines.into_iter().skip(skip).take(end - skip).collect();
+        f.render_widget(Paragraph::new(visible), content_area);
     }
     f.render_widget(Paragraph::new(consent), consent_area);
+
+    if let Some((row_rel, col)) = feedback_cursor
+        && (row_rel as u16) < consent_area.height
+    {
+        let cx = consent_area
+            .x
+            .saturating_add(col as u16)
+            .min(consent_area.x + consent_area.width.saturating_sub(1));
+        let cy = consent_area.y + row_rel as u16;
+        f.set_cursor_position((cx, cy));
+    }
 }
 
 fn draw_question_modal(f: &mut Frame, area: Rect, state: &QuestionState) {
@@ -2420,5 +2599,62 @@ mod tests {
         assert!(outcome.remember.is_none());
         assert!(!outcome.rejected);
         assert_eq!(handle.join().unwrap(), ApprovalDecision::Always);
+    }
+
+    #[test]
+    fn approval_modal_scrolls_long_preview_and_rejects_with_feedback() {
+        let preview = (1..=30)
+            .map(|i| format!("line-{i:02}: echo step-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (approver, rx) = channel_approver();
+        let handle = std::thread::spawn(move || {
+            let req = PermissionRequest::new("bash", "script.sh", Some(&preview));
+            approver.ask_permission(&req)
+        });
+        let mut modal = ApprovalModal::new();
+        let t0 = Instant::now();
+        modal.enqueue_at(rx.recv().unwrap(), t0);
+
+        let top = render_modal(&modal, 90, 22);
+        assert!(top.contains("line-01: echo step-1"), "{top}");
+        assert!(!top.contains("line-30: echo step-30"), "{top}");
+        assert!(top.contains("lines 1-"), "{top}");
+
+        let past = t0 + Duration::from_millis(350);
+        modal.handle_key_at(key(KeyCode::End), past);
+        let bottom = render_modal(&modal, 90, 22);
+        assert!(bottom.contains("line-30: echo step-30"), "{bottom}");
+        assert!(bottom.contains("/35"), "{bottom}");
+
+        // Enter feedback mode via 'f', edit mid-string, and submit with Enter.
+        assert!(
+            modal
+                .handle_key_at(key(KeyCode::Char('f')), past)
+                .outcome
+                .is_none()
+        );
+        for c in "use cargo tst".chars() {
+            modal.handle_key_at(key(KeyCode::Char(c)), past);
+        }
+        modal.handle_key_at(key(KeyCode::Left), past);
+        modal.handle_key_at(key(KeyCode::Left), past);
+        modal.handle_key_at(key(KeyCode::Char('e')), past);
+        let fb_render = render_modal(&modal, 90, 22);
+        assert!(fb_render.contains("Feedback>"), "{fb_render}");
+        assert!(fb_render.contains("use cargo te▏st"), "{fb_render}");
+
+        let res = modal.handle_key_at(key(KeyCode::Enter), past);
+        let outcome = res.outcome.expect("deny-with-feedback outcome");
+        assert!(outcome.rejected);
+        assert!(
+            outcome.summary.contains("use cargo test"),
+            "{}",
+            outcome.summary
+        );
+        assert_eq!(
+            handle.join().unwrap(),
+            ApprovalDecision::RejectWithFeedback("use cargo test".into())
+        );
     }
 }

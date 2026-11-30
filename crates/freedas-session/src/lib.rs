@@ -544,7 +544,7 @@ impl Runner {
                     ApprovalDecision::Once | ApprovalDecision::AllowPrefix(_) => {
                         allow = true;
                     }
-                    ApprovalDecision::Reject => {
+                    ApprovalDecision::Reject | ApprovalDecision::RejectWithFeedback(_) => {
                         eprintln!("mcp {name}: untrusted project server rejected by user");
                         continue;
                     }
@@ -3134,6 +3134,7 @@ impl Runner {
                             }
                         };
                         let mut retry_denied = false;
+                        let mut retry_feedback: Option<String> = None;
                         if let Ok(ref out) = executed {
                             match check_sandbox_retry_approval(
                                 name,
@@ -3159,6 +3160,10 @@ impl Runner {
                                 SandboxRetryDecision::Denied => {
                                     retry_denied = true;
                                 }
+                                SandboxRetryDecision::DeniedWithFeedback(fb) => {
+                                    retry_denied = true;
+                                    retry_feedback = Some(fb);
+                                }
                             }
                         }
                         duration_ms = Some(t0.elapsed().as_millis() as u64);
@@ -3178,10 +3183,16 @@ impl Runner {
                                     "kind": out.metadata.get("kind"),
                                     "files": out.metadata.get("files"),
                                 }));
-                                result_text = format!(
-                                    "{}\npermission denied: unsandboxed retry declined for `{cmd}`",
-                                    out.content
-                                );
+                                result_text = match retry_feedback {
+                                    Some(fb) => format!(
+                                        "{}\npermission denied: unsandboxed retry declined for `{cmd}` (user feedback: {fb})",
+                                        out.content
+                                    ),
+                                    None => format!(
+                                        "{}\npermission denied: unsandboxed retry declined for `{cmd}`",
+                                        out.content
+                                    ),
+                                };
                             }
                             Ok(out) => {
                                 ok = true;
@@ -3492,7 +3503,10 @@ impl Runner {
                 let preview = rendered.chars().take(2000).collect::<String>();
                 let request =
                     PermissionRequest::new("skill", name.as_str(), Some(preview.as_str()));
-                !matches!(i.ask_permission(&request), ApprovalDecision::Reject)
+                !matches!(
+                    i.ask_permission(&request),
+                    ApprovalDecision::Reject | ApprovalDecision::RejectWithFeedback(_)
+                )
             } else if let Some(a) = approver.as_ref() {
                 let preview = rendered.chars().take(2000).collect::<String>();
                 matches!(
@@ -4835,6 +4849,7 @@ async fn prompt_project_mcp_trust(
             resource: name.to_string(),
             decision: decision.label().into(),
             persisted_prefix: None,
+            feedback: decision.feedback().map(str::to_string),
         },
     );
     decision
@@ -6043,6 +6058,7 @@ enum SandboxRetryDecision {
     NotApplicable,
     Approved(Box<ToolContext>),
     Denied,
+    DeniedWithFeedback(String),
 }
 
 fn check_sandbox_retry_approval(
@@ -6070,15 +6086,18 @@ fn check_sandbox_retry_approval(
     };
     let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
     let preview = format!("Retry unsandboxed?\n{reason}");
-    match approver.ask_preview("bash_unsandboxed", cmd, Some(&preview)) {
-        freedas_tools::PermissionReply::Once | freedas_tools::PermissionReply::Always => {
+    match approver.ask_preview_with_feedback("bash_unsandboxed", cmd, Some(&preview)) {
+        (freedas_tools::PermissionReply::Once | freedas_tools::PermissionReply::Always, _) => {
             let mut retry_ctx = call_ctx.clone();
             retry_ctx.sandbox = false;
             retry_ctx.auto = true;
             retry_ctx.manual = false;
             SandboxRetryDecision::Approved(Box::new(retry_ctx))
         }
-        freedas_tools::PermissionReply::Reject => SandboxRetryDecision::Denied,
+        (freedas_tools::PermissionReply::Reject, Some(fb)) if !fb.trim().is_empty() => {
+            SandboxRetryDecision::DeniedWithFeedback(fb.trim().to_string())
+        }
+        (freedas_tools::PermissionReply::Reject, _) => SandboxRetryDecision::Denied,
     }
 }
 

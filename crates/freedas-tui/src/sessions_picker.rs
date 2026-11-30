@@ -260,62 +260,33 @@ impl SessionsPicker {
 
     /// Re-query the database for the current scope, archive mode, sort, search, and page.
     pub(crate) fn refresh(&mut self, db: &Db) {
-        let mut filter = self.build_filter();
-        match self.sort {
-            SessionSort::Updated => match db.query_sessions(&filter) {
-                Ok(mut rows) => {
-                    self.has_next_page = rows.len() > PAGE_SIZE;
-                    rows.truncate(PAGE_SIZE);
-                    if rows.is_empty() && self.page > 0 {
-                        // If the last row on a later page was deleted/archived, step back one page.
-                        self.page -= 1;
-                        let retry = self.build_filter();
-                        if let Ok(mut prev_rows) = db.query_sessions(&retry) {
-                            self.has_next_page = prev_rows.len() > PAGE_SIZE;
-                            prev_rows.truncate(PAGE_SIZE);
-                            rows = prev_rows;
-                        }
-                    }
-                    self.sessions = rows;
-                    self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
-                }
-                Err(e) => {
-                    self.sessions.clear();
-                    self.has_next_page = false;
-                    self.selected = 0;
-                    self.notice = Some((format!("query failed: {e}"), true));
-                }
-            },
-            SessionSort::Created => {
-                filter.limit = usize::MAX;
-                filter.offset = 0;
-                match db.query_sessions(&filter) {
-                    Ok(mut all) => {
-                        all.sort_by(|a, b| {
-                            b.created_at
-                                .cmp(&a.created_at)
-                                .then_with(|| b.id.cmp(&a.id))
-                        });
-                        if self.page > 0 && self.page.saturating_mul(PAGE_SIZE) >= all.len() {
-                            self.page = all.len().saturating_sub(1) / PAGE_SIZE;
-                        }
-                        let offset = self.page.saturating_mul(PAGE_SIZE);
-                        let end = (offset + PAGE_SIZE).min(all.len());
-                        self.has_next_page = all.len() > end;
-                        self.sessions = if offset < all.len() {
-                            all[offset..end].to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
-                    }
-                    Err(e) => {
-                        self.sessions.clear();
-                        self.has_next_page = false;
-                        self.selected = 0;
-                        self.notice = Some((format!("query failed: {e}"), true));
+        let filter = self.build_filter();
+        let order = match self.sort {
+            SessionSort::Updated => freedas_db::SessionOrder::UpdatedDesc,
+            SessionSort::Created => freedas_db::SessionOrder::CreatedDesc,
+        };
+        match db.query_sessions_ordered(&filter, order) {
+            Ok(mut rows) => {
+                self.has_next_page = rows.len() > PAGE_SIZE;
+                rows.truncate(PAGE_SIZE);
+                if rows.is_empty() && self.page > 0 {
+                    // If the last row on a later page was deleted/archived, step back one page.
+                    self.page -= 1;
+                    let retry = self.build_filter();
+                    if let Ok(mut prev_rows) = db.query_sessions_ordered(&retry, order) {
+                        self.has_next_page = prev_rows.len() > PAGE_SIZE;
+                        prev_rows.truncate(PAGE_SIZE);
+                        rows = prev_rows;
                     }
                 }
+                self.sessions = rows;
+                self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
+            }
+            Err(e) => {
+                self.sessions.clear();
+                self.has_next_page = false;
+                self.selected = 0;
+                self.notice = Some((format!("query failed: {e}"), true));
             }
         }
         self.preview_for_id = None;
@@ -1667,6 +1638,67 @@ mod tests {
             renamed,
             SessionsPickerOutcome::Renamed { ref title, .. } if title == "Pasted Title"
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn created_sort_paginates_across_pages_and_steps_back_when_emptied() {
+        let (db, dir) = temp_db("created-paging");
+        let pid = db.ensure_project(&dir).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..27 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            ids.push(
+                db.create_session_with(
+                    &pid,
+                    "build",
+                    &format!("Created {i:02}"),
+                    None,
+                    Some(&dir.to_string_lossy()),
+                    true,
+                )
+                .unwrap(),
+            );
+        }
+        // Touch oldest so Updated order puts it on page 0 while Created order keeps it on page 1.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        db.rename_session(&ids[0], "Oldest Renamed").unwrap();
+
+        let mut picker = SessionsPicker::open(
+            &db,
+            &pid,
+            dir.clone(),
+            SessionsPickerOptions {
+                scope: PickerScope::Repo,
+                ..Default::default()
+            },
+        );
+        picker.handle_key(ctrl('s'), &db);
+        assert_eq!(picker.sort, SessionSort::Created);
+        assert_eq!(picker.sessions.len(), PAGE_SIZE);
+        assert!(picker.has_next_page);
+        assert_eq!(picker.sessions[0].id, ids[26]);
+
+        picker.handle_key(key(KeyCode::PageDown), &db);
+        assert_eq!(picker.page, 1);
+        assert!(!picker.has_next_page);
+        assert_eq!(
+            picker
+                .sessions
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![ids[1].as_str(), ids[0].as_str()]
+        );
+
+        // Removing the remaining rows on page 1 steps cleanly back to page 0.
+        db.delete_session(&ids[0]).unwrap();
+        db.delete_session(&ids[1]).unwrap();
+        picker.refresh(&db);
+        assert_eq!(picker.page, 0);
+        assert_eq!(picker.sessions.len(), PAGE_SIZE);
+        assert!(!picker.has_next_page);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

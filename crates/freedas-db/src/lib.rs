@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, root TEXT NOT NULL, ca
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, parent_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, title TEXT NOT NULL, agent TEXT NOT NULL, model_provider TEXT, model_id TEXT, model_variant TEXT, workspace_id TEXT, status TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, cwd TEXT, interactive INTEGER NOT NULL DEFAULT 1, metadata TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_project_updated ON sessions(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
+CREATE INDEX IF NOT EXISTS sessions_created ON sessions(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS sessions_cwd_updated ON sessions(cwd, updated_at DESC);
 CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL, model TEXT, usage TEXT, error TEXT, metadata TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_session_created ON messages(session_id, created_at);
@@ -157,20 +158,10 @@ fn ensure_memories_fts_conn(conn: &Connection) -> Result<()> {
 }
 
 fn ensure_parts_session_msg_index(conn: &Connection) -> Result<()> {
-    let has_idx: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_parts_session_msg'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if !has_idx {
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_parts_session_msg ON parts(session_id, message_id, idx)",
-            [],
-        )?;
-    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_parts_session_msg ON parts(session_id, message_id, idx);
+         CREATE INDEX IF NOT EXISTS sessions_created ON sessions(created_at DESC, id DESC);",
+    )?;
     Ok(())
 }
 
@@ -2287,6 +2278,13 @@ pub enum SessionScope {
     All,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionOrder {
+    #[default]
+    UpdatedDesc,
+    CreatedDesc,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionListFilter {
     pub scope: SessionScope,
@@ -3836,5 +3834,83 @@ mod tests {
                 .as_deref()
                 .is_some_and(|p| p.ends_with('…'))
         );
+    }
+
+    #[test]
+    fn query_sessions_ordered_created_desc_paginates_without_full_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            ids.push(
+                db.create_session(&pid, "build", &format!("Created {i}"), None)
+                    .unwrap(),
+            );
+        }
+        // Make oldest session newest by updated_at; CreatedDesc must keep creation order.
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        db.rename_session(&ids[0], "Created 0 touched").unwrap();
+
+        let page0 = db
+            .query_sessions_ordered(
+                &SessionListFilter {
+                    scope: SessionScope::Project(pid.clone()),
+                    limit: 2,
+                    offset: 0,
+                    ..Default::default()
+                },
+                SessionOrder::CreatedDesc,
+            )
+            .unwrap();
+        let page1 = db
+            .query_sessions_ordered(
+                &SessionListFilter {
+                    scope: SessionScope::Project(pid.clone()),
+                    limit: 2,
+                    offset: 2,
+                    ..Default::default()
+                },
+                SessionOrder::CreatedDesc,
+            )
+            .unwrap();
+        let page2 = db
+            .query_sessions_ordered(
+                &SessionListFilter {
+                    scope: SessionScope::Project(pid.clone()),
+                    limit: 2,
+                    offset: 4,
+                    ..Default::default()
+                },
+                SessionOrder::CreatedDesc,
+            )
+            .unwrap();
+        assert_eq!(
+            page0.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec![ids[4].as_str(), ids[3].as_str()]
+        );
+        assert_eq!(
+            page1.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec![ids[2].as_str(), ids[1].as_str()]
+        );
+        assert_eq!(
+            page2.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec![ids[0].as_str()]
+        );
+
+        let updated_top = db
+            .query_sessions_ordered(
+                &SessionListFilter {
+                    scope: SessionScope::Project(pid),
+                    limit: 1,
+                    offset: 0,
+                    ..Default::default()
+                },
+                SessionOrder::UpdatedDesc,
+            )
+            .unwrap();
+        assert_eq!(updated_top[0].id, ids[0]);
     }
 }

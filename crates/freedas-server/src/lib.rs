@@ -765,6 +765,11 @@ impl freedas_session::InteractiveApprover for SseApprover {
         {
             map.insert("prefix".into(), json!(prefix));
         }
+        if let Some(fb) = decision.feedback()
+            && let Some(map) = replied.as_object_mut()
+        {
+            map.insert("feedback".into(), json!(fb));
+        }
         emit(&self.bus, &self.events, replied);
         decision
     }
@@ -840,7 +845,8 @@ impl freedas_session::InteractiveApprover for SseApprover {
                     | freedas_session::ApprovalDecision::AllowPrefix(_) => {
                         freedas_mcp::ElicitationResponse::accept(None)
                     }
-                    freedas_session::ApprovalDecision::Reject => {
+                    freedas_session::ApprovalDecision::Reject
+                    | freedas_session::ApprovalDecision::RejectWithFeedback(_) => {
                         freedas_mcp::ElicitationResponse::decline()
                     }
                 }
@@ -880,10 +886,20 @@ impl freedas_tools::PermissionApprover for SseApprover {
         resource: &str,
         preview: Option<&str>,
     ) -> freedas_tools::PermissionReply {
+        self.ask_preview_with_feedback(action, resource, preview).0
+    }
+
+    fn ask_preview_with_feedback(
+        &self,
+        action: &str,
+        resource: &str,
+        preview: Option<&str>,
+    ) -> (freedas_tools::PermissionReply, Option<String>) {
         use freedas_session::InteractiveApprover as _;
         let request = freedas_session::PermissionRequest::new(action, resource, preview);
         let decision = self.ask_permission(&request);
-        match &decision {
+        let feedback = decision.feedback().map(str::to_string);
+        let reply = match &decision {
             freedas_session::ApprovalDecision::AllowPrefix(prefix) => {
                 if request.action == "bash"
                     && request.danger_reason.is_none()
@@ -904,7 +920,8 @@ impl freedas_tools::PermissionApprover for SseApprover {
                 freedas_tools::PermissionReply::Once
             }
             other => other.as_reply(),
-        }
+        };
+        (reply, feedback)
     }
 
     fn ask_question(&self, prompt: &freedas_tools::QuestionPrompt) -> freedas_tools::QuestionReply {
@@ -1483,14 +1500,28 @@ async fn list_messages(State(s): State<AppState>, AxumPath(id): AxumPath<String>
     for m in msgs {
         let parts = parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
         let metadata: Value = serde_json::from_str(&m.metadata).unwrap_or(Value::Null);
+        let mut info = json!({
+            "id": m.id,
+            "role": m.role,
+            "createdAt": m.created_at,
+            "model": m.model.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()),
+            "router": metadata.get("router").cloned(),
+        });
+        if metadata.get("compaction").and_then(|v| v.as_bool()) == Some(true)
+            && let Some(obj) = info.as_object_mut()
+        {
+            obj.insert("compaction".into(), json!(true));
+            if let Some(keep_id) = metadata
+                .get("keep_from_message_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("keepFromMessageID".into(), json!(keep_id));
+                obj.insert("keep_from_message_id".into(), json!(keep_id));
+            }
+        }
         out.push(json!({
-            "info": {
-                "id": m.id,
-                "role": m.role,
-                "createdAt": m.created_at,
-                "model": m.model.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()),
-                "router": metadata.get("router").cloned(),
-            },
+            "info": info,
             "parts": parts.iter().map(|p| json!({"id": p.id, "type": p.kind, "data": serde_json::from_str::<Value>(&p.data).unwrap_or_default()})).collect::<Vec<_>>()
         }));
     }
@@ -5987,6 +6018,8 @@ pub struct PermissionReplyBody {
     pub response: Option<String>,
     #[serde(default)]
     pub prefix: Option<Vec<String>>,
+    #[serde(default)]
+    pub feedback: Option<String>,
 }
 
 async fn reply_permission(
@@ -6041,7 +6074,15 @@ async fn reply_permission(
             "once" | "allow_once" | "allow" | "y" | "yes" => {
                 freedas_session::ApprovalDecision::Once
             }
-            _ => freedas_session::ApprovalDecision::Reject,
+            _ => match body
+                .feedback
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(fb) => freedas_session::ApprovalDecision::RejectWithFeedback(fb.to_string()),
+                None => freedas_session::ApprovalDecision::Reject,
+            },
         }
     };
     let perm = pending.remove(&perm).expect("checked above");

@@ -638,6 +638,14 @@ impl Db {
 
     /// Rich paginated session listing for `resume_picker` and CLI filtering.
     pub fn query_sessions(&self, filter: &SessionListFilter) -> Result<Vec<SessionSummary>> {
+        self.query_sessions_ordered(filter, super::SessionOrder::UpdatedDesc)
+    }
+
+    pub fn query_sessions_ordered(
+        &self,
+        filter: &SessionListFilter,
+        order: super::SessionOrder,
+    ) -> Result<Vec<SessionSummary>> {
         if filter.limit == 0 {
             return Ok(Vec::new());
         }
@@ -710,6 +718,10 @@ impl Db {
         };
         let p_limit = push_param(SqlValue::Integer(super::limit_i64(filter.limit)));
         let p_offset = push_param(SqlValue::Integer(super::limit_i64(filter.offset)));
+        let order_sql = match order {
+            super::SessionOrder::UpdatedDesc => "s.updated_at DESC, s.rowid DESC",
+            super::SessionOrder::CreatedDesc => "s.created_at DESC, s.id DESC",
+        };
         let sql = format!(
             "SELECT s.id, s.project_id, s.parent_id, s.title, s.agent, s.status, \
                     COALESCE(NULLIF(s.cwd, ''), p.root), p.root, \
@@ -719,7 +731,7 @@ impl Db {
              FROM sessions s \
              JOIN projects p ON p.id = s.project_id \
              {where_sql} \
-             ORDER BY s.updated_at DESC, s.rowid DESC \
+             ORDER BY {order_sql} \
              LIMIT ?{p_limit} OFFSET ?{p_offset}"
         );
 
