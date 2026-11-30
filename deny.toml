@@ -44,10 +44,6 @@ confidence-threshold = 0.8
 
 # Per-crate exceptions for crates whose `license` field is allowed only here.
 exceptions = [
-  # `html2md` is GPL-3.0+; it is used only by `freedas-tools::webfetch` for
-  # HTML->Markdown conversion. Remove this exception if the dependency is
-  # replaced with an MIT/Apache-2.0 implementation.
-  { name = "html2md", version = "*", allow = ["GPL-3.0-or-later"] },
   # wasmtime/cranelift are `Apache-2.0 WITH LLVM-exception`; the exception is a
   # patent-grant addendum and is acceptable for binary use.
   { name = "ar_archive_writer", version = "*", allow = ["Apache-2.0 WITH LLVM-exception"] },
