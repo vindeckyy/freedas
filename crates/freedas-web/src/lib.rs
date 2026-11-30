@@ -86,6 +86,7 @@ mod tests {
         for id in [
             "diff-panel",
             "diff-scope",
+            "copy-diff",
             "model-select",
             "variant-select",
             "perm-prefix",
@@ -102,6 +103,15 @@ mod tests {
             "rename-dialog",
             "delete-dialog",
             "export-dialog",
+            "attach-image",
+            "image-chips",
+            "image-input",
+            "mode-default",
+            "mode-plan",
+            "plan-bar",
+            "plan-implement",
+            "plan-clear-implement",
+            "plan-stay",
         ] {
             assert!(INDEX_HTML.contains(id), "missing widget id {id}");
         }
@@ -300,7 +310,9 @@ function runSpa() {
       syncComposerModelForSession, renderToolPart, loadSessionModels, createSession,
       selectSession, revertLastTurn, redoLastTurn, askQuestion, setStatus,
       refreshAll, controlToken, renameSession, forkSession, deleteSession,
-      compactSession, buildSessionExport, stopRun, apiErrorMessage, loadSessions
+      compactSession, buildSessionExport, stopRun, apiErrorMessage, loadSessions,
+      renderMarkdown, parseImageDataUrl, addPendingImageItem, renderImageChips,
+      setSessionMode, getSessionMode, renderPlanBar, loadMessages, handleSseMessage
     };`)();
   return globalThis.__testSpa;
 }
@@ -883,6 +895,229 @@ function runSpa() {
   await w9.deleteSession("ses_1");
   assert(wave9Calls.some((c) => c.url === "/session/ses_1" && c.method === "DELETE"), "expected DELETE /session/ses_1");
 
+  // 20. Pre-auth init with health.auth_required=true opens #auth-dialog with zero 401 fetches.
+  const preAuthUrls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    preAuthUrls.push(u);
+    if (u === "/global/health") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({ healthy: true, version: "0.1.0", auth_required: true }),
+      };
+    }
+    return {
+      ok: false, status: 401, statusText: "Unauthorized",
+      headers: { get: () => "application/json" },
+      text: async () => "{\"error\":\"unauthorized\"}",
+    };
+  };
+  sessionMap.delete("freedas.token");
+  storage.delete("freedas.token");
+  element("auth-dialog").open = false;
+  runSpa();
+  await flush();
+  assert(element("auth-dialog").open === true, "expected health.auth_required=true to open auth-dialog directly");
+  assert(preAuthUrls.length === 1 && preAuthUrls[0] === "/global/health",
+    "expected zero pre-auth API calls before token entry, got " + JSON.stringify(preAuthUrls));
+
+  // 21. Safe DOM Markdown rendering, code block Copy, reply Copy, and #copy-diff.
+  globalThis.fetch = origFetch;
+  let copiedText = "";
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText(txt) { copiedText = txt; },
+      },
+    },
+  });
+  const mdSpa = runSpa();
+  await flush();
+  function collectTags(node, tagName, out = []) {
+    if (!node) return out;
+    if (String(node.id || "").startsWith(tagName + "_")) out.push(node);
+    for (const c of node.children || []) {
+      if (typeof c === "object") collectTags(c, tagName, out);
+    }
+    return out;
+  }
+  function collectAllText(node) {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    let t = node.textContent || "";
+    for (const c of node.children || []) t += collectAllText(c);
+    return t;
+  }
+  const mdSample = [
+    "## Summary",
+    "",
+    "Use **bold**, _italic_, and `inline_code` with [safe](https://example.com) and [xss](javascript:alert(1)).",
+    "",
+    "> Quote line",
+    "",
+    "- item one",
+    "- item two",
+    "",
+    "```rust",
+    "fn main() {}",
+    "```",
+    "",
+    "| ColA | ColB |",
+    "| --- | --- |",
+    "| a | b |",
+  ].join("\n");
+  const mdDom = mdSpa.renderMarkdown(mdSample);
+  assert(collectTags(mdDom, "h2").length === 1, "expected h2 heading");
+  assert(collectTags(mdDom, "strong").length === 1, "expected strong");
+  assert(collectTags(mdDom, "em").length === 1, "expected em");
+  assert(collectTags(mdDom, "blockquote").length === 1, "expected blockquote");
+  assert(collectTags(mdDom, "ul").length === 1 && collectTags(mdDom, "li").length === 2, "expected ul/li");
+  const links = collectTags(mdDom, "a");
+  assert(links.length === 1 && links[0].getAttribute("href") === "https://example.com", "only safe https link allowed");
+  assert(String(links[0].getAttribute("rel") || "").includes("noopener"), "expected rel=noopener");
+  assert(collectAllText(mdDom).includes("xss"), "unsafe link label still rendered safely as text");
+  assert(collectTags(mdDom, "table").length === 1, "expected GFM table");
+  const tableWrap = mdDom.children.find((c) => c.className === "table-wrap");
+  assert(Boolean(tableWrap), "expected .table-wrap around GFM table");
+  const codeBlock = mdDom.children.find((c) => c.className === "md-code");
+  assert(Boolean(codeBlock), "expected .md-code block");
+  const codeCopyBtn = collectTags(codeBlock, "button")[0];
+  codeCopyBtn.dispatchEvent("click", {});
+  await flush();
+  assert(copiedText === "fn main() {}", "expected code block copy button to copy code, got " + copiedText);
+  assert(codeCopyBtn.textContent === "Copied", "expected Copied feedback on code button");
+
+  // Assistant reply Copy + #copy-diff
+  const copyApiCalls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    const method = options.method || "GET";
+    copyApiCalls.push({ url: u, method, body: options.body });
+    if (u === "/session/ses_1/message" && method === "GET") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [{ info: { id: "m1", role: "assistant" }, parts: [{ type: "text", data: { text: "Hello **world**" } }] }],
+      };
+    }
+    if (u === "/session" && method === "POST") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({ id: "ses_created" }),
+      };
+    }
+    if (u.startsWith("/session?limit=")) {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [{ id: "ses_created", title: "New session", agent: "build", status: "idle" }],
+      };
+    }
+    if (u === "/session/ses_created" || u === "/session/ses_created/usage" || u === "/session/ses_created/message") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => (u.endsWith("/message") ? [] : { id: "ses_created", title: "New session", agent: "build", status: "idle" }),
+      };
+    }
+    if (u.startsWith("/session/ses_1/diff")) {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({ files: [{ path: "a.rs", added: 1, removed: 0 }], untracked: [], diff: "+hello\n", source: "working_tree" }),
+      };
+    }
+    return origFetch(url, options);
+  };
+  mdSpa.state.current = "ses_1";
+  await mdSpa.loadMessages("ses_1");
+  const replyCopyBtn = collectTags(element("transcript"), "button").find((b) => b.className === "copy-btn");
+  assert(Boolean(replyCopyBtn), "expected Copy button on assistant reply");
+  replyCopyBtn.dispatchEvent("click", {});
+  await flush();
+  assert(copiedText === "Hello **world**", "expected assistant reply copy");
+  await mdSpa.loadDiff();
+  assert(element("copy-diff").disabled === false, "expected #copy-diff enabled when diff non-empty");
+  element("copy-diff").dispatchEvent("click", {});
+  await flush();
+  assert(copiedText === "+hello\n", "expected #copy-diff to copy diff text");
+
+  // 22. Image attachment chips [x] removal + submit payload.
+  const imgItem1 = mdSpa.parseImageDataUrl("data:image/png;base64,iVBORw0KGgo=", "shot1.png");
+  const imgItem2 = mdSpa.parseImageDataUrl("data:image/jpeg;base64,/9j/4AAQ", "shot2.jpg");
+  assert(imgItem1 && imgItem1.media_type === "image/png", "expected png parse");
+  assert(mdSpa.addPendingImageItem(imgItem1) && mdSpa.addPendingImageItem(imgItem2), "expected image items added");
+  assert(element("image-chips").hidden === false && element("image-chips").children.length === 2, "expected 2 chips");
+  const firstRemove = collectTags(element("image-chips").children[0], "button")[0];
+  firstRemove.dispatchEvent("click", {});
+  assert(mdSpa.state.pendingImages.length === 1 && mdSpa.state.pendingImages[0].name === "shot2.jpg", "expected chip [x] removal");
+  const sendMark = copyApiCalls.length;
+  await mdSpa.submitPrompt("see image");
+  const imgPost = copyApiCalls.slice(sendMark).find((c) => c.url === "/session/ses_1/message" && c.method === "POST");
+  assert(imgPost, "expected POST /message with attached image");
+  const imgBody = JSON.parse(imgPost.body);
+  assert(imgBody.images && imgBody.images.length === 1 && imgBody.images[0].media_type === "image/jpeg", "expected image payload");
+  assert(mdSpa.state.pendingImages.length === 0 && element("image-chips").hidden === true, "expected chips cleared after send");
+
+  // 23. Plan mode toggle (Default / Plan) + "Implement this plan?" bar.
+  mdSpa.state.sessions = [{ id: "ses_1", title: "One", agent: "build", status: "idle" }];
+  mdSpa.setStatus("running");
+  element("mode-plan").dispatchEvent("click", {});
+  assert(mdSpa.getSessionMode("ses_1") === "default", "mode toggle must be blocked while running");
+  mdSpa.setStatus("idle");
+  element("mode-plan").dispatchEvent("click", {});
+  assert(mdSpa.getSessionMode("ses_1") === "plan", "expected Plan mode active");
+  const planMark = copyApiCalls.length;
+  await mdSpa.submitPrompt("plan this");
+  const planPost = copyApiCalls.slice(planMark).find((c) => c.url === "/session/ses_1/message" && c.method === "POST");
+  const planBody = JSON.parse(planPost.body);
+  assert(planBody.agent === "plan" && planBody.collab_mode === "plan", "expected plan agent and collab_mode");
+  await mdSpa.handleSseMessage(JSON.stringify({
+    type: "message.part.updated",
+    sessionID: "ses_1",
+    text: "## Plan\n1. Step one",
+    completed: true,
+    plan_mode: true,
+    agent: "plan",
+  }));
+  assert(element("plan-bar").hidden === false, "expected Implement this plan? bar visible");
+  assert(element("plan-bar-summary").textContent.includes("Plan"), "expected plan summary");
+  element("plan-stay").dispatchEvent("click", {});
+  assert(element("plan-bar").hidden === true && mdSpa.getSessionMode("ses_1") === "plan", "Stay in Plan keeps plan mode");
+  await mdSpa.handleSseMessage(JSON.stringify({
+    type: "message.part.updated",
+    sessionID: "ses_1",
+    text: "## Plan\n1. Step two",
+    completed: true,
+    plan_mode: true,
+  }));
+  const implMark = copyApiCalls.length;
+  element("plan-implement").dispatchEvent("click", {});
+  await flush();
+  const implPost = copyApiCalls.slice(implMark).find((c) => c.url === "/session/ses_1/message" && c.method === "POST");
+  assert(implPost && JSON.parse(implPost.body).collab_mode === "default" && JSON.parse(implPost.body).agent === "build",
+    "Implement must switch back to default/build mode");
+
+  // Clear & implement creates a fresh session and submits plan text.
+  mdSpa.setStatus("idle");
+  mdSpa.state.current = "ses_1";
+  mdSpa.setSessionMode("ses_1", "plan");
+  await mdSpa.handleSseMessage(JSON.stringify({
+    type: "message.part.updated",
+    sessionID: "ses_1",
+    text: "## Plan\n1. Fresh step",
+    completed: true,
+    plan_mode: true,
+  }));
+  const clearMark = copyApiCalls.length;
+  element("plan-clear-implement").dispatchEvent("click", {});
+  await flush();
+  const createdPost = copyApiCalls.slice(clearMark).find((c) => c.url === "/session" && c.method === "POST");
+  const clearMsgPost = copyApiCalls.slice(clearMark).find((c) => c.url === "/session/ses_created/message" && c.method === "POST");
+  assert(createdPost && clearMsgPost, "Clear & implement must create new session and send plan");
+  assert(JSON.parse(clearMsgPost.body).text.includes("Fresh step") && JSON.parse(clearMsgPost.body).collab_mode === "default",
+    "Clear & implement must send plan text in default mode");
+
+  if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
+  else delete globalThis.navigator;
   globalThis.fetch = origFetch;
   globalThis.setTimeout = origSetTimeout;
 })().catch((err) => {

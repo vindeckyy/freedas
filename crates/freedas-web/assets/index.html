@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-JO95rZZqhQ4WvPt5P/uk/3FVQ5WDkDgLPCdEQJlBJBg='; script-src 'self' 'sha256-A43P8vPwK2Nw/C7XiXbAPEXTIYNBSDAruLvixlwU8BE='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-QgjWIMPdDh5KzGiul/dYAfVW8c9mUEYvVLd3p1wH2Ug='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -257,9 +257,128 @@
     padding-top: 1px;
   }
   .turn[data-role="assistant"] .role { color: var(--accent-text); }
-  .body { min-width: 0; }
+  .body { min-width: 0; max-width: 100%; }
   .body .text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .body .stamp { display: block; margin-top: 4px; color: var(--muted); font: 11px var(--mono); }
+  .turn-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    margin-top: 6px;
+  }
+  .turn-meta .stamp { margin-top: 0; }
+  .copy-btn {
+    min-height: 24px;
+    padding: 2px 8px;
+    font: 11px/1.3 var(--mono);
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--control-line);
+    border-radius: 4px;
+  }
+  .turn-meta .copy-btn { margin-left: auto; }
+  .md { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .md > :first-child { margin-top: 0; }
+  .md > :last-child { margin-bottom: 0; }
+  .md p { margin: 0 0 8px; }
+  .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+    margin: 12px 0 6px;
+    color: var(--text);
+    font-family: var(--sans);
+    font-weight: 600;
+    line-height: 1.35;
+  }
+  .md h1 { font-size: 16px; }
+  .md h2 { font-size: 15px; }
+  .md h3 { font-size: 14px; }
+  .md h4, .md h5, .md h6 { font-size: 13px; color: var(--muted); }
+  .md ul, .md ol { margin: 0 0 8px; padding-left: 20px; }
+  .md li + li { margin-top: 2px; }
+  .md li > input[type="checkbox"] { margin-right: 6px; vertical-align: middle; }
+  .md blockquote {
+    margin: 8px 0;
+    padding: 2px 0 2px 12px;
+    border-left: 2px solid var(--control-line);
+    color: var(--muted);
+  }
+  .md blockquote > :last-child { margin-bottom: 0; }
+  .md hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+  .md code {
+    font: 12px/1.45 var(--mono);
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 1px 4px;
+  }
+  .md-code {
+    margin: 8px 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .md-code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 10px;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel-2);
+    font: 11px var(--mono);
+    color: var(--muted);
+  }
+  .md-code pre {
+    margin: 0;
+    padding: 10px 12px;
+    overflow-x: auto;
+    max-width: 100%;
+    background: var(--ink);
+    font: 12px/1.5 var(--mono);
+    white-space: pre;
+  }
+  .md-code pre code {
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    border-radius: 0;
+  }
+  .md .table-wrap {
+    margin: 8px 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+  }
+  .md table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  .md th, .md td {
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  .md th {
+    background: var(--panel-2);
+    color: var(--text);
+    font: 600 12px var(--mono);
+  }
+  .md tbody tr:last-child td { border-bottom: 0; }
+  .turn-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .turn-image {
+    max-width: min(240px, 100%);
+    max-height: 180px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    display: block;
+  }
   details {
     border: 1px solid var(--line);
     border-radius: var(--radius);
@@ -530,6 +649,109 @@
   .composer[data-mode="steer"] {
     border-top-color: var(--accent);
   }
+  .composer[data-collab="plan"] {
+    border-top-color: var(--warn);
+  }
+  .attach-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .attach-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 3px 6px;
+    border: 1px solid var(--control-line);
+    border-radius: 4px;
+    background: var(--ink);
+    font: 11px var(--mono);
+  }
+  .attach-thumb {
+    width: 22px;
+    height: 22px;
+    object-fit: cover;
+    border-radius: 3px;
+    border: 1px solid var(--line);
+    flex: 0 0 auto;
+  }
+  .attach-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 180px;
+  }
+  .attach-remove {
+    min-height: 22px;
+    padding: 0 6px;
+    font: 11px var(--mono);
+    line-height: 1.2;
+    border-radius: 4px;
+  }
+  .attach-btn {
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+  .mode-toggle {
+    display: inline-flex;
+    align-items: stretch;
+    border: 1px solid var(--control-line);
+    border-radius: var(--radius);
+    overflow: hidden;
+    background: var(--ink);
+  }
+  .mode-toggle button {
+    border: 0;
+    border-radius: 0;
+    min-height: 26px;
+    padding: 2px 10px;
+    font: 12px var(--mono);
+    background: transparent;
+    color: var(--muted);
+  }
+  .mode-toggle button + button {
+    border-left: 1px solid var(--control-line);
+  }
+  .mode-toggle button[aria-pressed="true"] {
+    background: var(--panel-2);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .mode-toggle button#mode-plan[aria-pressed="true"] {
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+  .plan-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 10px 20px;
+    border-top: 1px solid var(--line);
+    border-left: 3px solid var(--accent);
+    background: var(--panel);
+  }
+  .plan-bar-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+  .plan-bar-text strong { font: 600 13px var(--mono); color: var(--text); }
+  .plan-bar-summary {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .plan-bar-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .plan-bar-actions button { min-height: 28px; padding: 4px 10px; font-size: 12px; }
   .composer label.field { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .slash-hints {
     display: flex;
@@ -736,6 +958,10 @@
     .composer-controls { gap: 6px 10px; margin-top: 6px; }
     .picker-group { max-width: 100%; min-width: 0; font-size: 11px; }
     .picker-group select { max-width: 100%; min-width: 0; min-height: 24px; padding: 2px 6px; font-size: 11px; }
+    .mode-toggle button { min-height: 24px; padding: 2px 8px; font-size: 11px; }
+    .attach-btn { min-height: 24px; padding: 2px 8px; font-size: 11px; }
+    .plan-bar { padding: 8px 12px; gap: 6px; }
+    .plan-bar-actions button { min-height: 24px; padding: 2px 8px; font-size: 11px; }
     .composer-foot { gap: 8px; margin-top: 6px; }
     .composer-foot .hint { font-size: 11px; }
     .banners { padding: 0 12px; max-height: 16dvh; overflow-y: auto; flex: 0 0 auto; }
@@ -830,6 +1056,7 @@
             <option value="working">Working tree (git HEAD)</option>
             <option value="snapshot">Session snapshots</option>
           </select>
+          <button type="button" id="copy-diff" disabled>Copy</button>
           <button type="button" id="refresh-diff">Refresh</button>
           <button type="button" id="close-diff" aria-label="Close diff drawer">Close</button>
         </div>
@@ -837,11 +1064,32 @@
       <div class="diff-body" id="diff-body"></div>
     </aside>
 
-    <form class="composer" id="composer" hidden data-mode="send">
+    <div class="plan-bar" id="plan-bar" hidden role="region" aria-labelledby="plan-bar-title">
+      <div class="plan-bar-text">
+        <strong id="plan-bar-title">Implement this plan?</strong>
+        <span class="plan-bar-summary" id="plan-bar-summary"></span>
+      </div>
+      <div class="plan-bar-actions">
+        <button type="button" class="primary" id="plan-implement">Implement</button>
+        <button type="button" id="plan-clear-implement">Clear &amp; implement</button>
+        <button type="button" id="plan-stay">Stay in Plan</button>
+      </div>
+    </div>
+
+    <form class="composer" id="composer" hidden data-mode="send" data-collab="default">
       <label class="field" id="prompt-label" for="prompt">Message</label>
       <div class="slash-hints" id="slash-hints" role="listbox" aria-label="Slash command suggestions" hidden></div>
-      <textarea id="prompt" name="prompt" rows="3" placeholder="Describe the change, ask about the repo, type / for commands, or @ for files." aria-autocomplete="list" aria-controls="slash-hints" aria-expanded="false" required></textarea>
+      <div class="attach-bar" id="image-chips" hidden aria-label="Attached images"></div>
+      <textarea id="prompt" name="prompt" rows="3" placeholder="Describe the change, ask about the repo, type / for commands, or @ for files." aria-autocomplete="list" aria-controls="slash-hints" aria-expanded="false"></textarea>
+      <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
       <div class="composer-controls">
+        <span class="picker-group">
+          <span id="collab-mode-label">Mode</span>
+          <div class="mode-toggle" id="collab-mode-toggle" role="group" aria-labelledby="collab-mode-label">
+            <button type="button" id="mode-default" aria-pressed="true">Default</button>
+            <button type="button" id="mode-plan" aria-pressed="false">Plan</button>
+          </div>
+        </span>
         <span class="picker-group">
           <label for="model-select">Model</label>
           <select id="model-select" name="model">
@@ -858,6 +1106,7 @@
           <input type="checkbox" id="auto" name="auto">
           Auto-approve actions
         </label>
+        <button type="button" id="attach-image" class="attach-btn">Attach image</button>
       </div>
       <div class="composer-foot">
         <span class="hint" id="composer-hint">Enter or Cmd/Ctrl+Enter sends, Shift+Enter or Alt+Enter adds a line</span>
@@ -1009,6 +1258,79 @@ function setSessionModel(id, model, variant) {
   saveSessionModels();
 }
 
+function loadSessionModes() {
+  try {
+    const raw = localStorage.getItem("freedas.sessionModes");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function saveSessionModes() {
+  try {
+    localStorage.setItem("freedas.sessionModes", JSON.stringify(state.sessionModes));
+  } catch {
+    // Storage may be unavailable in private or stubbed contexts.
+  }
+}
+function isPlanAgent(agent) {
+  return agent === "plan" || agent === "plan-quick";
+}
+function getNonPlanAgent(id) {
+  if (id && state.sessionNonPlanAgents[id]) return state.sessionNonPlanAgents[id];
+  const s = state.sessions.find((x) => x.id === id);
+  if (s && s.agent && !isPlanAgent(s.agent)) return s.agent;
+  if (state.config && state.config.default_agent && !isPlanAgent(state.config.default_agent)) {
+    return state.config.default_agent;
+  }
+  return "build";
+}
+function getSessionMode(id) {
+  if (id && (state.sessionModes[id] === "plan" || state.sessionModes[id] === "default")) {
+    return state.sessionModes[id];
+  }
+  const s = state.sessions.find((x) => x.id === id);
+  return s && isPlanAgent(s.agent) ? "plan" : "default";
+}
+function syncComposerModeForSession(id) {
+  const mode = getSessionMode(id);
+  const isPlan = mode === "plan";
+  const comp = $("composer");
+  if (comp) comp.dataset.collab = mode;
+  const defBtn = $("mode-default");
+  const planBtn = $("mode-plan");
+  if (defBtn) defBtn.setAttribute("aria-pressed", isPlan ? "false" : "true");
+  if (planBtn) planBtn.setAttribute("aria-pressed", isPlan ? "true" : "false");
+  const badgeEl = $("session-agent");
+  if (badgeEl && id) {
+    const s = state.sessions.find((x) => x.id === id);
+    const baseAgent = (s && s.agent) || getNonPlanAgent(id);
+    if (isPlan) {
+      badgeEl.hidden = false;
+      badgeEl.textContent = isPlanAgent(baseAgent) ? baseAgent : "plan";
+    } else if (baseAgent) {
+      badgeEl.hidden = false;
+      badgeEl.textContent = isPlanAgent(baseAgent) ? getNonPlanAgent(id) : baseAgent;
+    }
+  }
+}
+function setSessionMode(id, mode) {
+  const chosen = mode === "plan" ? "plan" : "default";
+  if (id) {
+    const s = state.sessions.find((x) => x.id === id);
+    if (s && s.agent && !isPlanAgent(s.agent)) {
+      state.sessionNonPlanAgents[id] = s.agent;
+    }
+    state.sessionModes[id] = chosen;
+    saveSessionModes();
+  }
+  if (!id || state.current === id) {
+    syncComposerModeForSession(id || state.current);
+  }
+}
+
 const state = {
   sessions: [],
   sessionsError: "",
@@ -1016,6 +1338,12 @@ const state = {
   models: [],
   config: null,
   sessionModels: loadSessionModels(),
+  sessionModes: loadSessionModes(),
+  sessionNonPlanAgents: {},
+  pendingImages: [],
+  pendingPlanBySession: {},
+  lastTurnPlanBySession: {},
+  currentDiffText: "",
   current: null,
   running: false,
   live: "",
@@ -1098,6 +1426,8 @@ function setStatus(status) {
   }
   $("model-select").disabled = isRunning;
   $("variant-select").disabled = isRunning || $("variant-select").options.length <= 1;
+  if ($("mode-default")) $("mode-default").disabled = isRunning;
+  if ($("mode-plan")) $("mode-plan").disabled = isRunning;
 }
 
 function clearBanners() { $("banners").replaceChildren(); }
@@ -1236,13 +1566,76 @@ async function api(path, options = {}) {
 // anything else (javascript:, data:, vbscript:) renders as inert text.
 function safeHref(url) {
   if (typeof url !== "string") return null;
-  if (url.startsWith("#")) return url;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("#")) return trimmed;
   try {
-    const u = new URL(url, window.location.href);
-    return u.protocol === "https:" || u.protocol === "http:" ? url : null;
+    const base = typeof window !== "undefined" && window.location && window.location.href
+      ? window.location.href
+      : undefined;
+    const u = base ? new URL(trimmed, base) : new URL(trimmed);
+    return u.protocol === "https:" || u.protocol === "http:" ? trimmed : null;
   } catch {
     return null;
   }
+}
+
+function safeMarkdownHref(url) {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === "https:" || u.protocol === "http:" ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+const copyFeedbackTimers = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+async function copyTextWithFeedback(text, btn, defaultLabel = "Copy") {
+  let ok = false;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  if (!ok && typeof document !== "undefined" && typeof document.execCommand === "function") {
+    const prevFocus = document.activeElement;
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ok = document.execCommand("copy");
+      ta.remove();
+    } catch {
+      ok = false;
+    } finally {
+      if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus();
+    }
+  }
+  if (btn) {
+    if (copyFeedbackTimers && copyFeedbackTimers.has(btn)) {
+      clearTimeout(copyFeedbackTimers.get(btn));
+    }
+    btn.textContent = ok ? "Copied" : "Copy failed";
+    if (typeof setTimeout === "function") {
+      const timer = setTimeout(() => {
+        btn.textContent = defaultLabel;
+        if (copyFeedbackTimers) copyFeedbackTimers.delete(btn);
+      }, 1600);
+      if (copyFeedbackTimers) copyFeedbackTimers.set(btn, timer);
+    }
+  }
+  return ok;
 }
 
 function el(tag, attrs = {}, ...kids) {
@@ -1542,6 +1935,723 @@ async function loadSessions() {
   }
 }
 
+const MAX_IMAGE_COUNT = 8;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+function normalizeImageMime(raw) {
+  const lower = String(raw || "").trim().toLowerCase();
+  if (lower === "image/jpg") return "image/jpeg";
+  return ALLOWED_IMAGE_MIMES.has(lower) ? lower : null;
+}
+
+function parseImageDataUrl(dataUrl, fallbackName = "image") {
+  const m = String(dataUrl || "").match(/^data:([^;,]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!m) return null;
+  const media_type = normalizeImageMime(m[1]);
+  if (!media_type) return null;
+  const data_base64 = m[2].replace(/\s+/g, "");
+  if (!data_base64) return null;
+  const size_bytes = Math.floor((data_base64.length * 3) / 4);
+  return {
+    name: fallbackName || ("image." + media_type.split("/")[1]),
+    media_type,
+    data_base64,
+    data_url: "data:" + media_type + ";base64," + data_base64,
+    size_bytes,
+  };
+}
+
+function formatByteSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function renderImageChips() {
+  const host = $("image-chips");
+  if (!host) return;
+  host.replaceChildren();
+  if (!state.pendingImages.length) {
+    host.hidden = true;
+    return;
+  }
+  host.hidden = false;
+  state.pendingImages.forEach((img, idx) => {
+    const thumb = document.createElement("img");
+    thumb.className = "attach-thumb";
+    thumb.src = img.data_url;
+    thumb.alt = img.name || ("image " + (idx + 1));
+    const nameEl = document.createElement("span");
+    nameEl.className = "attach-name";
+    nameEl.textContent = (img.name || "image") + " (" + formatByteSize(img.size_bytes) + ")";
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "attach-remove";
+    removeBtn.textContent = "x";
+    removeBtn.setAttribute("aria-label", "Remove " + (img.name || ("image " + (idx + 1))));
+    removeBtn.addEventListener("click", () => {
+      state.pendingImages.splice(idx, 1);
+      renderImageChips();
+    });
+    const chip = document.createElement("div");
+    chip.className = "attach-chip";
+    chip.append(thumb, nameEl, removeBtn);
+    host.append(chip);
+  });
+}
+
+function addPendingImageItem(item) {
+  if (!item || !item.media_type || !item.data_base64) return false;
+  if (state.pendingImages.length >= MAX_IMAGE_COUNT) {
+    banner("error", "At most " + MAX_IMAGE_COUNT + " images can be attached per message.");
+    return false;
+  }
+  if (item.size_bytes > MAX_IMAGE_BYTES) {
+    banner("error", (item.name || "Image") + " exceeds the 10 MiB limit.");
+    return false;
+  }
+  const used = state.pendingImages.reduce((acc, x) => acc + (x.size_bytes || 0), 0);
+  if (used + item.size_bytes > MAX_TOTAL_IMAGE_BYTES) {
+    banner("error", "Combined image attachments exceed the 20 MiB limit.");
+    return false;
+  }
+  state.pendingImages.push(item);
+  renderImageChips();
+  return true;
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === "undefined") {
+      reject(new Error("FileReader unavailable"));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("Could not read image"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function attachImageFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  for (const file of files) {
+    const mime = file.type ? normalizeImageMime(file.type) : null;
+    if (file.type && !mime) {
+      banner("error", (file.name || "File") + ": unsupported image type (use png, jpeg, webp, or gif).");
+      continue;
+    }
+    if (typeof file.size === "number" && file.size > MAX_IMAGE_BYTES) {
+      banner("error", (file.name || "Image") + " exceeds the 10 MiB limit.");
+      continue;
+    }
+    try {
+      const dataUrl = typeof file.data_url === "string" ? file.data_url : await readFileAsDataUrl(file);
+      const parsed = parseImageDataUrl(dataUrl, file.name || "image");
+      if (!parsed) {
+        banner("error", (file.name || "File") + ": unsupported or invalid image.");
+        continue;
+      }
+      addPendingImageItem(parsed);
+    } catch (err) {
+      banner("error", "Could not read " + (file.name || "image") + ": " + (err && err.message ? err.message : String(err)));
+    }
+  }
+}
+
+function renderTurnImages(images) {
+  const valid = [];
+  for (const img of images) {
+    if (!img || typeof img !== "object") continue;
+    const mime = normalizeImageMime(img.media_type);
+    const b64 = typeof img.data_base64 === "string" ? img.data_base64.replace(/\s+/g, "") : "";
+    if (!mime || !b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) continue;
+    valid.push({ mime, b64 });
+  }
+  if (!valid.length) return null;
+  const wrap = document.createElement("div");
+  wrap.className = "turn-images";
+  valid.forEach((img, idx) => {
+    const elImg = document.createElement("img");
+    elImg.className = "turn-image";
+    elImg.src = "data:" + img.mime + ";base64," + img.b64;
+    elImg.alt = "Attached image " + (idx + 1);
+    wrap.append(elImg);
+  });
+  return wrap;
+}
+
+function renderPlanBar(id) {
+  const bar = $("plan-bar");
+  const summaryEl = $("plan-bar-summary");
+  if (!bar) return;
+  const planText = id ? (state.pendingPlanBySession[id] || "") : "";
+  if (!planText.trim()) {
+    bar.hidden = true;
+    if (summaryEl) summaryEl.textContent = "";
+    return;
+  }
+  const firstLine = planText.split(/\r?\n/).find((l) => l.trim()) || "Plan ready.";
+  const cleaned = firstLine.trim().replace(/^#+\s*/, "");
+  if (summaryEl) summaryEl.textContent = clampInline(cleaned, 100);
+  bar.hidden = false;
+}
+
+function findMatchingBackticks(text, start, count) {
+  let i = start;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let end = i;
+      while (end < text.length && text[end] === "`") end += 1;
+      if (end - i === count) return i;
+      i = end;
+    } else {
+      i += 1;
+    }
+  }
+  return -1;
+}
+
+function findClosingInlineDelimiter(text, start, marker, requireWordBoundary) {
+  for (let i = start; i <= text.length - marker.length; i += 1) {
+    if (text[i] === "\\") {
+      i += 1;
+      continue;
+    }
+    if (text[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < text.length && text[tickEnd] === "`") tickEnd += 1;
+      const closeTick = findMatchingBackticks(text, tickEnd, tickEnd - i);
+      if (closeTick !== -1) {
+        i = closeTick + (tickEnd - i) - 1;
+        continue;
+      }
+    }
+    if (text.startsWith(marker, i)) {
+      if (i === start) continue;
+      if (/\s/.test(text[i - 1])) continue;
+      if (requireWordBoundary && i + marker.length < text.length && /[A-Za-z0-9]/.test(text[i + marker.length])) {
+        continue;
+      }
+      return i;
+    }
+  }
+  return -1;
+}
+
+function parseMarkdownLink(text, start) {
+  let depth = 1;
+  let i = start + 1;
+  while (i < text.length && depth > 0) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < text.length && text[tickEnd] === "`") tickEnd += 1;
+      const closeTick = findMatchingBackticks(text, tickEnd, tickEnd - i);
+      if (closeTick !== -1) {
+        i = closeTick + (tickEnd - i);
+        continue;
+      }
+    }
+    if (text[i] === "[") depth += 1;
+    else if (text[i] === "]") depth -= 1;
+    i += 1;
+  }
+  if (depth !== 0 || text[i] !== "(") return null;
+  const label = text.slice(start + 1, i - 1);
+  let j = i + 1;
+  let parenDepth = 1;
+  while (j < text.length && parenDepth > 0) {
+    if (text[j] === "\\") {
+      j += 2;
+      continue;
+    }
+    if (text[j] === "(") parenDepth += 1;
+    else if (text[j] === ")") parenDepth -= 1;
+    j += 1;
+  }
+  if (parenDepth !== 0) return null;
+  const inner = text.slice(i + 1, j - 1).trim();
+  const titleMatch = inner.match(/^(\S+?)(?:\s+(?:"[^"]*"|'[^']*'))?$/);
+  let rawUrl = titleMatch ? titleMatch[1] : inner;
+  if (rawUrl.startsWith("<") && rawUrl.endsWith(">")) rawUrl = rawUrl.slice(1, -1);
+  return { label, url: rawUrl, end: j };
+}
+
+function appendInlineMarkdown(parent, text, inLink = false) {
+  let buf = "";
+  const flush = () => {
+    if (buf) {
+      parent.append(buf);
+      buf = "";
+    }
+  };
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length && /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/.test(text[i + 1])) {
+      buf += text[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < text.length && text[tickEnd] === "`") tickEnd += 1;
+      const count = tickEnd - i;
+      const closeTick = findMatchingBackticks(text, tickEnd, count);
+      if (closeTick !== -1) {
+        flush();
+        let raw = text.slice(tickEnd, closeTick);
+        if (raw.length >= 2 && raw.startsWith(" ") && raw.endsWith(" ") && raw.trim().length > 0) {
+          raw = raw.slice(1, -1);
+        }
+        const code = document.createElement("code");
+        code.textContent = raw;
+        parent.append(code);
+        i = closeTick + count;
+        continue;
+      }
+      buf += text.slice(i, tickEnd);
+      i = tickEnd;
+      continue;
+    }
+    if (ch === "[" && !inLink) {
+      const parsed = parseMarkdownLink(text, i);
+      if (parsed) {
+        flush();
+        const safe = safeMarkdownHref(parsed.url);
+        if (safe) {
+          const a = document.createElement("a");
+          a.setAttribute("href", safe);
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer");
+          appendInlineMarkdown(a, parsed.label, true);
+          parent.append(a);
+        } else {
+          appendInlineMarkdown(parent, parsed.label, true);
+        }
+        i = parsed.end;
+        continue;
+      }
+    }
+    if (ch === "<" && !inLink) {
+      const rest = text.slice(i);
+      const auto = rest.match(/^<(https?:\/\/[^\s<>]+)>/i);
+      if (auto) {
+        const safe = safeMarkdownHref(auto[1]);
+        if (safe) {
+          flush();
+          const a = document.createElement("a");
+          a.setAttribute("href", safe);
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer");
+          a.textContent = auto[1];
+          parent.append(a);
+          i += auto[0].length;
+          continue;
+        }
+      }
+    }
+    if (!inLink && (ch === "h" || ch === "H") && (i === 0 || /[\s(]/.test(text[i - 1]))) {
+      const urlMatch = text.slice(i).match(/^(https?:\/\/[^\s<>"'`[\]]+)/i);
+      if (urlMatch) {
+        let raw = urlMatch[1];
+        while (raw.length > 8 && /[.,:;!?)]$/.test(raw)) {
+          if (raw.endsWith(")")) {
+            const opens = (raw.match(/\(/g) || []).length;
+            const closes = (raw.match(/\)/g) || []).length;
+            if (opens >= closes) break;
+          }
+          raw = raw.slice(0, -1);
+        }
+        const safe = safeMarkdownHref(raw);
+        if (safe) {
+          flush();
+          const a = document.createElement("a");
+          a.setAttribute("href", safe);
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer");
+          a.textContent = raw;
+          parent.append(a);
+          i += raw.length;
+          continue;
+        }
+      }
+    }
+    if (text.startsWith("***", i) || text.startsWith("___", i)) {
+      const marker = text.slice(i, i + 3);
+      const boundary = marker === "___";
+      if (!boundary || i === 0 || !/[A-Za-z0-9]/.test(text[i - 1])) {
+        const close = findClosingInlineDelimiter(text, i + 3, marker, boundary);
+        if (close !== -1 && !/\s/.test(text[i + 3])) {
+          flush();
+          const strong = document.createElement("strong");
+          const em = document.createElement("em");
+          appendInlineMarkdown(em, text.slice(i + 3, close), inLink);
+          strong.append(em);
+          parent.append(strong);
+          i = close + 3;
+          continue;
+        }
+      }
+    }
+    if (text.startsWith("**", i) || text.startsWith("__", i)) {
+      const marker = text.slice(i, i + 2);
+      const boundary = marker === "__";
+      if (!boundary || i === 0 || !/[A-Za-z0-9]/.test(text[i - 1])) {
+        const close = findClosingInlineDelimiter(text, i + 2, marker, boundary);
+        if (close !== -1 && !/\s/.test(text[i + 2])) {
+          flush();
+          const strong = document.createElement("strong");
+          appendInlineMarkdown(strong, text.slice(i + 2, close), inLink);
+          parent.append(strong);
+          i = close + 2;
+          continue;
+        }
+      }
+    }
+    if (text.startsWith("~~", i)) {
+      const close = findClosingInlineDelimiter(text, i + 2, "~~", false);
+      if (close !== -1 && !/\s/.test(text[i + 2])) {
+        flush();
+        const del = document.createElement("del");
+        appendInlineMarkdown(del, text.slice(i + 2, close), inLink);
+        parent.append(del);
+        i = close + 2;
+        continue;
+      }
+    }
+    if (ch === "*" || ch === "_") {
+      const boundary = ch === "_";
+      if (!boundary || i === 0 || !/[A-Za-z0-9]/.test(text[i - 1])) {
+        const close = findClosingInlineDelimiter(text, i + 1, ch, boundary);
+        if (close !== -1 && !/\s/.test(text[i + 1])) {
+          flush();
+          const em = document.createElement("em");
+          appendInlineMarkdown(em, text.slice(i + 1, close), inLink);
+          parent.append(em);
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    buf += ch;
+    i += 1;
+  }
+  flush();
+}
+
+function splitTableRow(line) {
+  let raw = String(line || "").trim();
+  if (!raw.includes("|")) return null;
+  if (raw.startsWith("|")) raw = raw.slice(1);
+  if (raw.endsWith("|") && !raw.endsWith("\\|")) raw = raw.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  let inTicks = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "\\" && i + 1 < raw.length && raw[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let end = i;
+      while (end < raw.length && raw[end] === "`") end += 1;
+      const len = end - i;
+      if (inTicks === 0) inTicks = len;
+      else if (inTicks === len) inTicks = 0;
+      cur += raw.slice(i, end);
+      i = end - 1;
+      continue;
+    }
+    if (ch === "|" && inTicks === 0) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableAlignments(line) {
+  const cells = splitTableRow(line);
+  if (!cells || !cells.length) return null;
+  const aligns = [];
+  for (const c of cells) {
+    if (!/^:?-{1,}:?$/.test(c)) return null;
+    if (c.startsWith(":") && c.endsWith(":")) aligns.push("center");
+    else if (c.endsWith(":")) aligns.push("right");
+    else if (c.startsWith(":")) aligns.push("left");
+    else aligns.push("");
+  }
+  return aligns;
+}
+
+function parseMarkdownFence(line) {
+  const m = String(line || "").match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+  if (!m) return null;
+  const fence = m[1];
+  const info = (m[2] || "").trim();
+  if (fence[0] === "`" && info.includes("`")) return null;
+  const lang = info.split(/\s+/)[0] || "";
+  return { ch: fence[0], len: fence.length, lang };
+}
+
+function isHorizontalRule(line) {
+  return /^\s{0,3}(?:(\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/.test(line);
+}
+
+function parseListLine(line) {
+  const ul = line.match(/^(\s*)([-*+])\s+(.*)$/);
+  if (ul) return { ordered: false, indent: ul[1].length, start: 1, text: ul[3] };
+  const ol = line.match(/^(\s*)(\d{1,9})[.)]\s+(.*)$/);
+  if (ol) return { ordered: true, indent: ol[1].length, start: Number(ol[2]) || 1, text: ol[3] };
+  return null;
+}
+
+function renderMarkdownList(lines, startIdx, baseIndent, depth) {
+  const first = parseListLine(lines[startIdx]);
+  const ordered = first.ordered;
+  const listEl = document.createElement(ordered ? "ol" : "ul");
+  if (ordered && first.start !== 1) listEl.setAttribute("start", String(first.start));
+  let i = startIdx;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      let nextIdx = i + 1;
+      while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx += 1;
+      const nextItem = nextIdx < lines.length ? parseListLine(lines[nextIdx]) : null;
+      if (nextItem && nextItem.ordered === ordered && nextItem.indent === baseIndent) {
+        i = nextIdx;
+        continue;
+      }
+      break;
+    }
+    const item = parseListLine(line);
+    if (!item || item.ordered !== ordered || item.indent !== baseIndent) break;
+    const li = document.createElement("li");
+    const taskMatch = item.text.match(/^\[( |x|X)\]\s+(.*)$/);
+    let inlinePart = item.text;
+    if (taskMatch) {
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.disabled = true;
+      cb.checked = taskMatch[1].toLowerCase() === "x";
+      li.append(cb);
+      inlinePart = taskMatch[2];
+    }
+    const itemLines = [inlinePart];
+    i += 1;
+    while (i < lines.length) {
+      const next = lines[i];
+      if (!next.trim()) break;
+      const nextList = parseListLine(next);
+      if (nextList) {
+        if (nextList.indent > baseIndent && depth < 8) {
+          if (itemLines.length) {
+            appendInlineMarkdown(li, itemLines.join(" "));
+            itemLines.length = 0;
+          }
+          const sub = renderMarkdownList(lines, i, nextList.indent, depth + 1);
+          li.append(sub.node);
+          i = sub.nextIdx;
+          continue;
+        }
+        break;
+      }
+      if (/^\s{2,}/.test(next) && !parseMarkdownFence(next)) {
+        itemLines.push(next.trim());
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (itemLines.length) appendInlineMarkdown(li, itemLines.join(" "));
+    listEl.append(li);
+  }
+  return { node: listEl, nextIdx: i };
+}
+
+function renderMarkdownBlocks(root, lines, depth = 0) {
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    const fence = parseMarkdownFence(line);
+    if (fence) {
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length) {
+        const cur = lines[i];
+        const trimmed = cur.trim();
+        if (
+          /^\s{0,3}/.test(cur) &&
+          trimmed.length >= fence.len &&
+          trimmed === fence.ch.repeat(trimmed.length)
+        ) {
+          i += 1;
+          break;
+        }
+        codeLines.push(cur);
+        i += 1;
+      }
+      const codeText = codeLines.join("\n");
+      const wrap = document.createElement("div");
+      wrap.className = "md-code";
+      const head = document.createElement("div");
+      head.className = "md-code-head";
+      const langEl = document.createElement("span");
+      langEl.textContent = fence.lang || "code";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "copy-btn";
+      copyBtn.textContent = "Copy";
+      copyBtn.setAttribute("aria-label", "Copy code block");
+      copyBtn.addEventListener("click", () => copyTextWithFeedback(codeText, copyBtn, "Copy"));
+      head.append(langEl, copyBtn);
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = codeText;
+      pre.append(code);
+      wrap.append(head, pre);
+      root.append(wrap);
+      continue;
+    }
+    if (i + 1 < lines.length) {
+      const headers = splitTableRow(line);
+      const aligns = headers ? parseTableAlignments(lines[i + 1]) : null;
+      if (headers && aligns && headers.length === aligns.length) {
+        const wrap = document.createElement("div");
+        wrap.className = "table-wrap";
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        headers.forEach((h, idx) => {
+          const th = document.createElement("th");
+          if (aligns[idx]) th.style.textAlign = aligns[idx];
+          appendInlineMarkdown(th, h);
+          headRow.append(th);
+        });
+        thead.append(headRow);
+        table.append(thead);
+        const tbody = document.createElement("tbody");
+        i += 2;
+        while (i < lines.length && lines[i].trim()) {
+          if (parseMarkdownFence(lines[i]) || /^\s{0,3}>\s?/.test(lines[i])) break;
+          const cells = splitTableRow(lines[i]);
+          if (!cells) break;
+          const tr = document.createElement("tr");
+          for (let c = 0; c < headers.length; c += 1) {
+            const td = document.createElement("td");
+            if (aligns[c]) td.style.textAlign = aligns[c];
+            appendInlineMarkdown(td, cells[c] || "");
+            tr.append(td);
+          }
+          tbody.append(tr);
+          i += 1;
+        }
+        table.append(tbody);
+        wrap.append(table);
+        root.append(wrap);
+        continue;
+      }
+    }
+    const heading = line.match(/^\s{0,3}(#{1,6})(?:\s+(.*?))?\s*$/);
+    if (heading) {
+      const level = heading[1].length;
+      const hEl = document.createElement("h" + level);
+      const text = (heading[2] || "").replace(/\s+#+\s*$/, "");
+      appendInlineMarkdown(hEl, text);
+      root.append(hEl);
+      i += 1;
+      continue;
+    }
+    if (isHorizontalRule(line)) {
+      root.append(document.createElement("hr"));
+      i += 1;
+      continue;
+    }
+    if (/^\s{0,3}>\s?/.test(line)) {
+      const quoteLines = [];
+      while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+        i += 1;
+      }
+      const bq = document.createElement("blockquote");
+      if (depth < 8) {
+        renderMarkdownBlocks(bq, quoteLines, depth + 1);
+      } else {
+        const p = document.createElement("p");
+        p.textContent = quoteLines.join("\n");
+        bq.append(p);
+      }
+      root.append(bq);
+      continue;
+    }
+    const listStart = parseListLine(line);
+    if (listStart && depth < 8) {
+      const res = renderMarkdownList(lines, i, listStart.indent, depth + 1);
+      root.append(res.node);
+      i = res.nextIdx;
+      continue;
+    }
+    const paraLines = [];
+    while (i < lines.length) {
+      const cur = lines[i];
+      if (!cur.trim()) break;
+      if (paraLines.length > 0) {
+        if (
+          parseMarkdownFence(cur) ||
+          /^\s{0,3}(#{1,6})(?:\s+|$)/.test(cur) ||
+          isHorizontalRule(cur) ||
+          /^\s{0,3}>\s?/.test(cur) ||
+          parseListLine(cur)
+        ) {
+          break;
+        }
+        if (i + 1 < lines.length && splitTableRow(cur) && parseTableAlignments(lines[i + 1])) {
+          break;
+        }
+      }
+      paraLines.push(cur);
+      i += 1;
+    }
+    const p = document.createElement("p");
+    paraLines.forEach((rawLine, idx) => {
+      const hardBreak = / {2,}$|\\$/.test(rawLine);
+      const cleanLine = rawLine.replace(/(?: {2,}|\\)$/, "");
+      appendInlineMarkdown(p, cleanLine);
+      if (idx + 1 < paraLines.length) {
+        if (hardBreak) p.append(document.createElement("br"));
+        else p.append(" ");
+      }
+    });
+    root.append(p);
+  }
+}
+
+function renderMarkdown(text) {
+  const box = document.createElement("div");
+  box.className = "md";
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  renderMarkdownBlocks(box, lines, 0);
+  return box;
+}
+
 async function loadMessages(id) {
   const transcript = $("transcript");
   const isNewSession = transcript.dataset.sessionId !== id;
@@ -1604,12 +2714,21 @@ async function loadMessages(id) {
     role.textContent = message.info.role === "assistant" ? "freedas" : message.info.role;
     const body = document.createElement("div");
     body.className = "body";
+    const replyParts = [];
     for (const part of message.parts || []) {
       if (part.type === "text" && part.data.text) {
-        const p = document.createElement("p");
-        p.className = "text";
-        p.textContent = part.data.text;
-        body.append(p);
+        if (message.info.role === "assistant") {
+          replyParts.push(part.data.text);
+          body.append(renderMarkdown(part.data.text));
+        } else {
+          const p = document.createElement("p");
+          p.className = "text";
+          p.textContent = part.data.text;
+          body.append(p);
+        }
+      } else if (part.type === "images" && Array.isArray(part.data && part.data.images)) {
+        const gallery = renderTurnImages(part.data.images);
+        if (gallery) body.append(gallery);
       } else if (part.type === "reasoning" && part.data.text) {
         body.append(collapsible("reasoning", part.data.text));
       } else if (part.type === "tool") {
@@ -1624,19 +2743,34 @@ async function loadMessages(id) {
         body.append(p);
       }
     }
-    if (message.info.createdAt) {
-      const stamp = document.createElement("span");
-      stamp.className = "stamp";
-      const bits = [new Date(message.info.createdAt).toLocaleString()];
-      if (message.info.model && message.info.model.id) {
-        const provider = message.info.model.provider ? message.info.model.provider + "/" : "";
-        bits.push(provider + message.info.model.id);
+    const replyText = message.info.role === "assistant" ? replyParts.join("\n\n") : "";
+    if (message.info.createdAt || replyText) {
+      const meta = document.createElement("div");
+      meta.className = "turn-meta";
+      if (message.info.createdAt) {
+        const stamp = document.createElement("span");
+        stamp.className = "stamp";
+        const bits = [new Date(message.info.createdAt).toLocaleString()];
+        if (message.info.model && message.info.model.id) {
+          const provider = message.info.model.provider ? message.info.model.provider + "/" : "";
+          bits.push(provider + message.info.model.id);
+        }
+        if (message.info.router && message.info.router.task_class) {
+          bits.push(message.info.router.task_class);
+        }
+        stamp.textContent = bits.join(" · ");
+        meta.append(stamp);
       }
-      if (message.info.router && message.info.router.task_class) {
-        bits.push(message.info.router.task_class);
+      if (replyText) {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "copy-btn";
+        copyBtn.textContent = "Copy";
+        copyBtn.setAttribute("aria-label", "Copy assistant reply");
+        copyBtn.addEventListener("click", () => copyTextWithFeedback(replyText, copyBtn, "Copy"));
+        meta.append(copyBtn);
       }
-      stamp.textContent = bits.join(" · ");
-      body.append(stamp);
+      body.append(meta);
     }
     turn.append(role, body);
     transcript.append(turn);
@@ -1858,6 +2992,9 @@ function setSessionHeaderActionsVisible(visible) {
 function clearSelectedSessionView() {
   state.current = null;
   state.hasMessages = false;
+  state.pendingImages = [];
+  renderImageChips();
+  renderPlanBar(null);
   clearLiveStream();
   $("session-title").textContent = "No session selected";
   $("session-id").textContent = "";
@@ -1876,6 +3013,9 @@ function clearSelectedSessionView() {
 
 async function selectSession(id) {
   state.current = id;
+  state.pendingImages = [];
+  renderImageChips();
+  renderPlanBar(id);
   $("session-empty").hidden = true;
   $("transcript").hidden = false;
   $("composer").hidden = false;
@@ -1883,6 +3023,9 @@ async function selectSession(id) {
   clearBanners();
   renderSessions();
   const s = state.sessions.find((x) => x.id === id);
+  if (s && s.agent && !isPlanAgent(s.agent)) {
+    state.sessionNonPlanAgents[id] = s.agent;
+  }
   if (s && typeof s.can_redo === "boolean") {
     if (s.can_redo) state.sessionCanRedo[id] = true;
     else delete state.sessionCanRedo[id];
@@ -1896,6 +3039,7 @@ async function selectSession(id) {
   $("diff-panel").hidden = true;
   $("show-diff").setAttribute("aria-expanded", "false");
   syncComposerModelForSession(id);
+  syncComposerModeForSession(id);
   setStatus(s && (s.status === "running" || s.status === "busy") ? "running" : "idle");
   await Promise.all([
     loadMessages(id),
@@ -1904,8 +3048,10 @@ async function selectSession(id) {
       if (state.current !== id || !detail || typeof detail !== "object") return;
       if (detail.title) $("session-title").textContent = detail.title;
       if (detail.agent) {
+        if (!isPlanAgent(detail.agent)) state.sessionNonPlanAgents[id] = detail.agent;
         agentBadge.hidden = false;
         agentBadge.textContent = detail.agent;
+        syncComposerModeForSession(id);
       }
       if (typeof detail.can_redo === "boolean") {
         if (detail.can_redo) state.sessionCanRedo[id] = true;
@@ -2077,7 +3223,10 @@ async function sendPrompt(event) {
   event.preventDefault();
   hideSlashHints();
   const text = $("prompt").value.trim();
-  if (!text) return;
+  if (!text && !state.pendingImages.length) {
+    $("prompt").focus();
+    return;
+  }
   await submitPrompt(text);
 }
 
@@ -2088,7 +3237,11 @@ async function submitPrompt(text) {
     if (!state.current) return;
   }
   clearBanners();
-  const slash = parseSlashCommand(text);
+  const slash = text ? parseSlashCommand(text) : null;
+  const attached = state.pendingImages.map((img) => ({
+    media_type: img.media_type,
+    data_base64: img.data_base64,
+  }));
   // Active runs accept mid-turn steering from the same composer.
   if (state.sessionStatus === "running") {
     if (slash) {
@@ -2122,7 +3275,7 @@ async function submitPrompt(text) {
         await handleExportCommand(slash.args);
         return;
       }
-      if (["undo", "redo", "compact", "summarize", "delete", "new"].includes(slash.name)) {
+      if (["undo", "redo", "compact", "summarize", "delete", "new", "plan", "default"].includes(slash.name)) {
         banner("note", "Wait for or stop the active run before running /" + slash.name + ".");
         return;
       }
@@ -2131,9 +3284,11 @@ async function submitPrompt(text) {
     try {
       await api(`/session/${state.current}/steer`, {
         method: "POST",
-        body: JSON.stringify({ text }),
+        body: JSON.stringify(attached.length ? { text, images: attached } : { text }),
       });
       $("prompt").value = "";
+      state.pendingImages = [];
+      renderImageChips();
       $("send").disabled = false;
     } catch (err) {
       $("send").disabled = false;
@@ -2148,6 +3303,18 @@ async function submitPrompt(text) {
   }
   // Handle workspace-local slash actions before hitting custom /command.
   if (slash) {
+    if (slash.name === "plan") {
+      $("prompt").value = "";
+      setSessionMode(state.current, "plan");
+      banner("note", "Switched to Plan mode.");
+      return;
+    }
+    if (slash.name === "default") {
+      $("prompt").value = "";
+      setSessionMode(state.current, "default");
+      banner("note", "Switched to Default mode.");
+      return;
+    }
     if (slash.name === "diff") {
       $("prompt").value = "";
       await loadDiff();
@@ -2200,10 +3367,18 @@ async function submitPrompt(text) {
     }
   }
   const activeSession = state.current;
+  delete state.pendingPlanBySession[activeSession];
+  renderPlanBar(activeSession);
   setStatus("running");
   clearLiveStream();
   const chosenModel = $("model-select").value || undefined;
   const chosenVariant = $("variant-select").value || undefined;
+  const mode = getSessionMode(activeSession);
+  const currentSessionObj = state.sessions.find((x) => x.id === activeSession);
+  const agentForTurn = mode === "plan"
+    ? (currentSessionObj && isPlanAgent(currentSessionObj.agent) ? currentSessionObj.agent : "plan")
+    : getNonPlanAgent(activeSession);
+  state.lastTurnPlanBySession[activeSession] = !slash && (mode === "plan" || isPlanAgent(agentForTurn));
   try {
     // Slash commands route to the command endpoint; plain text to /message.
     if (slash) {
@@ -2219,15 +3394,21 @@ async function submitPrompt(text) {
         body: JSON.stringify({
           text,
           auto: $("auto").checked,
+          agent: agentForTurn,
+          collab_mode: mode,
           model: chosenModel,
           variant: chosenVariant,
+          images: attached.length ? attached : undefined,
         }),
       });
+      state.pendingImages = [];
+      renderImageChips();
     }
     $("prompt").value = "";
     await loadMessages(activeSession);
     await loadSessions();
   } catch (err) {
+    delete state.lastTurnPlanBySession[activeSession];
     if (err && err.status === 409) {
       await resyncSession();
       banner("note", "Session already has an active run; synced view. Send again to steer.");
@@ -2385,6 +3566,12 @@ async function deleteSession(id) {
   try {
     await api(`/session/${encodeURIComponent(id)}`, { method: "DELETE" });
     delete state.sessionCanRedo[id];
+    delete state.pendingPlanBySession[id];
+    delete state.lastTurnPlanBySession[id];
+    if (state.sessionModes[id]) {
+      delete state.sessionModes[id];
+      saveSessionModes();
+    }
     if (state.sessionModels[id]) {
       delete state.sessionModels[id];
       saveSessionModels();
@@ -2464,6 +3651,9 @@ function buildSessionExport(session, messages, usage, format) {
       const data = part.data || {};
       if (part.type === "text" && data.text) {
         lines.push(data.text);
+        lines.push("");
+      } else if (part.type === "images" && Array.isArray(data.images) && data.images.length) {
+        lines.push("[" + data.images.length + " attached image(s)]");
         lines.push("");
       } else if (part.type === "reasoning" && data.text) {
         lines.push("<details><summary>reasoning</summary>\n\n" + data.text + "\n\n</details>");
@@ -2597,6 +3787,11 @@ async function loadDiff() {
       : $("show-diff");
   }
   $("diff-count").textContent = "loading...";
+  state.currentDiffText = "";
+  if ($("copy-diff")) {
+    $("copy-diff").disabled = true;
+    $("copy-diff").textContent = "Copy";
+  }
   body.replaceChildren(el("p", { class: "muted", text: "Loading diff..." }));
   $("diff-panel").hidden = false;
   $("show-diff").setAttribute("aria-expanded", "true");
@@ -2607,6 +3802,8 @@ async function loadDiff() {
     const data = await api(`/session/${sessionId}/diff?scope=${encodeURIComponent(scope)}`);
     if (state.current !== sessionId) return;
     body.replaceChildren();
+    state.currentDiffText = data.diff || "";
+    if ($("copy-diff")) $("copy-diff").disabled = !state.currentDiffText;
     const files = data.files || [];
     const untracked = data.untracked || [];
     const sourceLabel = data.source === "working_tree" ? "working tree" : "snapshot";
@@ -2874,6 +4071,18 @@ async function handleSseMessage(rawData) {
   } else if (event.type === "message.part.updated") {
     clearLiveStream();
     setStatus(event.completed === false ? "error" : "idle");
+    const sid = event.sessionID || state.current;
+    const wasPlan = Boolean(
+      event.plan_mode === true ||
+      event.collab_mode === "plan" ||
+      isPlanAgent(event.agent || "") ||
+      (sid && state.lastTurnPlanBySession[sid])
+    );
+    if (sid) delete state.lastTurnPlanBySession[sid];
+    if (event.completed !== false && wasPlan && typeof event.text === "string" && event.text.trim()) {
+      if (sid) state.pendingPlanBySession[sid] = event.text;
+      if (state.current === sid) renderPlanBar(sid);
+    }
     if (event.blocked && event.blocked.length) {
       banner(
         "blocked",
@@ -2911,10 +4120,12 @@ async function handleSseMessage(rawData) {
       await Promise.all([loadMessages(state.current), loadUsage(state.current)]);
     }
   } else if (event.type === "session.stopped") {
+    if (event.sessionID || state.current) delete state.lastTurnPlanBySession[event.sessionID || state.current];
     clearLiveStream();
     setStatus("idle");
     if (state.current) await loadMessages(state.current);
   } else if (event.type === "session.error") {
+    if (event.sessionID || state.current) delete state.lastTurnPlanBySession[event.sessionID || state.current];
     clearLiveStream();
     setStatus("error");
     const error = event.error || "unknown error";
@@ -3099,6 +4310,8 @@ const BUILTIN_SLASH_HINTS = [
   { name: "export", desc: "export markdown or json", arg: "[md|json]" },
   { name: "delete", desc: "delete current session", arg: "" },
   { name: "new", desc: "start a new session", arg: "" },
+  { name: "plan", desc: "switch to Plan mode", arg: "" },
+  { name: "default", desc: "switch to Default mode", arg: "" },
   { name: "model", desc: "switch model", arg: "<provider/model>" },
   { name: "models", desc: "switch model", arg: "<provider/model>" },
   { name: "stop", desc: "stop active run", arg: "" },
@@ -3321,6 +4534,95 @@ function updateSlashHints() {
 
 $("composer").addEventListener("submit", sendPrompt);
 $("prompt").addEventListener("input", updateSlashHints);
+$("prompt").addEventListener("paste", async (e) => {
+  const cd = e.clipboardData;
+  if (!cd) return;
+  const files = [];
+  if (cd.items) {
+    for (const item of Array.from(cd.items)) {
+      if (item && item.kind === "file" && (!item.type || item.type.startsWith("image/"))) {
+        const file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+        if (file) files.push(file);
+      }
+    }
+  }
+  if (!files.length && cd.files) {
+    for (const file of Array.from(cd.files)) {
+      if (file && (!file.type || file.type.startsWith("image/"))) files.push(file);
+    }
+  }
+  if (!files.length) return;
+  const hasText = typeof cd.getData === "function" && Boolean(cd.getData("text/plain"));
+  if (!hasText) e.preventDefault();
+  await attachImageFiles(files);
+});
+if ($("attach-image")) {
+  $("attach-image").addEventListener("click", () => {
+    if ($("image-input")) $("image-input").click();
+  });
+}
+if ($("image-input")) {
+  $("image-input").addEventListener("change", async () => {
+    const input = $("image-input");
+    if (input.files && input.files.length) {
+      await attachImageFiles(input.files);
+    }
+    input.value = "";
+  });
+}
+if ($("mode-default")) {
+  $("mode-default").addEventListener("click", () => {
+    if (state.sessionStatus === "running") return;
+    setSessionMode(state.current, "default");
+  });
+}
+if ($("mode-plan")) {
+  $("mode-plan").addEventListener("click", () => {
+    if (state.sessionStatus === "running") return;
+    setSessionMode(state.current, "plan");
+  });
+}
+if ($("plan-implement")) {
+  $("plan-implement").addEventListener("click", async () => {
+    const id = state.current;
+    if (!id || state.sessionStatus === "running") return;
+    delete state.pendingPlanBySession[id];
+    renderPlanBar(id);
+    setSessionMode(id, "default");
+    await submitPrompt("Implement the plan above step by step and verify your changes.");
+  });
+}
+if ($("plan-clear-implement")) {
+  $("plan-clear-implement").addEventListener("click", async () => {
+    const id = state.current;
+    if (!id || state.sessionStatus === "running") return;
+    const planText = state.pendingPlanBySession[id] || "";
+    delete state.pendingPlanBySession[id];
+    renderPlanBar(id);
+    const targetAgent = getNonPlanAgent(id);
+    const savedModel = state.sessionModels[id];
+    await createSession(
+      targetAgent,
+      savedModel ? savedModel.model : "",
+      savedModel ? savedModel.variant : ""
+    );
+    if (state.current && state.current !== id) {
+      setSessionMode(state.current, "default");
+      await submitPrompt("Implement this plan:\n\n" + planText);
+    }
+  });
+}
+if ($("plan-stay")) {
+  $("plan-stay").addEventListener("click", () => {
+    const id = state.current;
+    if (!id) return;
+    delete state.pendingPlanBySession[id];
+    renderPlanBar(id);
+    setSessionMode(id, "plan");
+    banner("note", "Staying in Plan mode.");
+    $("prompt").focus();
+  });
+}
 $("prompt").addEventListener("keydown", (e) => {
   if (!$("slash-hints").hidden && slashMatches.length) {
     if (e.key === "ArrowDown") {
@@ -3741,6 +5043,11 @@ $("new-form").addEventListener("submit", (event) => {
   createSession($("agent-select").value, $("new-model-select").value, $("new-variant-select").value);
 });
 $("show-diff").addEventListener("click", loadDiff);
+if ($("copy-diff")) {
+  $("copy-diff").addEventListener("click", () => {
+    if (state.currentDiffText) copyTextWithFeedback(state.currentDiffText, $("copy-diff"), "Copy");
+  });
+}
 $("refresh-diff").addEventListener("click", loadDiff);
 $("close-diff").addEventListener("click", closeDiff);
 $("undo").addEventListener("click", revertLastTurn);
@@ -5210,10 +6517,16 @@ async function refreshAll() {
 }
 
 (async function init() {
+  let authRequired = false;
   try {
     const health = await api("/global/health");
-    $("version").textContent = "v" + health.version;
-  } catch { /* version is optional */ }
+    if (health && health.version) $("version").textContent = "v" + health.version;
+    authRequired = Boolean(health && health.auth_required);
+  } catch { /* version and auth probe are optional */ }
+  if (authRequired && !controlToken()) {
+    promptForAuth("");
+    return;
+  }
   await refreshAll();
 })();
 </script>

@@ -88,6 +88,8 @@ pub struct AppState {
     events: EventLog,
     /// Serializes config read-modify-write cycles.
     config_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Config loading options (project config toggle, `--profile`, `--config` overrides).
+    config_options: freedas_core::config::LoadOptions,
 }
 
 impl AppState {
@@ -103,7 +105,27 @@ impl AppState {
             pending_questions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             events: EventLog::new(),
             config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_options: freedas_core::config::LoadOptions {
+                disable_project: project_config_disabled(),
+                ..Default::default()
+            },
         }
+    }
+
+    pub fn with_config_options(mut self, options: freedas_core::config::LoadOptions) -> Self {
+        self.config_options = options;
+        self
+    }
+
+    fn load_config(&self) -> Result<freedas_core::config::Config, freedas_core::FreedasError> {
+        freedas_core::config::load_with_options(&self.paths, &self.config_options)
+    }
+
+    fn effective_config(&self) -> freedas_core::config::Config {
+        self.load_config().unwrap_or_else(|e| {
+            eprintln!("config: {e}");
+            Default::default()
+        })
     }
 
     fn emit(&self, value: Value) {
@@ -835,12 +857,33 @@ pub fn app_with_auth(db: Arc<Db>, paths: Paths, auth: Auth) -> Router {
     router(AppState::new(db, paths), auth)
 }
 
+pub fn app_with_options(
+    db: Arc<Db>,
+    paths: Paths,
+    auth: Auth,
+    config_options: freedas_core::config::LoadOptions,
+) -> Router {
+    router(
+        AppState::new(db, paths).with_config_options(config_options),
+        auth,
+    )
+}
+
 fn router(state: AppState, auth: Auth) -> Router {
+    let auth_required = auth.enabled();
+    let prompt_routes = Router::new()
+        .route(
+            "/session/{id}/message",
+            get(list_messages).post(post_message),
+        )
+        .route("/session/{id}/prompt_async", post(prompt_async))
+        .route("/session/{id}/steer", post(steer_session))
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024));
     Router::new()
         .route("/", get(spa))
         .route("/index.html", get(spa))
         .route("/favicon.ico", get(favicon))
-        .route("/global/health", get(health))
+        .route("/global/health", get(move || health(auth_required)))
         .route("/doc", get(openapi_doc))
         .route("/project", get(list_projects))
         .route("/project/current", get(current_project))
@@ -854,12 +897,7 @@ fn router(state: AppState, auth: Auth) -> Router {
                 .delete(delete_session)
                 .patch(rename_session),
         )
-        .route(
-            "/session/{id}/message",
-            get(list_messages).post(post_message),
-        )
-        .route("/session/{id}/prompt_async", post(prompt_async))
-        .route("/session/{id}/steer", post(steer_session))
+        .merge(prompt_routes)
         .route("/session/{id}/archive", post(archive_session))
         .route("/session/{id}/unarchive", post(unarchive_session))
         .route("/session/{id}/children", get(list_children))
@@ -916,13 +954,17 @@ fn project_config_disabled() -> bool {
 /// honors `trust_project_code` and `FREEDAS_TRUST_PROJECT_CODE`, defaulting
 /// to untrusted when config cannot be read.
 fn project_content_trusted(s: &AppState) -> bool {
-    freedas_core::config::load(&s.paths, project_config_disabled())
+    s.load_config()
         .map(|c| c.trust_project_code)
         .unwrap_or(false)
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({"healthy": true, "version": env!("CARGO_PKG_VERSION")}))
+async fn health(auth_required: bool) -> Json<Value> {
+    Json(json!({
+        "healthy": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "auth_required": auth_required,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -981,10 +1023,15 @@ async fn create_session(State(s): State<AppState>, Json(body): Json<CreateSessio
             return Err(bad_request(format!("unknown agent: {name}")));
         }
     }
+    let default_agent = if body.agent.is_none() {
+        s.effective_config().default_agent
+    } else {
+        "build".to_string()
+    };
     let id =
         s.db.create_session(
             &pid,
-            body.agent.as_deref().unwrap_or("build"),
+            body.agent.as_deref().unwrap_or(&default_agent),
             body.title.as_deref().unwrap_or("New session"),
             None,
         )
@@ -1092,8 +1139,125 @@ async fn unarchive_session(State(s): State<AppState>, AxumPath(id): AxumPath<Str
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum IncomingImage {
+    DataUrl(String),
+    Struct {
+        #[serde(default)]
+        media_type: Option<String>,
+        #[serde(default)]
+        data_base64: Option<String>,
+        #[serde(default, alias = "url")]
+        data_url: Option<String>,
+    },
+}
+
+fn normalize_image_mime(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn parse_data_url(raw: &str) -> Option<(&str, &str)> {
+    let rest = raw.trim().strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    if meta.len() < 7 || !meta[meta.len() - 7..].eq_ignore_ascii_case(";base64") {
+        return None;
+    }
+    let mime = meta[..meta.len() - 7].trim();
+    Some((mime, data))
+}
+
+fn parse_incoming_images(
+    raw: Vec<IncomingImage>,
+) -> Result<Vec<freedas_provider::ImageInput>, ApiError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.len() > freedas_provider::MAX_IMAGE_COUNT {
+        return Err(bad_request(format!(
+            "at most {} images allowed per message",
+            freedas_provider::MAX_IMAGE_COUNT
+        )));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut total_bytes: usize = 0;
+    for item in raw {
+        let (mime_raw, b64_raw) = match &item {
+            IncomingImage::DataUrl(s) => parse_data_url(s).ok_or_else(|| {
+                bad_request("invalid image data URL (expected data:<mime>;base64,...)")
+            })?,
+            IncomingImage::Struct {
+                media_type,
+                data_base64,
+                data_url,
+            } => {
+                if let Some(url) = data_url.as_deref() {
+                    parse_data_url(url).ok_or_else(|| {
+                        bad_request("invalid image data_url (expected data:<mime>;base64,...)")
+                    })?
+                } else if let (Some(mime), Some(b64)) =
+                    (media_type.as_deref(), data_base64.as_deref())
+                {
+                    if let Some(parsed) = parse_data_url(b64) {
+                        parsed
+                    } else {
+                        (mime, b64)
+                    }
+                } else {
+                    return Err(bad_request(
+                        "image requires media_type + data_base64 or data_url",
+                    ));
+                }
+            }
+        };
+        let media_type = normalize_image_mime(mime_raw).ok_or_else(|| {
+            bad_request("unsupported image format (expected png, jpeg, webp, or gif)")
+        })?;
+        let cleaned: String = b64_raw
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if cleaned.is_empty() {
+            return Err(bad_request("empty image payload"));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .map_err(|_| bad_request("invalid base64 image data"))?;
+        if decoded.is_empty() {
+            return Err(bad_request("empty image payload"));
+        }
+        if decoded.len() as u64 > freedas_provider::MAX_IMAGE_BYTES {
+            return Err(bad_request(format!(
+                "image exceeds {} MiB limit",
+                freedas_provider::MAX_IMAGE_BYTES / (1024 * 1024)
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(decoded.len());
+        if total_bytes > freedas_provider::MAX_TOTAL_IMAGE_BYTES {
+            return Err(bad_request(format!(
+                "combined image payload exceeds {} MiB limit",
+                freedas_provider::MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
+            )));
+        }
+        out.push(freedas_provider::ImageInput {
+            media_type: media_type.to_string(),
+            data_base64: cleaned,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
 struct SteerBody {
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    images: Vec<IncomingImage>,
 }
 
 async fn steer_session(
@@ -1105,8 +1269,9 @@ async fn steer_session(
         return Err(missing(format!("session {id} not found")));
     }
     let msg = body.text.trim().to_string();
-    if msg.is_empty() {
-        return Err(bad_request("text required"));
+    let images = parse_incoming_images(body.images)?;
+    if msg.is_empty() && images.is_empty() {
+        return Err(bad_request("text or images required"));
     }
     if msg.len() > 16 * 1024 {
         return Err(bad_request("text exceeds 16 KiB"));
@@ -1120,9 +1285,18 @@ async fn steer_session(
         if guard.len() >= 32 {
             return Err(conflict("steer queue is full"));
         }
-        guard.push_back(freedas_session::SteerMessage::new(msg.clone()));
+        guard.push_back(freedas_session::SteerMessage {
+            text: msg.clone(),
+            images,
+            image_paths: Vec::new(),
+        });
     }
-    s.emit(json!({"type": "session.steered", "sessionID": id, "text": msg}));
+    let display = if msg.is_empty() {
+        "[image]".to_string()
+    } else {
+        msg
+    };
+    s.emit(json!({"type": "session.steered", "sessionID": id, "text": display}));
     Ok(Json(json!({"ok": true, "sessionID": id, "queued": true})))
 }
 
@@ -1159,6 +1333,15 @@ struct PostMessage {
     /// `auto` in the CLI).
     #[serde(default)]
     manual: bool,
+    /// Override the agent for this turn (e.g. `plan`, `build`).
+    #[serde(default)]
+    agent: Option<String>,
+    /// Collaboration mode for this turn (`default` or `plan`).
+    #[serde(default)]
+    collab_mode: Option<String>,
+    /// Alias for `collab_mode` matching `RunOpts::collaboration_mode`.
+    #[serde(default)]
+    collaboration_mode: Option<String>,
     /// Pin a model for this run only.
     #[serde(default)]
     model: Option<String>,
@@ -1171,6 +1354,9 @@ struct PostMessage {
     /// Optional persistent session goal reminder.
     #[serde(default)]
     goal: Option<String>,
+    /// Optional image attachments (`ImageInput` objects or base64 data URLs).
+    #[serde(default)]
+    images: Vec<IncomingImage>,
 }
 
 /// Options for one prompt run. Grouped so the spawn sites stay readable.
@@ -1180,10 +1366,12 @@ struct RunRequest {
     auto: bool,
     manual: bool,
     agent: Option<String>,
+    collaboration_mode: freedas_session::interactive::CollaborationMode,
     model: Option<String>,
     variant: Option<String>,
     output_schema: Option<Value>,
     goal: Option<String>,
+    images: Vec<freedas_provider::ImageInput>,
 }
 
 /// Owns a live run's bookkeeping; dropped when the task finishes *or panics*.
@@ -1273,10 +1461,12 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
         auto,
         manual,
         agent,
+        collaboration_mode,
         model,
         variant,
         output_schema,
         goal,
+        images,
     } = request;
     if auto && manual {
         return Err(bad_request("auto and manual are mutually exclusive"));
@@ -1312,7 +1502,11 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
         && let Some(row) = rows.iter().find(|r| r.id == id)
         && row.title == "New session"
     {
-        let title: String = text.chars().take(80).collect();
+        let title: String = if text.trim().is_empty() && !images.is_empty() {
+            format!("[{} image(s)]", images.len())
+        } else {
+            text.chars().take(80).collect()
+        };
         if !title.is_empty() && s.db.rename_session(&id, &title).is_ok() {
             s.emit(json!({"type": "session.updated", "sessionID": id, "title": title}));
         }
@@ -1325,6 +1519,7 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
     // Run the agent for this session and stream events on the bus.
     let db = s.db.clone();
     let paths = s.paths.clone();
+    let config_options = s.config_options.clone();
     let bus = s.bus.clone();
     let events = s.events.clone();
     let session_id = id.clone();
@@ -1345,7 +1540,7 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
             settled: false.into(),
         };
         let cfg =
-            freedas_core::config::load(&paths, project_config_disabled()).unwrap_or_else(|e| {
+            freedas_core::config::load_with_options(&paths, &config_options).unwrap_or_else(|e| {
                 eprintln!("config: {e}");
                 Default::default()
             });
@@ -1358,6 +1553,13 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                     .map(|r| r.agent)
             })
             .unwrap_or_else(|| cfg.default_agent.clone());
+        let effective_auto = auto
+            || (!manual && cfg.permission_mode == freedas_core::config::PermissionMode::Bypass);
+        let effective_manual =
+            manual || (!auto && cfg.permission_mode == freedas_core::config::PermissionMode::Ask);
+        let effective_variant = variant.or_else(|| cfg.variant.clone());
+        let is_plan_turn = collaboration_mode.is_plan() || agent == "plan" || agent == "plan-quick";
+        let agent_for_event = agent.clone();
         let runner = freedas_session::Runner::with_builtin_catalog(db, paths.clone(), cfg.clone());
         let sse_approver = Arc::new(SseApprover {
             session_id: session_id.clone(),
@@ -1419,12 +1621,12 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                     agent,
                     model,
                     prompt: text,
-                    auto,
-                    manual,
+                    auto: effective_auto,
+                    manual: effective_manual,
                     workspace: cfg.workspace.clone(),
                     session_id: Some(session_id.clone()),
                     title: None,
-                    variant,
+                    variant: effective_variant,
                     depth: 0,
                     parent_id: None,
                     review_mode: false,
@@ -1493,9 +1695,11 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                     interactive: Some(sse_approver),
                     events: Some(run_events),
                     session_rules: Default::default(),
+                    images,
                     output_schema,
                     steer_queue: Some(steer_queue),
                     goal,
+                    collaboration_mode,
                     ..Default::default()
                 },
                 (*cancel).clone(),
@@ -1512,6 +1716,9 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                         "text": r.text,
                         "completed": r.completed,
                         "blocked": r.blocked,
+                        "agent": agent_for_event,
+                        "collab_mode": collaboration_mode.label(),
+                        "plan_mode": is_plan_turn,
                     }),
                 );
             }
@@ -1546,6 +1753,35 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
     Ok(())
 }
 
+fn build_run_request(body: PostMessage) -> Result<RunRequest, ApiError> {
+    let text = body.text.unwrap_or_default();
+    let images = parse_incoming_images(body.images)?;
+    if text.trim().is_empty() && images.is_empty() {
+        return Err(bad_request("text or images required"));
+    }
+    let collaboration_mode = match body
+        .collab_mode
+        .as_deref()
+        .or(body.collaboration_mode.as_deref())
+    {
+        Some(raw) => freedas_session::interactive::CollaborationMode::parse(raw)
+            .ok_or_else(|| bad_request(format!("unknown collab_mode: {raw}")))?,
+        None => freedas_session::interactive::CollaborationMode::Default,
+    };
+    Ok(RunRequest {
+        text,
+        auto: body.auto,
+        manual: body.manual,
+        agent: body.agent,
+        collaboration_mode,
+        model: body.model,
+        variant: body.variant,
+        output_schema: body.output_schema,
+        goal: body.goal,
+        images,
+    })
+}
+
 /// Admit a prompt and return immediately; the run streams on `/event`. The
 /// user message is written by the runner, so this response cannot carry its id
 /// - watch `message.updated` for it.
@@ -1557,20 +1793,8 @@ async fn post_message(
     if session_for(&s, &id)?.is_none() {
         return Err(missing(format!("session {id} not found")));
     }
-    spawn_run(
-        &s,
-        id.clone(),
-        RunRequest {
-            text: body.text.unwrap_or_default(),
-            auto: body.auto,
-            manual: body.manual,
-            agent: None,
-            model: body.model,
-            variant: body.variant,
-            output_schema: body.output_schema,
-            goal: body.goal,
-        },
-    )?;
+    let req = build_run_request(body)?;
+    spawn_run(&s, id.clone(), req)?;
     Ok(Json(json!({
         "info": {"role": "user", "sessionID": id},
         "accepted": true,
@@ -1588,30 +1812,15 @@ async fn prompt_async(
     if session_for(&s, &id)?.is_none() {
         return Err(missing(format!("session {id} not found")));
     }
-    spawn_run(
-        &s,
-        id.clone(),
-        RunRequest {
-            text: body.text.unwrap_or_default(),
-            auto: body.auto,
-            manual: body.manual,
-            agent: None,
-            model: body.model,
-            variant: body.variant,
-            output_schema: body.output_schema,
-            goal: body.goal,
-        },
-    )?;
+    let req = build_run_request(body)?;
+    spawn_run(&s, id.clone(), req)?;
     Ok(Json(json!({"ok": true, "accepted": true, "sessionID": id})))
 }
 
 /// Build a runner with the server's effective config, shared by the
 /// session-maintenance endpoints.
 fn runner_for(s: &AppState) -> freedas_session::Runner {
-    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_else(|e| {
-        eprintln!("config: {e}");
-        Default::default()
-    });
+    let cfg = s.effective_config();
     freedas_session::Runner::with_builtin_catalog(s.db.clone(), s.paths.clone(), cfg)
 }
 
@@ -1900,10 +2109,7 @@ async fn fork_session(
 }
 
 async fn get_config(State(s): State<AppState>) -> ApiResult {
-    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_else(|e| {
-        eprintln!("config: {e}");
-        Default::default()
-    });
+    let cfg = s.effective_config();
     let value = serde_json::to_value(cfg).map_err(internal)?;
     Ok(Json(redact_config(value)))
 }
@@ -2033,7 +2239,7 @@ async fn list_agents() -> Json<Value> {
 }
 
 async fn list_commands(State(s): State<AppState>) -> Json<Value> {
-    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_default();
+    let cfg = s.load_config().unwrap_or_default();
     let mut out = Vec::new();
     let trusted = project_content_trusted(&s);
     let dirs = [
@@ -2071,10 +2277,7 @@ async fn list_commands(State(s): State<AppState>) -> Json<Value> {
     }
     // MCP prompts become `/<server>:<prompt>` commands; a short connect budget
     // keeps /command responsive when a server is down.
-    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_else(|e| {
-        eprintln!("config: {e}");
-        Default::default()
-    });
+    let cfg = s.effective_config();
     if let Ok(prompts) = tokio::time::timeout(
         std::time::Duration::from_secs(4),
         freedas_mcp::discover_slash_commands_with_paths(&s.paths, &cfg.mcp, cfg.trust_project_code),
@@ -2126,7 +2329,7 @@ async fn post_command(
     let mut resolved: Option<ResolvedCommand> = None;
     let mut expand_with_args = true;
     let trusted = project_content_trusted(&s);
-    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_default();
+    let cfg = s.load_config().unwrap_or_default();
     for dir in [
         trusted.then(|| s.paths.project_root.join(".freedas").join("commands")),
         Some(s.paths.config_dir.join("commands")),
@@ -2282,10 +2485,7 @@ async fn post_command(
 }
 
 async fn list_mcp(State(s): State<AppState>) -> Json<Value> {
-    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_else(|e| {
-        eprintln!("config: {e}");
-        Default::default()
-    });
+    let cfg = s.effective_config();
     let servers = freedas_mcp::status_from_config(&cfg);
     Json(json!(
         servers
@@ -2393,10 +2593,37 @@ async fn sse_events(
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
+/// Options for starting the local HTTP server with explicit project paths,
+/// database handle, CORS origins, and CLI/profile config options.
+#[derive(Clone, Default)]
+pub struct ServeOptions {
+    pub origins: Vec<String>,
+    pub paths: Option<Paths>,
+    pub db: Option<Arc<Db>>,
+    pub config_options: freedas_core::config::LoadOptions,
+}
+
+/// Serve with explicit paths, DB handle, CORS origins, and config load options.
+pub async fn serve_with_options(host: &str, port: u16, opts: ServeOptions) -> std::io::Result<()> {
+    let host = host.to_string();
+    serve_on_own_runtime(move || serve_inner(host, port, opts))
+}
+
 /// Serve with CORS for the given origins (empty = no CORS headers).
 pub async fn serve_with_cors(host: &str, port: u16, origins: Vec<String>) -> std::io::Result<()> {
-    let host = host.to_string();
-    serve_on_own_runtime(move || serve_cors(host, port, origins))
+    serve_with_options(
+        host,
+        port,
+        ServeOptions {
+            origins,
+            config_options: freedas_core::config::LoadOptions {
+                disable_project: project_config_disabled(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// Run the server on a runtime of its own. The agent run parks on a
@@ -2423,9 +2650,16 @@ where
         .unwrap_or_else(|_| Err(std::io::Error::other("server thread ended")))
 }
 
-async fn serve_cors(host: String, port: u16, origins: Vec<String>) -> std::io::Result<()> {
-    let paths = Paths::resolve(std::env::current_dir().unwrap_or_default());
-    let db = Arc::new(Db::open(&paths.db_path()).expect("open db"));
+async fn serve_inner(host: String, port: u16, opts: ServeOptions) -> std::io::Result<()> {
+    let paths = opts
+        .paths
+        .unwrap_or_else(|| Paths::resolve(std::env::current_dir().unwrap_or_default()));
+    let db = match opts.db {
+        Some(db) => db,
+        None => {
+            Arc::new(Db::open(&paths.db_path()).map_err(|e| std::io::Error::other(e.to_string()))?)
+        }
+    };
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     let addr = listener.local_addr()?;
     let auth = Auth::from_env(is_loopback_host(&host));
@@ -2434,43 +2668,49 @@ async fn serve_cors(host: String, port: u16, origins: Vec<String>) -> std::io::R
             "freedas server: WARNING plain HTTP on a non-loopback bind sends the Bearer token in cleartext; put a TLS-terminating proxy or SSH tunnel in front"
         );
     }
-    let state = AppState::new(db, paths);
+    let state = AppState::new(db, paths).with_config_options(opts.config_options);
     let shutdown = state.clone();
-    let app = router(state, auth).layer(axum::middleware::from_fn(
-        move |req: axum::extract::Request, next: axum::middleware::Next| {
-            let origins = origins.clone();
-            async move {
-                use axum::http::{Method, header};
-                let allow = req
-                    .headers()
-                    .get(header::ORIGIN)
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|o| origins.iter().any(|x| x == o))
-                    .map(str::to_string);
-                let mut resp = if req.method() == Method::OPTIONS {
-                    axum::response::Response::new(axum::body::Body::empty())
-                } else {
-                    next.run(req).await
-                };
-                if let Some(origin) = allow {
-                    let h = resp.headers_mut();
-                    if let Ok(value) = axum::http::HeaderValue::from_str(&origin) {
-                        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    let origins = opts.origins;
+    let mut app = router(state, auth);
+    if !origins.is_empty() {
+        app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let origins = origins.clone();
+                async move {
+                    use axum::http::{Method, header};
+                    let allow = req
+                        .headers()
+                        .get(header::ORIGIN)
+                        .and_then(|v| v.to_str().ok())
+                        .filter(|o| origins.iter().any(|x| x == o))
+                        .map(str::to_string);
+                    let mut resp = if req.method() == Method::OPTIONS {
+                        axum::response::Response::new(axum::body::Body::empty())
+                    } else {
+                        next.run(req).await
+                    };
+                    if let Some(origin) = allow {
+                        let h = resp.headers_mut();
+                        if let Ok(value) = axum::http::HeaderValue::from_str(&origin) {
+                            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+                        }
+                        h.insert(
+                            header::ACCESS_CONTROL_ALLOW_METHODS,
+                            axum::http::HeaderValue::from_static(
+                                "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+                            ),
+                        );
+                        h.insert(
+                            header::ACCESS_CONTROL_ALLOW_HEADERS,
+                            axum::http::HeaderValue::from_static("content-type,authorization"),
+                        );
+                        h.insert(header::VARY, axum::http::HeaderValue::from_static("origin"));
                     }
-                    h.insert(
-                        header::ACCESS_CONTROL_ALLOW_METHODS,
-                        axum::http::HeaderValue::from_static("GET,POST,PUT,PATCH,DELETE,OPTIONS"),
-                    );
-                    h.insert(
-                        header::ACCESS_CONTROL_ALLOW_HEADERS,
-                        axum::http::HeaderValue::from_static("content-type,authorization"),
-                    );
-                    h.insert(header::VARY, axum::http::HeaderValue::from_static("origin"));
+                    resp
                 }
-                resp
-            }
-        },
-    ));
+            },
+        ));
+    }
     println!("freedas server on http://{addr}");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown))
@@ -2513,27 +2753,18 @@ async fn shutdown_signal(state: AppState) {
 }
 
 pub async fn serve(host: &str, port: u16) -> std::io::Result<()> {
-    let host = host.to_string();
-    serve_on_own_runtime(move || serve_plain(host, port))
-}
-
-async fn serve_plain(host: String, port: u16) -> std::io::Result<()> {
-    let paths = Paths::resolve(std::env::current_dir().unwrap_or_default());
-    let db = Arc::new(Db::open(&paths.db_path()).expect("open db"));
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
-    let addr = listener.local_addr()?;
-    if !is_loopback_host(&host) {
-        eprintln!(
-            "freedas server: WARNING plain HTTP on a non-loopback bind sends the Bearer token in cleartext; put a TLS-terminating proxy or SSH tunnel in front"
-        );
-    }
-    let state = AppState::new(db, paths);
-    let shutdown = state.clone();
-    let app = router(state, Auth::from_env(is_loopback_host(&host)));
-    println!("freedas server on http://{addr}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown))
-        .await
+    serve_with_options(
+        host,
+        port,
+        ServeOptions {
+            config_options: freedas_core::config::LoadOptions {
+                disable_project: project_config_disabled(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3742,6 +3973,128 @@ for line in sys.stdin:
         }
         assert!(found, "expected MCP prompt text persisted as user message");
     }
+
+    #[tokio::test]
+    async fn health_reports_auth_required_boolean_without_exposing_secrets() {
+        let (_dir, db, paths) = setup();
+        let open_srv = app_with_auth(db.clone(), paths.clone(), Auth::default());
+        let (st1, open_body) = send(&open_srv, "GET", "/global/health", None, &[]).await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(open_body["healthy"], json!(true));
+        assert_eq!(open_body["auth_required"], json!(false));
+
+        let secret = "super_secret_token_value";
+        let authed_srv = app_with_auth(db, paths, Auth::new(Some(secret.into()), None));
+        let (st2, authed_body) = send(&authed_srv, "GET", "/global/health", None, &[]).await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(authed_body["healthy"], json!(true));
+        assert_eq!(authed_body["auth_required"], json!(true));
+        assert!(!authed_body.to_string().contains(secret));
+    }
+
+    #[tokio::test]
+    async fn app_with_options_honors_profile_and_cli_overrides() {
+        let (_dir, db, paths) = setup();
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({
+                "model": "openai/gpt-4o-mini",
+                "profiles": {
+                    "deep": {
+                        "model": "anthropic/claude-sonnet-4",
+                        "variant": "high"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write global config");
+
+        let server = app_with_options(
+            db,
+            paths,
+            Auth::default(),
+            freedas_core::config::LoadOptions {
+                disable_project: true,
+                profile: Some("deep".into()),
+                overrides: vec!["small_model=\"openai/gpt-4o-mini\"".into()],
+            },
+        );
+        let (status, cfg) = send(&server, "GET", "/config", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cfg["profile"], json!("deep"));
+        assert_eq!(cfg["model"], json!("anthropic/claude-sonnet-4"));
+        assert_eq!(cfg["variant"], json!("high"));
+        assert_eq!(cfg["small_model"], json!("openai/gpt-4o-mini"));
+    }
+
+    #[tokio::test]
+    async fn post_message_validates_images_and_collab_mode() {
+        let (_dir, db, paths) = setup();
+        let pid = db.ensure_project(&paths.project_root).expect("project");
+        let sid = db
+            .create_session(&pid, "build", "image and plan test", None)
+            .expect("session");
+        let server = app_with_auth(db, paths, Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        let (st_empty, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/message"),
+            Some("{}"),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st_empty, StatusCode::BAD_REQUEST);
+
+        let (st_bad_mode, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/message"),
+            Some(r#"{"text":"hi","collab_mode":"bogus"}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st_bad_mode, StatusCode::BAD_REQUEST);
+
+        let (st_bad_mime, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/message"),
+            Some(r#"{"text":"hi","images":["data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="]}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st_bad_mime, StatusCode::BAD_REQUEST);
+
+        let parsed = parse_incoming_images(vec![
+            IncomingImage::DataUrl("data:image/png;base64,iVBORw0KGgo=".into()),
+            IncomingImage::Struct {
+                media_type: Some("image/jpg".into()),
+                data_base64: Some("/9j/4AAQ".into()),
+                data_url: None,
+            },
+        ])
+        .expect("valid images");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].media_type, "image/png");
+        assert_eq!(parsed[1].media_type, "image/jpeg");
+
+        let (st_ok, accepted) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/message"),
+            Some(
+                r#"{"text":"","agent":"plan","collab_mode":"plan","images":["data:image/png;base64,iVBORw0KGgo="]}"#,
+            ),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{accepted}");
+        assert_eq!(accepted["accepted"], json!(true));
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -4168,10 +4521,7 @@ async fn shell_session(
     let Some(session) = session_for(&s, &id)? else {
         return Err(missing(format!("session {id} not found")));
     };
-    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_else(|e| {
-        eprintln!("config: {e}");
-        Default::default()
-    });
+    let cfg = s.effective_config();
     let ctx = freedas_tools::ToolContext {
         session_id: id.clone(),
         project_root: s.paths.project_root.clone(),
@@ -4456,10 +4806,7 @@ fn model_entry(model: &freedas_catalog::ModelInfo, configured: bool) -> Value {
 }
 
 async fn list_models(State(s): State<AppState>, Query(q): Query<ModelQuery>) -> Json<Value> {
-    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_else(|e| {
-        eprintln!("config: {e}");
-        Default::default()
-    });
+    let cfg = s.effective_config();
     let configured = freedas_provider::configured_catalog_with_home(
         &s.paths.data_dir,
         Some(&s.paths.home),
@@ -4483,10 +4830,7 @@ async fn list_models(State(s): State<AppState>, Query(q): Query<ModelQuery>) -> 
 }
 
 async fn list_providers(State(s): State<AppState>) -> Json<Value> {
-    let cfg = freedas_core::config::load(&s.paths, project_config_disabled()).unwrap_or_else(|e| {
-        eprintln!("config: {e}");
-        Default::default()
-    });
+    let cfg = s.effective_config();
     let auth = freedas_provider::active_auth_status(&s.paths.data_dir, Some(&cfg));
     let mut ids: Vec<String> = freedas_provider::known_provider_ids()
         .into_iter()

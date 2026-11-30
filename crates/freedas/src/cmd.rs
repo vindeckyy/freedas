@@ -330,6 +330,62 @@ fn load_effective_config(
     Ok((cfg, layers, effective_overrides))
 }
 
+async fn build_server_options(
+    cli: &Cli,
+    p: &Paths,
+    d: Arc<Db>,
+    cfg: &mut config::Config,
+    effective_overrides: Vec<String>,
+    origins: Vec<String>,
+) -> Result<freedas_server::ServeOptions, Box<dyn std::error::Error>> {
+    let before_providers: std::collections::BTreeSet<String> =
+        cfg.providers.keys().cloned().collect();
+    let (resolved_model, is_oss) = apply_oss_provider(cli, p, cfg, cli.model.clone()).await?;
+    let mut overrides = effective_overrides;
+    if is_oss {
+        for (prov, pcfg) in &cfg.providers {
+            if !before_providers.contains(prov) {
+                overrides.push(format!(
+                    "providers.{prov}.base_url={}",
+                    serde_json::to_string(&pcfg.base_url)?
+                ));
+                overrides.push(format!(
+                    "providers.{prov}.wire_api={}",
+                    serde_json::to_string(&pcfg.wire_api)?
+                ));
+            }
+        }
+    }
+    if let Some(m) = resolved_model {
+        config::check_model(&m).map_err(|e| format!("invalid --model `{m}`: {e}"))?;
+        overrides.push(format!("model={}", serde_json::to_string(&m)?));
+    }
+    if let Some(v) = &cli.variant {
+        overrides.push(format!("variant={}", serde_json::to_string(v)?));
+    }
+    if let Some(a) = &cli.agent {
+        overrides.push(format!("default_agent={}", serde_json::to_string(a)?));
+    }
+    if cli.auto || cli_bypass(cli) {
+        overrides.push("permission_mode=\"bypass\"".to_string());
+    } else if cli.manual {
+        overrides.push("permission_mode=\"ask\"".to_string());
+    }
+    let disable_project = std::env::var("FREEDAS_DISABLE_PROJECT_CONFIG")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    Ok(freedas_server::ServeOptions {
+        origins,
+        paths: Some(p.clone()),
+        db: Some(d),
+        config_options: config::LoadOptions {
+            disable_project,
+            profile: cli.profile.clone(),
+            overrides,
+        },
+    })
+}
+
 fn local_provider_url(provider: &str) -> String {
     let raw = match provider {
         "ollama" => std::env::var("OLLAMA_HOST")
@@ -2030,6 +2086,9 @@ pub async fn run(
         }
         Some(Commands::Web { port }) => {
             std::env::set_current_dir(&project_root)?;
+            let serve_opts =
+                build_server_options(&cli, &p, d, &mut cfg, effective_overrides, Vec::new())
+                    .await?;
             let port = port.unwrap_or(4096);
             let url = format!("http://127.0.0.1:{port}/");
             println!("Freedas web UI: {url}");
@@ -2045,7 +2104,7 @@ pub async fn run(
                     .status()
                     .await;
             }
-            freedas_server::serve("127.0.0.1", port).await?;
+            freedas_server::serve_with_options("127.0.0.1", port, serve_opts).await?;
             Ok(0)
         }
         Some(Commands::Serve {
@@ -2079,7 +2138,9 @@ pub async fn run(
                     .into());
                 }
             }
-            freedas_server::serve_with_cors(&hostname, port.unwrap_or(4096), cors).await?;
+            let serve_opts =
+                build_server_options(&cli, &p, d, &mut cfg, effective_overrides, cors).await?;
+            freedas_server::serve_with_options(&hostname, port.unwrap_or(4096), serve_opts).await?;
             Ok(0)
         }
         Some(Commands::Acp) => {
@@ -6954,6 +7015,58 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(budget_rc, 4);
+
+        // 7. build_server_options forwards -C paths, --profile, --config, and -m to ServeOptions.
+        let srv_dir = dir.join("srv_proj");
+        std::fs::create_dir_all(&srv_dir).unwrap();
+        let srv_paths = test_paths(&dir, &srv_dir);
+        srv_paths.ensure_dirs().unwrap();
+        std::fs::write(
+            srv_paths.global_config(),
+            serde_json::to_vec(&serde_json::json!({
+                "profiles": {
+                    "work": { "variant": "medium" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let srv_cli = Cli::parse_from([
+            "freedas",
+            "-C",
+            srv_dir.to_str().unwrap(),
+            "--profile",
+            "work",
+            "--config",
+            "small_model=openai/gpt-4o-mini",
+            "-m",
+            "openai/gpt-4o",
+            "serve",
+        ]);
+        let (mut srv_cfg, _, srv_ovr) =
+            load_effective_config(&srv_cli, &srv_paths, false, false).unwrap();
+        let srv_db = Arc::new(Db::open(&srv_paths.db_path()).unwrap());
+        let opts = rt
+            .block_on(build_server_options(
+                &srv_cli,
+                &srv_paths,
+                srv_db,
+                &mut srv_cfg,
+                srv_ovr,
+                vec!["http://localhost:3000".into()],
+            ))
+            .unwrap();
+        assert_eq!(opts.paths.as_ref().unwrap().project_root, srv_dir);
+        assert_eq!(opts.config_options.profile.as_deref(), Some("work"));
+        let effective_srv_cfg =
+            config::load_with_options(&srv_paths, &opts.config_options).unwrap();
+        assert_eq!(effective_srv_cfg.profile.as_deref(), Some("work"));
+        assert_eq!(effective_srv_cfg.variant.as_deref(), Some("medium"));
+        assert_eq!(effective_srv_cfg.model.as_deref(), Some("openai/gpt-4o"));
+        assert_eq!(
+            effective_srv_cfg.small_model.as_deref(),
+            Some("openai/gpt-4o-mini")
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
