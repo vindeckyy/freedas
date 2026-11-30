@@ -27,6 +27,345 @@ pub fn run_doctor(
     json_out: bool,
     summary_only: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
+    let checks = collect_doctor_checks(paths, cfg, layers, config_err);
+
+    let fails = checks.iter().filter(|c| c.status == "fail").count();
+    let warns = checks.iter().filter(|c| c.status == "warn").count();
+    let oks = checks.iter().filter(|c| c.status == "ok").count();
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "summary": { "ok": oks, "warn": warns, "fail": fails },
+                "checks": checks,
+            }))?
+        );
+    } else {
+        for c in &checks {
+            if summary_only {
+                println!("[{:4}] {}.{}", c.status, c.category, c.name);
+            } else {
+                println!("[{:4}] {}.{}: {}", c.status, c.category, c.name, c.detail);
+            }
+        }
+        println!("summary: {oks} ok, {warns} warning(s), {fails} failure(s)");
+    }
+
+    Ok(if fails > 0 { 1 } else { 0 })
+}
+
+fn is_secret_env_name(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.contains("TOKEN")
+        || upper.contains("SECRET")
+        || upper.contains("KEY")
+        || upper.contains("PASSWORD")
+        || upper.contains("AUTH")
+}
+
+fn config_has_inline_secrets(cfg: &Config, raw: Option<&str>) -> bool {
+    if cfg.providers.values().any(|p| {
+        p.headers
+            .iter()
+            .any(|(k, v)| !v.trim().is_empty() && is_secret_env_name(k))
+    }) {
+        return true;
+    }
+    if cfg.mcp.values().any(|m| {
+        m.headers
+            .iter()
+            .any(|(k, v)| !v.trim().is_empty() && is_secret_env_name(k))
+            || m.environment
+                .iter()
+                .any(|(k, v)| !v.trim().is_empty() && is_secret_env_name(k))
+    }) {
+        return true;
+    }
+    raw.is_some_and(|text| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("\"api_key\"")
+            || lower.contains("\"token\"")
+            || lower.contains("\"secret\"")
+            || lower.contains("\"password\"")
+            || lower.contains("\"authorization\"")
+    })
+}
+
+fn check_config_permissions(paths: &Paths, cfg: &Config) -> DoctorCheck {
+    let mut candidates = Vec::new();
+    let jsonc = paths.config_dir.join("freedas.jsonc");
+    if jsonc.exists() {
+        candidates.push(("freedas.jsonc", jsonc));
+    }
+    let json = paths.global_config();
+    if json.exists() && !candidates.iter().any(|(_, p)| p == &json) {
+        candidates.push(("freedas.json", json));
+    }
+    if candidates.is_empty() {
+        return DoctorCheck {
+            category: "config".into(),
+            name: "permissions".into(),
+            status: "ok".into(),
+            detail: "no global config file present".into(),
+        };
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut issues = Vec::new();
+        let mut ok_files = Vec::new();
+        for (label, path) in candidates {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    let raw = std::fs::read_to_string(&path).ok();
+                    let secrets_note = if config_has_inline_secrets(cfg, raw.as_deref()) {
+                        "; contains inline secrets/tokens"
+                    } else {
+                        ""
+                    };
+                    issues.push(format!(
+                        "{label} mode {mode:04o} (expected 0600{secrets_note})"
+                    ));
+                } else {
+                    ok_files.push(format!("{label} ({mode:04o})"));
+                }
+            }
+        }
+        if !issues.is_empty() {
+            return DoctorCheck {
+                category: "config".into(),
+                name: "permissions".into(),
+                status: "warn".into(),
+                detail: issues.join("; "),
+            };
+        }
+        DoctorCheck {
+            category: "config".into(),
+            name: "permissions".into(),
+            status: "ok".into(),
+            detail: ok_files.join(", "),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = cfg;
+        DoctorCheck {
+            category: "config".into(),
+            name: "permissions".into(),
+            status: "ok".into(),
+            detail: "global config present".into(),
+        }
+    }
+}
+
+fn check_pinned_model_auth(
+    cfg: &Config,
+    auth_status: &freedas_provider::ActiveAuthStatus,
+) -> DoctorCheck {
+    let Some(model_ref) = cfg.model.as_deref() else {
+        return DoctorCheck {
+            category: "auth".into(),
+            name: "model".into(),
+            status: "ok".into(),
+            detail: "freedas/auto (router selects from ready providers)".into(),
+        };
+    };
+    if model_ref == "freedas/auto" || model_ref == "freedas/auto-cheap" {
+        return DoctorCheck {
+            category: "auth".into(),
+            name: "model".into(),
+            status: "ok".into(),
+            detail: format!("{model_ref} (router selects from ready providers)"),
+        };
+    }
+    let Some((raw_provider, _)) = model_ref.split_once('/') else {
+        return DoctorCheck {
+            category: "auth".into(),
+            name: "model".into(),
+            status: "warn".into(),
+            detail: format!("pinned model `{model_ref}` does not match provider/model"),
+        };
+    };
+    let canonical = if cfg.providers.contains_key(raw_provider) {
+        raw_provider
+    } else {
+        freedas_provider::normalize_provider_id(raw_provider)
+    };
+    if cfg
+        .disabled_providers
+        .iter()
+        .any(|d| d == raw_provider || d == canonical)
+    {
+        return DoctorCheck {
+            category: "auth".into(),
+            name: "model".into(),
+            status: "warn".into(),
+            detail: format!("pinned model {model_ref}: provider `{canonical}` is disabled"),
+        };
+    }
+    match auth_status
+        .providers
+        .iter()
+        .find(|p| p.provider == canonical)
+    {
+        Some(p) if p.enabled && !p.expired => DoctorCheck {
+            category: "auth".into(),
+            name: "model".into(),
+            status: "ok".into(),
+            detail: format!("pinned model {model_ref} ready ({})", p.detail),
+        },
+        Some(p) if p.expired => DoctorCheck {
+            category: "auth".into(),
+            name: "model".into(),
+            status: "warn".into(),
+            detail: format!(
+                "pinned model {model_ref}: provider `{canonical}` credential expired (run `freedas login {canonical}`)"
+            ),
+        },
+        _ => DoctorCheck {
+            category: "auth".into(),
+            name: "model".into(),
+            status: "warn".into(),
+            detail: format!(
+                "pinned model {model_ref}: provider `{canonical}` has no active credential (run `freedas login {canonical}`)"
+            ),
+        },
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_executable(
+    bin: &str,
+    cwd: Option<&Path>,
+    project_root: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if bin.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(bin);
+    if bin.contains('/') || (cfg!(windows) && bin.contains('\\')) {
+        if candidate.is_absolute() {
+            return is_executable_file(candidate).then(|| candidate.to_path_buf());
+        }
+        if let Some(dir) = cwd {
+            let p = dir.join(candidate);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+        let p = project_root.join(candidate);
+        return is_executable_file(&p).then_some(p);
+    }
+    let path_var = path_env?;
+    for dir in std::env::split_paths(path_var) {
+        let p = dir.join(bin);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn check_mcp_servers(
+    cfg: &Config,
+    project_root: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> DoctorCheck {
+    if cfg.mcp.is_empty() {
+        return DoctorCheck {
+            category: "extensions".into(),
+            name: "mcp".into(),
+            status: "ok".into(),
+            detail: "no MCP servers configured".into(),
+        };
+    }
+    let mut ready = Vec::new();
+    let mut disabled = Vec::new();
+    let mut missing = Vec::new();
+    for (name, sc) in &cfg.mcp {
+        if sc.disabled {
+            disabled.push(name.clone());
+            continue;
+        }
+        if let Some(cmd) = &sc.command {
+            let bin = cmd.first().map(String::as_str).unwrap_or("").trim();
+            let cwd = sc.cwd.as_deref().map(Path::new);
+            if resolve_executable(bin, cwd, project_root, path_env).is_some() {
+                ready.push(format!("{name} ({bin})"));
+            } else {
+                missing.push(format!(
+                    "{name} (command `{}` not found on $PATH)",
+                    if bin.is_empty() { "<empty>" } else { bin }
+                ));
+            }
+        } else if sc.url.is_some() {
+            ready.push(format!("{name} (remote)"));
+        } else {
+            missing.push(format!("{name} (missing command or url)"));
+        }
+    }
+    if !missing.is_empty() {
+        return DoctorCheck {
+            category: "extensions".into(),
+            name: "mcp".into(),
+            status: "warn".into(),
+            detail: missing.join("; "),
+        };
+    }
+    let mut parts = Vec::new();
+    if !ready.is_empty() {
+        parts.push(format!("ready: {}", ready.join(", ")));
+    }
+    if !disabled.is_empty() {
+        parts.push(format!("disabled: {}", disabled.join(", ")));
+    }
+    DoctorCheck {
+        category: "extensions".into(),
+        name: "mcp".into(),
+        status: "ok".into(),
+        detail: parts.join("; "),
+    }
+}
+
+pub fn collect_doctor_checks(
+    paths: &Paths,
+    cfg: &Config,
+    layers: &[ConfigLayerInfo],
+    config_err: Option<&str>,
+) -> Vec<DoctorCheck> {
+    let path_env = std::env::var_os("PATH");
+    collect_doctor_checks_with_path(paths, cfg, layers, config_err, path_env.as_deref())
+}
+
+pub fn collect_doctor_checks_with_path(
+    paths: &Paths,
+    cfg: &Config,
+    layers: &[ConfigLayerInfo],
+    config_err: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Vec<DoctorCheck> {
     let mut checks: Vec<DoctorCheck> = Vec::new();
 
     checks.push(DoctorCheck {
@@ -79,6 +418,7 @@ pub fn run_doctor(
             ),
         });
     }
+    checks.push(check_config_permissions(paths, cfg));
 
     // Credentials file and env key availability (never prints key values).
     let cred_path = paths.data_dir.join("credentials.json");
@@ -126,6 +466,7 @@ pub fn run_doctor(
         status: cred_status.into(),
         detail: cred_notes.join("; "),
     });
+    checks.push(check_pinned_model_auth(cfg, &auth_status));
 
     // Sandbox backend status.
     let sbx = freedas_sandbox::status();
@@ -227,31 +568,9 @@ pub fn run_doctor(
             blocked_hooks
         ),
     });
+    checks.push(check_mcp_servers(cfg, &paths.project_root, path_env));
 
-    let fails = checks.iter().filter(|c| c.status == "fail").count();
-    let warns = checks.iter().filter(|c| c.status == "warn").count();
-    let oks = checks.iter().filter(|c| c.status == "ok").count();
-
-    if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "summary": { "ok": oks, "warn": warns, "fail": fails },
-                "checks": checks,
-            }))?
-        );
-    } else {
-        for c in &checks {
-            if summary_only {
-                println!("[{:4}] {}.{}", c.status, c.category, c.name);
-            } else {
-                println!("[{:4}] {}.{}: {}", c.status, c.category, c.name, c.detail);
-            }
-        }
-        println!("summary: {oks} ok, {warns} warning(s), {fails} failure(s)");
-    }
-
-    Ok(if fails > 0 { 1 } else { 0 })
+    checks
 }
 
 /// Run an arbitrary command inside Freedas's OS sandbox (`freedas sandbox`).
@@ -945,52 +1264,188 @@ pub fn run_features(
     }
 }
 
+fn unquote_git_path(token: &str) -> String {
+    if !(token.starts_with('"') && token.ends_with('"') && token.len() >= 2) {
+        return token.to_string();
+    }
+    let inner = &token.as_bytes()[1..token.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] != b'\\' || i + 1 >= inner.len() {
+            out.push(inner[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match inner[i] {
+            b'\\' => out.push(b'\\'),
+            b'"' => out.push(b'"'),
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'v' => out.push(0x0b),
+            b'0'..=b'7' => {
+                let mut val = inner[i] - b'0';
+                let mut consumed = 1;
+                while consumed < 3 && i + consumed < inner.len() {
+                    let b = inner[i + consumed];
+                    if (b'0'..=b'7').contains(&b) {
+                        val = val.wrapping_mul(8).wrapping_add(b - b'0');
+                        consumed += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push(val);
+                i += consumed;
+                continue;
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn take_quoted_git_token(s: &str) -> Option<(&str, &str)> {
+    if !s.starts_with('"') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((&s[..=i], s[i + 1..].trim_start()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_diff_prefix(raw: &str, prefix: &str) -> String {
+    let unquoted = unquote_git_path(raw.trim());
+    if unquoted == "/dev/null" {
+        return unquoted;
+    }
+    unquoted
+        .strip_prefix(prefix)
+        .unwrap_or(&unquoted)
+        .to_string()
+}
+
+fn parse_diff_git_b_path(rest: &str) -> Option<String> {
+    let trimmed = rest.trim();
+    if let Some((_first, after)) = take_quoted_git_token(trimmed) {
+        let second = if let Some((tok, _)) = take_quoted_git_token(after) {
+            tok
+        } else {
+            after
+        };
+        if second.is_empty() {
+            return None;
+        }
+        return Some(strip_diff_prefix(second, "b/"));
+    }
+    if trimmed.starts_with("a/") {
+        if let Some(pos) = trimmed.find(" \"b/") {
+            let quoted = trimmed[pos + 1..].trim();
+            return Some(strip_diff_prefix(quoted, "b/"));
+        }
+        // Prefer the split where a/<X> == b/<X> so paths containing " b/" or spaces parse cleanly.
+        for (idx, _) in trimmed.match_indices(" b/") {
+            let left = &trimmed[2..idx];
+            let right = &trimmed[idx + 3..];
+            if left == right {
+                return Some(right.to_string());
+            }
+        }
+        if let Some((_, right)) = trimmed.split_once(" b/") {
+            return Some(right.to_string());
+        }
+    }
+    None
+}
+
+fn parse_diff_header_path(rest: &str, prefix: &str) -> String {
+    let raw = if rest.starts_with('"') {
+        take_quoted_git_token(rest)
+            .map(|(tok, _)| tok)
+            .unwrap_or(rest)
+    } else {
+        rest.split('\t').next().unwrap_or(rest).trim()
+    };
+    strip_diff_prefix(raw, prefix)
+}
+
 /// Summarize unified diff file additions and deletions.
 pub fn summarize_diff(diff: &str) -> Vec<(String, u32, u32)> {
     let mut files = Vec::new();
     let mut current: Option<(String, u32, u32)> = None;
     let mut pending_old: Option<String> = None;
+    let mut header_from_diff_git = false;
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(done) = current.take() {
                 files.push(done);
             }
             pending_old = None;
-            if let Some((_, b)) = rest.split_once(" b/") {
-                current = Some((b.to_string(), 0, 0));
+            current = parse_diff_git_b_path(rest).map(|p| (p, 0, 0));
+            header_from_diff_git = current.is_some();
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            let path = strip_diff_prefix(rest, "");
+            if !path.is_empty() {
+                if header_from_diff_git && let Some((cur_path, 0, 0)) = current.as_mut() {
+                    *cur_path = path;
+                } else {
+                    if let Some(done) = current.take() {
+                        files.push(done);
+                    }
+                    current = Some((path, 0, 0));
+                }
+                header_from_diff_git = false;
             }
         } else if let Some(rest) = line.strip_prefix("--- ") {
-            let path = rest.split('\t').next().unwrap_or(rest).trim();
-            let path = path.strip_prefix("a/").unwrap_or(path);
-            pending_old = (path != "/dev/null" && !path.is_empty()).then(|| path.to_string());
+            let path = parse_diff_header_path(rest, "a/");
+            pending_old = (path != "/dev/null" && !path.is_empty()).then_some(path);
         } else if let Some(rest) = line.strip_prefix("+++ ") {
-            let path = rest.split('\t').next().unwrap_or(rest).trim();
-            let path = path.strip_prefix("b/").unwrap_or(path).to_string();
-            if path != "/dev/null" {
+            let path = parse_diff_header_path(rest, "b/");
+            let resolved = if path != "/dev/null" {
+                Some(path)
+            } else {
+                pending_old.take()
+            };
+            if let Some(resolved_path) = resolved {
                 match current.as_mut() {
-                    Some((cur_path, 0, 0)) if *cur_path == path => {}
-                    _ => {
-                        if let Some(done) = current.take() {
-                            files.push(done);
-                        }
-                        current = Some((path, 0, 0));
+                    Some((cur_path, 0, 0)) if *cur_path == resolved_path => {
+                        header_from_diff_git = false;
                     }
-                }
-            } else if let Some(old_path) = pending_old.take() {
-                match current.as_mut() {
-                    Some((cur_path, 0, 0)) if *cur_path == old_path => {}
+                    Some((cur_path, 0, 0)) if header_from_diff_git => {
+                        *cur_path = resolved_path;
+                        header_from_diff_git = false;
+                    }
                     _ => {
                         if let Some(done) = current.take() {
                             files.push(done);
                         }
-                        current = Some((old_path, 0, 0));
+                        current = Some((resolved_path, 0, 0));
+                        header_from_diff_git = false;
                     }
                 }
             }
         } else if let Some(file) = current.as_mut() {
             if line.starts_with('+') && !line.starts_with("+++") {
+                header_from_diff_git = false;
                 file.1 += 1;
             } else if line.starts_with('-') && !line.starts_with("---") {
+                header_from_diff_git = false;
                 file.2 += 1;
             }
         }
@@ -1064,12 +1519,155 @@ fn shadow_diff_against_worktree(
     Ok(String::new())
 }
 
+fn format_diff_git_path(prefix: &str, rel: &str) -> String {
+    let full = format!("{prefix}{rel}");
+    let needs_quote = full
+        .bytes()
+        .any(|b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7f || b >= 0x80);
+    if !needs_quote {
+        return full;
+    }
+    let mut out = String::with_capacity(full.len() + 4);
+    out.push('"');
+    for b in full.bytes() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            b if b < 0x20 || b == 0x7f || b >= 0x80 => {
+                out.push_str(&format!("\\{b:03o}"));
+            }
+            b => out.push(b as char),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn resolve_git_blob_sha(
+    target_root: &Path,
+    repo_git: Option<&Path>,
+    snapshot_commit: Option<&str>,
+    rel_path: &str,
+) -> Option<String> {
+    if let (Some(rg), Some(commit)) = (repo_git, snapshot_commit)
+        && is_valid_git_rev(commit)
+        && let Ok(out) = Command::new("git")
+            .args([
+                "--git-dir",
+                rg.to_string_lossy().as_ref(),
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("{commit}:{rel_path}"),
+            ])
+            .current_dir(target_root)
+            .output()
+        && out.status.success()
+    {
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !sha.is_empty() {
+            return Some(sha);
+        }
+    }
+    if let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--verify", "-q", &format!("HEAD:{rel_path}")])
+        .current_dir(target_root)
+        .output()
+        && out.status.success()
+    {
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !sha.is_empty() {
+            return Some(sha);
+        }
+    }
+    None
+}
+
+fn enrich_tool_diffs(
+    raw: &str,
+    target_root: &Path,
+    repo_git: Option<&Path>,
+    snapshot_commit: Option<&str>,
+) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut out = String::with_capacity(raw.len() + 256);
+    let mut saw_diff_git = false;
+    let mut saw_index = false;
+    let mut seen_paths = std::collections::HashSet::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        if line.starts_with("diff --git ") {
+            saw_diff_git = true;
+            saw_index = false;
+        } else if line.starts_with("index ") {
+            saw_index = true;
+        } else if let Some(old_rest) = line.strip_prefix("--- ")
+            && let Some(next_line) = lines.get(idx + 1)
+            && let Some(new_rest) = next_line.strip_prefix("+++ ")
+            && !saw_diff_git
+            && !saw_index
+        {
+            let old_path = parse_diff_header_path(old_rest, "a/");
+            let new_path = parse_diff_header_path(new_rest, "b/");
+            let rel = if new_path != "/dev/null" {
+                new_path.as_str()
+            } else {
+                old_path.as_str()
+            };
+            if !rel.is_empty() && seen_paths.insert(rel.to_string()) {
+                let a_tok = format_diff_git_path("a/", rel);
+                let b_tok = format_diff_git_path("b/", rel);
+                if old_path == "/dev/null" {
+                    out.push_str(&format!(
+                        "diff --git {a_tok} {b_tok}\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\n"
+                    ));
+                } else if let Some(sha) =
+                    resolve_git_blob_sha(target_root, repo_git, snapshot_commit, &old_path)
+                {
+                    out.push_str(&format!("diff --git {a_tok} {b_tok}\n"));
+                    if new_path == "/dev/null" {
+                        out.push_str(&format!(
+                            "deleted file mode 100644\nindex {sha}..0000000000000000000000000000000000000000\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "index {sha}..1111111111111111111111111111111111111111 100644\n"
+                        ));
+                    }
+                }
+            }
+        } else if line.starts_with("+++ ") {
+            saw_diff_git = false;
+            saw_index = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if out.is_empty() && !raw.is_empty() {
+        return raw.to_string();
+    }
+    out
+}
+
+#[cfg(test)]
 fn collect_diff_from_session(
     paths: &Paths,
     db: &Db,
     target_root: &Path,
     summary: &SessionSummary,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(collect_diff_from_session_with_alt(paths, db, target_root, summary)?.0)
+}
+
+fn collect_diff_from_session_with_alt(
+    paths: &Paths,
+    db: &Db,
+    target_root: &Path,
+    summary: &SessionSummary,
+) -> Result<(String, Option<PathBuf>), Box<dyn std::error::Error>> {
     // 1. If the session ran in a separate directory (e.g. a git worktree), inspect its git diff.
     let session_dir = PathBuf::from(if summary.cwd.is_empty() {
         &summary.project_root
@@ -1098,7 +1696,9 @@ fn collect_diff_from_session(
         };
         collect_untracked_diffs(&session_dir, &mut combined);
         if !combined.trim().is_empty() {
-            return Ok(combined);
+            let sess_git_objs = session_dir.join(".git/objects");
+            let alt = sess_git_objs.is_dir().then_some(sess_git_objs);
+            return Ok((combined, alt));
         }
     }
 
@@ -1110,6 +1710,8 @@ fn collect_diff_from_session(
     let snap_dir = paths.snapshot_dir(&summary.project_id);
     let repo_git = snap_dir.join("repo.git");
     let excludes = snap_dir.join("excludes");
+    let snap_objects = repo_git.join("objects");
+    let alt_objects = snap_objects.is_dir().then_some(snap_objects);
     if !snapshots.is_empty() && repo_git.exists() {
         let first = &snapshots[0].commit_sha;
         let work_tree = if session_dir.is_dir() {
@@ -1119,7 +1721,7 @@ fn collect_diff_from_session(
         };
         let wt_diff = shadow_diff_against_worktree(&repo_git, &excludes, first, work_tree)?;
         if !wt_diff.trim().is_empty() {
-            return Ok(wt_diff);
+            return Ok((wt_diff, alt_objects));
         }
         if snapshots.len() >= 2 {
             let last = &snapshots[snapshots.len() - 1].commit_sha;
@@ -1138,7 +1740,7 @@ fn collect_diff_from_session(
             if out.status.success() {
                 let diff = String::from_utf8_lossy(&out.stdout).to_string();
                 if !diff.trim().is_empty() {
-                    return Ok(diff);
+                    return Ok((diff, alt_objects));
                 }
             }
         }
@@ -1164,26 +1766,43 @@ fn collect_diff_from_session(
             }
         }
     }
-    if !tool_diffs.is_empty() && !tool_diffs.ends_with('\n') {
-        tool_diffs.push('\n');
+    if tool_diffs.is_empty() {
+        return Ok((tool_diffs, alt_objects));
     }
-    Ok(tool_diffs)
+    let first_sha = snapshots.first().map(|s| s.commit_sha.as_str());
+    let rg_opt = repo_git.exists().then_some(repo_git.as_path());
+    let enriched = enrich_tool_diffs(&tool_diffs, target_root, rg_opt, first_sha);
+    Ok((enriched, alt_objects))
 }
 
 fn run_git_apply(
     root: &Path,
     diff: &str,
     extra_args: &[&str],
+    alt_objects: Option<&Path>,
 ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
     use std::io::Write;
-    let mut child = Command::new("git")
-        .arg("apply")
+    let mut cmd = Command::new("git");
+    cmd.arg("apply")
         .args(extra_args)
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    if let Some(obj_dir) = alt_objects
+        && obj_dir.is_dir()
+    {
+        let joined = match std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+            Some(existing) if !existing.is_empty() => {
+                let mut paths = std::env::split_paths(&existing).collect::<Vec<_>>();
+                paths.push(obj_dir.to_path_buf());
+                std::env::join_paths(paths)?
+            }
+            _ => obj_dir.as_os_str().to_os_string(),
+        };
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", joined);
+    }
+    let mut child = cmd.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(diff.as_bytes())?;
         if !diff.is_empty() && !diff.ends_with('\n') {
@@ -1241,16 +1860,23 @@ pub fn run_apply(
         candidates.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         let mut chosen = None;
         for cand in &candidates {
-            if let Ok(d) = collect_diff_from_session(paths, db, project_root, cand)
+            if let Ok((d, alt)) = collect_diff_from_session_with_alt(paths, db, project_root, cand)
                 && !d.trim().is_empty()
             {
-                chosen = Some((cand.clone(), d));
+                chosen = Some((cand.clone(), d, alt));
                 break;
             }
         }
         match chosen {
-            Some((s, diff)) => {
-                return apply_resolved_diff(project_root, &s.id, &diff, check_only, three_way);
+            Some((s, diff, alt)) => {
+                return apply_resolved_diff(
+                    project_root,
+                    &s.id,
+                    &diff,
+                    check_only,
+                    three_way,
+                    alt.as_deref(),
+                );
             }
             None => {
                 eprintln!("freedas apply: no session diff found for this project");
@@ -1259,12 +1885,19 @@ pub fn run_apply(
         }
     };
 
-    let diff = collect_diff_from_session(paths, db, project_root, &summary)?;
+    let (diff, alt) = collect_diff_from_session_with_alt(paths, db, project_root, &summary)?;
     if diff.trim().is_empty() {
         eprintln!("freedas apply: no diff found for session {}", summary.id);
         return Ok(1);
     }
-    apply_resolved_diff(project_root, &summary.id, &diff, check_only, three_way)
+    apply_resolved_diff(
+        project_root,
+        &summary.id,
+        &diff,
+        check_only,
+        three_way,
+        alt.as_deref(),
+    )
 }
 
 fn apply_resolved_diff(
@@ -1273,13 +1906,14 @@ fn apply_resolved_diff(
     diff: &str,
     check_only: bool,
     three_way: bool,
+    alt_objects: Option<&Path>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let files = summarize_diff(diff);
     for (path, added, removed) in &files {
         println!("  {path} (+{added}, -{removed})");
     }
 
-    let check = run_git_apply(project_root, diff, &["--check"])?;
+    let check = run_git_apply(project_root, diff, &["--check"], alt_objects)?;
     if check.status.success() {
         if check_only {
             println!(
@@ -1288,7 +1922,7 @@ fn apply_resolved_diff(
             );
             return Ok(0);
         }
-        let applied = run_git_apply(project_root, diff, &[])?;
+        let applied = run_git_apply(project_root, diff, &[], alt_objects)?;
         if !applied.status.success() {
             let err = String::from_utf8_lossy(&applied.stderr);
             eprintln!("freedas apply: git apply failed:\n{}", err.trim());
@@ -1301,14 +1935,36 @@ fn apply_resolved_diff(
         return Ok(0);
     }
 
-    let rev = run_git_apply(project_root, diff, &["--reverse", "--check"])?;
+    let rev = run_git_apply(project_root, diff, &["--reverse", "--check"], alt_objects)?;
     if rev.status.success() {
         println!("session {session_id}: changes are already applied in the working tree");
         return Ok(0);
     }
 
-    if three_way && !check_only {
-        let merged = run_git_apply(project_root, diff, &["--3way"])?;
+    if three_way {
+        if check_only {
+            let merged_check =
+                run_git_apply(project_root, diff, &["--check", "--3way"], alt_objects)?;
+            let stderr = String::from_utf8_lossy(&merged_check.stderr);
+            let stdout = String::from_utf8_lossy(&merged_check.stdout);
+            let has_conflicts =
+                stderr.contains("with conflicts") || stdout.contains("with conflicts");
+            if merged_check.status.success() && !has_conflicts {
+                println!(
+                    "session {session_id}: diff applies with 3-way merge ({} file(s))",
+                    files.len()
+                );
+                return Ok(0);
+            }
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            eprintln!("freedas apply: 3-way merge check hit conflicts:\n{detail}");
+            return Ok(1);
+        }
+        let merged = run_git_apply(project_root, diff, &["--3way"], alt_objects)?;
         let stderr = String::from_utf8_lossy(&merged.stderr);
         if merged.status.success() {
             println!(
@@ -2088,5 +2744,354 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("not inside a git repository"), "{err}");
+    }
+
+    #[test]
+    fn summarize_diff_handles_spaces_quoted_paths_and_embedded_b_slash() {
+        let diff = concat!(
+            "diff --git \"a/dir with spaces/file \\\"one\\\".txt\" \"b/dir with spaces/file \\\"one\\\".txt\"\n",
+            "index 1111111..2222222 100644\n",
+            "--- \"a/dir with spaces/file \\\"one\\\".txt\"\n",
+            "+++ \"b/dir with spaces/file \\\"one\\\".txt\"\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "diff --git a/foo b/bar.txt b/foo b/bar.txt\n",
+            "index 3333333..4444444 100644\n",
+            "--- a/foo b/bar.txt\n",
+            "+++ b/foo b/bar.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " keep\n",
+            "+added\n",
+            "diff --git \"a/caf\\303\\251 note.md\" \"b/caf\\303\\251 note.md\"\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ \"b/caf\\303\\251 note.md\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+hola\n",
+            "diff --git a/old name.txt b/new name.txt\n",
+            "similarity index 100%\n",
+            "rename from old name.txt\n",
+            "rename to new name.txt\n",
+        );
+        let summary = summarize_diff(diff);
+        assert_eq!(
+            summary,
+            vec![
+                ("dir with spaces/file \"one\".txt".into(), 1, 1),
+                ("foo b/bar.txt".into(), 1, 0),
+                ("café note.md".into(), 1, 0),
+                ("new name.txt".into(), 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_supports_check_3way_and_tool_diffs_fallback_3way_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init"]);
+        std::fs::write(
+            repo.join("notes.txt"),
+            "line 1\nline 2\nline 3\nline 4\nline 5\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "notes.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ],
+        );
+
+        let p = Paths {
+            home: dir.path().join("home"),
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            bin_dir: dir.path().join("bin"),
+            project_root: repo.clone(),
+        };
+        p.ensure_dirs().unwrap();
+        let db = Db::open(&p.db_path()).unwrap();
+        let pid = db.ensure_project(&repo).unwrap();
+        let sid = db
+            .create_session_with(
+                &pid,
+                "build",
+                "tool diff 3way",
+                None,
+                Some(repo.to_str().unwrap()),
+                true,
+            )
+            .unwrap();
+        let user_msg = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sha = rt.block_on(async {
+            let store = freedas_git::SnapshotStore::open(&p.data_dir, &pid)
+                .await
+                .unwrap();
+            store
+                .snapshot(&repo, &tokio_util::sync::CancellationToken::new())
+                .await
+                .unwrap()
+        });
+        db.record_snapshot(&sid, &user_msg, &sha).unwrap();
+
+        // Tool edited line 5, while target repo moved on line 1 (non-overlapping).
+        let tool_diff = freedas_tools::unified_diff(
+            "notes.txt",
+            "line 1\nline 2\nline 3\nline 4\nline 5\n",
+            "line 1\nline 2\nline 3\nline 4\nline 5 updated\n",
+            200,
+        );
+        let tm = db
+            .add_message(
+                &sid,
+                "tool",
+                &serde_json::json!({"tool": "edit", "call_id": "call_1"}),
+            )
+            .unwrap();
+        db.add_part(
+            &sid,
+            &tm,
+            0,
+            "tool_result",
+            &serde_json::json!({
+                "tool": "edit",
+                "call_id": "call_1",
+                "output": "ok",
+                "metadata": { "diff": tool_diff },
+            }),
+        )
+        .unwrap();
+
+        // Advance target repo on line 2 (inside the 3-line hunk context, non-overlapping)
+        // so direct apply fails and 3-way merge is required.
+        std::fs::write(
+            target.join("notes.txt"),
+            "line 1\nline 2 upstream\nline 3\nline 4\nline 5\n",
+        )
+        .unwrap();
+        git(&target, &["add", "notes.txt"]);
+        git(
+            &target,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "advance",
+            ],
+        );
+
+        // Without --3way, check fails.
+        assert_eq!(
+            run_apply(&p, &db, &target, Some(&sid), true, false).unwrap(),
+            1
+        );
+        // With --check --3way, returns 0 cleanly without mutating working tree.
+        assert_eq!(
+            run_apply(&p, &db, &target, Some(&sid), true, true).unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("notes.txt")).unwrap(),
+            "line 1\nline 2 upstream\nline 3\nline 4\nline 5\n"
+        );
+        // Real --3way applies both changes cleanly.
+        assert_eq!(
+            run_apply(&p, &db, &target, Some(&sid), false, true).unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("notes.txt")).unwrap(),
+            "line 1\nline 2 upstream\nline 3\nline 4\nline 5 updated\n"
+        );
+
+        // Conflicting --check --3way must exit non-zero and leave working tree untouched.
+        std::fs::write(
+            target.join("notes.txt"),
+            "line 1\nline 2 upstream\nline 3\nline 4\nline 5 conflict\n",
+        )
+        .unwrap();
+        git(&target, &["add", "notes.txt"]);
+        git(
+            &target,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "conflict",
+            ],
+        );
+        assert_eq!(
+            run_apply(&p, &db, &target, Some(&sid), true, true).unwrap(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("notes.txt")).unwrap(),
+            "line 1\nline 2 upstream\nline 3\nline 4\nline 5 conflict\n"
+        );
+    }
+
+    #[test]
+    fn doctor_checks_config_perms_pinned_model_and_mcp_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let bin_dir = dir.path().join("custom-bin");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let p = Paths {
+            home: dir.path().join("home"),
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            bin_dir: dir.path().join("bin"),
+            project_root: root.clone(),
+        };
+        p.ensure_dirs().unwrap();
+
+        let jsonc = p.config_dir.join("freedas.jsonc");
+        std::fs::write(
+            &jsonc,
+            "{\"providers\":{\"custom\":{\"base_url\":\"https://example.com/v1\",\"headers\":{\"Authorization\":\"Bearer sk-test\"}}}}\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&jsonc, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let mcp_exe = bin_dir.join("ok-mcp");
+        std::fs::write(&mcp_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mcp_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut cfg = Config {
+            model: Some("missing-provider/model-1".into()),
+            ..Default::default()
+        };
+        cfg.mcp.insert(
+            "ok_srv".into(),
+            freedas_core::config::McpServerConfig {
+                command: Some(vec!["ok-mcp".into()]),
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "bad_srv".into(),
+            freedas_core::config::McpServerConfig {
+                command: Some(vec!["definitely-missing-mcp-cmd".into()]),
+                ..Default::default()
+            },
+        );
+
+        let path_env = bin_dir.as_os_str();
+        let checks = collect_doctor_checks_with_path(&p, &cfg, &[], None, Some(path_env));
+
+        let perm = checks
+            .iter()
+            .find(|c| c.category == "config" && c.name == "permissions")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(perm.status, "warn", "{perm:?}");
+            assert!(perm.detail.contains("0644"), "{perm:?}");
+            assert!(perm.detail.contains("secrets/tokens"), "{perm:?}");
+        }
+
+        let model_chk = checks
+            .iter()
+            .find(|c| c.category == "auth" && c.name == "model")
+            .unwrap();
+        assert_eq!(model_chk.status, "warn", "{model_chk:?}");
+        assert!(
+            model_chk.detail.contains("missing-provider"),
+            "{model_chk:?}"
+        );
+
+        let mcp_chk = checks
+            .iter()
+            .find(|c| c.category == "extensions" && c.name == "mcp")
+            .unwrap();
+        assert_eq!(mcp_chk.status, "warn", "{mcp_chk:?}");
+        assert!(mcp_chk.detail.contains("bad_srv"), "{mcp_chk:?}");
+        assert!(!mcp_chk.detail.contains("ok_srv"), "{mcp_chk:?}");
+
+        // Fix permissions, store credential for pinned provider, remove missing MCP server -> all ok.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&jsonc, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        freedas_provider::credentials::store(&p.data_dir, "custom", "sk-1234567890").unwrap();
+        cfg.providers.insert(
+            "custom".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "https://example.com/v1".into(),
+                ..Default::default()
+            },
+        );
+        cfg.model = Some("custom/my-model".into());
+        cfg.mcp.remove("bad_srv");
+
+        let clean_checks = collect_doctor_checks_with_path(&p, &cfg, &[], None, Some(path_env));
+        assert_eq!(
+            clean_checks
+                .iter()
+                .find(|c| c.category == "config" && c.name == "permissions")
+                .unwrap()
+                .status,
+            "ok"
+        );
+        assert_eq!(
+            clean_checks
+                .iter()
+                .find(|c| c.category == "auth" && c.name == "model")
+                .unwrap()
+                .status,
+            "ok"
+        );
+        let ok_mcp = clean_checks
+            .iter()
+            .find(|c| c.category == "extensions" && c.name == "mcp")
+            .unwrap();
+        assert_eq!(ok_mcp.status, "ok", "{ok_mcp:?}");
+        assert!(ok_mcp.detail.contains("ok_srv"), "{ok_mcp:?}");
     }
 }

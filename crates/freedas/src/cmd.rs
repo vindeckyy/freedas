@@ -122,22 +122,64 @@ impl From<TuiLaunchExtra> for freedas_tui::TuiExtraOptions {
     }
 }
 
-fn resolve_cli_image_paths(raw: &[String]) -> Vec<PathBuf> {
-    let cwd = std::env::current_dir().ok();
-    raw.iter()
-        .map(|s| {
-            let p = PathBuf::from(s);
-            if p.is_relative()
-                && let Some(dir) = &cwd
-            {
-                let candidate = dir.join(&p);
-                if candidate.exists() {
-                    return candidate;
-                }
+fn resolve_cli_image_path(raw: &str, project_root: Option<&Path>) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_relative() {
+        if let Ok(dir) = std::env::current_dir() {
+            let candidate = dir.join(&p);
+            if candidate.exists() {
+                return candidate;
             }
-            p
-        })
+        }
+        if let Some(root) = project_root {
+            let candidate = root.join(&p);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    p
+}
+
+#[cfg(test)]
+fn resolve_cli_image_paths(raw: &[String]) -> Vec<PathBuf> {
+    raw.iter()
+        .map(|s| resolve_cli_image_path(s, None))
         .collect()
+}
+
+fn resolve_and_validate_cli_image_paths(
+    raw: &[String],
+    project_root: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut resolved = Vec::with_capacity(raw.len());
+    for s in raw {
+        let path = resolve_cli_image_path(s, project_root);
+        freedas_provider::load_image_file(&path).map_err(|e| {
+            format!(
+                "cannot read image {}: {e}",
+                scrub_home(&path.display().to_string())
+            )
+        })?;
+        resolved.push(path);
+    }
+    Ok(resolved)
+}
+
+fn load_output_schema(
+    path: Option<&str>,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("--output-schema {}: {e}", scrub_home(path)))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("--output-schema {}: invalid JSON: {e}", scrub_home(path)))?;
+    if !val.is_object() {
+        return Err("--output-schema must contain a JSON object".into());
+    }
+    Ok(Some(val))
 }
 
 fn launch_tui(
@@ -517,10 +559,12 @@ pub fn try_run_tui_sync(
             profile: cli.profile.clone(),
             config_overrides: effective_overrides,
         };
+        let image_paths =
+            resolve_and_validate_cli_image_paths(&cli.image, Some(&opts.project_root))?;
         let extra = TuiLaunchExtra {
             initial_prompt,
             no_alt_screen: no_alt,
-            image_paths: resolve_cli_image_paths(&cli.image),
+            image_paths,
             ..Default::default()
         };
         launch_tui(d, p, cfg, layers, pid, opts, extra)?;
@@ -784,10 +828,12 @@ pub async fn run(
                 } else {
                     p
                 };
+                let image_paths =
+                    resolve_and_validate_cli_image_paths(&cli.image, Some(&opts.project_root))?;
                 let extra = TuiLaunchExtra {
                     initial_prompt,
                     no_alt_screen: no_alt,
-                    image_paths: resolve_cli_image_paths(&cli.image),
+                    image_paths,
                     ..Default::default()
                 };
                 // The TUI owns a blocking loop; reuse the open DB and config
@@ -848,7 +894,7 @@ pub async fn run(
             json,
             color,
             output_last_message,
-            ephemeral,
+            ephemeral: _,
             model,
             variant,
             auto,
@@ -859,22 +905,25 @@ pub async fn run(
             } else {
                 format.as_str()
             };
-            execute_review(
-                &cli,
-                &p,
-                &d,
-                &mut cfg,
-                &project_root,
+            execute_review(ReviewRunParams {
+                cli: &cli,
+                p: &p,
+                d: &d,
+                cfg: &mut cfg,
+                project_root: &project_root,
                 target,
-                effective_format,
-                &color,
+                format: effective_format,
+                color: &color,
                 output_last_message,
-                ephemeral,
+                image: Vec::new(),
+                output_schema: None,
+                title: None,
+                agent: None,
                 model,
                 variant,
                 auto,
                 manual,
-            )
+            })
             .await
         }
         Some(
@@ -930,22 +979,25 @@ pub async fn run(
             }
             match command {
                 Some(ExecCommands::Review(target)) => {
-                    execute_review(
-                        &cli,
-                        &p,
-                        &d,
-                        &mut cfg,
-                        &project_root,
+                    execute_review(ReviewRunParams {
+                        cli: &cli,
+                        p: &p,
+                        d: &d,
+                        cfg: &mut cfg,
+                        project_root: &project_root,
                         target,
-                        effective_format,
-                        &color,
+                        format: effective_format,
+                        color: &color,
                         output_last_message,
-                        ephemeral,
+                        image,
+                        output_schema,
+                        title,
+                        agent,
                         model,
                         variant,
                         auto,
                         manual,
-                    )
+                    })
                     .await
                 }
                 Some(ExecCommands::Resume {
@@ -2393,6 +2445,41 @@ pub async fn run(
     }
 }
 
+fn looks_like_session_id(s: &str) -> bool {
+    s.starts_with("ses_") && s.len() > 4 && !s.chars().any(char::is_whitespace)
+}
+
+fn resolve_exec_session_args(
+    d: &Db,
+    prefix: &str,
+    session_id: Option<String>,
+    last: bool,
+    prompt: Option<String>,
+) -> Result<(Option<String>, Option<String>), (i32, String)> {
+    if last {
+        if prompt.is_some() {
+            return Err((
+                2,
+                format!("{prefix}: --last cannot be combined with <SESSION_ID>"),
+            ));
+        }
+        if let Some(arg) = session_id {
+            if looks_like_session_id(&arg)
+                || d.get_session_any_project(&arg).ok().flatten().is_some()
+            {
+                return Err((
+                    2,
+                    format!("{prefix}: --last cannot be combined with session ID `{arg}`"),
+                ));
+            }
+            return Ok((None, Some(arg)));
+        }
+        return Ok((None, None));
+    }
+    Ok((session_id, prompt))
+}
+
+#[cfg(test)]
 fn disambiguate_resume_fork(
     args: ResumeForkArgs,
 ) -> (Option<String>, Option<String>, ResumeForkArgs) {
@@ -2525,7 +2612,20 @@ async fn handle_resume_or_fork(
     fork_mode: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let verb = if fork_mode { "fork" } else { "resume" };
-    let (session_id, raw_prompt, args) = disambiguate_resume_fork(raw_args);
+    let (session_id, raw_prompt) = match resolve_exec_session_args(
+        d,
+        &format!("freedas {verb}"),
+        raw_args.session_id.clone(),
+        raw_args.last,
+        raw_args.prompt.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return Ok(code);
+        }
+    };
+    let args = raw_args;
     let (initial_prompt, used_dash) = match raw_prompt.as_deref() {
         Some("-") => match read_stdin_prompt(StdinPromptMode::Required) {
             Ok(t) => (t.map(|s| cap_prompt_source(s.trim())), true),
@@ -2613,6 +2713,8 @@ async fn handle_resume_or_fork(
             profile: cli.profile.clone(),
             config_overrides: effective_overrides,
         };
+        let image_paths =
+            resolve_and_validate_cli_image_paths(&cli.image, Some(&opts.project_root))?;
         let extra = TuiLaunchExtra {
             initial_prompt,
             open_resume_picker: plan.open_picker,
@@ -2621,7 +2723,7 @@ async fn handle_resume_or_fork(
             resume_include_archived: false,
             resume_include_non_interactive: args.include_non_interactive,
             no_alt_screen: no_alt,
-            image_paths: resolve_cli_image_paths(&cli.image),
+            image_paths,
             resume_cwd_mismatch: plan.resume_cwd_mismatch,
         };
         launch_tui(
@@ -2814,10 +2916,18 @@ async fn execute_exec_session(
         eprintln!("freedas exec {verb}: --ephemeral cannot be used with an existing session");
         return Ok(2);
     }
-    let (session_id, prompt) = if params.last && params.prompt.is_none() {
-        (None, params.session_id)
-    } else {
-        (params.session_id, params.prompt)
+    let (session_id, prompt) = match resolve_exec_session_args(
+        params.d,
+        &format!("freedas exec {verb}"),
+        params.session_id,
+        params.last,
+        params.prompt,
+    ) {
+        Ok(pair) => pair,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return Ok(code);
+        }
     };
     let pid = params.d.ensure_project(params.project_root)?;
     let summary = if let Some(sid) = session_id {
@@ -2972,21 +3082,8 @@ async fn execute_headless_run(
         .or_else(|| cli.variant.clone())
         .or_else(|| cfg.variant.clone());
 
-    let parsed_schema: Option<serde_json::Value> = match &output_schema {
-        Some(path) => {
-            let raw = std::fs::read_to_string(path)
-                .map_err(|e| format!("--output-schema {}: {e}", scrub_home(path)))?;
-            let val: serde_json::Value = serde_json::from_str(&raw)
-                .map_err(|e| format!("--output-schema {}: invalid JSON: {e}", scrub_home(path)))?;
-            if !val.is_object() {
-                return Err("--output-schema must contain a JSON object".into());
-            }
-            Some(val)
-        }
-        None => None,
-    };
-
-    let image_paths = resolve_cli_image_paths(&image);
+    let parsed_schema = load_output_schema(output_schema.as_deref())?;
+    let image_paths = resolve_and_validate_cli_image_paths(&image, Some(&project_root))?;
 
     let mut prompt_base = match task.as_deref() {
         Some("-") | None => None,
@@ -3265,31 +3362,29 @@ async fn execute_headless_run(
     Ok(blocked_exit_code(&r.blocked))
 }
 
-fn emit_json_run_completion(d: &Db, r: &freedas_session::RunResult) {
+fn build_json_completion_events(
+    d: &Db,
+    r: &freedas_session::RunResult,
+    review: bool,
+) -> Vec<serde_json::Value> {
     let ts = freedas_core::paths::now_ms();
-    println!(
-        "{}",
-        serde_json::json!({
-            "type": "message.part.updated",
-            "sessionID": r.session_id,
-            "messageID": r.message_id,
-            "part": {"type": "text", "text": r.text},
-        })
-    );
+    let mut events = vec![serde_json::json!({
+        "type": "message.part.updated",
+        "sessionID": r.session_id,
+        "messageID": r.message_id,
+        "part": {"type": "text", "text": r.text},
+    })];
     let (provider, model) = last_assistant_model(d, &r.session_id);
     if let Ok((input, output, cost)) = d.session_usage(&r.session_id) {
-        println!(
-            "{}",
-            serde_json::json!({
-                "type": "usage",
-                "sessionID": r.session_id,
-                "provider": provider,
-                "model": model,
-                "inputTokens": input,
-                "outputTokens": output,
-                "costUsd": cost,
-            })
-        );
+        events.push(serde_json::json!({
+            "type": "usage",
+            "sessionID": r.session_id,
+            "provider": provider,
+            "model": model,
+            "inputTokens": input,
+            "outputTokens": output,
+            "costUsd": cost,
+        }));
     }
     for (i, b) in r.blocked.iter().enumerate() {
         let (action, resource) = b
@@ -3297,64 +3392,100 @@ fn emit_json_run_completion(d: &Db, r: &freedas_session::RunResult) {
             .map(|(a, r)| (a.to_string(), r.to_string()))
             .unwrap_or_else(|| ("permission".into(), b.clone()));
         let permission_id = format!("perm_{i}");
-        println!(
-            "{}",
-            serde_json::json!({
-                "type": "permission.asked",
-                "sessionID": r.session_id,
-                "permissionID": permission_id,
-                "action": action,
-                "resource": resource,
-            })
-        );
-        println!(
-            "{}",
-            serde_json::json!({
-                "type": "permission.replied",
-                "sessionID": r.session_id,
-                "permissionID": permission_id,
-                "response": "reject",
-            })
-        );
-    }
-    println!(
-        "{}",
-        serde_json::json!({
-            "type": "session.completed",
+        events.push(serde_json::json!({
+            "type": "permission.asked",
             "sessionID": r.session_id,
-            "completed": r.completed,
-            "timestamp": ts,
-        })
-    );
-    println!(
-        "{}",
-        serde_json::json!({
-            "type": "result",
+            "permissionID": permission_id,
+            "action": action,
+            "resource": resource,
+        }));
+        events.push(serde_json::json!({
+            "type": "permission.replied",
+            "sessionID": r.session_id,
+            "permissionID": permission_id,
+            "response": "reject",
+        }));
+    }
+    if review {
+        events.push(serde_json::json!({
+            "type": "review.completed",
             "sessionID": r.session_id,
             "text": r.text,
             "completed": r.completed,
-            "blocked": r.blocked,
-        })
-    );
+        }));
+    }
+    events.push(serde_json::json!({
+        "type": "session.completed",
+        "sessionID": r.session_id,
+        "completed": r.completed,
+        "timestamp": ts,
+    }));
+    events.push(serde_json::json!({
+        "type": "result",
+        "sessionID": r.session_id,
+        "text": r.text,
+        "completed": r.completed,
+        "blocked": r.blocked,
+    }));
+    events
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_review(
-    cli: &Cli,
-    p: &Paths,
-    d: &Arc<Db>,
-    cfg: &mut config::Config,
-    project_root: &Path,
+fn emit_json_run_completion(d: &Db, r: &freedas_session::RunResult) {
+    for ev in build_json_completion_events(d, r, false) {
+        println!("{ev}");
+    }
+}
+
+fn emit_json_review_completion(d: &Db, r: &freedas_session::RunResult) {
+    for ev in build_json_completion_events(d, r, true) {
+        println!("{ev}");
+    }
+}
+
+struct ReviewRunParams<'a> {
+    cli: &'a Cli,
+    p: &'a Paths,
+    d: &'a Arc<Db>,
+    cfg: &'a mut config::Config,
+    project_root: &'a Path,
     target: ReviewTargetArgs,
-    format: &str,
-    color: &str,
+    format: &'a str,
+    color: &'a str,
     output_last_message: Option<String>,
-    _ephemeral: bool,
+    image: Vec<String>,
+    output_schema: Option<String>,
+    title: Option<String>,
+    agent: Option<String>,
     model: Option<String>,
     variant: Option<String>,
     auto: bool,
     manual: bool,
-) -> Result<i32, Box<dyn std::error::Error>> {
+}
+
+async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std::error::Error>> {
+    let ReviewRunParams {
+        cli,
+        p,
+        d,
+        cfg,
+        project_root,
+        target,
+        format,
+        color,
+        output_last_message,
+        image,
+        output_schema,
+        title,
+        agent,
+        model,
+        variant,
+        auto,
+        manual,
+    } = params;
+
+    let parsed_schema = load_output_schema(output_schema.as_deref())?;
+    let image_paths = resolve_and_validate_cli_image_paths(&image, Some(project_root))?;
+
     if !codex_cmds::is_inside_git_repo(project_root) {
         let msg = format!("{} is not inside a git repository", project_root.display());
         if format == "json" {
@@ -3410,6 +3541,21 @@ async fn execute_review(
         custom_prompt.as_deref(),
     )?;
 
+    if let Some(name) = &agent {
+        let agents = freedas_agent::merged_agents(project_root, cfg.trust_project_code);
+        if freedas_agent::find(&agents, name).is_none() {
+            eprintln!("freedas: unknown agent: {name}");
+            return Ok(2);
+        }
+    }
+    let agent_name = agent.unwrap_or_else(|| "explore".to_string());
+    let session_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("review")
+        .to_string();
+
     let cli_auto = cli.auto || cli.full_auto;
     let (auto, manual) = if auto || manual {
         (auto, manual)
@@ -3428,8 +3574,8 @@ async fn execute_review(
     let cwd_display = project_root.display().to_string();
     let created = d.create_session_with(
         &pid,
-        "explore",
-        "review",
+        &agent_name,
+        &session_title,
         cfg.workspace.as_deref(),
         Some(&cwd_display),
         false,
@@ -3452,14 +3598,14 @@ async fn execute_review(
         .run_task_opts(
             freedas_session::RunOpts {
                 project_root: project_root.to_path_buf(),
-                agent: "explore".into(),
+                agent: agent_name,
                 model: model_opt,
                 prompt: review_prompt,
                 auto,
                 manual,
                 workspace: cfg.workspace.clone(),
                 session_id: session_id.clone(),
-                title: Some("review".into()),
+                title: Some(session_title),
                 variant,
                 review_mode: true,
                 progress: Some(make_progress_sink(
@@ -3468,6 +3614,8 @@ async fn execute_review(
                     use_color,
                 )),
                 headless: true,
+                image_paths,
+                output_schema: parsed_schema,
                 ..Default::default()
             },
             tokio_util::sync::CancellationToken::new(),
@@ -3495,48 +3643,7 @@ async fn execute_review(
         std::fs::write(out_path, &r.text)?;
     }
     if format == "json" {
-        println!(
-            "{}",
-            serde_json::json!({
-                "type": "message.part.updated",
-                "sessionID": r.session_id,
-                "messageID": r.message_id,
-                "part": {"type": "text", "text": r.text},
-            })
-        );
-        let (provider, model) = last_assistant_model(d, &r.session_id);
-        if let Ok((input, output, cost)) = d.session_usage(&r.session_id) {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "type": "usage",
-                    "sessionID": r.session_id,
-                    "provider": provider,
-                    "model": model,
-                    "inputTokens": input,
-                    "outputTokens": output,
-                    "costUsd": cost,
-                })
-            );
-        }
-        println!(
-            "{}",
-            serde_json::json!({
-                "type": "review.completed",
-                "sessionID": r.session_id,
-                "text": r.text,
-                "completed": r.completed,
-            })
-        );
-        println!(
-            "{}",
-            serde_json::json!({
-                "type": "session.completed",
-                "sessionID": r.session_id,
-                "completed": r.completed,
-                "timestamp": freedas_core::paths::now_ms(),
-            })
-        );
+        emit_json_review_completion(d, &r);
     } else {
         println!("{}", r.text);
     }
@@ -4222,16 +4329,7 @@ async fn handle_mcp(
             } else {
                 project_mcp_config_path(project_root)
             };
-            let mut removed = false;
-            if target.exists() {
-                let mut root = read_config(&target)?;
-                if let Some(mcp_obj) = root.get_mut("mcp").and_then(|v| v.as_object_mut())
-                    && mcp_obj.remove(&name).is_some()
-                {
-                    removed = true;
-                    std::fs::write(&target, serde_json::to_string_pretty(&root)?)?;
-                }
-            }
+            let removed = remove_mcp_from_file(&target, &name)?;
             for suffix in ["", "-refresh", "-token-url"] {
                 let _ = freedas_provider::credentials::remove(
                     &p.data_dir,
@@ -4324,37 +4422,55 @@ async fn handle_mcp(
             println!("removed credential for mcp {name}");
             Ok(0)
         }
-        crate::McpCommands::Debug { name } => {
-            let Some(sc) = cfg.mcp.get(&name) else {
-                return Err(format!("mcp server {name} is not configured").into());
-            };
-            let auth =
-                freedas_provider::credentials::api_key_for(&p.data_dir, &format!("mcp-{name}"));
-            let server = freedas_mcp::connect_configured_with_paths(
-                p,
-                &name,
-                sc,
-                auth.as_deref(),
-                cfg.trust_project_code,
-            )
-            .await;
-            match server {
-                Ok(s) => {
-                    println!("connected to {name}");
-                    if let Ok(tools) = freedas_mcp::list_tools(&s).await {
-                        for t in tools.tools {
-                            println!("tool\t{}", flat(&t.name));
-                        }
-                    }
-                    if let Ok(prompts) = freedas_mcp::list_prompts(&s).await {
-                        for pr in prompts {
-                            println!("prompt\t{}", flat(&pr));
-                        }
-                    }
+        crate::McpCommands::Debug { name } => run_mcp_debug(p, cfg, &name).await,
+    }
+}
+
+fn remove_mcp_from_file(
+    target: &std::path::Path,
+    name: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(config::remove_config_segments_from_file(
+        target,
+        &["mcp", name],
+    )?)
+}
+
+async fn run_mcp_debug(
+    p: &Paths,
+    cfg: &config::Config,
+    name: &str,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let Some(sc) = cfg.mcp.get(name) else {
+        return Err(format!("mcp server {name} is not configured").into());
+    };
+    let auth = freedas_provider::credentials::api_key_for(&p.data_dir, &format!("mcp-{name}"));
+    let server = freedas_mcp::connect_configured_with_paths(
+        p,
+        name,
+        sc,
+        auth.as_deref(),
+        cfg.trust_project_code,
+    )
+    .await;
+    match server {
+        Ok(s) => {
+            println!("connected to {name}");
+            if let Ok(tools) = freedas_mcp::list_tools(&s).await {
+                for t in tools.tools {
+                    println!("tool\t{}", flat(&t.name));
                 }
-                Err(e) => eprintln!("connect failed: {e}"),
+            }
+            if let Ok(prompts) = freedas_mcp::list_prompts(&s).await {
+                for pr in prompts {
+                    println!("prompt\t{}", flat(&pr));
+                }
             }
             Ok(0)
+        }
+        Err(e) => {
+            eprintln!("connect failed: {e}");
+            Ok(1)
         }
     }
 }
@@ -5831,6 +5947,249 @@ mod tests {
         let same = plan_interactive_resume_or_fork(&d, &p1, &pid1, Some(summary), false).unwrap();
         assert!(same.resume_cwd_mismatch.is_none());
         assert_eq!(same.target_sid.as_deref(), Some(s1.as_str()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_image_fails_fast_and_valid_image_succeeds() {
+        let dir = temp_dir("image-validate");
+        let missing = dir.join("missing.png");
+        let err = resolve_and_validate_cli_image_paths(
+            &[missing.to_string_lossy().into_owned()],
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot read image"), "{err}");
+        assert!(err.contains("missing.png"), "{err}");
+
+        let valid = dir.join("ok.png");
+        std::fs::write(&valid, b"\x89PNG\r\n\x1a\npayload").unwrap();
+        let ok = resolve_and_validate_cli_image_paths(&["ok.png".into()], Some(&dir)).unwrap();
+        assert_eq!(ok, vec![valid]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn exec_review_forwards_flags_and_emits_result_jsonl() {
+        let dir = temp_dir("exec-review-jsonl");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let d = Arc::new(Db::open(&p.db_path()).unwrap());
+        let pid = d.ensure_project(&root).unwrap();
+        let sid = d.create_session(&pid, "build", "review", None).unwrap();
+
+        let schema_file = dir.join("schema.json");
+        std::fs::write(&schema_file, r#"{"type":"object"}"#).unwrap();
+        let img_file = dir.join("shot.png");
+        std::fs::write(&img_file, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let cli = Cli::parse_from([
+            "freedas",
+            "exec",
+            "--json",
+            "--output-schema",
+            schema_file.to_str().unwrap(),
+            "-i",
+            img_file.to_str().unwrap(),
+            "--title",
+            "Security Review",
+            "--agent",
+            "build",
+            "review",
+            "--uncommitted",
+        ]);
+        let Some(Commands::Run(run_args)) = cli.command else {
+            panic!("expected Run command");
+        };
+        assert_eq!(run_args.output_schema.as_deref(), schema_file.to_str());
+        assert_eq!(run_args.image, vec![img_file.to_str().unwrap()]);
+        assert_eq!(run_args.title.as_deref(), Some("Security Review"));
+        assert_eq!(run_args.agent.as_deref(), Some("build"));
+        assert!(matches!(run_args.command, Some(ExecCommands::Review(_))));
+
+        // Review completion JSONL includes review.completed, session.completed, and result.
+        let result = freedas_session::RunResult {
+            session_id: sid.clone(),
+            message_id: "msg_1".into(),
+            text: "No issues found.".into(),
+            completed: true,
+            blocked: vec![],
+            files_read: vec![],
+        };
+        let events = build_json_completion_events(&d, &result, true);
+        let types: Vec<_> = events
+            .iter()
+            .filter_map(|v| v.get("type").and_then(|t| t.as_str()))
+            .collect();
+        assert!(types.contains(&"review.completed"), "{events:?}");
+        assert!(types.contains(&"session.completed"), "{events:?}");
+        assert!(types.contains(&"result"), "{events:?}");
+        let res_ev = events.iter().find(|v| v["type"] == "result").unwrap();
+        assert_eq!(res_ev["sessionID"], sid);
+        assert_eq!(res_ev["text"], "No issues found.");
+        assert_eq!(res_ev["completed"], true);
+
+        // Missing image in exec review fails fast before running.
+        let mut cfg = config::Config::default();
+        let missing_cli = Cli::parse_from([
+            "freedas",
+            "exec",
+            "-i",
+            dir.join("absent.png").to_str().unwrap(),
+            "review",
+            "--uncommitted",
+        ]);
+        let Some(Commands::Run(missing_run)) = &missing_cli.command else {
+            panic!("expected Run");
+        };
+        let Some(ExecCommands::Review(target)) = missing_run.command.clone() else {
+            panic!("expected Review");
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(execute_review(ReviewRunParams {
+                cli: &missing_cli,
+                p: &p,
+                d: &d,
+                cfg: &mut cfg,
+                project_root: &root,
+                target,
+                format: "json",
+                color: "never",
+                output_last_message: None,
+                image: missing_run.image.clone(),
+                output_schema: None,
+                title: None,
+                agent: None,
+                model: None,
+                variant: None,
+                auto: false,
+                manual: false,
+            }))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("absent.png"), "{err}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn exec_resume_validates_last_vs_session_id_combinations() {
+        let dir = temp_dir("exec-resume-args");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let d = Db::open(&p.db_path()).unwrap();
+        let pid = d.ensure_project(&root).unwrap();
+        let sid = d.create_session(&pid, "build", "work", None).unwrap();
+
+        // --last alone -> ok (None, None)
+        assert_eq!(
+            resolve_exec_session_args(&d, "freedas exec resume", None, true, None).unwrap(),
+            (None, None)
+        );
+        // --last "follow up prompt" -> ok (None, Some(prompt))
+        assert_eq!(
+            resolve_exec_session_args(
+                &d,
+                "freedas exec resume",
+                Some("follow up prompt".into()),
+                true,
+                None
+            )
+            .unwrap(),
+            (None, Some("follow up prompt".into()))
+        );
+        // --last <existing session id> -> usage error 2 (never sent as prompt)
+        let err =
+            resolve_exec_session_args(&d, "freedas exec resume", Some(sid.clone()), true, None)
+                .unwrap_err();
+        assert_eq!(err.0, 2);
+        assert!(err.1.contains("--last cannot be combined"), "{}", err.1);
+        // --last ses_missing -> usage error 2
+        let err_prefix = resolve_exec_session_args(
+            &d,
+            "freedas exec resume",
+            Some("ses_01NONEXISTENT".into()),
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_prefix.0, 2);
+        // --last ses_1 "prompt" -> usage error 2
+        let err_both = resolve_exec_session_args(
+            &d,
+            "freedas exec resume",
+            Some(sid.clone()),
+            true,
+            Some("prompt".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err_both.0, 2);
+        // <SESSION_ID> [PROMPT] -> ok (Some(sid), Some(prompt))
+        assert_eq!(
+            resolve_exec_session_args(
+                &d,
+                "freedas exec resume",
+                Some(sid.clone()),
+                false,
+                Some("next step".into()),
+            )
+            .unwrap(),
+            (Some(sid), Some("next step".into()))
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mcp_remove_preserves_jsonc_comments_and_mcp_debug_exits_nonzero_on_failure() {
+        let dir = temp_dir("mcp-remove-debug");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+
+        let cfg_file = root.join(".freedas").join("freedas.jsonc");
+        std::fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_file,
+            "{\n  // Project MCP config\n  \"mcp\": {\n    // keep other\n    \"keep\": {\"type\": \"local\", \"command\": [\"echo\"]},\n    \"drop\": {\"type\": \"local\", \"command\": [\"echo\"]}\n  }\n}\n",
+        )
+        .unwrap();
+        assert!(remove_mcp_from_file(&cfg_file, "drop").unwrap());
+        let saved = std::fs::read_to_string(&cfg_file).unwrap();
+        assert!(saved.contains("// Project MCP config"), "{saved}");
+        assert!(saved.contains("// keep other"), "{saved}");
+        assert!(saved.contains("\"keep\""), "{saved}");
+        assert!(!saved.contains("\"drop\""), "{saved}");
+
+        let mut cfg = config::Config {
+            trust_project_code: true,
+            ..Default::default()
+        };
+        cfg.mcp.insert(
+            "broken".into(),
+            config::McpServerConfig {
+                server_type: Some("local".into()),
+                command: Some(vec!["/nonexistent/freedas-missing-mcp-bin".into()]),
+                ..Default::default()
+            },
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let code = rt.block_on(run_mcp_debug(&p, &cfg, "broken")).unwrap();
+        assert_eq!(code, 1);
 
         std::fs::remove_dir_all(&dir).ok();
     }

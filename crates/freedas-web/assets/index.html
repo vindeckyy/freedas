@@ -848,7 +848,7 @@ const state = {
   usage: null,
   sessionStatus: "idle",
   lastPrompt: "",
-  canRedo: false,
+  sessionCanRedo: {},
   hasMessages: false,
   hasEvents: false,
   orgSlug: "",
@@ -952,10 +952,15 @@ function controlToken() {
   }
 }
 
-async function api(path, options = {}) {
-  const headers = { "content-type": "application/json" };
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
   const token = controlToken();
   if (token) headers.authorization = "Bearer " + token;
+  return headers;
+}
+
+async function api(path, options = {}) {
+  const headers = authHeaders({ "content-type": "application/json" });
   const res = await fetch(path, { ...options, headers: { ...headers, ...(options.headers || {}) } });
   if (!res.ok) {
     const body = await res.text();
@@ -1260,26 +1265,32 @@ async function loadSessions() {
 
 async function loadMessages(id) {
   const transcript = $("transcript");
-  const loading = document.createElement("li");
-  loading.className = "empty";
-  loading.textContent = "Loading transcript...";
-  transcript.replaceChildren(loading);
+  const isNewSession = transcript.dataset.sessionId !== id;
+  if (isNewSession) {
+    transcript.dataset.sessionId = id;
+    const loading = document.createElement("li");
+    loading.className = "empty";
+    loading.textContent = "Loading transcript...";
+    transcript.replaceChildren(loading);
+  }
   let messages;
   try {
     const res = await api(`/session/${id}/message`);
     messages = Array.isArray(res) ? res : [];
   } catch (err) {
     if (state.current !== id) return;
-    const fail = document.createElement("li");
-    fail.className = "empty";
-    const p = document.createElement("p");
-    p.textContent = "Could not load this transcript: " + err.message;
-    const retry = document.createElement("button");
-    retry.type = "button";
-    retry.textContent = "Retry";
-    retry.addEventListener("click", () => loadMessages(id));
-    fail.append(p, retry);
-    transcript.replaceChildren(fail);
+    if (isNewSession || !transcript.children.length) {
+      const fail = document.createElement("li");
+      fail.className = "empty";
+      const p = document.createElement("p");
+      p.textContent = "Could not load this transcript: " + err.message;
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "Retry";
+      retry.addEventListener("click", () => loadMessages(id));
+      fail.append(p, retry);
+      transcript.replaceChildren(fail);
+    }
     banner("error", "Could not load this transcript: " + err.message, "Retry", () => loadMessages(id));
     return;
   }
@@ -1535,7 +1546,7 @@ async function selectSession(id) {
   $("show-diff").hidden = false;
   $("undo").hidden = false;
   $("redo").hidden = false;
-  $("redo").disabled = !state.canRedo;
+  $("redo").disabled = !state.sessionCanRedo[id];
   $("diff-panel").hidden = true;
   $("show-diff").setAttribute("aria-expanded", "false");
   syncComposerModelForSession(id);
@@ -1640,8 +1651,12 @@ function resolveModelArg(rawArg) {
   return null;
 }
 
+function isModelCommand(text) {
+  return /^\/models?(?:\s|$)/.test(text);
+}
+
 function handleModelCommand(text, isRunning) {
-  const arg = (text === "/models" || text === "/model") ? "" : text.slice(7).trim();
+  const arg = text.replace(/^\/models?(?:\s+|$)/, "").trim();
   if (!arg) {
     $("prompt").value = "";
     if (isRunning) {
@@ -1699,7 +1714,7 @@ async function submitPrompt(text) {
       await loadDiff();
       return;
     }
-    if (text === "/models" || text === "/model" || text.startsWith("/model ")) {
+    if (isModelCommand(text)) {
       handleModelCommand(text, true);
       return;
     }
@@ -1743,10 +1758,11 @@ async function submitPrompt(text) {
     openNewDialog();
     return;
   }
-  if (text === "/models" || text === "/model" || text.startsWith("/model ")) {
+  if (isModelCommand(text)) {
     handleModelCommand(text, false);
     return;
   }
+  const activeSession = state.current;
   setStatus("running");
   state.live = "";
   $("live").hidden = false;
@@ -1757,12 +1773,14 @@ async function submitPrompt(text) {
     // Slash commands route to the command endpoint; plain text to /message.
     if (text.startsWith("/")) {
       const [name, ...rest] = text.slice(1).split(" ");
-      await api(`/session/${state.current}/command`, {
+      await api(`/session/${activeSession}/command`, {
         method: "POST",
         body: JSON.stringify({ name, args: rest.join(" ") }),
       });
     } else {
-      await api(`/session/${state.current}/message`, {
+      delete state.sessionCanRedo[activeSession];
+      if (state.current === activeSession) $("redo").disabled = true;
+      await api(`/session/${activeSession}/message`, {
         method: "POST",
         body: JSON.stringify({
           text,
@@ -1773,7 +1791,7 @@ async function submitPrompt(text) {
       });
     }
     $("prompt").value = "";
-    await loadMessages(state.current);
+    await loadMessages(activeSession);
     await loadSessions();
   } catch (err) {
     setStatus("error");
@@ -1924,16 +1942,19 @@ async function loadDiff() {
 }
 
 async function revertLastTurn() {
-  if (!state.current) return;
+  const sessionId = state.current;
+  if (!sessionId) return;
   try {
-    const result = await api(`/session/${state.current}/revert`, { method: "POST" });
+    const result = await api(`/session/${sessionId}/revert`, { method: "POST" });
     if (result.error) {
       banner("error", "Undo failed: " + result.error);
       return;
     }
-    state.canRedo = true;
-    $("redo").disabled = false;
-    if (!$("diff-panel").hidden) await loadDiff();
+    state.sessionCanRedo[sessionId] = true;
+    if (state.current === sessionId) {
+      $("redo").disabled = false;
+      if (!$("diff-panel").hidden) await loadDiff();
+    }
     banner(
       "note",
       "Undid the last turn: restored the working tree and removed " +
@@ -1941,26 +1962,36 @@ async function revertLastTurn() {
       "Redo",
       redoLastTurn
     );
-    await Promise.all([loadMessages(state.current), loadUsage(state.current), loadSessions()]);
+    await Promise.all([
+      state.current === sessionId ? loadMessages(sessionId) : Promise.resolve(),
+      state.current === sessionId ? loadUsage(sessionId) : Promise.resolve(),
+      loadSessions(),
+    ]);
   } catch (err) {
     banner("error", "Undo failed: " + err.message);
   }
 }
 
 async function redoLastTurn() {
-  if (!state.current) return;
+  const sessionId = state.current;
+  if (!sessionId) return;
   try {
-    const result = await api(`/session/${state.current}/unrevert`, { method: "POST" });
+    const result = await api(`/session/${sessionId}/unrevert`, { method: "POST" });
     if (result.error) {
       banner("error", "Redo failed: " + result.error);
       return;
     }
     clearBanners();
-    state.canRedo = false;
-    $("redo").disabled = true;
+    delete state.sessionCanRedo[sessionId];
+    if (state.current === sessionId) {
+      $("redo").disabled = true;
+      if (!$("diff-panel").hidden) await loadDiff();
+    }
     banner("note", "Files restored. The transcript stays reverted; send a message to continue.");
-    if (!$("diff-panel").hidden) await loadDiff();
-    await Promise.all([loadMessages(state.current), loadSessions()]);
+    await Promise.all([
+      state.current === sessionId ? loadMessages(sessionId) : Promise.resolve(),
+      loadSessions(),
+    ]);
   } catch (err) {
     banner("error", "Redo failed: " + err.message);
   }
@@ -1975,11 +2006,280 @@ function isNearBottom(container, threshold = 48) {
 
 async function probeEvents() {
   try {
-    const res = await fetch("/event", { method: "GET", headers: { accept: "text/event-stream" } });
+    const res = await fetch("/event", {
+      method: "GET",
+      headers: authHeaders({ accept: "text/event-stream" }),
+    });
     state.hasEvents = res.ok && (res.headers.get("content-type") || "").includes("text/event-stream");
     if (state.hasEvents) res.body?.cancel();
   } catch (err) {
     state.hasEvents = false;
+  }
+}
+
+let eventSource = null;
+let eventStreamAbort = null;
+let eventStreamSeq = 0;
+
+function closeEventStream() {
+  eventStreamSeq += 1;
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  if (eventStreamAbort) {
+    eventStreamAbort.abort();
+    eventStreamAbort = null;
+  }
+}
+
+async function handleSseMessage(rawData) {
+  let event;
+  try { event = JSON.parse(rawData); } catch { return; }
+  if (event.type === "server.connected") { setConn("live"); return; }
+  // The server tells the client when it dropped events: the broadcast lagged
+  // or the replay window moved past what this client had. Refetch what the
+  // server can report instead of showing a transcript that silently lost a
+  // turn. Neither event carries a session id, so handle it before the
+  // session filter drops it.
+  if (event.type === "server.gap" || event.type === "server.lagged") {
+    banner("note", "Some events were missed; refreshing the view.");
+    await resyncSession();
+    return;
+  }
+  // Permission and question asks are session-agnostic: a parked run on a
+  // session you are not viewing still needs an answer or it stalls for the
+  // 10-minute timeout. Handle them before the sessionID filter drops them.
+  if (event.type === "permission.asked") {
+    askPermission(event);
+    return;
+  }
+  if (event.type === "permission.replied") {
+    dismissPermission(event.permissionID);
+    return;
+  }
+  if (event.type === "question.asked") {
+    askQuestion(event);
+    return;
+  }
+  if (event.type === "question.answered") {
+    dismissQuestion(event.questionID);
+    return;
+  }
+  // Lifecycle events update the sidebar, not the open transcript - they
+  // must fire for every session, not just the viewed one.
+  if (
+    event.type === "session.created" ||
+    event.type === "session.deleted" ||
+    event.type === "session.updated"
+  ) {
+    if (event.type === "session.deleted" && event.sessionID) {
+      delete state.sessionCanRedo[event.sessionID];
+    }
+    await loadSessions();
+    return;
+  }
+  if (event.sessionID && event.sessionID !== state.current) {
+    // Sparse run-state events still matter for the sidebar: a background
+    // run finishing must flip its busy indicator even when its transcript
+    // is not open. Deltas stay filtered - refreshing per chunk is waste.
+    if (
+      event.type === "session.status" ||
+      event.type === "session.idle" ||
+      event.type === "session.stopped" ||
+      event.type === "session.error" ||
+      event.type === "message.part.updated" ||
+      event.type === "message.updated"
+    ) {
+      loadSessions();
+    }
+    return;
+  }
+  if (event.type === "message.part.delta") {
+    const t = $("transcript");
+    const shouldScroll = isNearBottom(t);
+    state.live += event.text || "";
+    $("live").hidden = false;
+    $("live-text").textContent = state.live;
+    if (shouldScroll) t.scrollTop = t.scrollHeight;
+  } else if (event.type === "session.steered") {
+    state.live += "\n[steer] " + (event.text || "") + "\n";
+    $("live").hidden = false;
+    $("live-text").textContent = state.live;
+  } else if (event.type === "permission.prefix_persisted") {
+    const words = Array.isArray(event.prefix) ? event.prefix.join(" ") : "";
+    if (words) {
+      state.live += "\n[allow prefix saved] " + words + "\n";
+      $("live").hidden = false;
+      $("live-text").textContent = state.live;
+    }
+  } else if (event.type === "session.marker") {
+    state.live += "\n" + (event.marker || "") + "\n";
+    $("live").hidden = false;
+    $("live-text").textContent = state.live;
+  } else if (event.type === "tool.result") {
+    if (event.ok === false) {
+      const out = (event.output || "").slice(0, 500);
+      state.live += "\n" + (event.tool || "tool") + " failed: " + out + "\n";
+      $("live").hidden = false;
+      $("live-text").textContent = state.live;
+    }
+  } else if (event.type === "message.part.updated") {
+    state.live = "";
+    $("live").hidden = true;
+    $("live-text").textContent = "";
+    setStatus(event.completed === false ? "error" : "idle");
+    if (event.blocked && event.blocked.length) {
+      banner(
+        "blocked",
+        "Blocked by permissions: " + event.blocked.join(", "),
+        "Retry with auto-approve",
+        () => {
+          $("auto").checked = true;
+          if (state.lastPrompt) submitPrompt(state.lastPrompt);
+        }
+      );
+    }
+    if (state.current) {
+      await loadMessages(state.current);
+      await loadUsage(state.current);
+    }
+    await loadSessions();
+  } else if (event.type === "message.updated") {
+    if (state.current) await loadMessages(state.current);
+  } else if (event.type === "session.status") {
+    setStatus(event.status === "busy" ? "running" : "idle");
+  } else if (event.type === "session.idle") {
+    setStatus("idle");
+    // The prompt is written by the runner, so it may only appear now.
+    if (state.current) await loadMessages(state.current);
+  } else if (event.type === "session.reverted") {
+    if (state.current) {
+      await Promise.all([loadMessages(state.current), loadUsage(state.current)]);
+    }
+  } else if (event.type === "session.stopped") {
+    setStatus("idle");
+    if (state.current) await loadMessages(state.current);
+  } else if (event.type === "session.error") {
+    setStatus("error");
+    const error = event.error || "unknown error";
+    if (error.includes("permission denied") && error.includes("plan mode")) {
+      banner(
+        "note",
+        "This session is read-only: the plan agent cannot edit files. Start a build session to make the change.",
+        "Start a build session",
+        () => createSession("build")
+      );
+    } else {
+      banner("error", "Run failed: " + error);
+    }
+    // A failed run still wrote the prompt: refetch so it shows up.
+    if (state.current) await loadMessages(state.current);
+  }
+}
+
+async function pumpFetchEvents(seq) {
+  let lastEventId = "";
+  let backoffMs = 1000;
+  const maxBackoffMs = 15000;
+  while (seq === eventStreamSeq) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    eventStreamAbort = controller;
+    try {
+      const headers = authHeaders({ accept: "text/event-stream" });
+      if (lastEventId) headers["last-event-id"] = lastEventId;
+      const res = await fetch("/event", {
+        method: "GET",
+        headers,
+        signal: controller ? controller.signal : undefined,
+      });
+      if (seq !== eventStreamSeq) return;
+      const contentType = (res.headers && res.headers.get("content-type")) || "";
+      if (!res.ok || !contentType.includes("text/event-stream") || !res.body || typeof res.body.getReader !== "function") {
+        throw new Error("SSE stream unavailable (" + (res ? res.status : 0) + ")");
+      }
+      backoffMs = 1000;
+      setConn("live");
+      try {
+        await resyncSession();
+      } catch {
+        // Keep streaming even if initial snapshot resync fails.
+      }
+      if (seq !== eventStreamSeq) {
+        try { res.body.cancel(); } catch {}
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let dataLines = [];
+      let frameId = null;
+      let skipLf = false;
+      const dispatchFrame = async () => {
+        if (frameId !== null) lastEventId = frameId;
+        if (dataLines.length) {
+          const payload = dataLines.join("\n");
+          dataLines = [];
+          frameId = null;
+          await handleSseMessage(payload);
+        } else {
+          frameId = null;
+        }
+      };
+      const processLine = async (line) => {
+        if (line === "") {
+          await dispatchFrame();
+          return;
+        }
+        if (line.startsWith(":")) return;
+        const sep = line.indexOf(":");
+        const field = sep === -1 ? line : line.slice(0, sep);
+        let value = sep === -1 ? "" : line.slice(sep + 1);
+        if (value.startsWith(" ")) value = value.slice(1);
+        if (field === "data") dataLines.push(value);
+        else if (field === "id" && !value.includes("\0")) frameId = value;
+      };
+      while (seq === eventStreamSeq) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const chunk = typeof value === "string" ? value : decoder.decode(value, { stream: true });
+        buffer += chunk;
+        let start = 0;
+        if (skipLf && buffer.startsWith("\n")) {
+          start = 1;
+        }
+        skipLf = false;
+        for (let i = start; i < buffer.length; i += 1) {
+          const ch = buffer[i];
+          if (ch === "\n" || ch === "\r") {
+            const line = buffer.slice(start, i);
+            if (ch === "\r") {
+              if (i + 1 < buffer.length) {
+                if (buffer[i + 1] === "\n") i += 1;
+              } else {
+                skipLf = true;
+              }
+            }
+            start = i + 1;
+            await processLine(line);
+            if (seq !== eventStreamSeq) {
+              try { reader.cancel(); } catch {}
+              return;
+            }
+          }
+        }
+        buffer = buffer.slice(start);
+      }
+      buffer += decoder.decode();
+      if (buffer.length) await processLine(buffer);
+      await dispatchFrame();
+    } catch (err) {
+      if (seq !== eventStreamSeq || (controller && controller.signal.aborted)) return;
+    }
+    if (seq !== eventStreamSeq) return;
+    setConn("reconnecting");
+    await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
   }
 }
 
@@ -1989,155 +2289,22 @@ function connect() {
     setConn("snapshot");
     return;
   }
+  closeEventStream();
+  const seq = eventStreamSeq;
+  // EventSource cannot attach Authorization headers, so authenticated sessions
+  // read /event via streaming fetch while unauthenticated mode keeps EventSource.
+  if (controlToken() || typeof EventSource === "undefined") {
+    pumpFetchEvents(seq);
+    return;
+  }
   const es = new EventSource("/event");
-  let opened = false;
+  eventSource = es;
   es.onopen = async () => {
     setConn("live");
-    if (opened) await resyncSession();
-    opened = true;
+    await resyncSession();
   };
   es.onerror = () => setConn("reconnecting");
-  es.onmessage = async (msg) => {
-    let event;
-    try { event = JSON.parse(msg.data); } catch { return; }
-    if (event.type === "server.connected") { setConn("live"); return; }
-    // The server tells the client when it dropped events: the broadcast lagged
-    // or the replay window moved past what this client had. Refetch what the
-    // server can report instead of showing a transcript that silently lost a
-    // turn. Neither event carries a session id, so handle it before the
-    // session filter drops it.
-    if (event.type === "server.gap" || event.type === "server.lagged") {
-      banner("note", "Some events were missed; refreshing the view.");
-      await resyncSession();
-      return;
-    }
-    // Permission and question asks are session-agnostic: a parked run on a
-    // session you are not viewing still needs an answer or it stalls for the
-    // 10-minute timeout. Handle them before the sessionID filter drops them.
-    if (event.type === "permission.asked") {
-      askPermission(event);
-      return;
-    }
-    if (event.type === "permission.replied") {
-      dismissPermission(event.permissionID);
-      return;
-    }
-    if (event.type === "question.asked") {
-      askQuestion(event);
-      return;
-    }
-    if (event.type === "question.answered") {
-      dismissQuestion(event.questionID);
-      return;
-    }
-    // Lifecycle events update the sidebar, not the open transcript - they
-    // must fire for every session, not just the viewed one.
-    if (
-      event.type === "session.created" ||
-      event.type === "session.deleted" ||
-      event.type === "session.updated"
-    ) {
-      await loadSessions();
-      return;
-    }
-    if (event.sessionID && event.sessionID !== state.current) {
-      // Sparse run-state events still matter for the sidebar: a background
-      // run finishing must flip its busy indicator even when its transcript
-      // is not open. Deltas stay filtered - refreshing per chunk is waste.
-      if (
-        event.type === "session.status" ||
-        event.type === "session.idle" ||
-        event.type === "session.stopped" ||
-        event.type === "session.error" ||
-        event.type === "message.part.updated" ||
-        event.type === "message.updated"
-      ) {
-        loadSessions();
-      }
-      return;
-    }
-    if (event.type === "message.part.delta") {
-      const t = $("transcript");
-      const shouldScroll = isNearBottom(t);
-      state.live += event.text || "";
-      $("live").hidden = false;
-      $("live-text").textContent = state.live;
-      if (shouldScroll) t.scrollTop = t.scrollHeight;
-    } else if (event.type === "session.steered") {
-      state.live += "\n[steer] " + (event.text || "") + "\n";
-      $("live").hidden = false;
-      $("live-text").textContent = state.live;
-    } else if (event.type === "permission.prefix_persisted") {
-      const words = Array.isArray(event.prefix) ? event.prefix.join(" ") : "";
-      if (words) {
-        state.live += "\n[allow prefix saved] " + words + "\n";
-        $("live").hidden = false;
-        $("live-text").textContent = state.live;
-      }
-    } else if (event.type === "session.marker") {
-      state.live += "\n" + (event.marker || "") + "\n";
-      $("live").hidden = false;
-      $("live-text").textContent = state.live;
-    } else if (event.type === "tool.result") {
-      if (event.ok === false) {
-        const out = (event.output || "").slice(0, 500);
-        state.live += "\n" + (event.tool || "tool") + " failed: " + out + "\n";
-        $("live").hidden = false;
-        $("live-text").textContent = state.live;
-      }
-    } else if (event.type === "message.part.updated") {
-      state.live = "";
-      $("live").hidden = true;
-      $("live-text").textContent = "";
-      setStatus(event.completed === false ? "error" : "idle");
-      if (event.blocked && event.blocked.length) {
-        banner(
-          "blocked",
-          "Blocked by permissions: " + event.blocked.join(", "),
-          "Retry with auto-approve",
-          () => {
-            $("auto").checked = true;
-            if (state.lastPrompt) submitPrompt(state.lastPrompt);
-          }
-        );
-      }
-      if (state.current) {
-        await loadMessages(state.current);
-        await loadUsage(state.current);
-      }
-      await loadSessions();
-    } else if (event.type === "message.updated") {
-      if (state.current) await loadMessages(state.current);
-    } else if (event.type === "session.status") {
-      setStatus(event.status === "busy" ? "running" : "idle");
-    } else if (event.type === "session.idle") {
-      setStatus("idle");
-      // The prompt is written by the runner, so it may only appear now.
-      if (state.current) await loadMessages(state.current);
-    } else if (event.type === "session.reverted") {
-      if (state.current) {
-        await Promise.all([loadMessages(state.current), loadUsage(state.current)]);
-      }
-    } else if (event.type === "session.stopped") {
-      setStatus("idle");
-      if (state.current) await loadMessages(state.current);
-    } else if (event.type === "session.error") {
-      setStatus("error");
-      const error = event.error || "unknown error";
-      if (error.includes("permission denied") && error.includes("plan mode")) {
-        banner(
-          "note",
-          "This session is read-only: the plan agent cannot edit files. Start a build session to make the change.",
-          "Start a build session",
-          () => createSession("build")
-        );
-      } else {
-        banner("error", "Run failed: " + error);
-      }
-      // A failed run still wrote the prompt: refetch so it shows up.
-      if (state.current) await loadMessages(state.current);
-    }
-  };
+  es.onmessage = (msg) => handleSseMessage(msg.data);
 }
 
 $("composer").addEventListener("submit", sendPrompt);
@@ -2325,7 +2492,7 @@ function showNextQuestion() {
         descText ? el("span", { class: "q-option-desc", text: descText }) : null));
     optsWrap.append(row);
   });
-  const allowFreeform = prompt.allow_freeform !== false;
+  const allowFreeform = prompt.allow_freeform !== false || options.length === 0;
   $("question-text-wrap").hidden = !allowFreeform;
   $("question-text-label").textContent = options.length
     ? "Additional note or custom answer (optional)"
@@ -3802,7 +3969,10 @@ async function route() {
 }
 
 window.addEventListener("hashchange", () => { route(); });
-window.addEventListener("pagehide", closeRelayStream);
+window.addEventListener("pagehide", () => {
+  closeRelayStream();
+  closeEventStream();
+});
 
 (async function init() {
   try {

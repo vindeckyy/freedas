@@ -37,7 +37,7 @@ cleanly).
 | Key | Action |
 |---|---|
 | `Enter` | Submit the prompt (or send a live steer message while a run is active) |
-| `Shift+Enter`, `Ctrl+J` | Newline |
+| `Shift+Enter`, `Alt+Enter`, `Ctrl+J` | Newline |
 | `Up` / `Down` | Move across multiline lines, then cycle prompt history |
 | `Ctrl+A` / `Home`, `Ctrl+E` / `End` | Line start / end |
 | `Alt+Left` / `Alt+Right`, `Alt+B` / `Alt+F` | Move backward / forward by word |
@@ -48,7 +48,7 @@ cleanly).
 | `Ctrl+Z` / `Alt+Z` | Undo / redo composer edit |
 | `Ctrl+G` | Open `$VISUAL`/`$EDITOR` (shell-split commands supported) |
 | `Ctrl+V` / `Alt+V` | Paste image from clipboard as an `[Image #N]` chip |
-| `Ctrl+Y` | Copy the redacted transcript to the clipboard (with OSC 52 fallback) |
+| `Ctrl+Y` | Copy the last assistant reply to the clipboard (with OSC 52 fallback) |
 | `Ctrl+Home` / `Ctrl+End` | Scroll transcript to top / bottom |
 
 `Ctrl+H` acts as Backspace. Pasting 1000+ characters collapses into a
@@ -57,29 +57,32 @@ suppress accidental `Enter` submission, and pasted or dragged image paths
 attach as `[Image #N]` chips. Starting a draft with `!` enters Shell mode
 (`!cmd` runs concurrently as a background job).
 
-Type `/` for command and argument completion (`/model`, `/theme`, `/sandbox`,
-`/sessions`, `/mcp`, `/agent`) and `@` for project-file completion; `Up`/`Down`
-moves, `Tab`/`Enter` completes, `Esc` dismisses.
+Type `/` for command and argument completion (`/model`, `/models`, `/theme`,
+`/sandbox`, `/sessions`, `/mcp`, `/agent`), `@` for ranked fuzzy project-file
+completion (up to 10,000 files), and `$` for inline skill completion (expanded
+on submit; uppercase `$ENV` variables and numeric `$1` parameters stay literal);
+`Up`/`Down` moves, `Tab`/`Enter` completes, `Esc` dismisses.
 
 ## Run control
 
 - `Esc` interrupts a running turn or clears the composer; pressed twice within 3 seconds (`Esc-Esc`) opens the backtrack prompt/undo choice.
-- `Tab` cycles primary agents when idle; while a run is active, `Tab` queues the typed prompt for after the run (`Alt+Up` pops the queued prompt back to edit).
+- `Tab` cycles primary agents when idle; while a run is active, `Tab` stages the typed prompt (finalizing large pastes and attached images) in a live queue strip above the composer (`Alt+Up` pops the queued prompt back to edit without overwriting an existing non-empty draft).
 - `Shift+Tab` toggles collaboration mode (`Default` <-> `Plan`) while keeping the current agent.
-- `Ctrl+C` cancels the run (also rejects a pending permission ask). With an empty composer it arms quit: press again within 3 seconds to exit.
+- `Ctrl+C` clears a non-empty composer draft (resetting shell mode, large pastes, and attached images), closes active overlays, or cancels a running turn (also rejects a pending permission ask). With an empty composer and no active overlay it arms quit: press again within 3 seconds to exit.
 - `Ctrl+D` exits immediately when the composer is empty and no modal is open.
 
 ## Scrolling and overlays
 
 - `PgUp`/`PgDn` and the mouse wheel scroll the transcript and active overlays (`help`, `config`, `diff`, `picker`, `shortcuts`).
-- `Ctrl+T` opens the transcript view; `Ctrl+R` / `Ctrl+S` search prompt history with preview; `Ctrl+F` searches the transcript and jumps to matches (`n`/`N`/`Enter`).
+- `Ctrl+T` opens the full transcript overlay with scroll `%` in the title (`j`/`k`/`Up`/`Down`/`PgUp`/`PgDn`/`g`/`G`, `]`/`[` or `Ctrl+N`/`Ctrl+P` turn jumps, `/` search, `q`/`Esc`/`Ctrl+T` close).
+- `Ctrl+R` / `Ctrl+S` search prompt history with preview; `Ctrl+F` searches the transcript and steps through matches with `Up`/`Down` or `Ctrl+N`/`Ctrl+P` (`Enter` jumps and closes, `Esc` cancels).
 - `Alt+R` (or `/raw`) toggles raw selectable view by disabling mouse capture for terminal text selection.
 - `?` (when composer is empty) or `F1` opens the responsive shortcuts cheat sheet; `Ctrl+P` or `/help` opens command help.
 
 ## Pickers
 
 - `Ctrl+K` (or `freedas resume` / `freedas fork` / `/sessions` / `/resume` / `/fork` with no arguments): `Cwd`/`Repo`/`All` scope cycling (`Tab`), active/archived view (`Ctrl+O`), pagination, live transcript preview (`Ctrl+T`), `[Alt+F]`/`[Ctrl+F]` fork, `[Alt+R]`/`[F2]` rename, `[Alt+A]`/`[Ctrl+A]` archive, `[Alt+D]`/`[Del]` delete.
-- `Ctrl+L` models: pick a model; `Tab`/`Shift+Tab` inside the picker cycles reasoning variants.
+- `Ctrl+L` models (or `/model` / `/models` with no arguments): pick a model; `Tab`/`Shift+Tab` inside the picker cycles reasoning variants.
 - `Ctrl+O` agents (or `/agents` with no arguments): switch the primary agent (filters out `subagent`-only entries and marks the active agent).
 - `Alt+M` MCP servers (or `/mcps` with no arguments): toggle each server for the session (shows pre-connect status before the first turn, or setup instructions when none are configured).
 - `/login` opens an interactive provider/method picker with masked secret input; `/logout` removes stored provider credentials.
@@ -113,9 +116,9 @@ to the global config:
 - `/new` starts a session; `/sessions` or `Ctrl+K` switches, forks, renames, deletes, or exports.
 - `/archive` and `/unarchive` hide or restore sessions without deleting history; `/delete` removes a session.
 - `Enter` on plain text while a run is active queues a steer message at the next step boundary; `/goal` keeps a persistent session goal; `/recap` summarizes without compaction; `/btw` asks a side question without mutating history.
-- `/status` prints session, project, agent, mode, model, policy, usage, and auth status; `/diff` inspects the wrapped, colored working-tree diff; `Ctrl+F` searches the transcript; `/ps` and `/stop` manage background shell processes; `/vim` toggles modal editing; `/theme` changes the color theme; `/sandbox` inspects or updates the session sandbox policy; `/plan` switches to the `plan` agent; `/review` runs a background review.
+- `/status` prints session, project, agent, mode, model, policy, usage, and auth status; `/diff` opens the wrapped, colored working-tree diff with scroll `%` (`j`/`k`/`Up`/`Down`/`PgUp`/`PgDn`/`g`/`G`, `]`/`[` hunk/file jumps, `/` search, `q`/`Esc` close); `/copy` copies the last assistant reply by default (`/copy all` copies the full transcript, `/copy code` copies code blocks); `Ctrl+F` searches the transcript; `/ps` and `/stop` manage background shell processes; `/vim` toggles modal editing; `/theme` changes the color theme; `/sandbox` inspects or updates the session sandbox policy; `/models` aliases `/model`; `/plan` switches to the `plan` agent; `/review` runs a cancellable background review and displays its summary.
 - `freedas --continue` resumes the most recent session; `freedas --session <id>` (`-S`) resumes a specific one; `--fork` with either creates a forked copy first.
-- `/undo` and `/redo` restore files from shadow-git snapshots. The snapshot
+- `/undo` and `/redo` restore files from shadow-git snapshots (supporting consecutive `/undo` calls and keeping transcript and context percentage in sync on `/redo`). The snapshot
   is taken just before the first file-mutating tool call of a message, so
   read-only messages create none. If the project root contains the Freedas
   data directory (for example launching in your home directory) or exceeds

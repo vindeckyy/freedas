@@ -2724,6 +2724,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authenticated_sse_event_stream_requires_bearer_token() {
+        let (_dir, db, paths) = setup();
+        let state = AppState::new(db, paths);
+        let emitter = state.clone();
+        let server = router(state, Auth::new(Some("secret".into()), None));
+
+        // Unauthenticated /event must fail with 401 and WWW-Authenticate: Bearer.
+        let unauth = server
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/event")
+                    .header("host", "127.0.0.1:4096")
+                    .header("accept", "text/event-stream")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+
+        // Authenticated /event must stream server.connected and live events.
+        let authed = server
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/event")
+                    .header("host", "127.0.0.1:4096")
+                    .header("accept", "text/event-stream")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(authed.status(), StatusCode::OK);
+        let ct = authed
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains("text/event-stream"),
+            "unexpected content-type: {ct}"
+        );
+
+        let mut stream = authed.into_body().into_data_stream();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("connected frame timeout")
+            .expect("connected frame")
+            .expect("connected bytes");
+        let first_text = String::from_utf8_lossy(&first);
+        assert!(first_text.contains("server.connected"), "{first_text}");
+
+        emitter
+            .emit(json!({"type": "message.part.delta", "sessionID": "s1", "text": "authed sse"}));
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("live frame timeout")
+            .expect("live frame")
+            .expect("live bytes");
+        let second_text = String::from_utf8_lossy(&second);
+        assert!(second_text.contains("authed sse"), "{second_text}");
+    }
+
+    #[tokio::test]
     async fn foreign_host_is_rejected_on_a_loopback_bind() {
         let (_dir, db, paths) = setup();
         let server = app_with_auth(db, paths, Auth::default().loopback_only());

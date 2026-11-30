@@ -14,7 +14,7 @@ freedas run [OPTIONS] <TASK>
 |---|---|
 | `--format text\|json` | `text` (default) prints the final message; `json` prints one JSONL event per line |
 | `--file, -f <path>` | Append a file's contents to the prompt (repeatable) |
-| `--image, -i <path>` | Attach a png/jpeg/webp/gif image (repeatable or comma-separated) |
+| `--image, -i <path>` | Attach a png/jpeg/webp/gif image (repeatable or comma-separated; fails fast if missing or unreadable) |
 | `--output-schema <file>` | JSON Schema file the final response must satisfy |
 | `--output-last-message, -o <file>` | Write only the final assistant message to a file |
 | `--ephemeral` | Keep the session in memory without writing to SQLite |
@@ -38,9 +38,9 @@ freedas run [OPTIONS] <TASK>
 same global flags (`--json`, `--format`, `--color`, `-m/--model`, `--variant`,
 `--ephemeral`, `--auto`, `--manual`, `-o`):
 
-- `freedas exec resume [session_id] [prompt]` - continue a session (`--last`, `--all`, `--include-non-interactive`).
-- `freedas exec fork [session_id] [prompt]` - fork a session before prompting (`--last`, `--all`, `--include-non-interactive`).
-- `freedas exec review [--uncommitted | --base <branch> | --commit <sha> [--title <title>]] [prompt]` - run a headless code review.
+- `freedas exec resume [session_id] [prompt]` - continue a session (`--last [prompt]`, `--all`, `--include-non-interactive`; `--last` cannot be combined with a session ID).
+- `freedas exec fork [session_id] [prompt]` - fork a session before prompting (`--last [prompt]`, `--all`, `--include-non-interactive`).
+- `freedas exec review [--uncommitted | --base <branch> | --commit <sha> [--title <title>]] [prompt]` - run a headless code review (forwards `--output-schema`, `-i/--image`, `--title`, and `--agent` from `exec`, and emits `review.completed`, `session.completed`, and `result` in `--json` mode).
 
 ## Input
 

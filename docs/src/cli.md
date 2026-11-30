@@ -51,7 +51,7 @@ UTF-16 BOMs; combined prompts append `<stdin>...</stdin>`).
 | `--json` | Emit JSON Lines events to stdout (shorthand for `--format json`; alias `--experimental-json`) |
 | `--color auto\|always\|never` | Colorize terminal output (default `auto`) |
 | `-f, --file <path>` | Attach a file's contents (repeatable) |
-| `-i, --image <path>` | Attach a png/jpeg/webp/gif image (repeatable or comma-separated) |
+| `-i, --image <path>` | Attach a png/jpeg/webp/gif image (repeatable or comma-separated; missing or unreadable files fail fast) |
 | `--output-schema <file>` | JSON Schema the final answer must satisfy |
 | `-o, --output-last-message <file>` | Write only the final assistant message to a file |
 | `--ephemeral` | Run in memory without writing the session to SQLite |
@@ -67,9 +67,9 @@ UTF-16 BOMs; combined prompts append `<stdin>...</stdin>`).
 
 Nested `exec` subcommands also run headlessly:
 
-- `freedas exec resume [session_id] [prompt]` (`--last`, `--all`, `--include-non-interactive`)
-- `freedas exec fork [session_id] [prompt]` (`--last`, `--all`, `--include-non-interactive`)
-- `freedas exec review [--uncommitted | --base <branch> | --commit <sha> [--title <title>]] [prompt]`
+- `freedas exec resume [session_id] [prompt]` (`--last [prompt]`, `--all`, `--include-non-interactive`; `--last` cannot be combined with a session ID)
+- `freedas exec fork [session_id] [prompt]` (`--last [prompt]`, `--all`, `--include-non-interactive`)
+- `freedas exec review [--uncommitted | --base <branch> | --commit <sha> [--title <title>]] [prompt]` (forwards `--output-schema`, `-i/--image`, `--title`, and `--agent`, and emits `"result"` in `--json` mode)
 
 See [Headless runs](./headless.md) for the JSONL events and permission
 semantics.
@@ -98,7 +98,9 @@ focus. Supports `--format text|json`, `--json`, `--color`, `-o`, `--ephemeral`,
 Apply the latest diff from a session (or worktree) to the current git working
 tree. Alias: `a`. Without `id`, selects the most recent session in this project
 with changes. `--check` verifies whether the patch applies cleanly without
-modifying files; `--3way` enables 3-way merge on conflicts.
+modifying files (`--check --3way` runs a dry-run 3-way merge check and exits
+non-zero on conflicts); `--3way` enables 3-way merge on conflicts (including
+tool-diff fallback patches using snapshot or `HEAD` base blobs).
 
 ## `freedas login [provider]` and `freedas logout [provider]`
 
@@ -120,9 +122,11 @@ session and its snapshot trees (`-y`/`--yes`/`--force` skips confirmation).
 
 ## `freedas doctor`
 
-Read-only local health check for the binary, config layers, credentials (never
-secret values), sandbox backend, SQLite integrity, git state, hooks, rules,
-skills, and MCP surface. `--json` emits machine-readable output; `--summary`
+Read-only local health check for the binary, config layers, global config
+permissions (`0600` advisory on `freedas.jsonc`/`freedas.json`), credentials and
+pinned `model` credential readiness (never secret values), sandbox backend,
+SQLite integrity, git state, hooks, rules, skills, and configured MCP server
+binaries on `$PATH`. `--json` emits machine-readable output; `--summary`
 prints only check names and statuses. Exits 1 when any check fails.
 
 ## `freedas sandbox`
@@ -219,10 +223,10 @@ See [Import and sync](./import-sync.md).
 - `list [--json]` - configured servers, state, tool/prompt counts.
 - `get <name> [--json]` - details for one configured server (secret headers redacted).
 - `add <name> --url <url> [--bearer-token-env-var <ENV_VAR>] [--global]` / `add <name> [--env KEY=VAL] [--global] -- <command...>` - write the config entry (runs OAuth discovery on `https://` URLs without `--bearer-token-env-var`).
-- `remove <name> [--global]` - remove a server from project or global config and clear its stored credentials.
+- `remove <name> [--global]` - remove a server from project or global config (preserving JSONC comments) and clear its stored credentials.
 - `auth <name>` (alias `login`) - OAuth or token credential (`--oauth-client-id`, `--oauth-client-secret`, `--scopes`, `--no-browser`, `--device-auth`).
 - `logout <name>` - remove the credential.
-- `debug <name>` - connect and list tools/prompts.
+- `debug <name>` - connect and list tools/prompts (exits non-zero when connection fails).
 
 ## `freedas plugin [module] [command]`
 

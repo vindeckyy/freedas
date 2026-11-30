@@ -71,8 +71,11 @@ stores the tokens as `mcp-<name>` / `mcp-<name>-refresh` credentials. If OAuth
 is unavailable it falls back to a token prompt; `MCP_<NAME>_TOKEN` supplies one
 non-interactively.
 
-`mcp debug` prints the handshake result, the tool list, and the prompt list,
-never credentials.
+`mcp remove` removes the server entry while preserving JSONC comments and
+formatting. `mcp debug` prints the handshake result, the tool list, and the
+prompt list (never credentials) and exits non-zero when connecting fails.
+`freedas doctor` also checks whether configured stdio MCP binaries resolve on
+`$PATH` or at their explicit paths.
 
 ## In a session
 

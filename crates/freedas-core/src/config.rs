@@ -2043,6 +2043,175 @@ fn scan_back_horizontal_ws(text: &str, mut pos: usize) -> usize {
     pos
 }
 
+fn scan_fwd_horizontal_ws(text: &str, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    pos
+}
+
+fn eol_len_at(text: &str, pos: usize) -> Option<usize> {
+    let rest = text.get(pos..)?;
+    if rest.starts_with("\r\n") {
+        Some(2)
+    } else if rest.starts_with('\n') {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn remove_object_key_at(
+    source: &str,
+    obj: &jsonc_parser::ast::Object<'_>,
+    tokens: &[jsonc_parser::tokens::TokenAndRange<'_>],
+    segments: &[&str],
+) -> Result<(String, bool), FreedasError> {
+    use jsonc_parser::common::Ranged;
+    use jsonc_parser::tokens::Token;
+
+    let key = segments[0];
+    let Some(idx) = obj.properties.iter().position(|p| p.name.as_str() == key) else {
+        return Ok((source.to_string(), false));
+    };
+    let prop = &obj.properties[idx];
+
+    if segments.len() > 1 {
+        return match &prop.value {
+            jsonc_parser::ast::Value::Object(child_obj) => {
+                remove_object_key_at(source, child_obj, tokens, &segments[1..])
+            }
+            _ => Ok((source.to_string(), false)),
+        };
+    }
+
+    let obj_range = obj.range();
+    let next_start = obj
+        .properties
+        .get(idx + 1)
+        .map(|p| p.range().start)
+        .unwrap_or(obj_range.end);
+    let prop_range = prop.range();
+    let val_end = prop.value.range().end;
+    let comma_after = tokens.iter().find(|t| {
+        matches!(t.token, Token::Comma) && t.range.start >= val_end && t.range.end <= next_start
+    });
+    let comma_before = if comma_after.is_none() && idx > 0 {
+        let prev_end = obj.properties[idx - 1].value.range().end;
+        tokens.iter().find(|t| {
+            matches!(t.token, Token::Comma)
+                && t.range.start >= prev_end
+                && t.range.end <= prop_range.start
+        })
+    } else {
+        None
+    };
+
+    let prop_end = comma_after.map(|c| c.range.end).unwrap_or(prop_range.end);
+    let line_ws_start = scan_back_horizontal_ws(source, prop_range.start);
+    let own_line_start = line_ws_start == 0 || source.as_bytes()[line_ws_start - 1] == b'\n';
+    let after_ws = scan_fwd_horizontal_ws(source, prop_end);
+    let own_line_end = eol_len_at(source, after_ws);
+
+    let (del_start, del_end, drop_prev_comma) =
+        if own_line_start && let Some(eol_bytes) = own_line_end {
+            (line_ws_start, after_ws + eol_bytes, comma_before)
+        } else if comma_after.is_some() {
+            (prop_range.start, after_ws, None)
+        } else if let Some(cb) = comma_before {
+            (cb.range.start, prop_end, None)
+        } else {
+            (prop_range.start, prop_end, None)
+        };
+
+    let mut out = String::with_capacity(source.len());
+    if let Some(cb) = drop_prev_comma {
+        out.push_str(&source[..cb.range.start]);
+        out.push_str(&source[cb.range.end..del_start]);
+        out.push_str(&source[del_end..]);
+    } else {
+        out.push_str(&source[..del_start]);
+        out.push_str(&source[del_end..]);
+    }
+    Ok((out, true))
+}
+
+/// Remove a key identified by literal path `segments` from a JSONC document
+/// while preserving existing comments and formatting.
+pub fn remove_jsonc_segments(
+    source: &str,
+    segments: &[&str],
+) -> Result<(String, bool), FreedasError> {
+    if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
+        return Err(FreedasError::Config("invalid config path".into()));
+    }
+    let parse_opts = jsonc_parser::ParseOptions::default();
+    let collect_opts = jsonc_parser::CollectOptions {
+        tokens: true,
+        comments: jsonc_parser::CommentCollectionStrategy::Off,
+    };
+    let ast = jsonc_parser::parse_to_ast(source, &collect_opts, &parse_opts)
+        .map_err(|e| FreedasError::Config(format!("invalid JSONC: {e}")))?;
+
+    let (updated, removed) = match &ast.value {
+        None => return Ok((source.to_string(), false)),
+        Some(jsonc_parser::ast::Value::Object(root_obj)) => {
+            let tokens = ast.tokens.as_deref().unwrap_or(&[]);
+            remove_object_key_at(source, root_obj, tokens, segments)?
+        }
+        Some(_) => {
+            return Err(FreedasError::Config(
+                "config root must be a JSON object".into(),
+            ));
+        }
+    };
+    if !removed {
+        return Ok((updated, false));
+    }
+    jsonc_parser::parse_to_serde_value::<serde_json::Value>(&updated, &parse_opts)
+        .map_err(|e| FreedasError::Config(format!("updated JSONC invalid: {e}")))?;
+    Ok((updated, true))
+}
+
+/// Remove a dotted config path inside a JSONC document while preserving
+/// existing comments and formatting.
+pub fn remove_jsonc_path(source: &str, dotted_path: &str) -> Result<(String, bool), FreedasError> {
+    let segments: Vec<&str> = dotted_path.split('.').collect();
+    if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
+        return Err(FreedasError::Config(format!(
+            "invalid config path `{dotted_path}`"
+        )));
+    }
+    remove_jsonc_segments(source, &segments)
+}
+
+/// Comment-preserving atomic `0600` removal of a path identified by `segments`
+/// from `target`. Returns `true` if the key existed and was removed.
+pub fn remove_config_segments_from_file(target: &Path, segments: &[&str]) -> std::io::Result<bool> {
+    let Some(previous) = read_existing_config_bytes(target)? else {
+        return Ok(false);
+    };
+    let source = String::from_utf8(previous).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: invalid UTF-8: {e}", target.display()),
+        )
+    })?;
+    let (updated, removed) = remove_jsonc_segments(&source, segments).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {e}", target.display()),
+        )
+    })?;
+    if !removed {
+        return Ok(false);
+    }
+    ensure_private_parent(target)?;
+    write_atomic(target, updated.as_bytes())?;
+    Ok(true)
+}
+
 /// Update or insert a dotted config path inside a JSONC document while
 /// preserving existing comments, formatting, and trailing commas.
 pub fn patch_jsonc_path(
@@ -3080,6 +3249,86 @@ mod tests {
             after_rule.contains("// Top-level header comment"),
             "{after_rule}"
         );
+    }
+
+    #[test]
+    fn jsonc_remove_preserves_comments_and_formatting() {
+        let original = r#"{
+  // Top-level header comment
+  "model": "openai/gpt-4o", // keep model comment
+  /* MCP servers block */
+  "mcp": {
+    // first server
+    "alpha": { "type": "local", "command": ["echo", "a"] }, // inline alpha
+    // keep beta comment
+    "beta": { "type": "local", "command": ["echo", "b"] }, // inline beta
+    "gamma": { "type": "remote", "url": "https://example.com/mcp" }
+  }
+}
+"#;
+        // Remove last entry ("gamma"): removes preceding comma cleanly while preserving beta's comment.
+        let (step1, removed1) = remove_jsonc_path(original, "mcp.gamma").unwrap();
+        assert!(removed1);
+        assert!(step1.contains("// Top-level header comment"), "{step1}");
+        assert!(step1.contains("// keep model comment"), "{step1}");
+        assert!(step1.contains("/* MCP servers block */"), "{step1}");
+        assert!(step1.contains("// inline beta"), "{step1}");
+        assert!(!step1.contains("\"gamma\""), "{step1}");
+        let v1: serde_json::Value =
+            jsonc_parser::parse_to_serde_value(&step1, &Default::default()).unwrap();
+        assert!(v1["mcp"]["alpha"].is_object());
+        assert!(v1["mcp"]["beta"].is_object());
+        assert!(v1["mcp"].get("gamma").is_none());
+
+        // Remove first entry ("alpha") and verify "beta" and all surrounding comments remain valid.
+        let (step2, removed2) = remove_jsonc_segments(&step1, &["mcp", "alpha"]).unwrap();
+        assert!(removed2);
+        assert!(step2.contains("// keep beta comment"), "{step2}");
+        assert!(step2.contains("// inline beta"), "{step2}");
+        assert!(!step2.contains("\"alpha\""), "{step2}");
+        let v2: serde_json::Value =
+            jsonc_parser::parse_to_serde_value(&step2, &Default::default()).unwrap();
+        assert!(v2["mcp"].get("alpha").is_none());
+        assert!(v2["mcp"]["beta"].is_object());
+
+        // Missing key leaves source unchanged and returns false.
+        let (unchanged, removed_missing) = remove_jsonc_path(&step2, "mcp.missing").unwrap();
+        assert!(!removed_missing);
+        assert_eq!(unchanged, step2);
+
+        // Single-line object removal keeps valid JSON without trailing commas.
+        let inline = r#"{"mcp": {"a": 1, "b": 2}}"#;
+        let (inline_last, ok_last) = remove_jsonc_path(inline, "mcp.b").unwrap();
+        assert!(ok_last);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&inline_last).unwrap(),
+            serde_json::json!({"mcp": {"a": 1}})
+        );
+        let (inline_first, ok_first) = remove_jsonc_path(inline, "mcp.a").unwrap();
+        assert!(ok_first);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&inline_first).unwrap(),
+            serde_json::json!({"mcp": {"b": 2}})
+        );
+
+        // Dotted server name via remove_config_segments_from_file preserves comments and 0600 mode.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("freedas.jsonc");
+        std::fs::write(
+            &target,
+            "// header\n{\n  \"mcp\": {\n    \"my.srv\": {\"type\": \"local\", \"command\": [\"echo\"]}\n  }\n}\n",
+        )
+        .unwrap();
+        assert!(remove_config_segments_from_file(&target, &["mcp", "my.srv"]).unwrap());
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert!(saved.contains("// header"), "{saved}");
+        assert!(!saved.contains("my.srv"), "{saved}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

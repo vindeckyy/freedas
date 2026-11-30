@@ -228,8 +228,9 @@ globalThis.EventSource = class {
 function runSpa() {
   new Function(`${SPA_SCRIPT}
     globalThis.__testSpa = {
-      state, connect, loadDiff, submitPrompt, route, PAGES,
-      syncComposerModelForSession, renderToolPart, loadSessionModels
+      state, connect, closeEventStream, probeEvents, loadDiff, submitPrompt, route, PAGES,
+      syncComposerModelForSession, renderToolPart, loadSessionModels,
+      selectSession, revertLastTurn, redoLastTurn, askQuestion, setStatus
     };`)();
   return globalThis.__testSpa;
 }
@@ -338,16 +339,162 @@ function runSpa() {
   assert(element("model-select").value === "anthropic/claude-sonnet-4", "route() must sync model-select even when id === state.current");
 
   // 7. Reloading SPA restores sessionModels from localStorage.
+  globalThis.location.hash = "#/";
   const reloaded = runSpa();
+  await flush();
   assert(reloaded.state.sessionModels.ses_1.model === "openai/gpt-4o", "expected sessionModels restored across reload");
 
   // 8. Tool part renders clean summary header instead of [object Object] / raw JSON blob.
-  const toolDetails = spa.renderToolPart({
+  const toolDetails = reloaded.renderToolPart({
     calls: [{ id: "call_1", name: "read", arguments: JSON.stringify({ path: "src/main.rs" }) }],
   });
   const summaryNode = toolDetails.children[0];
   assert(summaryNode.textContent.includes("read") && summaryNode.textContent.includes("src/main.rs"), "unexpected tool summary: " + summaryNode.textContent);
   assert(!summaryNode.textContent.includes("[object Object]"), "summary must never show [object Object]");
+
+  // 9. Per-session canRedo state across session switches.
+  reloaded.state.models = spa.state.models;
+  reloaded.state.sessions = [
+    { id: "ses_1", title: "One", agent: "build", status: "idle" },
+    { id: "ses_2", title: "Two", agent: "build", status: "idle" },
+  ];
+  await reloaded.selectSession("ses_1");
+  await reloaded.revertLastTurn();
+  assert(element("redo").disabled === false, "expected redo enabled for ses_1 after revert");
+  await reloaded.selectSession("ses_2");
+  assert(element("redo").disabled === true, "expected redo disabled on ses_2 without its own revert");
+  await reloaded.selectSession("ses_1");
+  assert(element("redo").disabled === false, "expected redo re-enabled when returning to ses_1");
+  await reloaded.redoLastTurn();
+  assert(element("redo").disabled === true, "expected redo disabled after redo on ses_1");
+
+  // 10. /models <arg> routes to handleModelCommand (idle and running) instead of /command.
+  const cmdMark = apiCalls.length;
+  await reloaded.submitPrompt("/models anthropic/claude-sonnet-4");
+  assert(element("model-select").value === "anthropic/claude-sonnet-4", "expected /models arg to switch model");
+  assert(!apiCalls.slice(cmdMark).some((c) => c.url.includes("/command")), "/models arg must not hit /command");
+  reloaded.setStatus("running");
+  element("prompt").value = "/models openai/gpt-4o";
+  const runningCmdMark = apiCalls.length;
+  await reloaded.submitPrompt("/models openai/gpt-4o");
+  assert(element("model-select").value === "anthropic/claude-sonnet-4", "/models while running must not switch model");
+  assert(!apiCalls.slice(runningCmdMark).some((c) => c.url.includes("/steer")), "/models while running must not steer");
+  reloaded.setStatus("idle");
+
+  // 11. question.asked with options=[] and allow_freeform=false falls back to freeform input.
+  let qOptsWrap = element("question-options");
+  qOptsWrap.querySelectorAll = () => [];
+  reloaded.askQuestion({
+    sessionID: "ses_1",
+    questionID: "q_deadlock_guard",
+    prompt: { question: "Fallback input?", options: [], allow_freeform: false },
+  });
+  assert(element("question-dialog").open === true, "expected question dialog open");
+  assert(element("question-text-wrap").hidden === false, "expected freeform fallback shown when options is empty");
+  element("question-text").value = "yes";
+  element("question-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush();
+  const qCall = apiCalls.find((c) => c.url.includes("q_deadlock_guard"));
+  assert(qCall && JSON.parse(qCall.body).text === "yes", "expected freeform fallback submit to send answer");
+
+  // 12. Initial EventSource onopen calls resyncSession().
+  reloaded.state.hasEvents = true;
+  reloaded.connect();
+  const openMark = apiCalls.length;
+  await source.onopen();
+  assert(
+    apiCalls.slice(openMark).some((c) => c.url.includes("/session/ses_1/message")),
+    "expected initial EventSource onopen to trigger resyncSession"
+  );
+
+  // 13. Authenticated /event: probeEvents passes Bearer header and connect() uses fetch streaming SSE reader.
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  const origEventSource = globalThis.EventSource;
+  storage.set("freedas.token", "tok_secret_123");
+  const authedSpa = runSpa();
+  await new Promise((r) => origSetTimeout(r, 15));
+  authedSpa.closeEventStream();
+
+  let esConstructedWithToken = false;
+  globalThis.EventSource = class {
+    constructor(url) { esConstructedWithToken = true; this.url = url; }
+    close() {}
+  };
+  let streamCallCount = 0;
+  const sseFetchHeaders = [];
+  const sseTextChunks = [
+    [
+      ": keepalive\n\n",
+      "id: 101\ndata: {\"type\":\"server.connected\"}\n\n",
+      "id: 102\ndata: {\"type\":\"message.part.delta\",\"sessionID\":\"ses_1\",\"text\":\"streamed\"}\n\n",
+    ],
+    [
+      "id: 103\ndata: {\"type\":\"message.part.delta\",\"sessionID\":\"ses_1\",\"text\":\"_resumed\"}\n\n",
+    ],
+  ];
+  let scheduledReconnects = 0;
+  globalThis.setTimeout = (fn) => {
+    scheduledReconnects += 1;
+    if (scheduledReconnects === 1) {
+      origSetTimeout(fn, 0);
+    }
+    return scheduledReconnects;
+  };
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u === "/event") {
+      sseFetchHeaders.push(options.headers || {});
+      if (sseFetchHeaders.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/event-stream" : null) },
+          body: { cancel() {} },
+        };
+      }
+      const chunks = sseTextChunks[streamCallCount] || [];
+      streamCallCount += 1;
+      let idx = 0;
+      const enc = new TextEncoder();
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/event-stream" : null) },
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (idx < chunks.length) {
+                  return { value: enc.encode(chunks[idx++]), done: false };
+                }
+                return { value: undefined, done: true };
+              },
+              cancel() {},
+            };
+          },
+          cancel() {},
+        },
+      };
+    }
+    return origFetch(url, options);
+  };
+  authedSpa.state.current = "ses_1";
+  element("live-text").textContent = "";
+  await authedSpa.probeEvents();
+  assert(authedSpa.state.hasEvents === true, "expected probeEvents to succeed with Bearer token");
+  assert(sseFetchHeaders[0].authorization === "Bearer tok_secret_123", "expected Authorization header on probeEvents");
+  authedSpa.connect();
+  await new Promise((r) => origSetTimeout(r, 30));
+  authedSpa.closeEventStream();
+  assert(!esConstructedWithToken, "connect() must not use EventSource when controlToken is set");
+  assert(sseFetchHeaders[1].authorization === "Bearer tok_secret_123", "expected Authorization header on fetch SSE stream");
+  assert(sseFetchHeaders[2] && sseFetchHeaders[2]["last-event-id"] === "102", "expected reconnect with Last-Event-ID, got " + JSON.stringify(sseFetchHeaders));
+  assert(element("live-text").textContent.includes("streamed_resumed"), "expected authenticated SSE frames to reach live transcript");
+  globalThis.fetch = origFetch;
+  globalThis.setTimeout = origSetTimeout;
+  globalThis.EventSource = origEventSource;
+  storage.delete("freedas.token");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

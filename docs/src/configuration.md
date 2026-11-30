@@ -80,7 +80,7 @@ Every top-level key, with its type and default:
 | `project_doc_fallback_filenames` | array | `["CLAUDE.md", "CONTEXT.md"]` | Fallback filenames checked after `AGENTS.override.md` and `AGENTS.md` |
 | `project_root_markers` | array | `[".git"]` | Markers locating the top of the project instruction walk |
 | `tui.no_alt_screen` | bool | `false` | Disable alternate screen for inline scrollback |
-| `tui.statusline` | array | built-in defaults | Ordered statusline items (`status_line` alias; `[]` hides) |
+| `tui.statusline` | array | built-in defaults | Ordered statusline segments (`session`, `collab`, `mode`, `sandbox`, `relay`, `ctx`, `model`, `agent`, `branch`, `project`, `usage`, `cost`; `status_line` alias; `[]` hides) |
 | `tui.collaboration_mode` | string | none | Preferred collaboration mode (`default` or `plan`) |
 | `mcp` | object | `{}` | MCP server map (see [MCP](./mcp.md)) |
 | `mcp_defer_threshold` | number | `8` | Defer MCP schemas behind `tool_search` above this count; `0` disables deferral |
@@ -217,7 +217,8 @@ skips the project layer. Path variables relocate directories; see
 ## Editing config safely
 
 The `/config` TUI panel edits values inline and writes back to the loaded
-file. `freedas workspace use <slug>` writes `workspace` to the global config.
+file. `freedas workspace use <slug>` writes `workspace` to the global config,
+and `freedas mcp remove <name>` updates config without stripping JSONC comments.
 Answering "allow always" on a permission ask appends a rule. A broken JSONC
 file fails `run`/TUI with `config: <error>`; diagnostic commands still run so
 you can inspect the file.
