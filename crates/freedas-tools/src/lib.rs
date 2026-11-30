@@ -411,15 +411,38 @@ fn with_diff(mut metadata: Value, diff: String) -> Value {
     metadata
 }
 
-/// Cap a preview at 20 lines and 2000 chars for the approval dialog.
+/// Maximum lines and bytes of a preview handed to the approval dialog. The
+/// dialog scrolls, so these only bound memory, not what a reviewer can read.
+pub(crate) const PREVIEW_MAX_LINES: usize = 400;
+pub(crate) const PREVIEW_MAX_BYTES: usize = 40_000;
+
+/// Cap a preview at 400 lines and 40k bytes for the approval dialog, marking
+/// the cut so a truncated preview is never mistaken for the whole change.
 pub(crate) fn preview_cap(text: &str) -> String {
-    let mut out = text.lines().take(20).collect::<Vec<_>>().join("\n");
-    if out.len() > 2000 {
-        let mut cut = 2000;
+    let mut truncated = false;
+    let mut lines = text.lines();
+    let mut out = String::new();
+    for (n, line) in lines.by_ref().take(PREVIEW_MAX_LINES).enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        if out.len() > PREVIEW_MAX_BYTES {
+            break;
+        }
+    }
+    if out.len() > PREVIEW_MAX_BYTES {
+        let mut cut = PREVIEW_MAX_BYTES;
         while cut > 0 && !out.is_char_boundary(cut) {
             cut -= 1;
         }
         out.truncate(cut);
+        truncated = true;
+    } else if lines.next().is_some() {
+        truncated = true;
+    }
+    if truncated {
+        out.push_str("\n... (preview truncated)");
     }
     out
 }
@@ -2566,7 +2589,11 @@ impl Bash {
             ctx,
             effect,
             ("bash".into(), command.to_string()),
-            None,
+            command
+                .trim()
+                .contains('\n')
+                .then(|| preview_cap(command))
+                .as_deref(),
             dynamic,
             nonbash_ask,
         )?;
@@ -4670,10 +4697,22 @@ mod tests {
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let capped = preview_cap(&text);
-        assert_eq!(capped.lines().count(), 20);
-        assert!(capped.ends_with("line 19"));
-        assert!(preview_cap(&"x".repeat(5000)).len() <= 2000);
+        // Short diffs (well past the old 20-line cap) are kept whole.
+        assert_eq!(preview_cap(&text), text);
+        let long = (0..1000)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = preview_cap(&long);
+        assert_eq!(capped.lines().count(), PREVIEW_MAX_LINES + 1);
+        assert!(capped.contains("line 399"));
+        assert!(!capped.contains("line 400"));
+        assert!(capped.ends_with("(preview truncated)"));
+        let huge = preview_cap(&"x".repeat(100_000));
+        assert!(huge.len() <= PREVIEW_MAX_BYTES + 40, "{}", huge.len());
+        assert!(huge.ends_with("(preview truncated)"));
+        // Multi-byte text is cut on a char boundary.
+        assert!(preview_cap(&"é".repeat(60_000)).len() <= PREVIEW_MAX_BYTES + 40);
     }
 
     #[test]
@@ -6639,6 +6678,58 @@ EOF\n";
             out.content.len() <= MAX_GREP_LINE_CHARS + 64,
             "oversized minified line not capped: {} bytes",
             out.content.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_previews_keep_long_writes_and_multiline_bash() {
+        #[derive(Debug, Default)]
+        struct Capture(std::sync::Mutex<Vec<(String, Option<String>)>>);
+        impl PermissionApprover for Capture {
+            fn ask(&self, _action: &str, _resource: &str) -> PermissionReply {
+                PermissionReply::Reject
+            }
+            fn ask_preview(
+                &self,
+                action: &str,
+                _resource: &str,
+                preview: Option<&str>,
+            ) -> PermissionReply {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((action.to_string(), preview.map(str::to_string)));
+                PermissionReply::Reject
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cap = Arc::new(Capture::default());
+        let mut c = ctx(&root);
+        c.manual = true;
+        c.approver = Some(cap.clone());
+        let body = (1..=30)
+            .map(|i| format!("step-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = Write
+            .execute(&json!({"path": "script.sh", "content": body}), &c)
+            .await;
+        let script = (1..=30)
+            .map(|i| format!("echo line-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = Bash.execute(&json!({"command": script}), &c).await;
+        let seen = cap.0.lock().unwrap().clone();
+        let write = seen.iter().find(|(a, _)| a == "edit" || a == "write");
+        let write = write.and_then(|(_, p)| p.clone()).expect("write preview");
+        assert!(write.contains("step-30"), "{write}");
+        assert!(!write.contains("preview truncated"), "{write}");
+        let bash = seen.iter().find(|(a, _)| a == "bash");
+        let bash = bash.and_then(|(_, p)| p.clone()).expect("bash preview");
+        assert!(
+            bash.contains("echo line-01") && bash.contains("echo line-30"),
+            "{bash}"
         );
     }
 
