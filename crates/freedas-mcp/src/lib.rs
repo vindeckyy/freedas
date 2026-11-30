@@ -65,6 +65,13 @@ fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Cached
     &CACHE
 }
 
+pub fn evict_cached(paths: &freedas_core::paths::Paths, name: &str) {
+    let ckey = cache_key(paths, name);
+    let mut guard = cache().lock().expect("mcp cache");
+    guard.remove(&ckey);
+    guard.retain(|_, entry| !entry.server.client.is_closed());
+}
+
 fn evict_cached_server(server: &McpServer) {
     let mut guard = cache().lock().expect("mcp cache");
     guard.retain(|_, entry| {
@@ -249,24 +256,76 @@ fn write_approvals(
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(approved).map_err(|e| e.to_string())?;
-    std::fs::write(file, text).map_err(|e| format!("write {}: {e}", file.display()))
+    std::fs::write(file, text).map_err(|e| format!("write {}: {e}", file.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Whether `name` with `cfg` is already approved in `trusted_mcp.json` or via env opt-in.
+pub fn is_mcp_trusted(
+    paths: &freedas_core::paths::Paths,
+    name: &str,
+    cfg: &freedas_core::config::McpServerConfig,
+) -> bool {
+    if trust_project_code_opt_in() || mcp_trust_opt_in() {
+        return true;
+    }
+    let hash = mcp_approval_hash(cfg);
+    read_approvals(&mcp_trust_file(paths))
+        .get(name)
+        .is_some_and(|known| known == &hash)
+}
+
+/// Persist approval for `name` at its current `cfg` hash into `trusted_mcp.json`.
+pub fn record_mcp_approval(
+    paths: &freedas_core::paths::Paths,
+    name: &str,
+    cfg: &freedas_core::config::McpServerConfig,
+) -> Result<(), String> {
+    let store = mcp_trust_file(paths);
+    let mut approved = read_approvals(&store);
+    approved.insert(name.to_owned(), mcp_approval_hash(cfg));
+    write_approvals(&store, &approved)
+}
+
+/// Human-readable summary of a project-configured MCP server for interactive approval prompts.
+pub fn mcp_approval_preview(name: &str, cfg: &freedas_core::config::McpServerConfig) -> String {
+    let hash = mcp_approval_hash(cfg);
+    let target = if let Some(cmd) = &cfg.command {
+        format!("command: {}", cmd.join(" "))
+    } else if let Some(url) = &cfg.url {
+        format!("url: {url}")
+    } else {
+        "unconfigured endpoint".into()
+    };
+    match cfg.cwd.as_deref() {
+        Some(cwd) if !cwd.is_empty() => {
+            format!("project MCP server `{name}`\n{target}\ncwd: {cwd}\nsha256: {hash}")
+        }
+        _ => format!("project MCP server `{name}`\n{target}\nsha256: {hash}"),
+    }
 }
 
 /// Fail closed unless this server's config hash is approved or an explicit
 /// opt-in records/allows it. `allow_project_code` mirrors
-/// `Config::trust_project_code` and bypasses the per-server check.
+/// `Config::trust_project_code` (or operator-authored global config) and
+/// bypasses the per-server check.
 fn ensure_mcp_trusted_in(
     store: &std::path::Path,
     name: &str,
     cfg: &freedas_core::config::McpServerConfig,
     allow_project_code: bool,
 ) -> Result<(), String> {
+    if allow_project_code || trust_project_code_opt_in() {
+        return Ok(());
+    }
     let hash = mcp_approval_hash(cfg);
     let mut approved = read_approvals(store);
     if approved.get(name).is_some_and(|known| known == &hash) {
-        return Ok(());
-    }
-    if allow_project_code || trust_project_code_opt_in() {
         return Ok(());
     }
     if !mcp_trust_opt_in() {
@@ -284,7 +343,7 @@ pub fn credential_for(paths: &freedas_core::paths::Paths, name: &str) -> Option<
     freedas_provider::credentials::api_key_for(&paths.data_dir, &format!("mcp-{name}"))
 }
 
-async fn cached_connect_with_approval_in(
+pub async fn cached_connect_with_approval_in(
     paths: &freedas_core::paths::Paths,
     name: &str,
     cfg: &freedas_core::config::McpServerConfig,
@@ -293,6 +352,11 @@ async fn cached_connect_with_approval_in(
 ) -> Result<std::sync::Arc<McpServer>, String> {
     let key = config_key(cfg);
     let ckey = cache_key(paths, name);
+    if let Err(err) = ensure_mcp_trusted_in(&mcp_trust_file(paths), name, cfg, allow_project_code) {
+        cache().lock().expect("mcp cache").remove(&ckey);
+        record_connect_status(paths, name, cfg, Err(&err));
+        return Err(err);
+    }
     let hit = {
         let mut guard = cache().lock().expect("mcp cache");
         if let Some(entry) = guard.get(&ckey) {
@@ -1903,6 +1967,79 @@ for line in sys.stdin:
         assert_eq!(ok3["content"][0]["text"], "pong");
 
         cache().lock().expect("mcp cache").remove(&ckey);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn allow_once_cache_hit_does_not_bypass_subsequent_untrusted_connect() {
+        if !have_python() {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let server_script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "trust-cache", "version": "1.0"},
+        }
+    else:
+        if ident is None:
+            continue
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+"#;
+        let dir = unique_dir("trust-cache-gate");
+        let paths = freedas_core::paths::Paths {
+            home: dir.join("home"),
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            bin_dir: dir.join("bin"),
+            project_root: dir.clone(),
+        };
+        let cfg = McpServerConfig {
+            command: Some(vec![
+                "python3".into(),
+                "-c".into(),
+                server_script.trim().into(),
+            ]),
+            timeout_ms: 10_000,
+            ..McpServerConfig::default()
+        };
+        assert!(!is_mcp_trusted(&paths, "once-srv", &cfg));
+
+        // Explicit allow (e.g. Allow once) connects and caches without writing trusted_mcp.json.
+        let srv = cached_connect_with_approval_in(&paths, "once-srv", &cfg, true, None)
+            .await
+            .unwrap();
+        assert!(!srv.client.is_closed());
+        assert!(!mcp_trust_file(&paths).exists());
+
+        // Subsequent untrusted connect must still fail closed rather than reusing the cached handle.
+        let err = cached_connect_with_approval_in(&paths, "once-srv", &cfg, false, None)
+            .await
+            .err()
+            .expect("untrusted connect must fail closed");
+        assert!(err.contains("is not trusted"), "{err}");
+
+        // Persisting approval allows untrusted connect without bypass.
+        record_mcp_approval(&paths, "once-srv", &cfg).unwrap();
+        assert!(is_mcp_trusted(&paths, "once-srv", &cfg));
+        let srv2 = cached_connect_with_approval_in(&paths, "once-srv", &cfg, false, None)
+            .await
+            .unwrap();
+        assert!(!srv2.client.is_closed());
+
+        evict_cached(&paths, "once-srv");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

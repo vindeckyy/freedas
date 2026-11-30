@@ -369,10 +369,11 @@ impl SessionsPicker {
             return;
         };
         let start = messages.len().saturating_sub(PREVIEW_TAIL_MESSAGES);
+        let parts_by_msg = db.list_parts_for_session(&sid).unwrap_or_default();
         for msg in &messages[start..] {
             let mut text_blocks = Vec::new();
             let mut tool_names = Vec::new();
-            for part in db.list_parts(&sid, &msg.id).unwrap_or_default() {
+            for part in parts_by_msg.get(&msg.id).map(Vec::as_slice).unwrap_or(&[]) {
                 let data: serde_json::Value =
                     serde_json::from_str(&part.data).unwrap_or(serde_json::Value::Null);
                 match part.kind.as_str() {

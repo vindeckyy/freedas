@@ -445,6 +445,7 @@ async fn apply_oss_provider(
             env_key: None,
             headers: Default::default(),
             models: Vec::new(),
+            model_context_window: None,
         });
 
     let resolved = if let Some(m) = explicit_model {
@@ -7711,6 +7712,7 @@ mod tests {
                 env_key: None,
                 headers: Default::default(),
                 models: vec!["m1".into()],
+                model_context_window: None,
             },
         );
         let r = runner(&p, d.clone(), cfg.clone()).unwrap();

@@ -733,6 +733,16 @@ pub fn get_model_parts<'a>(
 
 /// Build a [`ModelInfo`] entry for a dynamically discovered local or custom model.
 pub fn model_info_for_discovered(provider: &str, id: &str) -> ModelInfo {
+    model_info_for_discovered_with_context(provider, id, None)
+}
+
+/// Build a [`ModelInfo`] entry for a dynamically discovered local or custom model,
+/// honoring an optional positive context window override instead of `128_000`.
+pub fn model_info_for_discovered_with_context(
+    provider: &str,
+    id: &str,
+    context_override: Option<u64>,
+) -> ModelInfo {
     let lower = id.to_ascii_lowercase();
     let reasoning = lower.contains("r1")
         || lower.contains("think")
@@ -744,12 +754,13 @@ pub fn model_info_for_discovered(provider: &str, id: &str) -> ModelInfo {
         || lower.contains("vision")
         || lower.contains("llava")
         || lower.contains("pixtral");
+    let context = context_override.filter(|&c| c > 0).unwrap_or(128_000);
     ModelInfo {
         provider: Cow::Owned(provider.to_string()),
         id: Cow::Owned(id.to_string()),
         name: Cow::Owned(id.to_string()),
-        context: 128_000,
-        max_output: 8_192,
+        context,
+        max_output: 8_192.min(context),
         cost_input: 0.0,
         cost_output: 0.0,
         cost_cache_read: 0.0,
@@ -1055,5 +1066,23 @@ mod tests {
                 "{id} should keep reasoning variants"
             );
         }
+    }
+
+    #[test]
+    fn model_info_for_discovered_with_context_respects_override_instead_of_fixed_128k() {
+        let default_custom = model_info_for_discovered("myprov", "custom-model");
+        assert_eq!(default_custom.context, 128_000);
+
+        let custom_200k =
+            model_info_for_discovered_with_context("myprov", "custom-model", Some(200_000));
+        assert_eq!(custom_200k.context, 200_000);
+
+        let tiny = model_info_for_discovered_with_context("myprov", "tiny-model", Some(8_000));
+        assert_eq!(tiny.context, 8_000);
+        assert!(tiny.max_output <= tiny.context);
+
+        let builtin_overridden =
+            model_info_for_discovered_with_context("openai", "gpt-4o", Some(256_000));
+        assert_eq!(builtin_overridden.context, 256_000);
     }
 }

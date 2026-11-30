@@ -423,13 +423,38 @@ fn provider_for_model_config_inner(
                     .with_extra_headers(extra_headers),
             ));
         }
+        if cfg.wire_api == "anthropic" {
+            let mut client = anthropic::Anthropic::with_base_url(&cfg.base_url, resolved_key)
+                .with_required_auth(false);
+            client.headers = extra_headers;
+            return Some(std::sync::Arc::new(client));
+        }
         let mut client = openai_compatible::OpenAiCompatible::new(&cfg.base_url, resolved_key);
         client.headers = extra_headers;
         return Some(std::sync::Arc::new(client));
     }
     let canonical = credentials::normalize_provider_id(provider_id);
     match canonical {
-        "anthropic" => Some(std::sync::Arc::new(anthropic::Anthropic::new(key))),
+        "anthropic" => {
+            let base = if let Ok(raw) = std::env::var("ANTHROPIC_BASE_URL") {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    "https://api.anthropic.com/v1".to_string()
+                } else {
+                    let normalized = normalize_v1_base(trimmed);
+                    if !endpoint_url_ok(&normalized) {
+                        return None;
+                    }
+                    normalized
+                }
+            } else {
+                "https://api.anthropic.com/v1".to_string()
+            };
+            let require_key = !is_loopback_url(&base);
+            Some(std::sync::Arc::new(
+                anthropic::Anthropic::with_base_url(&base, key).with_required_auth(require_key),
+            ))
+        }
         "google" => Some(std::sync::Arc::new(gemini::Gemini::new(key))),
         #[cfg(debug_assertions)]
         "fake" => Some(std::sync::Arc::new(fake::FakeProvider)),
@@ -513,11 +538,9 @@ fn provider_for_model_config_inner(
                 .iter()
                 .find(|&&(id, _)| id == other)
             {
-                return Some(std::sync::Arc::new(anthropic::Anthropic {
-                    base_url: base.into(),
-                    api_key: key,
-                    client: http_client(),
-                }));
+                return Some(std::sync::Arc::new(anthropic::Anthropic::with_base_url(
+                    base, key,
+                )));
             }
             None
         }
@@ -528,7 +551,7 @@ fn provider_for_model_config_inner(
 pub fn http_client() -> reqwest::Client {
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(300))
             .build()
             .expect("build reqwest client")
@@ -612,6 +635,8 @@ pub fn http_error_for_provider(
     let lower = body.to_ascii_lowercase();
     let kind = if lower.contains("context_length_exceeded")
         || lower.contains("maximum context length")
+        || lower.contains("context_window_exceeded")
+        || lower.contains("exceeds the maximum number of tokens")
         || lower.contains("prompt is too long")
         || lower.contains("input is too long")
     {
@@ -901,17 +926,85 @@ pub(crate) trait SseHandler: Send {
     }
 }
 
+pub(crate) const SSE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct IdleTimeoutStream<S> {
+    inner: std::pin::Pin<Box<S>>,
+    idle_timeout: Duration,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<S> IdleTimeoutStream<S> {
+    fn new(inner: S, idle_timeout: Duration) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            idle_timeout,
+            sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+        }
+    }
+}
+
+impl<S, B, E> futures::Stream for IdleTimeoutStream<S>
+where
+    S: futures::Stream<Item = Result<B, E>>,
+    E: std::fmt::Display,
+{
+    type Item = Result<B, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::future::Future;
+        use std::task::Poll;
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let deadline = tokio::time::Instant::now() + self.idle_timeout;
+                self.sleep.as_mut().reset(deadline);
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                Poll::Ready(Some(Err(std::io::Error::other(err.to_string()))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => {
+                if self.sleep.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "SSE stream idle timeout after {:?} without data",
+                            self.idle_timeout
+                        ),
+                    ))))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
 /// Stream provider SSE through `handler`, emitting normalized events and
-/// stopping when the caller cancels.
+/// stopping when the caller cancels or when a stream stalls past the idle timeout.
 pub(crate) fn sse_stream(
     resp: reqwest::Response,
     cancel: tokio_util::sync::CancellationToken,
     handler: impl SseHandler + 'static,
 ) -> BoxStream {
+    sse_stream_with_idle_timeout(resp, cancel, handler, SSE_CHUNK_IDLE_TIMEOUT)
+}
+
+pub(crate) fn sse_stream_with_idle_timeout(
+    resp: reqwest::Response,
+    cancel: tokio_util::sync::CancellationToken,
+    handler: impl SseHandler + 'static,
+    idle_timeout: Duration,
+) -> BoxStream {
     use futures::StreamExt;
     use futures::future::Either;
 
-    let events = eventsource_stream::EventStream::new(resp.bytes_stream());
+    let timed_bytes = IdleTimeoutStream::new(resp.bytes_stream(), idle_timeout);
+    let events = eventsource_stream::EventStream::new(timed_bytes);
     let state = (
         Box::pin(events),
         std::collections::VecDeque::<Result<ChatEvent, ProviderError>>::new(),
@@ -1655,15 +1748,28 @@ pub mod anthropic {
         pub base_url: String,
         pub api_key: Option<String>,
         pub client: reqwest::Client,
+        pub headers: Vec<(String, String)>,
+        pub require_api_key: bool,
     }
 
     impl Anthropic {
         pub fn new(api_key: Option<String>) -> Self {
+            Self::with_base_url("https://api.anthropic.com/v1", api_key)
+        }
+
+        pub fn with_base_url(base_url: &str, api_key: Option<String>) -> Self {
             Self {
-                base_url: "https://api.anthropic.com/v1".into(),
+                base_url: normalize_v1_base(base_url),
                 api_key,
                 client: http_client(),
+                headers: Vec::new(),
+                require_api_key: true,
             }
+        }
+
+        pub fn with_required_auth(mut self, required: bool) -> Self {
+            self.require_api_key = required;
+            self
         }
     }
 
@@ -1991,13 +2097,15 @@ pub mod anthropic {
                 .api_key
                 .as_deref()
                 .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .ok_or_else(|| ProviderError {
+                .filter(|k| !k.is_empty());
+            if self.require_api_key && api_key.is_none() {
+                return Err(ProviderError {
                     kind: "auth".into(),
                     status: None,
                     message: missing_auth_message(provider_hint),
                     retryable: false,
-                })?;
+                });
+            }
             let url = format!("{}/messages", self.base_url);
             let mut system: Vec<String> = request.system.clone();
             let mut messages = Vec::new();
@@ -2124,19 +2232,24 @@ pub mod anthropic {
                 output_bytes: 0,
                 finished: false,
             };
-            let is_oauth = api_key.starts_with("sk-ant-oat");
+            let is_oauth = api_key.is_some_and(|k| k.starts_with("sk-ant-oat"));
             let resp = send_with_retry_for(&cancel, Some(provider_hint), || {
-                let req = self
+                let mut req = self
                     .client
                     .post(&url)
                     .header("content-type", "application/json")
                     .header("anthropic-version", "2023-06-01");
-                let req = if is_oauth {
-                    req.bearer_auth(api_key)
-                        .header("anthropic-beta", "oauth-2025-04-20")
-                } else {
-                    req.header("x-api-key", api_key)
-                };
+                if let Some(k) = api_key {
+                    req = if is_oauth {
+                        req.bearer_auth(k)
+                            .header("anthropic-beta", "oauth-2025-04-20")
+                    } else {
+                        req.header("x-api-key", k)
+                    };
+                }
+                for (name, value) in &self.headers {
+                    req = req.header(name.as_str(), value.as_str());
+                }
                 req.json(&body)
             })
             .await?;
@@ -2833,11 +2946,10 @@ mod tests {
             .respond_with(sse(body))
             .mount(&server)
             .await;
-        let provider = anthropic::Anthropic {
-            base_url: format!("{}/v1", server.uri()),
-            api_key: Some("test".into()),
-            client: http_client(),
-        };
+        let provider = anthropic::Anthropic::with_base_url(
+            &format!("{}/v1", server.uri()),
+            Some("test".into()),
+        );
         let mut stream = provider
             .stream(
                 request("anthropic", "claude-sonnet-4-5"),
@@ -2874,11 +2986,10 @@ mod tests {
             .respond_with(sse("data: {\"type\":\"message_stop\"}\n\n"))
             .mount(&server)
             .await;
-        let provider = anthropic::Anthropic {
-            base_url: format!("{}/v1", server.uri()),
-            api_key: Some("test".into()),
-            client: http_client(),
-        };
+        let provider = anthropic::Anthropic::with_base_url(
+            &format!("{}/v1", server.uri()),
+            Some("test".into()),
+        );
         let mut req = request("anthropic", "claude-sonnet-4-5");
         req.system = vec!["base".into()];
         req.tools = vec![
@@ -3078,11 +3189,10 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let provider = anthropic::Anthropic {
-            base_url: format!("{}/v1", server.uri()),
-            api_key: Some("test".into()),
-            client: http_client(),
-        };
+        let provider = anthropic::Anthropic::with_base_url(
+            &format!("{}/v1", server.uri()),
+            Some("test".into()),
+        );
         let mut stream = provider
             .stream(
                 request("anthropic", "claude-sonnet-4-5"),
@@ -3455,6 +3565,7 @@ mod tests {
             env_key: None,
             headers: Default::default(),
             models: Vec::new(),
+            model_context_window: None,
         };
         let p = provider_for_config("my-local", None, "http://127.0.0.1:8081/v1", Some(&ok_cfg))
             .unwrap();
@@ -3466,6 +3577,7 @@ mod tests {
             env_key: None,
             headers: Default::default(),
             models: Vec::new(),
+            model_context_window: None,
         };
         assert!(
             provider_for_config("evil", None, "http://127.0.0.1:8081/v1", Some(&bad_cfg)).is_none()
@@ -3663,5 +3775,205 @@ mod tests {
             err.message
         );
         assert!(!err.message.contains('—'), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn anthropic_base_url_env_and_custom_wire_api_route_to_messages() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"anthropic-ok\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(sse_body))
+            .mount(&server)
+            .await;
+
+        let p_env = {
+            let _lock = crate::test_env::LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let env = crate::test_env::EnvGuard::clear(&["ANTHROPIC_BASE_URL"]);
+            env.set("ANTHROPIC_BASE_URL", &server.uri());
+            let bad_env_check = {
+                env.set("ANTHROPIC_BASE_URL", "http://example.com");
+                provider_for_config(
+                    "anthropic",
+                    Some("sk-ant-test".into()),
+                    "http://127.0.0.1:8081/v1",
+                    None,
+                )
+            };
+            assert!(
+                bad_env_check.is_none(),
+                "insecure non-loopback ANTHROPIC_BASE_URL must be rejected"
+            );
+            env.set("ANTHROPIC_BASE_URL", &server.uri());
+            provider_for_config(
+                "anthropic",
+                Some("sk-ant-test".into()),
+                "http://127.0.0.1:8081/v1",
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(p_env.id(), "anthropic");
+        let mut s1 = p_env
+            .stream(
+                request("anthropic", "claude-sonnet-4-5"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut text1 = String::new();
+        while let Some(ev) = s1.next().await {
+            if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                text1.push_str(&t);
+            }
+        }
+        assert_eq!(text1, "anthropic-ok");
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("x-proxy-auth".into(), "secret-hdr".into());
+        let custom_cfg = freedas_core::config::CustomProviderConfig {
+            base_url: server.uri(),
+            wire_api: "anthropic".into(),
+            env_key: None,
+            headers,
+            models: vec!["claude-sonnet-4-5".into()],
+            model_context_window: Some(250_000),
+        };
+        let p_custom = provider_for_config(
+            "my-claude",
+            None,
+            "http://127.0.0.1:8081/v1",
+            Some(&custom_cfg),
+        )
+        .unwrap();
+        assert_eq!(p_custom.id(), "anthropic");
+        let mut s2 = p_custom
+            .stream(
+                request("my-claude", "claude-sonnet-4-5"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut text2 = String::new();
+        while let Some(ev) = s2.next().await {
+            if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                text2.push_str(&t);
+            }
+        }
+        assert_eq!(text2, "anthropic-ok");
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(
+            received[1]
+                .headers
+                .get("x-proxy-auth")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "secret-hdr"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_stream_idle_timeout_cuts_stalled_streams_but_allows_normal_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct TextSseHandler;
+        impl SseHandler for TextSseHandler {
+            fn event(&mut self, data: &str) -> Vec<Result<ChatEvent, ProviderError>> {
+                let d = data.trim();
+                if d == "[DONE]" {
+                    return vec![Ok(ChatEvent::Finish {
+                        reason: "stop".into(),
+                    })];
+                }
+                if d.is_empty() {
+                    return Vec::new();
+                }
+                vec![Ok(ChatEvent::TextDelta(d.to_string()))]
+            }
+        }
+
+        // 1. Stalled stream fails cleanly after idle_timeout.
+        let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = stall_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let first = "data: part1\n\n";
+                let chunk = format!("{:x}\r\n{}\r\n", first.len(), first);
+                let _ = sock.write_all(chunk.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let resp = http_client()
+            .get(format!("http://{stall_addr}/stream"))
+            .send()
+            .await
+            .unwrap();
+        let mut stalled = sse_stream_with_idle_timeout(
+            resp,
+            CancellationToken::new(),
+            TextSseHandler,
+            Duration::from_millis(80),
+        );
+        let first = stalled.next().await.unwrap().unwrap();
+        assert!(matches!(first, ChatEvent::TextDelta(ref s) if s == "part1"));
+        let err = stalled.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind, "stream");
+        assert!(err.retryable);
+        assert!(err.message.contains("idle timeout"), "{}", err.message);
+
+        // 2. Normal stream with chunks faster than idle_timeout succeeds completely.
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = ok_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                for frame in ["data: a\n\n", "data: b\n\n", "data: [DONE]\n\n"] {
+                    let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                    let _ = sock.write_all(chunk.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let resp2 = http_client()
+            .get(format!("http://{ok_addr}/stream"))
+            .send()
+            .await
+            .unwrap();
+        let mut ok_stream = sse_stream_with_idle_timeout(
+            resp2,
+            CancellationToken::new(),
+            TextSseHandler,
+            Duration::from_millis(250),
+        );
+        let mut collected = String::new();
+        while let Some(ev) = ok_stream.next().await {
+            if let ChatEvent::TextDelta(s) = ev.unwrap() {
+                collected.push_str(&s);
+            }
+        }
+        assert_eq!(collected, "ab");
     }
 }

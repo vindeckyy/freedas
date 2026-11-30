@@ -77,7 +77,7 @@ pub(crate) fn permission_resource(args: &serde_json::Value) -> String {
 pub(crate) async fn call_resource_tool(
     name: &str,
     args: &serde_json::Value,
-    servers: &[(String, freedas_mcp::McpServer)],
+    servers: &[(String, std::sync::Arc<freedas_mcp::McpServer>)],
 ) -> Result<(String, String), String> {
     let wanted = args
         .get("server")
@@ -115,7 +115,7 @@ pub(crate) async fn call_resource_tool(
             Ok((sname.clone(), pretty(value)))
         }
         LIST_RESOURCES | LIST_TEMPLATES => {
-            let targets: Vec<&(String, freedas_mcp::McpServer)> = match wanted {
+            let targets: Vec<&(String, std::sync::Arc<freedas_mcp::McpServer>)> = match wanted {
                 Some(server) => vec![find(server)?],
                 None => servers.iter().collect(),
             };

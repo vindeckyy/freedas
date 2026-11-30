@@ -426,11 +426,17 @@ impl Runner {
         project_root: &std::path::Path,
         disabled: &[String],
         elicitation: Option<freedas_mcp::ElicitationHandler>,
-    ) -> Vec<(String, freedas_mcp::McpServer)> {
-        // Origin: project-layer entries are repo-controlled (untrusted) and
-        // need per-hash approval unless `trust_project_code` opts in;
-        // global-only entries use the gate's one-time approval. Both fail
-        // closed headless without an approval, the flag, or its env alias.
+        interactive: Option<&Arc<dyn InteractiveApprover>>,
+        approver: Option<&Arc<dyn freedas_tools::PermissionApprover>>,
+        events: Option<&RunEventSink>,
+    ) -> (
+        Vec<(String, Arc<freedas_mcp::McpServer>)>,
+        HashMap<String, bool>,
+    ) {
+        // Origin: operator-authored global MCP entries from global config are
+        // trusted automatically; project-layer entries are repo-controlled and
+        // gated behind `trusted_mcp.json`, `trust_project_code`, or an
+        // interactive approval prompt.
         let enabled: Vec<_> = self
             .config
             .mcp
@@ -438,7 +444,7 @@ impl Runner {
             .filter(|(name, cfg)| !cfg.disabled && !disabled.iter().any(|d| d == *name))
             .collect();
         if enabled.is_empty() {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
         let project_names = Self::mcp_project_sources(&self.config, project_root, &self.paths);
         // Trust approvals and stored credentials live under the runner's
@@ -446,24 +452,81 @@ impl Runner {
         // same trust file and `mcp auth` credentials as the project they
         // target.
         let mut out = Vec::new();
+        let mut allow_map = HashMap::new();
         for (name, cfg) in enabled {
-            let allow = project_names.contains(name) && self.config.trust_project_code;
-            let auth = freedas_mcp::credential_for(&self.paths, name);
-            let server = freedas_mcp::connect_configured_with_options(
+            let is_project = project_names.contains(name);
+            let mut allow = !is_project || self.config.trust_project_code;
+            if !allow
+                && !freedas_mcp::is_mcp_trusted(&self.paths, name, cfg)
+                && (interactive.is_some() || approver.is_some())
+            {
+                let preview = freedas_mcp::mcp_approval_preview(name, cfg);
+                let decision = prompt_project_mcp_trust(
+                    name,
+                    &preview,
+                    interactive.cloned(),
+                    approver.cloned(),
+                    events.cloned(),
+                )
+                .await;
+                match decision {
+                    ApprovalDecision::Always => {
+                        if let Err(e) = freedas_mcp::record_mcp_approval(&self.paths, name, cfg) {
+                            eprintln!("mcp {name}: failed to persist approval: {e}");
+                            allow = true;
+                        }
+                    }
+                    ApprovalDecision::Once | ApprovalDecision::AllowPrefix(_) => {
+                        allow = true;
+                    }
+                    ApprovalDecision::Reject => {
+                        eprintln!("mcp {name}: untrusted project server rejected by user");
+                        continue;
+                    }
+                }
+            }
+            match freedas_mcp::cached_connect_with_approval_in(
                 &self.paths,
                 name,
                 cfg,
-                auth.as_deref(),
                 allow,
                 elicitation.clone(),
             )
-            .await;
-            match server {
-                Ok(s) => out.push((name.clone(), s)),
+            .await
+            {
+                Ok(s) => {
+                    allow_map.insert(name.clone(), allow);
+                    out.push((name.clone(), s));
+                }
                 Err(e) => eprintln!("mcp {name}: {e}"),
             }
         }
-        out
+        (out, allow_map)
+    }
+
+    async fn reconnect_mcp_server(
+        &self,
+        name: &str,
+        allow: bool,
+        elicitation: Option<freedas_mcp::ElicitationHandler>,
+    ) -> Option<Arc<freedas_mcp::McpServer>> {
+        let cfg = self.config.mcp.get(name)?;
+        freedas_mcp::evict_cached(&self.paths, name);
+        match freedas_mcp::cached_connect_with_approval_in(
+            &self.paths,
+            name,
+            cfg,
+            allow,
+            elicitation,
+        )
+        .await
+        {
+            Ok(fresh) => Some(fresh),
+            Err(e) => {
+                eprintln!("mcp {name}: reconnect: {e}");
+                None
+            }
+        }
     }
 
     /// Names in `config.mcp` that came from the project layer (added or
@@ -575,8 +638,9 @@ impl Runner {
         };
         let mut denied_call_ids: HashSet<String> = HashSet::new();
         let mut requested_mutating: Vec<(String, String)> = Vec::new();
+        let parts_by_msg = self.db.list_parts_for_session(session_id)?;
         for msg in &msgs[start..] {
-            for part in self.db.list_parts(session_id, &msg.id)? {
+            for part in parts_by_msg.get(&msg.id).map(Vec::as_slice).unwrap_or(&[]) {
                 let Ok(data) = serde_json::from_str::<serde_json::Value>(&part.data) else {
                     continue;
                 };
@@ -732,12 +796,13 @@ impl Runner {
         // shared character budget instead of dropping them.
         let mut budget = 100_000usize;
         let mut chat = Vec::new();
+        let parts_by_msg = self.db.list_parts_for_session(session_id)?;
         for m in &msgs {
             if budget == 0 {
                 break;
             }
             let mut text = String::new();
-            for p in self.db.list_parts(session_id, &m.id)? {
+            for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&p.data) else {
                     continue;
                 };
@@ -1338,8 +1403,15 @@ impl Runner {
         } else {
             interactive::elicitation_handler(interactive.clone(), approver.clone(), events.clone())
         };
-        let mcp_servers = self
-            .connect_mcp_servers(&project_root, &mcp_disabled, elicitation)
+        let (mut mcp_servers, mcp_allow) = self
+            .connect_mcp_servers(
+                &project_root,
+                &mcp_disabled,
+                elicitation.clone(),
+                interactive.as_ref(),
+                approver.as_ref(),
+                events.as_ref(),
+            )
             .await;
         let mut mcp_tools: Vec<McpBridge> = Vec::new();
         let mut mcp_schemas: Vec<ToolSchema> = Vec::new();
@@ -1415,7 +1487,16 @@ impl Runner {
 
         // Prior turns, so a continued session keeps its context. Roles and tool
         // call pairing are restored so strict providers accept the request.
-        let (history_system, history) = load_history(&self.db, &session_id, &user_msg);
+        let initial_pinned = model
+            .clone()
+            .or_else(|| agent_def.as_ref().and_then(|a| a.model.clone()))
+            .or_else(|| self.config.model.clone())
+            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap");
+        let initial_context_limit =
+            chosen_context_limit(&self.catalog, initial_pinned.as_deref(), &self.config);
+        let history_budget = history_budget_chars(initial_context_limit);
+        let (history_system, history) =
+            load_history(&self.db, &session_id, &user_msg, history_budget);
         system.extend(history_system);
         let mut messages = history;
         let mut run_image_count = images.len();
@@ -1570,11 +1651,17 @@ impl Runner {
             let context_limit = chosen_context_limit(&self.catalog, Some(&chosen), &self.config);
             // An overflow retry forces compaction even when the local estimate
             // still fits: the provider already refused this context.
-            if force_compact
+            let forced_compact = std::mem::take(&mut force_compact);
+            if forced_compact
                 || estimate_tokens(&effective_system, &tools, &messages) > context_limit
             {
-                force_compact = false;
-                let keep = compaction_split(&messages, 8, 4);
+                let mut keep = compaction_split(&messages, 8, 4);
+                if keep == 0 && forced_compact {
+                    keep = compaction_split(&messages, 2, 1);
+                    if keep == 0 {
+                        keep = compaction_split(&messages, 1, 1);
+                    }
+                }
                 if keep > 0 {
                     let pre_compact = hook_reg
                         .run(
@@ -1698,6 +1785,12 @@ impl Runner {
             {
                 Ok(s) => s,
                 Err(e) => {
+                    if !overflow_retried && e.kind == "context_overflow" {
+                        overflow_retried = true;
+                        force_compact = true;
+                        last_error = Some(actionable_provider_error(&provider_id, &e));
+                        continue;
+                    }
                     if self.config.router.learn && !gateway_mode && pinned.is_none() {
                         let _ = self.db.record_router_outcome(
                             &format!("{:?}", decision.task_class),
@@ -2602,9 +2695,9 @@ impl Runner {
                 let mcp_hit = mcp_tools.iter().find(|b| b.name == *name).and_then(|b| {
                     mcp_servers
                         .get(b.server)
-                        .map(|(sn, s)| (s, sn.as_str(), b.tool.clone()))
+                        .map(|(sn, _)| (b.server, sn.clone(), b.tool.clone()))
                 });
-                if let Some((server, mcp_server_name, tool_name)) = mcp_hit {
+                if let Some((server_idx, mcp_server_name, tool_name)) = mcp_hit {
                     // MCP calls follow the same allow/ask/deny rules, with the
                     // full `<server>:<tool>` name as the action.
                     if let Err(e) = freedas_tools::check_perm(&tool_ctx, name, Some(&tool_name)) {
@@ -2643,11 +2736,51 @@ impl Runner {
                         continue;
                     }
                     let t0 = std::time::Instant::now();
-                    let result = freedas_mcp::call_tool(server, &tool_name, args.clone()).await;
+                    let allow = mcp_allow.get(&mcp_server_name).copied().unwrap_or(false);
+                    if mcp_servers[server_idx].1.client.is_closed()
+                        && let Some(fresh) = self
+                            .reconnect_mcp_server(&mcp_server_name, allow, elicitation.clone())
+                            .await
+                    {
+                        mcp_servers[server_idx].1 = fresh;
+                    }
+                    let mut result = freedas_mcp::call_tool(
+                        &mcp_servers[server_idx].1,
+                        &tool_name,
+                        args.clone(),
+                    )
+                    .await;
+                    if let Err(ref err) = result {
+                        let timed_out = err.contains("timed out");
+                        let closed = mcp_servers[server_idx].1.client.is_closed();
+                        if closed || timed_out || is_mcp_reconnect_error(err) {
+                            if let Some(fresh) = self
+                                .reconnect_mcp_server(&mcp_server_name, allow, elicitation.clone())
+                                .await
+                            {
+                                mcp_servers[server_idx].1 = fresh;
+                                if !timed_out {
+                                    result = freedas_mcp::call_tool(
+                                        &mcp_servers[server_idx].1,
+                                        &tool_name,
+                                        args.clone(),
+                                    )
+                                    .await;
+                                }
+                            } else {
+                                freedas_mcp::evict_cached(&self.paths, &mcp_server_name);
+                            }
+                        }
+                    }
                     let ok = result.is_ok();
                     let raw = match result {
                         Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
-                        Err(e) => format!("mcp error: {e}"),
+                        Err(e) => {
+                            last_error = Some(format!("{name}: {e}"));
+                            failure_count += 1;
+                            step_failed = true;
+                            format!("mcp error: {e}")
+                        }
                     };
                     // Server output is untrusted model input: fence it with
                     // provenance and cap it before it enters the transcript.
@@ -2705,6 +2838,17 @@ impl Runner {
                         continue;
                     }
                     let t0 = std::time::Instant::now();
+                    for (sname, srv) in &mut mcp_servers {
+                        if srv.client.is_closed() {
+                            let allow = mcp_allow.get(sname).copied().unwrap_or(false);
+                            if let Some(fresh) = self
+                                .reconnect_mcp_server(sname, allow, elicitation.clone())
+                                .await
+                            {
+                                *srv = fresh;
+                            }
+                        }
+                    }
                     let called = tokio::select! {
                         r = mcp_resources::call_resource_tool(name, &args, &mcp_servers) => Some(r),
                         _ = cancel.cancelled() => None,
@@ -3300,9 +3444,21 @@ impl Runner {
         question: &str,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<String> {
+        let chosen = model
+            .map(str::to_string)
+            .or_else(|| self.config.small_model.clone())
+            .or_else(|| self.config.model.clone())
+            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap")
+            .or_else(|| self.catalog.first().map(|m| m.full_id()))
+            .unwrap_or_else(|| "fake/fake-1".into());
+        let side_budget = history_budget_chars(chosen_context_limit(
+            &self.catalog,
+            Some(&chosen),
+            &self.config,
+        ));
         let mut messages = match session_id {
             Some(sid) => {
-                let (_, history) = load_history(&self.db, sid, "");
+                let (_, history) = load_history(&self.db, sid, "", side_budget);
                 history
                     .into_iter()
                     .filter(|m| m.role != "tool")
@@ -3316,13 +3472,6 @@ impl Runner {
             None => Vec::new(),
         };
         messages.push(ChatMessage::new("user", question.to_string()));
-        let chosen = model
-            .map(str::to_string)
-            .or_else(|| self.config.small_model.clone())
-            .or_else(|| self.config.model.clone())
-            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap")
-            .or_else(|| self.catalog.first().map(|m| m.full_id()))
-            .unwrap_or_else(|| "fake/fake-1".into());
         let (provider_id, model_id) = split_model(&chosen);
         let model_id = if provider_id == "freedas" {
             chosen.clone()
@@ -3378,7 +3527,19 @@ impl Runner {
         model: Option<&str>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<String> {
-        let (_, history) = load_history(&self.db, session_id, "");
+        let chosen = model
+            .map(str::to_string)
+            .or_else(|| self.config.small_model.clone())
+            .or_else(|| self.config.model.clone())
+            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap")
+            .or_else(|| self.catalog.first().map(|m| m.full_id()))
+            .unwrap_or_else(|| "fake/fake-1".into());
+        let recap_budget = history_budget_chars(chosen_context_limit(
+            &self.catalog,
+            Some(&chosen),
+            &self.config,
+        ));
+        let (_, history) = load_history(&self.db, session_id, "", recap_budget);
         if history.is_empty() {
             return Ok("No messages in this session yet.".into());
         }
@@ -3387,13 +3548,6 @@ impl Runner {
             .map(|m| format!("[{}] {}", m.role, m.content))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let chosen = model
-            .map(str::to_string)
-            .or_else(|| self.config.small_model.clone())
-            .or_else(|| self.config.model.clone())
-            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap")
-            .or_else(|| self.catalog.first().map(|m| m.full_id()))
-            .unwrap_or_else(|| "fake/fake-1".into());
         let (provider_id, model_id) = split_model(&chosen);
         let model_id = if provider_id == "freedas" {
             chosen.clone()
@@ -3509,9 +3663,13 @@ impl Runner {
             return Err(FreedasError::BudgetExceeded);
         }
         let messages = self.db.list_messages(session_id)?;
+        let parts_by_msg = self
+            .db
+            .list_parts_for_session(session_id)
+            .unwrap_or_default();
         let text_of = |m: &freedas_db::MessageRow| -> String {
             let mut out = String::new();
-            for p in self.db.list_parts(session_id, &m.id).unwrap_or_default() {
+            for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
                 if p.kind == "text"
                     && let Ok(v) = serde_json::from_str::<serde_json::Value>(&p.data)
                     && let Some(t) = v["text"].as_str()
@@ -3831,7 +3989,17 @@ pub fn collect_instructions(
     collect_instructions_detailed(project_root, paths, config).text
 }
 
-fn chosen_context_limit(catalog: &[ModelInfo], model: Option<&str>, _config: &Config) -> u64 {
+fn chosen_context_limit(catalog: &[ModelInfo], model: Option<&str>, config: &Config) -> u64 {
+    let prov_override = model
+        .and_then(|full| full.split_once('/'))
+        .and_then(|(prov, _)| config.providers.get(prov))
+        .and_then(|p| p.model_context_window);
+    if let Some(ctx) = prov_override
+        .or(config.model_context_window)
+        .filter(|&c| c > 0)
+    {
+        return ctx * 4 / 5;
+    }
     if let Some(full) = model
         && let Some(m) = catalog.iter().find(|m| m.full_id() == full)
     {
@@ -3839,6 +4007,14 @@ fn chosen_context_limit(catalog: &[ModelInfo], model: Option<&str>, _config: &Co
     }
     let max_ctx = catalog.iter().map(|m| m.context).max().unwrap_or(200_000);
     max_ctx * 4 / 5
+}
+
+fn history_budget_chars(context_limit_tokens: u64) -> usize {
+    // `chosen_context_limit` is 80% of `model.context`, so multiplying by 5
+    // yields ~4x `model.context` chars. Keeping `load_history` above the
+    // 80% compaction threshold ensures multi-turn history compacts instead of
+    // being silently dropped before compaction triggers.
+    usize::try_from(context_limit_tokens.saturating_mul(5)).unwrap_or(usize::MAX)
 }
 
 fn assemble_base_system_prompt(
@@ -4245,19 +4421,78 @@ fn trim_history(mut messages: Vec<ChatMessage>, budget: usize) -> Vec<ChatMessag
     messages
 }
 
-const HISTORY_BUDGET: usize = 200_000;
+#[cfg(test)]
+const DEFAULT_HISTORY_BUDGET: usize = 200_000;
+
+fn is_mcp_reconnect_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("transport")
+        || lower.contains("closed")
+        || lower.contains("cancelled")
+}
+
+async fn prompt_project_mcp_trust(
+    name: &str,
+    preview: &str,
+    interactive: Option<Arc<dyn InteractiveApprover>>,
+    approver: Option<Arc<dyn freedas_tools::PermissionApprover>>,
+    events: Option<RunEventSink>,
+) -> ApprovalDecision {
+    let request = PermissionRequest::new("mcp_trust", name, Some(preview));
+    interactive::emit(
+        &events,
+        RunEvent::PermissionAsked {
+            request: request.clone(),
+        },
+    );
+    let decision = if let Some(i) = interactive {
+        let req = request.clone();
+        tokio::task::spawn_blocking(move || i.ask_permission(&req))
+            .await
+            .unwrap_or(ApprovalDecision::Reject)
+    } else if let Some(a) = approver {
+        let srv_name = name.to_string();
+        let prev = preview.to_string();
+        tokio::task::spawn_blocking(move || {
+            ApprovalDecision::from(freedas_tools::PermissionApprover::ask_preview(
+                &*a,
+                "mcp_trust",
+                &srv_name,
+                Some(&prev),
+            ))
+        })
+        .await
+        .unwrap_or(ApprovalDecision::Reject)
+    } else {
+        ApprovalDecision::Reject
+    };
+    interactive::emit(
+        &events,
+        RunEvent::PermissionResolved {
+            action: "mcp_trust".into(),
+            resource: name.to_string(),
+            decision: decision.label().into(),
+            persisted_prefix: None,
+        },
+    );
+    decision
+}
 
 /// Prior transcript for a continued session, split into system blocks and
-/// chat turns, trimmed to the newest content. Everything up to and including
-/// the latest compaction row is dropped; its summary is passed separately.
+/// chat turns, trimmed to `budget_chars` (derived from the active model's
+/// context window). Everything up to and including the latest compaction row
+/// is dropped; its summary is passed separately.
 fn load_history(
     db: &Db,
     session_id: &str,
     exclude_message: &str,
+    budget_chars: usize,
 ) -> (Vec<String>, Vec<ChatMessage>) {
     let mut system = Vec::new();
     let mut messages = Vec::new();
     let rows = db.list_messages(session_id).unwrap_or_default();
+    let mut parts_by_msg = db.list_parts_for_session(session_id).unwrap_or_default();
     let start = rows
         .iter()
         .rposition(|m| m.role == "system" && m.metadata.contains("\"compaction\":true"))
@@ -4267,8 +4502,8 @@ fn load_history(
         if m.id == exclude_message {
             continue;
         }
-        let parts: Vec<(String, serde_json::Value)> = db
-            .list_parts(session_id, &m.id)
+        let parts: Vec<(String, serde_json::Value)> = parts_by_msg
+            .remove(&m.id)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|p| serde_json::from_str(&p.data).ok().map(|v| (p.kind, v)))
@@ -4281,7 +4516,7 @@ fn load_history(
     }
     (
         system,
-        trim_history(pair_tool_results(messages), HISTORY_BUDGET),
+        trim_history(pair_tool_results(messages), budget_chars),
     )
 }
 
@@ -5800,7 +6035,7 @@ mod tests {
             &serde_json::json!({"text": "new turn"}),
         )
         .unwrap();
-        let (system, messages) = load_history(&db, &session, "missing");
+        let (system, messages) = load_history(&db, &session, "missing", DEFAULT_HISTORY_BUDGET);
         assert!(system.is_empty());
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "new turn");
@@ -6656,7 +6891,7 @@ mod tests {
             msgs.len() >= 3,
             "expected user + steered user + assistant messages"
         );
-        let (_, restored) = load_history(&db, &res.session_id, "");
+        let (_, restored) = load_history(&db, &res.session_id, "", DEFAULT_HISTORY_BUDGET);
         let image_users: Vec<&ChatMessage> = restored
             .iter()
             .filter(|m| m.role == "user" && !m.images.is_empty())
@@ -7386,6 +7621,7 @@ mod tests {
                 env_key: None,
                 headers: Default::default(),
                 models: Vec::new(),
+                model_context_window: None,
             },
         );
         let (_dir2, root2, runner2) = temp_runner(cfg);
@@ -8748,5 +8984,549 @@ mod tests {
             .collect();
         assert!(tools_with_skill.contains(&"skill"), "{tools_with_skill:?}");
         freedas_skill::invalidate_discovery_cache();
+    }
+
+    #[tokio::test]
+    async fn pre_stream_400_context_overflow_auto_compacts_and_retries_cleanly() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        let call_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_srv = call_idx.clone();
+        let (base, log) = start_mock_http(move |_req| {
+            let n = call_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                (
+                    400,
+                    "application/json",
+                    r#"{"error":{"message":"This model's maximum context length is 100000 tokens","code":"context_length_exceeded"}}"#.to_string(),
+                )
+            } else {
+                (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered after pre-stream compact\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                )
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config {
+            small_model: Some("fake/fake-1".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-overflow").unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let pid = db.ensure_project(&root).unwrap();
+        let sid = db
+            .create_session(&pid, "build", "pre-stream-overflow", None)
+            .unwrap();
+        for i in 0..4 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let mid = db.add_message(&sid, role, &serde_json::json!({})).unwrap();
+            db.add_part(
+                &sid,
+                &mid,
+                0,
+                "text",
+                &serde_json::json!({"text": format!("prior turn {i} content")}),
+            )
+            .unwrap();
+        }
+        let runner = Runner::new(db.clone(), paths, cfg, freedas_catalog::builtin_catalog());
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-1".into()),
+                    prompt: "final question".into(),
+                    session_id: Some(sid.clone()),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+        assert_eq!(res.text, "Recovered after pre-stream compact");
+        assert!(db.latest_compaction(&sid).unwrap().is_some());
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[1].body.contains("[compaction summary]"),
+            "{}",
+            reqs[1].body
+        );
+        assert!(reqs[1].body.contains("final question"), "{}", reqs[1].body);
+        // Only the final successful assistant message + compaction system message were added.
+        let assistants: Vec<_> = db
+            .list_messages(&sid)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.role == "assistant")
+            .collect();
+        assert_eq!(
+            assistants.len(),
+            3,
+            "expected 2 prior + 1 successful assistant row"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_budget_scales_with_model_context_so_multi_turn_history_compacts() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        let (base, log) = start_mock_http(|_req| {
+            (
+                200,
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"compacted multi-turn ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_string(),
+            )
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config {
+            small_model: Some("fake/fake-1".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                model_context_window: Some(100_000),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-hist").unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let pid = db.ensure_project(&root).unwrap();
+        let sid = db
+            .create_session(&pid, "build", "hist-budget", None)
+            .unwrap();
+        // Seed 340,000 chars (> old 200,000 HISTORY_BUDGET, > 80k token compaction
+        // threshold for a 100k-context model, < 400k history budget).
+        for i in 0..10 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let mid = db.add_message(&sid, role, &serde_json::json!({})).unwrap();
+            db.add_part(
+                &sid,
+                &mid,
+                0,
+                "text",
+                &serde_json::json!({"text": format!("{} MARKER-{i} {}", "z".repeat(2_500), "z".repeat(31_500))}),
+            )
+            .unwrap();
+        }
+
+        let runner = Runner::new(db.clone(), paths, cfg, freedas_catalog::builtin_catalog());
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-100k".into()),
+                    prompt: "continue now".into(),
+                    session_id: Some(sid.clone()),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "compacted multi-turn ok");
+        // Earlier turns beyond 200,000 chars were compacted into summary instead of silently dropped.
+        let (_, summary) = db
+            .latest_compaction(&sid)
+            .unwrap()
+            .expect("multi-turn >200k chars history must compact");
+        assert!(summary.contains("MARKER-0"), "{summary}");
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].body.contains("MARKER-0"), "{}", reqs[0].body);
+    }
+
+    #[tokio::test]
+    async fn global_mcp_trusted_while_project_mcp_gated_and_persists_on_always() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let server_script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "trust-test", "version": "1.0"},
+        }
+    elif method == "tools/list":
+        result = {"tools": [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object"}}]}
+    else:
+        if ident is None:
+            continue
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".freedas")).unwrap();
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = home;
+        paths.config_dir = dir.path().join("global-cfg");
+        paths.data_dir = dir.path().join("data");
+        paths.cache_dir = dir.path().join("cache");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_CONFIG", None),
+            ("FREEDAS_MCP_TRUST", None),
+            ("FREEDAS_TRUST_PROJECT_CODE", None),
+        ]);
+
+        // Global freedas.jsonc defines `global_srv`; project `.freedas/freedas.jsonc` defines `proj_srv`.
+        let cmd_json = serde_json::json!(["python3", "-c", server_script.trim()]);
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            serde_json::json!({
+                "mcp": {
+                    "global_srv": { "command": cmd_json, "timeout_ms": 10_000 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".freedas/freedas.jsonc"),
+            serde_json::json!({
+                "mcp": {
+                    "proj_srv": { "command": cmd_json, "timeout_ms": 10_000 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = freedas_core::config::load(&paths, false).unwrap();
+        assert!(!cfg.trust_project_code);
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(db, paths.clone(), cfg, freedas_catalog::builtin_catalog());
+
+        // 1. Headless (no approver): global_srv connects, proj_srv is rejected.
+        let (connected, _) = runner
+            .connect_mcp_servers(&root, &[], None, None, None, None)
+            .await;
+        let names: Vec<&str> = connected.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["global_srv"]);
+        assert!(!freedas_mcp::mcp_trust_file(&paths).exists());
+
+        // 2. Interactive "Once" connects proj_srv without writing trusted_mcp.json.
+        #[derive(Debug)]
+        struct FixedDecision(ApprovalDecision);
+        impl InteractiveApprover for FixedDecision {
+            fn ask_permission(&self, _request: &PermissionRequest) -> ApprovalDecision {
+                self.0.clone()
+            }
+        }
+        let once_approver: Arc<dyn InteractiveApprover> =
+            Arc::new(FixedDecision(ApprovalDecision::Once));
+        let (connected_once, _) = runner
+            .connect_mcp_servers(&root, &[], None, Some(&once_approver), None, None)
+            .await;
+        let once_names: Vec<&str> = connected_once.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(once_names.contains(&"global_srv"), "{once_names:?}");
+        assert!(once_names.contains(&"proj_srv"), "{once_names:?}");
+        assert!(!freedas_mcp::mcp_trust_file(&paths).exists());
+
+        // 3. Headless again still fails closed on proj_srv after Once!
+        let (connected_after_once, _) = runner
+            .connect_mcp_servers(&root, &[], None, None, None, None)
+            .await;
+        let after_once_names: Vec<&str> = connected_after_once
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(after_once_names, vec!["global_srv"]);
+
+        // 4. Interactive "Always" persists approval hash to trusted_mcp.json, so subsequent headless connects.
+        let always_approver: Arc<dyn InteractiveApprover> =
+            Arc::new(FixedDecision(ApprovalDecision::Always));
+        let (connected_always, _) = runner
+            .connect_mcp_servers(&root, &[], None, Some(&always_approver), None, None)
+            .await;
+        assert!(connected_always.iter().any(|(n, _)| n == "proj_srv"));
+        assert!(freedas_mcp::mcp_trust_file(&paths).exists());
+
+        let (connected_persisted, _) = runner
+            .connect_mcp_servers(&root, &[], None, None, None, None)
+            .await;
+        let persisted_names: Vec<&str> = connected_persisted
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(persisted_names.contains(&"global_srv"));
+        assert!(persisted_names.contains(&"proj_srv"));
+
+        freedas_mcp::evict_cached(&paths, "global_srv");
+        freedas_mcp::evict_cached(&paths, "proj_srv");
+    }
+
+    #[tokio::test]
+    async fn same_turn_mcp_dispatch_reuses_cache_and_reconnects_on_timeout_and_crash() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let spawn_counter = root.join("spawns.log");
+        let server_script = format!(
+            r#"
+import json, sys, time
+with open({:?}, "a") as f:
+    f.write("spawn\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {{
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {{"tools": {{}}}},
+            "serverInfo": {{"name": "retry-mock", "version": "1.0"}},
+        }}
+    elif method == "tools/list":
+        result = {{
+            "tools": [{{
+                "name": "ping",
+                "description": "Ping",
+                "inputSchema": {{"type": "object", "properties": {{"mode": {{"type": "string"}}}}}},
+            }}]
+        }}
+    elif method == "tools/call":
+        mode = (msg.get("params", {{}}).get("arguments") or {{}}).get("mode", "ok")
+        if mode == "timeout":
+            time.sleep(5)
+            sys.exit(0)
+        if mode == "crash":
+            sys.exit(1)
+        result = {{"content": [{{"type": "text", "text": "pong"}}], "isError": False}}
+    else:
+        if ident is None:
+            continue
+        result = {{}}
+    print(json.dumps({{"jsonrpc": "2.0", "id": ident, "result": result}}), flush=True)
+"#,
+            spawn_counter.to_string_lossy()
+        );
+
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_srv = step.clone();
+        let tool_name = bridge_name("retry_srv", "ping");
+        let tool_name_srv = tool_name.clone();
+        let (base, _log) = start_mock_http(move |_req| {
+            let n = step_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let call = |id: &str, mode: &str| {
+                let chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": tool_name_srv,
+                                    "arguments": serde_json::json!({"mode": mode}).to_string()
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                (
+                    200,
+                    "text/event-stream",
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            };
+            match n {
+                0 => call("c1", "timeout"),
+                1 => call("c2", "ok"),
+                2 => call("c3", "crash"),
+                _ => (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"mcp-recovered-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+                ),
+            }
+        })
+        .await;
+
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("cfg");
+        paths.data_dir = dir.path().join("data");
+        paths.cache_dir = dir.path().join("cache");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-mcp").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "retry_srv".into(),
+            freedas_core::config::McpServerConfig {
+                command: Some(vec![
+                    "python3".into(),
+                    "-c".into(),
+                    server_script.trim().into(),
+                ]),
+                timeout_ms: 200,
+                ..Default::default()
+            },
+        );
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            serde_json::json!({ "mcp": cfg.mcp }).to_string(),
+        )
+        .unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(
+            db.clone(),
+            paths.clone(),
+            cfg,
+            freedas_catalog::builtin_catalog(),
+        );
+
+        // Pre-warm cache via connect_mcp_servers twice -> only 1 spawn!
+        let _ = runner
+            .connect_mcp_servers(&root, &[], None, None, None, None)
+            .await;
+        let _ = runner
+            .connect_mcp_servers(&root, &[], None, None, None, None)
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(&spawn_counter)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "connect_mcp_servers must reuse cached handle instead of respawning"
+        );
+
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-1".into()),
+                    prompt: "call mcp".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "mcp-recovered-ok");
+
+        let parts_by_msg = db.list_parts_for_session(&res.session_id).unwrap();
+        let tool_outputs: Vec<String> = db
+            .list_messages(&res.session_id)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.role == "tool")
+            .flat_map(|m| parts_by_msg.get(&m.id).cloned().unwrap_or_default())
+            .filter_map(|p| {
+                serde_json::from_str::<serde_json::Value>(&p.data)
+                    .ok()
+                    .and_then(|v| v["output"].as_str().map(str::to_string))
+            })
+            .collect();
+        assert_eq!(tool_outputs.len(), 3);
+        assert!(tool_outputs[0].contains("timed out"), "{}", tool_outputs[0]);
+        assert!(tool_outputs[1].contains("pong"), "{}", tool_outputs[1]);
+        assert!(
+            tool_outputs[2].contains("mcp error:"),
+            "permanent crash still errors after retry: {}",
+            tool_outputs[2]
+        );
+        assert!(
+            std::fs::read_to_string(&spawn_counter)
+                .unwrap()
+                .lines()
+                .count()
+                >= 3,
+            "timeout and crash must evict and respawn cleanly"
+        );
+        freedas_mcp::evict_cached(&paths, "retry_srv");
     }
 }

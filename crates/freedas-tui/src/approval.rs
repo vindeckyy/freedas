@@ -1112,15 +1112,16 @@ fn summarize_resolution(req: &ApprovalRequest, resp: &ApprovalResponse) -> Resol
                     remember: None,
                 },
                 ApprovalDecision::Always => ResolvedSummary {
-                    summary: if p.can_remember() {
+                    summary: if p.action == "mcp_trust" {
+                        format!("always trusted MCP server: {resource}")
+                    } else if p.can_remember() {
                         format!("always allowed: {action} {resource}")
                     } else {
                         format!("allowed once (dangerous command not saved): {action} {resource}")
                     },
                     cancel_run: false,
                     rejected: false,
-                    remember: p
-                        .can_remember()
+                    remember: (p.can_remember() && p.action != "mcp_trust")
                         .then(|| (p.action.clone(), p.resource.clone())),
                 },
                 ApprovalDecision::AllowPrefix(prefix) => ResolvedSummary {
@@ -1457,7 +1458,9 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         } else {
             "1 allow once · 2 always · 4/Esc deny"
         };
-        let note_line = if req.can_remember() {
+        let note_line = if req.action == "mcp_trust" {
+            "always saves this server approval hash to trusted_mcp.json"
+        } else if req.can_remember() {
             "always saves this exact rule; edit global config to revoke"
         } else {
             "destructive commands are approved one call at a time"

@@ -2155,8 +2155,13 @@ fn load_session(
 ) -> Option<String> {
     transcript.clear();
     let mut last = None;
+    let parts_by_msg = db.list_parts_for_session(session_id).unwrap_or_default();
     for message in db.list_messages(session_id).unwrap_or_default() {
-        for part in db.list_parts(session_id, &message.id).unwrap_or_default() {
+        for part in parts_by_msg
+            .get(&message.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
             let data: serde_json::Value =
                 serde_json::from_str(&part.data).unwrap_or(serde_json::Value::Null);
             match part.kind.as_str() {
@@ -3079,9 +3084,10 @@ fn resolve_init_action(project_root: &std::path::Path, args: &str, signed_in: bo
 /// Render a session as Markdown for `/export`.
 fn markdown_export(db: &Db, session_id: &str) -> String {
     let mut out = format!("# Session {session_id}\n\n");
+    let parts_by_msg = db.list_parts_for_session(session_id).unwrap_or_default();
     for m in db.list_messages(session_id).unwrap_or_default() {
         out.push_str(&format!("## {}\n\n", m.role));
-        for p in db.list_parts(session_id, &m.id).unwrap_or_default() {
+        for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
             let data: serde_json::Value =
                 serde_json::from_str(&p.data).unwrap_or(serde_json::Value::Null);
             match p.kind.as_str() {
@@ -16008,6 +16014,7 @@ mod keymap_tests {
                 env_key: None,
                 headers: Default::default(),
                 models: Vec::new(),
+                model_context_window: None,
             },
         );
         let auth_snapshot = freedas_provider::AuthSnapshot::load(&paths.data_dir);
@@ -16153,6 +16160,7 @@ mod keymap_tests {
                 env_key: None,
                 headers: Default::default(),
                 models: vec!["m1".into(), "m2".into()],
+                model_context_window: None,
             },
         );
         let mut slash_items = Some(slash_rows(&[]));

@@ -98,6 +98,8 @@ pub struct Config {
     pub workspace: Option<String>,
     pub theme: Option<String>,
     pub max_steps: u32,
+    #[serde(default, alias = "context_limit")]
+    pub model_context_window: Option<u64>,
     pub tui: TuiConfig,
     pub project_doc_max_bytes: usize,
     pub project_doc_fallback_filenames: Vec<String>,
@@ -152,6 +154,7 @@ impl Default for Config {
             workspace: None,
             theme: None,
             max_steps: 50,
+            model_context_window: None,
             tui: TuiConfig::default(),
             project_doc_max_bytes: DEFAULT_PROJECT_DOC_MAX_BYTES,
             project_doc_fallback_filenames: default_project_doc_fallback_filenames(),
@@ -456,7 +459,8 @@ impl Default for SandboxConfig {
 #[serde(default)]
 pub struct CustomProviderConfig {
     pub base_url: String,
-    /// Wire protocol: "chat" (OpenAI Chat Completions) or "responses" (OpenAI Responses API).
+    /// Wire protocol: "chat" (OpenAI Chat Completions), "responses" (OpenAI Responses API),
+    /// or "anthropic" (Anthropic Messages API).
     pub wire_api: String,
     /// Optional environment variable holding the bearer token.
     pub env_key: Option<String>,
@@ -465,6 +469,9 @@ pub struct CustomProviderConfig {
     /// Optional explicit model IDs offered by this custom provider.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Optional context window override in tokens (instead of default 128_000).
+    #[serde(default, alias = "context_limit")]
+    pub model_context_window: Option<u64>,
 }
 
 impl Default for CustomProviderConfig {
@@ -475,6 +482,7 @@ impl Default for CustomProviderConfig {
             env_key: None,
             headers: BTreeMap::new(),
             models: Vec::new(),
+            model_context_window: None,
         }
     }
 }
@@ -848,6 +856,7 @@ fn top_level_known_keys() -> &'static std::collections::BTreeSet<String> {
         let mut keys = struct_keys::<Config>();
         keys.insert("$schema".to_string());
         keys.insert("environment".to_string());
+        keys.insert("context_limit".to_string());
         keys
     })
 }
@@ -1011,7 +1020,8 @@ fn validate_config_object(
             }
             "providers" => {
                 if let Some(provs) = v.as_object() {
-                    let known = struct_keys::<CustomProviderConfig>();
+                    let mut known = struct_keys::<CustomProviderConfig>();
+                    known.insert("context_limit".to_string());
                     for (name, pv) in provs {
                         if let Some(pm) = pv.as_object() {
                             check_object_keys(pm, &format!("{field_path}.{name}"), &known, out);
@@ -1919,8 +1929,18 @@ pub fn validate_and_normalize(config: &mut Config) -> Result<(), FreedasError> {
     config.sandbox.policy = normalize_sandbox_policy(&config.sandbox.policy)?;
     config.tui.notification_method =
         normalize_notification_method(&config.tui.notification_method)?;
+    if config.model_context_window == Some(0) {
+        return Err(FreedasError::Config(
+            "model_context_window: expected a positive integer".into(),
+        ));
+    }
     for (name, prov) in &mut config.providers {
         prov.wire_api = normalize_wire_api(name, &prov.wire_api)?;
+        if prov.model_context_window == Some(0) {
+            return Err(FreedasError::Config(format!(
+                "providers.{name}.model_context_window: expected a positive integer"
+            )));
+        }
     }
     Ok(())
 }
@@ -1967,8 +1987,9 @@ pub fn normalize_wire_api(provider: &str, wire: &str) -> Result<String, FreedasE
     match wire.trim().to_ascii_lowercase().as_str() {
         "" | "chat" | "chat-completions" => Ok("chat".into()),
         "responses" => Ok("responses".into()),
+        "anthropic" | "anthropic-messages" => Ok("anthropic".into()),
         other => Err(FreedasError::Config(format!(
-            "providers.{provider}.wire_api: `{other}` is not valid; use \"chat\" or \"responses\""
+            "providers.{provider}.wire_api: `{other}` is not valid; use \"chat\", \"responses\", or \"anthropic\""
         ))),
     }
 }
@@ -3742,5 +3763,50 @@ mod tests {
         assert!(normalize_notification_method("bel").is_ok());
         assert!(normalize_notification_method("off").is_ok());
         assert!(normalize_notification_method("invalid").is_err());
+    }
+
+    #[test]
+    fn custom_provider_accepts_anthropic_wire_api_and_context_window_aliases() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{
+                "context_limit": 250000,
+                "providers": {
+                    "claude-proxy": {
+                        "base_url": "https://proxy.example.com/anthropic",
+                        "wire_api": "Anthropic",
+                        "model_context_window": 300000,
+                        "models": ["claude-sonnet-4-5"]
+                    },
+                    "local-gw": {
+                        "base_url": "http://127.0.0.1:8080/v1",
+                        "wire_api": "chat",
+                        "context_limit": 64000
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let (cfg, _) = load_detailed_strict(&paths, &LoadOptions::default()).unwrap();
+        assert_eq!(cfg.model_context_window, Some(250_000));
+        assert_eq!(cfg.providers["claude-proxy"].wire_api, "anthropic");
+        assert_eq!(
+            cfg.providers["claude-proxy"].model_context_window,
+            Some(300_000)
+        );
+        assert_eq!(cfg.providers["local-gw"].model_context_window, Some(64_000));
+
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{"providers": {"bad": {"base_url": "http://127.0.0.1:8080/v1", "model_context_window": 0}}}"#,
+        )
+        .unwrap();
+        assert!(load_detailed(&paths, &LoadOptions::default()).is_err());
     }
 }

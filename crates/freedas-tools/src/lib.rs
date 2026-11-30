@@ -427,23 +427,35 @@ fn prefixed(text: &str, prefix: char) -> String {
 /// Cap on the output kept from one command.
 pub const MAX_OUTPUT: usize = 1024 * 1024;
 
-async fn read_capped_streaming<R, F>(reader: &mut R, cap: usize, mut on_bytes: F) -> Vec<u8>
+/// Read a pipe to the end into `shared`, keeping at most `cap` bytes while
+/// streaming decoded UTF-8 chunks to `on_bytes`. Sharing `shared` lets timeout
+/// or cancellation paths recover already-captured bytes even if a grandchild
+/// holds the pipe FD past `kill_group`.
+async fn read_capped_streaming_into<R, F>(
+    reader: &mut R,
+    cap: usize,
+    shared: Arc<Mutex<Vec<u8>>>,
+    mut on_bytes: F,
+) -> Vec<u8>
 where
     R: tokio::io::AsyncRead + Unpin,
     F: FnMut(&str),
 {
     use tokio::io::AsyncReadExt;
-    let mut kept = Vec::with_capacity(cap.min(64 * 1024));
+    let mut kept_len = 0usize;
     let mut chunk = [0u8; 16 * 1024];
     let mut utf8_tail: Vec<u8> = Vec::new();
     while let Ok(n) = reader.read(&mut chunk).await {
         if n == 0 {
             break;
         }
-        if kept.len() < cap {
-            let room = cap - kept.len();
+        if kept_len < cap {
+            let room = cap - kept_len;
             let slice = &chunk[..n.min(room)];
-            kept.extend_from_slice(slice);
+            kept_len += slice.len();
+            if let Ok(mut guard) = shared.lock() {
+                guard.extend_from_slice(slice);
+            }
             utf8_tail.extend_from_slice(slice);
             match std::str::from_utf8(&utf8_tail) {
                 Ok(s) => {
@@ -477,14 +489,42 @@ where
             on_bytes(&text);
         }
     }
-    kept
+    shared.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
-/// Read a pipe to the end but keep only the first `cap` bytes. The rest is
-/// drained and dropped: the child must not block on a full pipe, and the
-/// session must not grow without bound.
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: &mut R, cap: usize) -> Vec<u8> {
-    read_capped_streaming(reader, cap, |_| {}).await
+/// Drain a bash stdout or stderr reader task briefly after `kill_group`,
+/// falling back to the shared partial buffer if an orphaned descriptor keeps
+/// the pipe open past the grace window.
+async fn drain_bash_pipe(
+    mut handle: tokio::task::JoinHandle<Vec<u8>>,
+    shared: &Arc<Mutex<Vec<u8>>>,
+) -> Vec<u8> {
+    match tokio::time::timeout(std::time::Duration::from_millis(200), &mut handle).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => shared.lock().map(|g| g.clone()).unwrap_or_default(),
+        Err(_) => {
+            handle.abort();
+            shared.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+    }
+}
+
+fn format_timed_out_output(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
+    let stdout = String::from_utf8_lossy(stdout_bytes);
+    let stdout = stdout.trim_end();
+    let stderr = String::from_utf8_lossy(stderr_bytes);
+    let stderr = stderr.trim_end();
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout.to_string(),
+        (true, false) => format!("[stderr]\n{stderr}"),
+        (false, false) => format!("{stdout}\n[stderr]\n{stderr}"),
+    };
+    if combined.is_empty() {
+        combined
+    } else {
+        truncate_text(&combined, MAX_OUTPUT).0
+    }
 }
 
 pub fn truncate_text(text: &str, max_bytes: usize) -> (String, bool) {
@@ -1161,6 +1201,145 @@ impl ReadPrefetch {
     }
 }
 
+fn format_line(line_num: usize, line: &str, line_numbers: bool) -> String {
+    if line_numbers {
+        format!("{line_num}: {line}")
+    } else {
+        line.to_string()
+    }
+}
+
+struct ReadWindow {
+    offset: Option<u64>,
+    limit: Option<u64>,
+    line_numbers: bool,
+    cap: usize,
+}
+
+async fn read_line_window_streaming(
+    abs: &Path,
+    path: &str,
+    file_len: u64,
+    win: ReadWindow,
+    ctx: &ToolContext,
+) -> Result<ToolOutput> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    const DEFAULT_LINE_LIMIT: usize = 2_000;
+    let ReadWindow {
+        offset,
+        limit,
+        line_numbers,
+        cap,
+    } = win;
+    let first_line_num = offset.unwrap_or(1).max(1) as usize;
+    let start = first_line_num - 1;
+    let effective_limit = limit.map(|l| l as usize).unwrap_or(DEFAULT_LINE_LIMIT);
+
+    let file = tokio::fs::File::open(abs).await?;
+    let mut reader = BufReader::with_capacity(8192, file);
+    let first_buf = reader.fill_buf().await?;
+    if first_buf.is_empty() {
+        let hash = hash_bytes(&[]);
+        record_hash(ctx, abs, hash.clone());
+        return Ok(ToolOutput {
+            content: String::new(),
+            metadata: json!({
+                "path": path,
+                "hash": hash,
+                "offset": first_line_num,
+                "lines_returned": 0,
+                "has_more": false,
+                "line_numbers": line_numbers,
+            }),
+            truncated: false,
+        });
+    }
+    if freedas_provider::sniff_image_mime(first_buf, abs).is_some()
+        && let Ok(img) = freedas_provider::load_image_file(abs)
+    {
+        return Ok(ToolOutput {
+            content: format!("[image: {path} ({}, {} bytes)]", img.media_type, file_len),
+            metadata: json!({
+                "path": path,
+                "image": {
+                    "media_type": img.media_type,
+                    "data_base64": img.data_base64,
+                }
+            }),
+            truncated: false,
+        });
+    }
+    if first_buf.iter().take(8192).any(|&b| b == 0) {
+        return Ok(ToolOutput {
+            content: format!("[binary file: {} bytes]", file_len.min(cap as u64)),
+            metadata: json!({"binary": true, "size": file_len.min(cap as u64)}),
+            truncated: false,
+        });
+    }
+
+    let mut raw_line = Vec::with_capacity(256);
+    let mut line_idx = 0usize;
+    let mut selected: Vec<String> = Vec::new();
+    let mut selected_bytes = 0usize;
+    let mut has_more = false;
+    let mut hit_byte_cap = false;
+    loop {
+        raw_line.clear();
+        let n = reader.read_until(b'\n', &mut raw_line).await?;
+        if n == 0 {
+            break;
+        }
+        if raw_line.ends_with(b"\n") {
+            raw_line.pop();
+            if raw_line.ends_with(b"\r") {
+                raw_line.pop();
+            }
+        }
+        if line_idx >= start {
+            if selected.len() >= effective_limit {
+                has_more = true;
+                break;
+            }
+            let line = String::from_utf8_lossy(&raw_line);
+            let formatted = format_line(line_idx + 1, &line, line_numbers);
+            let sep = usize::from(!selected.is_empty());
+            if !selected.is_empty() && selected_bytes + sep + formatted.len() > cap {
+                hit_byte_cap = true;
+                has_more = true;
+                break;
+            }
+            selected_bytes += sep + formatted.len();
+            selected.push(formatted);
+        }
+        line_idx += 1;
+    }
+
+    let lines_returned = selected.len();
+    let mut text = selected.join("\n");
+    let mut truncated_lines = false;
+    if (limit.is_none() && has_more) || hit_byte_cap {
+        truncated_lines = true;
+        let shown_end = start + lines_returned;
+        text.push_str(&format!(
+            "\n\n[truncated after {lines_returned} lines (showing {}-{shown_end}); pass offset={} and limit={DEFAULT_LINE_LIMIT} to read more]",
+            first_line_num,
+            shown_end + 1
+        ));
+    }
+    let (text, truncated_text) = truncate_text(&text, cap);
+    Ok(ToolOutput {
+        content: text,
+        metadata: json!({
+            "path": path,
+            "offset": first_line_num,
+            "lines_returned": lines_returned,
+            "has_more": has_more,
+            "line_numbers": line_numbers,
+        }),
+        truncated: truncated_lines || truncated_text,
+    })
+}
+
 pub struct Read;
 #[async_trait]
 impl Tool for Read {
@@ -1171,7 +1350,16 @@ impl Tool for Read {
         "Read file with line ranges"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]})
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "line_numbers": {"type": "boolean"}
+            },
+            "required": ["path"]
+        })
     }
     fn permission_action(&self) -> &str {
         "read"
@@ -1182,6 +1370,7 @@ impl Tool for Read {
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
         use tokio::io::AsyncReadExt;
         const CAP: u64 = 1024 * 1024;
+        const DEFAULT_LINE_LIMIT: usize = 2_000;
         let path = input["path"]
             .as_str()
             .ok_or_else(|| FreedasError::Tool("path required".into()))?;
@@ -1190,6 +1379,27 @@ impl Tool for Read {
         let meta = tokio::fs::metadata(&abs).await?;
         if !meta.is_file() {
             return Err(FreedasError::Tool(format!("not a regular file: {path}")));
+        }
+        let offset = input.get("offset").and_then(|v| v.as_u64());
+        let limit = input.get("limit").and_then(|v| v.as_u64());
+        let line_numbers = input
+            .get("line_numbers")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if offset.is_some() || limit.is_some() {
+            return read_line_window_streaming(
+                &abs,
+                path,
+                meta.len(),
+                ReadWindow {
+                    offset,
+                    limit,
+                    line_numbers,
+                    cap: CAP as usize,
+                },
+                ctx,
+            )
+            .await;
         }
         // Speculative hit: bytes prefetched while the model streamed, served
         // only when `meta` proves the file is unchanged since the prefetch.
@@ -1218,7 +1428,14 @@ impl Tool for Read {
         if bytes.is_empty() {
             return Ok(ToolOutput {
                 content: String::new(),
-                metadata: json!({"path": path, "hash": hash}),
+                metadata: json!({
+                    "path": path,
+                    "hash": hash,
+                    "offset": 1,
+                    "lines_returned": 0,
+                    "has_more": false,
+                    "line_numbers": line_numbers,
+                }),
                 truncated: false,
             });
         }
@@ -1247,46 +1464,41 @@ impl Tool for Read {
                 truncated: false,
             });
         }
-        let mut text = String::from_utf8_lossy(&bytes).to_string();
-        const DEFAULT_LINE_LIMIT: usize = 2_000;
-        let offset = input.get("offset").and_then(|v| v.as_u64());
-        let limit = input.get("limit").and_then(|v| v.as_u64());
+        let raw_text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = raw_text.lines().collect();
+        let total_lines = lines.len();
         let mut truncated_lines = false;
-        if offset.is_some() || limit.is_some() {
-            // 1-based first line; `limit` caps how many lines are returned.
-            let start = offset.unwrap_or(1).saturating_sub(1) as usize;
-            let lines: Vec<&str> = text.lines().collect();
-            let total_lines = lines.len();
-            let start = start.min(total_lines);
-            let effective_limit = limit.map(|l| l as usize).unwrap_or(DEFAULT_LINE_LIMIT);
-            let end = start.saturating_add(effective_limit).min(total_lines);
-            text = lines[start..end].join("\n");
-            if limit.is_none() && end < total_lines {
-                truncated_lines = true;
-                text.push_str(&format!(
-                    "\n\n[truncated after {DEFAULT_LINE_LIMIT} lines (showing {}-{} of {total_lines}); pass offset={} and limit={DEFAULT_LINE_LIMIT} to read more]",
-                    start + 1,
-                    end,
-                    end + 1
-                ));
-            }
+        let shown = total_lines.min(DEFAULT_LINE_LIMIT);
+        let mut text = if line_numbers {
+            lines[..shown]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format_line(i + 1, l, true))
+                .collect::<Vec<_>>()
+                .join("\n")
         } else {
-            let lines: Vec<&str> = text.lines().collect();
-            let total_lines = lines.len();
-            if total_lines > DEFAULT_LINE_LIMIT {
-                truncated_lines = true;
-                text = lines[..DEFAULT_LINE_LIMIT].join("\n");
-                text.push_str(&format!(
-                    "\n\n[truncated after {DEFAULT_LINE_LIMIT} lines (showing 1-{DEFAULT_LINE_LIMIT} of {total_lines}); pass offset={} and limit={DEFAULT_LINE_LIMIT} to read more]",
-                    DEFAULT_LINE_LIMIT + 1
-                ));
-            }
+            lines[..shown].join("\n")
+        };
+        if total_lines > DEFAULT_LINE_LIMIT {
+            truncated_lines = true;
+            text.push_str(&format!(
+                "\n\n[truncated after {DEFAULT_LINE_LIMIT} lines (showing 1-{DEFAULT_LINE_LIMIT} of {total_lines}); pass offset={} and limit={DEFAULT_LINE_LIMIT} to read more]",
+                DEFAULT_LINE_LIMIT + 1
+            ));
         }
         let (text, truncated_text) = truncate_text(&text, CAP as usize);
+        let has_more = truncated_read || truncated_lines || truncated_text;
         Ok(ToolOutput {
             content: text,
-            metadata: json!({"path": path, "hash": hash}),
-            truncated: truncated_read || truncated_lines || truncated_text,
+            metadata: json!({
+                "path": path,
+                "hash": hash,
+                "offset": 1,
+                "lines_returned": shown,
+                "has_more": has_more,
+                "line_numbers": line_numbers,
+            }),
+            truncated: has_more,
         })
     }
 }
@@ -2529,27 +2741,27 @@ impl Bash {
         // `MAX_OUTPUT` bytes are kept: a command that prints without limit
         // must not exhaust the memory of the session. The rest is drained and
         // dropped so the child never blocks.
+        let stdout_buf = Arc::new(Mutex::new(Vec::with_capacity(4096)));
+        let out_shared = stdout_buf.clone();
         let out_sink = on_chunk.clone();
         let stdout_task = tokio::spawn(async move {
-            if let Some(sink) = out_sink {
-                read_capped_streaming(&mut stdout_pipe, MAX_OUTPUT, |s| {
+            read_capped_streaming_into(&mut stdout_pipe, MAX_OUTPUT, out_shared, move |s| {
+                if let Some(sink) = &out_sink {
                     sink(BashOutputChunk::Stdout(s.to_string()));
-                })
-                .await
-            } else {
-                read_capped(&mut stdout_pipe, MAX_OUTPUT).await
-            }
+                }
+            })
+            .await
         });
+        let stderr_buf = Arc::new(Mutex::new(Vec::with_capacity(4096)));
+        let err_shared = stderr_buf.clone();
         let err_sink = on_chunk;
         let stderr_task = tokio::spawn(async move {
-            if let Some(sink) = err_sink {
-                read_capped_streaming(&mut stderr_pipe, MAX_OUTPUT, |s| {
+            read_capped_streaming_into(&mut stderr_pipe, MAX_OUTPUT, err_shared, move |s| {
+                if let Some(sink) = &err_sink {
                     sink(BashOutputChunk::Stderr(s.to_string()));
-                })
-                .await
-            } else {
-                read_capped(&mut stderr_pipe, MAX_OUTPUT).await
-            }
+                }
+            })
+            .await
         });
         let wait_fut =
             tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait());
@@ -2558,12 +2770,20 @@ impl Bash {
                 Ok(r) => r?,
                 Err(_) => {
                     kill_group(&mut child).await;
-                    stdout_task.abort();
-                    stderr_task.abort();
+                    let (out_bytes, err_bytes) = tokio::join!(
+                        drain_bash_pipe(stdout_task, &stdout_buf),
+                        drain_bash_pipe(stderr_task, &stderr_buf),
+                    );
                     if let Some(t) = &private_tmp {
                         let _ = std::fs::remove_dir_all(t);
                     }
-                    return Err(FreedasError::Tool("command timed out".into()));
+                    let partial = format_timed_out_output(&out_bytes, &err_bytes);
+                    let msg = if partial.is_empty() {
+                        "command timed out".to_string()
+                    } else {
+                        format!("command timed out\n{partial}")
+                    };
+                    return Err(FreedasError::Tool(msg));
                 }
             },
             _ = async {
@@ -2573,8 +2793,10 @@ impl Bash {
                 }
             } => {
                 kill_group(&mut child).await;
-                stdout_task.abort();
-                stderr_task.abort();
+                let _ = tokio::join!(
+                    drain_bash_pipe(stdout_task, &stdout_buf),
+                    drain_bash_pipe(stderr_task, &stderr_buf),
+                );
                 if let Some(t) = &private_tmp {
                     let _ = std::fs::remove_dir_all(t);
                 }
@@ -2695,6 +2917,41 @@ pub(crate) async fn kill_group(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
+fn walk_entry_rel(
+    entry: std::result::Result<ignore::DirEntry, ignore::Error>,
+    root: &Path,
+) -> Option<(PathBuf, String)> {
+    let entry = entry.ok()?;
+    let p = entry.path();
+    if !p.is_file() {
+        return None;
+    }
+    // Canonicalize before matching: a symlink like `link -> /etc`
+    // must not pass containment as `link/passwd`.
+    let canon = canonicalize_lenient(p);
+    if !canon.starts_with(root) {
+        return None;
+    }
+    let rel = canon
+        .strip_prefix(root)
+        .unwrap_or(&canon)
+        .to_string_lossy()
+        .to_string();
+    Some((canon, rel))
+}
+
+fn perm_allows_walk_entry(ctx: &ToolContext, rel: &str, canon: &Path) -> bool {
+    if has_git_component(canon) {
+        return false;
+    }
+    let mut entry_ctx = ctx.clone();
+    // Skip denied/sensitive entries per-path without prompting interactively or
+    // failing `--manual` walks after the tool call itself was approved.
+    entry_ctx.approver = None;
+    entry_ctx.manual = false;
+    check_perm_path(&entry_ctx, "read", rel, canon, None).is_ok()
+}
+
 pub struct Glob;
 #[async_trait]
 impl Tool for Glob {
@@ -2717,61 +2974,47 @@ impl Tool for Glob {
         let pattern = input["pattern"]
             .as_str()
             .ok_or_else(|| FreedasError::Tool("pattern required".into()))?;
-        check_perm(ctx, "read", Some(pattern))?;
+        // Check tool-level read permission (`*`); per-file restrictions (`.env`,
+        // deny rules) are enforced for each matching entry below.
+        check_perm(ctx, "read", None)?;
         let matcher = globset::GlobBuilder::new(pattern)
             .literal_separator(true)
             .build()
             .map_err(|e| FreedasError::Tool(format!("glob: {e}")))?
             .compile_matcher();
         let root = canonical_root(ctx);
-        let mut out = Vec::new();
-        let mut truncated = false;
-        let mut walked = 0usize;
-        for entry in ignore::WalkBuilder::new(&ctx.project_root)
-            .hidden(false)
-            .filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"))
-            .build()
-            .take(5000)
-        {
-            walked += 1;
-            if let Ok(entry) = entry {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                // Canonicalize before matching: a symlink like `link -> /etc`
-                // must not pass containment as `link/passwd`.
-                let canon = canonicalize_lenient(p);
-                if !canon.starts_with(&root) {
-                    continue;
-                }
-                // Size cap before any read: skip huge files here; `read`
-                // truncates them on demand instead of enumerating bytes.
-                if std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
-                    continue;
-                }
-                let rel = canon
-                    .strip_prefix(&root)
-                    .unwrap_or(&canon)
-                    .to_string_lossy()
-                    .to_string();
-                if matcher.is_match(&rel) {
+        let project_root = ctx.project_root.clone();
+        let ctx_bg = ctx.clone();
+        let (out, truncated) = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let mut truncated = false;
+            let mut walked = 0usize;
+            for entry in ignore::WalkBuilder::new(&project_root)
+                .hidden(false)
+                .filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"))
+                .build()
+                .take(5000)
+            {
+                walked += 1;
+                if let Some((canon, rel)) = walk_entry_rel(entry, &root)
+                    && matcher.is_match(&rel)
+                    && perm_allows_walk_entry(&ctx_bg, &rel, &canon)
+                {
                     out.push(rel);
                 }
+                if out.len() >= 200 {
+                    truncated = true;
+                    break;
+                }
             }
-            if out.len() >= 200 {
+            if walked >= 5000 {
+                // The walk itself was capped: there may be more files.
                 truncated = true;
-                break;
             }
-        }
-        if walked >= 5000 {
-            // The walk itself was capped: there may be more files.
-            truncated = true;
-        }
-        // The pattern is not the resource; every returned file is read.
-        for rel in &out {
-            check_perm(ctx, "read", Some(rel))?;
-        }
+            (out, truncated)
+        })
+        .await
+        .map_err(|e| FreedasError::Tool(format!("glob task: {e}")))?;
         Ok(ToolOutput {
             content: out
                 .iter()
@@ -2804,7 +3047,15 @@ impl Tool for Grep {
         "Regex search in files"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]})
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string"},
+                "glob": {"type": "string"}
+            },
+            "required": ["pattern"]
+        })
     }
     fn permission_action(&self) -> &str {
         "read"
@@ -2818,7 +3069,26 @@ impl Tool for Grep {
             .ok_or_else(|| FreedasError::Tool("pattern required".into()))?;
         let re =
             regex::Regex::new(pattern).map_err(|e| FreedasError::Tool(format!("regex: {e}")))?;
-        check_perm(ctx, "read", Some(pattern))?;
+        let glob_filter = match input
+            .get("glob")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(g) => {
+                let matcher = globset::GlobBuilder::new(g)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|e| FreedasError::Tool(format!("glob: {e}")))?
+                    .compile_matcher();
+                let basename_ok = !g.contains('/') && !g.contains('\\');
+                Some((matcher, basename_ok))
+            }
+            None => None,
+        };
+        // Check tool-level read permission (`*`); per-file restrictions (`.env`,
+        // deny rules) are enforced before reading each walked file below.
+        check_perm(ctx, "read", None)?;
         let root = canonical_root(ctx);
         // The search root follows the `path` argument when given: a model that
         // asks for `src/` must not get hits from `tests/`.
@@ -2835,66 +3105,68 @@ impl Tool for Grep {
             }
             None => ctx.project_root.clone(),
         };
-        let mut lines = Vec::new();
-        let mut matched: Vec<String> = Vec::new();
-        let mut truncated = false;
-        let mut walked = 0usize;
-        for entry in ignore::WalkBuilder::new(&search_root)
-            .hidden(false)
-            .filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"))
-            .build()
-            .take(5000)
-        {
-            walked += 1;
-            if let Ok(entry) = entry {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let canon = canonicalize_lenient(p);
-                if !canon.starts_with(&root) {
-                    continue;
-                }
-                // Size cap before reading: skip huge files instead of loading
-                // them fully; `read` truncates on demand.
-                if std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
-                    continue;
-                }
-                if let Ok(bytes) = tokio::fs::read(&canon).await {
-                    if bytes.iter().take(8192).any(|&b| b == 0) {
-                        continue;
-                    }
-                    let text = String::from_utf8_lossy(&bytes);
-                    let rel = canon
-                        .strip_prefix(&root)
-                        .unwrap_or(&canon)
-                        .to_string_lossy()
-                        .to_string();
-                    let mut hit = false;
-                    for (i, line) in text.lines().enumerate() {
-                        if re.is_match(line) {
-                            lines.push(format!("{}:{}: {}", escape_path(&rel), i + 1, line.trim()));
-                            hit = true;
+        let ctx_bg = ctx.clone();
+        let (lines, truncated) = tokio::task::spawn_blocking(move || {
+            let mut lines = Vec::new();
+            let mut truncated = false;
+            let mut walked = 0usize;
+            for entry in ignore::WalkBuilder::new(&search_root)
+                .hidden(false)
+                .filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"))
+                .build()
+                .take(5000)
+            {
+                walked += 1;
+                if let Some((canon, rel)) = walk_entry_rel(entry, &root) {
+                    if let Some((ref matcher, basename_ok)) = glob_filter {
+                        let matched_glob = matcher.is_match(&rel)
+                            || (basename_ok
+                                && canon.file_name().is_some_and(|n| matcher.is_match(n)));
+                        if !matched_glob {
+                            continue;
                         }
                     }
-                    if hit && !matched.contains(&rel) {
-                        matched.push(rel);
+                    if !perm_allows_walk_entry(&ctx_bg, &rel, &canon) {
+                        continue;
+                    }
+                    // Size cap before reading: skip huge files instead of loading
+                    // them fully; `read` streams slices on demand.
+                    if std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
+                        continue;
+                    }
+                    if let Ok(bytes) = std::fs::read(&canon) {
+                        if bytes.iter().take(8192).any(|&b| b == 0) {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&bytes);
+                        for (i, line) in text.lines().enumerate() {
+                            if re.is_match(line) {
+                                lines.push(format!(
+                                    "{}:{}: {}",
+                                    escape_path(&rel),
+                                    i + 1,
+                                    line.trim()
+                                ));
+                                if lines.len() >= 200 {
+                                    truncated = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
+                if lines.len() >= 200 {
+                    truncated = true;
+                    break;
+                }
             }
-            if lines.len() >= 200 {
+            if walked >= 5000 {
                 truncated = true;
-                break;
             }
-        }
-        if walked >= 5000 {
-            truncated = true;
-        }
-        // Permission is per file, not per pattern: a search must not surface a
-        // file the `read` tool would refuse.
-        for rel in &matched {
-            check_perm(ctx, "read", Some(rel))?;
-        }
+            (lines, truncated)
+        })
+        .await
+        .map_err(|e| FreedasError::Tool(format!("grep task: {e}")))?;
         Ok(ToolOutput {
             content: lines.join("\n"),
             metadata: json!({"count": lines.len()}),
@@ -5919,5 +6191,190 @@ EOF\n";
         let (bytes, truncated) = read_response_capped(&mut resp, 1024).await.unwrap();
         assert!(truncated);
         assert_eq!(bytes.len(), 1024);
+    }
+
+    #[tokio::test]
+    async fn read_streams_high_offset_beyond_1mib_and_supports_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let pad = "x".repeat(48);
+        let mut big = String::with_capacity(1_500_000);
+        for i in 1..=25_000 {
+            big.push_str(&format!("line-{i} {pad}\n"));
+        }
+        assert!(big.len() > 1024 * 1024);
+        std::fs::write(root.join("huge.txt"), &big).unwrap();
+        let mut c = ctx(&root);
+        c.auto = true;
+
+        let high = Read
+            .execute(
+                &json!({"path": "huge.txt", "offset": 24_990, "limit": 3}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!high.truncated);
+        assert!(high.content.contains("line-24990 "), "{}", high.content);
+        assert!(high.content.contains("line-24992 "), "{}", high.content);
+        assert!(!high.content.contains("line-24993 "), "{}", high.content);
+        assert_eq!(high.metadata["offset"], 24_990);
+        assert_eq!(high.metadata["lines_returned"], 3);
+        assert_eq!(high.metadata["has_more"], true);
+        assert_eq!(high.metadata["line_numbers"], false);
+
+        let numbered = Read
+            .execute(
+                &json!({"path": "huge.txt", "offset": 24_999, "limit": 5, "line_numbers": true}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!numbered.truncated);
+        assert!(
+            numbered.content.contains("24999: line-24999 "),
+            "{}",
+            numbered.content
+        );
+        assert!(
+            numbered.content.contains("25000: line-25000 "),
+            "{}",
+            numbered.content
+        );
+        assert_eq!(numbered.metadata["lines_returned"], 2);
+        assert_eq!(numbered.metadata["has_more"], false);
+        assert_eq!(numbered.metadata["line_numbers"], true);
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_and_cancel_drain_partial_stdout_and_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        c.auto = true;
+        c.sandbox = false;
+        c.config.sandbox.mode = "off".into();
+
+        let err = Bash
+            .execute(
+                &json!({
+                    "command": "echo partial-out-before-timeout; echo partial-err-before-timeout >&2; sleep 10",
+                    "timeout_ms": 150
+                }),
+                &c,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(msg.contains("partial-out-before-timeout"), "{msg}");
+        assert!(msg.contains("partial-err-before-timeout"), "{msg}");
+
+        let chunks: Arc<Mutex<Vec<BashOutputChunk>>> = Arc::default();
+        let chunks_cb = chunks.clone();
+        let sink: BashStreamSink = Arc::new(move |chunk| {
+            chunks_cb.lock().unwrap().push(chunk);
+        });
+        let tok = tokio_util::sync::CancellationToken::new();
+        let tok2 = tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            tok2.cancel();
+        });
+        let cerr = Bash
+            .execute_streaming(
+                &json!({
+                    "command": "echo partial-stream-out; echo partial-stream-err >&2; sleep 10",
+                    "timeout_ms": 10_000
+                }),
+                &c,
+                Some(tok),
+                Some(sink),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(cerr, FreedasError::Cancelled), "{cerr:?}");
+        let recorded = chunks.lock().unwrap();
+        let out_joined: String = recorded
+            .iter()
+            .filter_map(|ch| match ch {
+                BashOutputChunk::Stdout(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let err_joined: String = recorded
+            .iter()
+            .filter_map(|ch| match ch {
+                BashOutputChunk::Stderr(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(out_joined.contains("partial-stream-out"), "{recorded:?}");
+        assert!(err_joined.contains("partial-stream-err"), "{recorded:?}");
+    }
+
+    #[tokio::test]
+    async fn glob_finds_large_files_above_1mib_and_skips_denied_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("ok.txt"), "hello").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/keep.txt"), "world").unwrap();
+        std::fs::write(root.join("huge.bin"), vec![b'a'; 1_200_000]).unwrap();
+        std::fs::write(root.join(".env"), "API_KEY=secret").unwrap();
+
+        let out = Glob
+            .execute(&json!({"pattern": "**/*"}), &ctx(&root))
+            .await
+            .unwrap();
+        assert!(out.content.contains("ok.txt"), "{}", out.content);
+        assert!(out.content.contains("sub/keep.txt"), "{}", out.content);
+        assert!(out.content.contains("huge.bin"), "{}", out.content);
+        assert!(!out.content.contains(".env"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn grep_supports_glob_filter_and_skips_denied_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "needle rs line\n").unwrap();
+        std::fs::write(root.join("src/other.txt"), "needle txt line\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=needle\n").unwrap();
+
+        let filtered = Grep
+            .execute(&json!({"pattern": "needle", "glob": "*.rs"}), &ctx(&root))
+            .await
+            .unwrap();
+        assert!(
+            filtered.content.contains("src/lib.rs:1:"),
+            "{}",
+            filtered.content
+        );
+        assert!(
+            !filtered.content.contains("other.txt"),
+            "{}",
+            filtered.content
+        );
+        assert!(!filtered.content.contains(".env"), "{}", filtered.content);
+
+        let unfiltered = Grep
+            .execute(&json!({"pattern": "needle"}), &ctx(&root))
+            .await
+            .unwrap();
+        assert!(
+            unfiltered.content.contains("src/lib.rs:1:"),
+            "{}",
+            unfiltered.content
+        );
+        assert!(
+            unfiltered.content.contains("src/other.txt:1:"),
+            "{}",
+            unfiltered.content
+        );
+        assert!(
+            !unfiltered.content.contains(".env"),
+            "{}",
+            unfiltered.content
+        );
     }
 }

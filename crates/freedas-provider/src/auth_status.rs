@@ -719,7 +719,16 @@ fn push_custom_model_if_active(
             .any(|p| p.provider == prov && p.enabled && p.supports_chat && !p.expired)
         && freedas_catalog::get_model_parts(out, prov, model_id).is_none()
     {
-        out.push(freedas_catalog::model_info_for_discovered(prov, model_id));
+        let context_override = cfg
+            .providers
+            .get(prov)
+            .and_then(|p| p.model_context_window)
+            .or(cfg.model_context_window);
+        out.push(freedas_catalog::model_info_for_discovered_with_context(
+            prov,
+            model_id,
+            context_override,
+        ));
     }
 }
 
@@ -790,6 +799,18 @@ fn configured_catalog_from_status(
     };
     let mut out = freedas_catalog::catalog_for_configured(&configured_ids, disabled, &extra);
     append_configured_custom_models(&mut out, status, config, extra_models);
+    if let Some(cfg) = config {
+        for m in &mut out {
+            let override_ctx = cfg
+                .providers
+                .get(m.provider.as_ref())
+                .and_then(|p| p.model_context_window)
+                .or(cfg.model_context_window);
+            if let Some(ctx) = override_ctx.filter(|&c| c > 0) {
+                m.context = ctx;
+            }
+        }
+    }
     out
 }
 
@@ -799,6 +820,7 @@ async fn fetch_models_endpoint(
     bearer_key: Option<&str>,
     extra_headers: &BTreeMap<String, String>,
     timeout: Duration,
+    context_override: Option<u64>,
 ) -> Result<Vec<ModelInfo>, ProviderError> {
     if !endpoint_url_ok(resolved_base) {
         return Err(ProviderError {
@@ -849,7 +871,11 @@ async fn fetch_models_endpoint(
                 .and_then(|s| s.as_str())
                 .filter(|s| !s.is_empty())
             {
-                out.push(freedas_catalog::model_info_for_discovered(provider_id, id));
+                out.push(freedas_catalog::model_info_for_discovered_with_context(
+                    provider_id,
+                    id,
+                    context_override,
+                ));
             }
         }
     } else if let Some(arr) = body.get("models").and_then(|d| d.as_array()) {
@@ -860,7 +886,11 @@ async fn fetch_models_endpoint(
                 .and_then(|s| s.as_str())
                 .filter(|s| !s.is_empty())
             {
-                out.push(freedas_catalog::model_info_for_discovered(provider_id, id));
+                out.push(freedas_catalog::model_info_for_discovered_with_context(
+                    provider_id,
+                    id,
+                    context_override,
+                ));
             }
         }
     }
@@ -884,7 +914,15 @@ pub async fn discover_local_models(
             retryable: false,
         })?,
     };
-    fetch_models_endpoint(canonical, &resolved_base, None, &BTreeMap::new(), timeout).await
+    fetch_models_endpoint(
+        canonical,
+        &resolved_base,
+        None,
+        &BTreeMap::new(),
+        timeout,
+        None,
+    )
+    .await
 }
 
 /// On-demand async model discovery for a configured custom provider
@@ -918,6 +956,7 @@ pub async fn discover_custom_models(
         bearer_key.as_deref(),
         &custom.headers,
         timeout,
+        custom.model_context_window,
     )
     .await
 }
@@ -950,6 +989,7 @@ pub async fn discover_configured_custom_models(
                 .filter(|v| !v.trim().is_empty())
                 .or_else(|| snapshot.credential_key_for(prov));
             let headers = &custom.headers;
+            let context_override = custom.model_context_window.or(config.model_context_window);
             async move {
                 fetch_models_endpoint(
                     prov,
@@ -957,6 +997,7 @@ pub async fn discover_configured_custom_models(
                     bearer_key.as_deref(),
                     headers,
                     timeout,
+                    context_override,
                 )
                 .await
                 .unwrap_or_default()
@@ -989,6 +1030,7 @@ mod tests {
         "OPENAI_CODEX_API_KEY",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_OAUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "OPENROUTER_API_KEY",
@@ -1084,6 +1126,7 @@ mod tests {
                 env_key: None,
                 headers: Default::default(),
                 models: Vec::new(),
+                model_context_window: None,
             },
         );
 
@@ -1286,6 +1329,7 @@ mod tests {
                 env_key: None,
                 headers: Default::default(),
                 models: Vec::new(),
+                model_context_window: None,
             },
         );
         // Invalid non-loopback plain HTTP custom provider must not synthesize models.
@@ -1297,6 +1341,7 @@ mod tests {
                 env_key: None,
                 headers: Default::default(),
                 models: Vec::new(),
+                model_context_window: None,
             },
         );
 
@@ -1353,6 +1398,7 @@ mod tests {
                 env_key: None,
                 headers: Default::default(),
                 models: vec!["m1".into(), "custommock/m2".into(), "m3".into()],
+                model_context_window: None,
             },
         );
 
@@ -1414,11 +1460,36 @@ mod tests {
                 env_key: None,
                 headers,
                 models: Vec::new(),
+                model_context_window: Some(262_144),
             },
         );
         let found = discover_configured_custom_models(&dir, &cfg, Duration::from_millis(500)).await;
         let ids: Vec<String> = found.iter().map(|m| m.full_id()).collect();
         assert_eq!(ids, vec!["custommock/m1", "custommock/m2"]);
+        assert_eq!(found[0].context, 262_144);
+        assert_eq!(found[1].context, 262_144);
+
+        // Also propagates into configured_catalog for explicit and top-level overrides.
+        cfg.providers.get_mut("custommock").unwrap().models = vec!["m1".into()];
+        let cat = configured_catalog(&dir, Some(&cfg));
+        assert_eq!(
+            freedas_catalog::get_model(&cat, "custommock/m1")
+                .unwrap()
+                .context,
+            262_144
+        );
+        cfg.providers
+            .get_mut("custommock")
+            .unwrap()
+            .model_context_window = None;
+        cfg.model_context_window = Some(300_000);
+        let cat_top = configured_catalog(&dir, Some(&cfg));
+        assert_eq!(
+            freedas_catalog::get_model(&cat_top, "custommock/m1")
+                .unwrap()
+                .context,
+            300_000
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

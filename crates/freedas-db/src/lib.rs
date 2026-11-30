@@ -267,6 +267,7 @@ impl Db {
             }
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "cache_size", -512)?;
@@ -300,6 +301,7 @@ impl Db {
     pub fn memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "cache_size", -512)?;
         migrate(&mut conn)?;
@@ -909,6 +911,33 @@ impl Db {
             })?
             .collect::<std::result::Result<Vec<_>, SqlError>>()?;
         Ok(rows)
+    }
+
+    /// Fetch all parts for `session_id` in one query, grouped by `message_id` and ordered by `idx`.
+    pub fn list_parts_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<PartRow>>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT message_id, id, idx, kind, data, created_at \
+             FROM parts WHERE session_id = ?1 ORDER BY message_id, idx",
+        )?;
+        let mut grouped: std::collections::HashMap<String, Vec<PartRow>> =
+            std::collections::HashMap::new();
+        let mut rows = stmt.query(params![session_id])?;
+        while let Some(r) = rows.next()? {
+            let message_id: String = r.get(0)?;
+            let part = PartRow {
+                id: r.get(1)?,
+                idx: r.get(2)?,
+                kind: r.get(3)?,
+                data: r.get(4)?,
+                created_at: r.get(5)?,
+            };
+            grouped.entry(message_id).or_default().push(part);
+        }
+        Ok(grouped)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2350,21 +2379,25 @@ pub fn export_session(
         .filter(|s| s.project_id == pid)
         .ok_or_else(|| freedas_core::FreedasError::Other(format!("session {sid} not found")))?;
     let messages = d.list_messages(&sid)?;
+    let parts_by_msg = d.list_parts_for_session(&sid)?;
     let mut msgs = Vec::new();
     for m in &messages {
-        let parts = d
-            .list_parts(&sid, &m.id)?
-            .into_iter()
-            .map(|p| {
-                serde_json::json!({
-                    "id": p.id,
-                    "idx": p.idx,
-                    "kind": p.kind,
-                    "data": serde_json::from_str::<serde_json::Value>(&p.data).unwrap_or_default(),
-                    "createdAt": p.created_at,
-                })
+        let parts = parts_by_msg
+            .get(&m.id)
+            .map(|list| {
+                list.iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "id": p.id,
+                            "idx": p.idx,
+                            "kind": p.kind,
+                            "data": serde_json::from_str::<serde_json::Value>(&p.data).unwrap_or_default(),
+                            "createdAt": p.created_at,
+                        })
+                    })
+                    .collect::<Vec<_>>()
             })
-            .collect::<Vec<_>>();
+            .unwrap_or_default();
         msgs.push(serde_json::json!({
             "id": m.id,
             "role": m.role,
@@ -2387,7 +2420,7 @@ pub fn export_session(
         );
         for m in &messages {
             md.push_str(&format!("## {}\n\n", m.role));
-            for p in d.list_parts(&sid, &m.id)? {
+            for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
                 let data: serde_json::Value = serde_json::from_str(&p.data).unwrap_or_default();
                 match p.kind.as_str() {
                     "text" | "reasoning" => {
@@ -3277,5 +3310,63 @@ mod tests {
         assert_eq!(f_summary.git_branch.as_deref(), Some("feat/wave9"));
         assert_eq!(dst.list_messages(&forked).unwrap().len(), 1);
         dst.shrink_memory();
+    }
+
+    #[test]
+    fn wal_uses_synchronous_normal_and_list_parts_for_session_batches_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal-batch.db");
+        let db = Db::open(&db_path).unwrap();
+        {
+            let conn = db.lock();
+            let journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let sync_mode: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal.to_ascii_lowercase(), "wal");
+            // SQLite PRAGMA synchronous: 1 == NORMAL.
+            assert_eq!(sync_mode, 1);
+        }
+
+        let pid = db.ensure_project(dir.path()).unwrap();
+        let s1 = db.create_session(&pid, "build", "s1", None).unwrap();
+        let s2 = db.create_session(&pid, "build", "s2", None).unwrap();
+        let m1 = db.add_message(&s1, "user", &serde_json::json!({})).unwrap();
+        let m2 = db
+            .add_message(&s1, "assistant", &serde_json::json!({}))
+            .unwrap();
+        let m_other = db.add_message(&s2, "user", &serde_json::json!({})).unwrap();
+
+        // Insert out of idx order to verify grouping and per-message idx sorting.
+        db.add_part(&s1, &m1, 2, "text", &serde_json::json!({"text": "two"}))
+            .unwrap();
+        db.add_part(&s1, &m1, 0, "text", &serde_json::json!({"text": "zero"}))
+            .unwrap();
+        db.add_part(&s1, &m1, 1, "text", &serde_json::json!({"text": "one"}))
+            .unwrap();
+        db.add_part(&s1, &m2, 0, "text", &serde_json::json!({"text": "reply"}))
+            .unwrap();
+        db.add_part(
+            &s2,
+            &m_other,
+            0,
+            "text",
+            &serde_json::json!({"text": "other-session"}),
+        )
+        .unwrap();
+
+        let grouped = db.list_parts_for_session(&s1).unwrap();
+        assert_eq!(grouped.len(), 2);
+        assert!(!grouped.contains_key(&m_other));
+
+        let m1_parts = &grouped[&m1];
+        let idxs: Vec<i64> = m1_parts.iter().map(|p| p.idx).collect();
+        assert_eq!(idxs, vec![0, 1, 2]);
+        assert!(m1_parts[0].data.contains("zero"));
+        assert!(m1_parts[2].data.contains("two"));
+        assert_eq!(grouped[&m2].len(), 1);
+        assert!(grouped[&m2][0].data.contains("reply"));
     }
 }

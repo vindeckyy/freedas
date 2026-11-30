@@ -1303,8 +1303,10 @@ async fn list_messages(State(s): State<AppState>, AxumPath(id): AxumPath<String>
         return Err(missing(format!("session {id} not found")));
     }
     let mut out = Vec::new();
-    for m in s.db.list_messages(&id).map_err(internal)? {
-        let parts = s.db.list_parts(&id, &m.id).map_err(internal)?;
+    let msgs = s.db.list_messages(&id).map_err(internal)?;
+    let parts_by_msg = s.db.list_parts_for_session(&id).map_err(internal)?;
+    for m in msgs {
+        let parts = parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
         let metadata: Value = serde_json::from_str(&m.metadata).unwrap_or(Value::Null);
         out.push(json!({
             "info": {

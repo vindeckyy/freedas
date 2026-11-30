@@ -730,9 +730,20 @@ fn fork_collect(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?
     };
-    let mut part_stmt = conn.prepare(
-        "SELECT idx, kind, data, created_at FROM parts WHERE message_id = ?1 ORDER BY idx",
-    )?;
+    let mut parts_by_msg: HashMap<String, Vec<ForkPart>> = HashMap::new();
+    {
+        let mut part_stmt = conn.prepare(
+            "SELECT message_id, idx, kind, data, created_at FROM parts WHERE session_id = ?1 ORDER BY message_id, idx",
+        )?;
+        let mut rows = part_stmt.query(params![session_id])?;
+        while let Some(r) = rows.next()? {
+            let mid: String = r.get(0)?;
+            parts_by_msg
+                .entry(mid)
+                .or_default()
+                .push((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?));
+        }
+    }
     let mut messages = Vec::new();
     for (old_id, role, model, usage, error, msg_meta, created_at, rowid) in raw_msgs {
         if let Some((at, boundary)) = cutoff
@@ -740,11 +751,7 @@ fn fork_collect(
         {
             continue;
         }
-        let parts: Vec<(i64, String, String, i64)> = part_stmt
-            .query_map(params![old_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let parts = parts_by_msg.remove(&old_id).unwrap_or_default();
         messages.push((
             old_id, role, model, usage, error, msg_meta, created_at, parts,
         ));

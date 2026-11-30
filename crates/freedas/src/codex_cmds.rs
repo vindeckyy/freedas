@@ -1801,8 +1801,9 @@ fn collect_diff_from_session_with_alt(
 
     // 3. Fallback: aggregate tool diff metadata recorded on this session's turns.
     let mut tool_diffs = String::new();
+    let parts_by_msg = db.list_parts_for_session(&summary.id)?;
     for msg in db.list_messages(&summary.id)? {
-        for part in db.list_parts(&summary.id, &msg.id)? {
+        for part in parts_by_msg.get(&msg.id).map(Vec::as_slice).unwrap_or(&[]) {
             if part.kind != "tool" && part.kind != "tool_result" {
                 continue;
             }
