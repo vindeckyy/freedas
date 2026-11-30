@@ -64,12 +64,12 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn dashboard() -> axum::response::Html<String> {
+async fn dashboard() -> axum::response::Html<&'static str> {
     axum::response::Html(freedas_web::index_html_decompressed())
 }
 
 /// The slug only selects a heading in the SPA, which reads it back from
 /// `location.pathname`; the HTML body is identical to `/`.
-async fn org_dashboard(_slug: axum::extract::Path<String>) -> axum::response::Html<String> {
+async fn org_dashboard(_slug: axum::extract::Path<String>) -> axum::response::Html<&'static str> {
     axum::response::Html(freedas_web::index_html_decompressed())
 }

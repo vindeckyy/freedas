@@ -84,10 +84,10 @@ Every top-level key, with its type and default:
 | `tui.statusline` | array | built-in defaults | Ordered statusline segments (`session`, `collab`, `mode`, `sandbox`, `relay`, `ctx`, `model`, `agent`, `branch`, `project`, `usage`, `cost`; `status_line` alias; `[]` hides) |
 | `tui.collaboration_mode` | string | none | Preferred collaboration mode (`default` or `plan`) |
 | `tui.notifications` | bool\|array | `true` | Desktop notification filter: `true`, `false`, or event names (`"agent-turn-complete"`, `"approval-requested"`) |
-| `tui.notification_method` | `auto\|osc9\|bel\|off` | `auto` | Terminal notification transport (`auto` chooses `osc9` when supported, else `bel`) |
+| `tui.notification_method` | `auto\|osc9\|bel\|off` | `auto` | Terminal notification transport (`auto` chooses `osc9` when supported, else `bel`; trimmed and lowercased, invalid values fail config load) |
 | `mcp` | object | `{}` | MCP server map (see [MCP](./mcp.md)) |
 | `mcp_defer_threshold` | number | `8` | Defer MCP schemas behind `tool_search` above this count; `0` disables deferral |
-| `providers` | object | `{}` | Custom OpenAI-compatible providers: `base_url`, `wire_api` (`chat`/`responses`), optional `env_key`, `headers` |
+| `providers` | object | `{}` | Custom OpenAI-compatible providers: `base_url`, `wire_api` (`chat`/`responses`), optional `env_key`, `headers`, `models` |
 | `profiles` | object | `{}` | Named config objects applied by `--profile`, `FREEDAS_PROFILE`, or trusted config |
 | `profile` | string | none | Default profile name (project layers cannot select it unless trusted) |
 | `hooks_enabled` | bool | `true` | Enable lifecycle hooks |
@@ -142,7 +142,8 @@ of an unknown profile is an error. A profile cannot recursively select another
 profile.
 
 A custom provider entry makes `provider/model` available when the model is in
-the catalog or pinned:
+the configured `models` array, pinned as active `model`/`small_model`, seen in
+session history, or discovered from `/v1/models`:
 
 ```jsonc
 {
@@ -150,12 +151,14 @@ the catalog or pinned:
     "local": {
       "base_url": "http://127.0.0.1:11434/v1",
       "wire_api": "chat",
-      "env_key": "LOCAL_API_KEY"
+      "env_key": "LOCAL_API_KEY",
+      "models": ["qwen2.5-coder:14b"]
     },
     "corp": {
       "base_url": "https://llm.example.com/v1",
       "wire_api": "responses",
-      "headers": { "x-team": "platform" }
+      "headers": { "x-team": "platform" },
+      "models": ["corp-coder-large"]
     }
   }
 }
@@ -223,5 +226,6 @@ The `/config` TUI panel edits values inline and writes back to the loaded
 file. `freedas workspace use <slug>` writes `workspace` to the global config,
 and `freedas mcp remove <name>` updates config without stripping JSONC comments.
 Answering "allow always" on a permission ask appends a rule. A broken JSONC
-file fails `run`/TUI with `config: <error>`; diagnostic commands still run so
-you can inspect the file.
+file or `--strict-config` error fails `run`, TUI, `debug config`, `debug layers`,
+and `debug prompt` (exit 1) with `config: <error>`; read-only `doctor`, `debug`,
+`debug paths`, and `debug db` still run so you can inspect the file.

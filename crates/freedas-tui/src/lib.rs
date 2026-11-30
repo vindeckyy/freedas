@@ -1115,16 +1115,14 @@ fn format_status_lines(input: &StatusSummaryInput<'_>) -> Vec<String> {
             "  context     : {ctx_bar}{ctx_tokens} | tokens: in={tok_in} out={tok_out} total={tok_total} cost=${cost:.4}",
         ),
         format!(
-            "  permissions : {} | trust={} | sandbox={}/{} (net={})",
+            "  permissions : {} | trust={} | {}",
             input.permission_mode,
             if input.trust_project_code {
                 "trusted"
             } else {
                 "untrusted"
             },
-            input.cfg.sandbox.mode,
-            input.cfg.sandbox.policy,
-            input.cfg.sandbox.network,
+            format_status_sandbox(input.cfg),
         ),
         format!("  workspace   : {workspace} | writable_roots={roots}"),
         format!("  mcp         : {mcp_summary}"),
@@ -2516,6 +2514,34 @@ fn tui_sandbox_enabled(cfg: &Config) -> bool {
             cfg.sandbox.policy.as_str(),
             "full-access" | "danger-full-access"
         )
+}
+
+fn format_status_sandbox(cfg: &Config) -> String {
+    if !tui_sandbox_enabled(cfg) {
+        let policy = cfg.sandbox.policy.trim();
+        let mode = cfg.sandbox.mode.trim();
+        let reason = if !policy.is_empty() && !mode.eq_ignore_ascii_case("off") {
+            policy
+        } else if !mode.is_empty() {
+            mode
+        } else {
+            "off"
+        };
+        if reason.eq_ignore_ascii_case("off") {
+            format!("sandbox off (net={})", cfg.sandbox.network)
+        } else {
+            format!("sandbox off ({reason}) (net={})", cfg.sandbox.network)
+        }
+    } else {
+        format!(
+            "sandbox={}/{} (net={})",
+            cfg.sandbox.mode, cfg.sandbox.policy, cfg.sandbox.network
+        )
+    }
+}
+
+fn tab_cycles_agent(draft: &str) -> bool {
+    !draft.trim_start().starts_with('/')
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4698,6 +4724,11 @@ where
                 let pick = if picks.len() > 1 && arg == rows[picks[cur_idx]].value {
                     *slash_selected = (cur_idx + 1) % picks.len();
                     picks[*slash_selected]
+                } else if picks.len() == 1 && arg == rows[picks[cur_idx]].value && rows.len() > 1 {
+                    // After Tab fills an exact single match, advance to the next
+                    // candidate in `rows` instead of getting stuck on `picks.len() == 1`.
+                    *slash_selected = 0;
+                    (picks[cur_idx] + 1) % rows.len()
                 } else {
                     picks[cur_idx]
                 };
@@ -8883,6 +8914,7 @@ fn event_loop(
                                                 }
                                             }
                                             if !failed {
+                                                slash_arg_cache.invalidate();
                                                 let suffix = picked_variant
                                                     .map(|v| format!(" ({v})"))
                                                     .unwrap_or_default();
@@ -12246,6 +12278,9 @@ fn event_loop(
                                         });
                                     }
                                 }
+                                continue;
+                            }
+                            if !tab_cycles_agent(composer.text()) {
                                 continue;
                             }
                             let agents: Vec<String> =
@@ -16073,5 +16108,154 @@ mod keymap_tests {
         cfg.sandbox.policy = "workspace-write".into();
         cfg.sandbox.mode = "off".into();
         assert!(!tui_sandbox_enabled(&cfg));
+
+        let mut full_cfg = Config::default();
+        full_cfg.sandbox.policy = "full-access".into();
+        let status_lines = format_status_lines(&StatusSummaryInput {
+            session: Some("sess-full"),
+            project_root: std::path::Path::new("/repo"),
+            branch: "main",
+            agent: "build",
+            collab_mode: "Default",
+            model: None,
+            variant: None,
+            auth_providers: &[],
+            context_pct: None,
+            context_used_tokens: None,
+            context_limit: None,
+            usage: (0, 0, 0.0),
+            permission_mode: "auto",
+            trust_project_code: true,
+            cfg: &full_cfg,
+            mcp_statuses: &[],
+            disabled_mcps: &[],
+            relay_running: false,
+            bg_jobs_count: 0,
+        })
+        .join("\n");
+        assert!(
+            status_lines.contains("sandbox off (full-access)"),
+            "{status_lines}"
+        );
+    }
+
+    #[test]
+    fn slash_tab_models_cache_invalidate_and_unknown_slash_never_cycles_agent() {
+        let paths = temp_paths("slash-tab-guard");
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "custommock".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "http://127.0.0.1:9999/v1".into(),
+                wire_api: "chat".into(),
+                env_key: None,
+                headers: Default::default(),
+                models: vec!["m1".into(), "m2".into()],
+            },
+        );
+        let mut slash_items = Some(slash_rows(&[]));
+        let file_items = Vec::new();
+        let key_ev = |code: KeyCode| {
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+        };
+
+        // 1. Repeated Tab on `/model ` advances through custom models cleanly.
+        let mut composer = Composer::default();
+        composer.set("/model ");
+        let (mut s_sel, mut f_sel, mut nav) = (0usize, 0usize, false);
+        let mut last = String::new();
+        let (mut s_dis, mut f_dis) = (None, None);
+        let rows = slash_arg_rows("model", &paths, &paths.project_root, &cfg, &db, &pid, None);
+        let first_val = rows[0].value.clone();
+        let second_val = rows[1].value.clone();
+        assert_ne!(first_val, second_val);
+
+        let act1 = handle_completion_key(
+            key_ev(KeyCode::Tab),
+            &mut composer,
+            &mut slash_items,
+            &[],
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
+            &file_items,
+            &mut s_sel,
+            &mut f_sel,
+            &mut nav,
+            &mut last,
+            &mut s_dis,
+            &mut f_dis,
+            false,
+            true,
+        );
+        assert_eq!(act1, CompletionKeyAction::Consumed);
+        assert_eq!(composer.text(), format!("/model {first_val}"));
+
+        let act2 = handle_completion_key(
+            key_ev(KeyCode::Tab),
+            &mut composer,
+            &mut slash_items,
+            &[],
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
+            &file_items,
+            &mut s_sel,
+            &mut f_sel,
+            &mut nav,
+            &mut last,
+            &mut s_dis,
+            &mut f_dis,
+            false,
+            true,
+        );
+        assert_eq!(act2, CompletionKeyAction::Consumed);
+        assert_eq!(composer.text(), format!("/model {second_val}"));
+
+        // 2. `/model unknown` + Tab never cycles the active agent.
+        composer.set("/model unknown-nonexistent-model");
+        let act_unknown = handle_completion_key(
+            key_ev(KeyCode::Tab),
+            &mut composer,
+            &mut slash_items,
+            &[],
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None),
+            &file_items,
+            &mut s_sel,
+            &mut f_sel,
+            &mut nav,
+            &mut last,
+            &mut s_dis,
+            &mut f_dis,
+            false,
+            true,
+        );
+        assert_eq!(act_unknown, CompletionKeyAction::NotHandled);
+        assert!(!tab_cycles_agent(composer.text()));
+        assert!(!tab_cycles_agent("  /unknown"));
+        assert!(tab_cycles_agent(""));
+        assert!(tab_cycles_agent("explain this file"));
+
+        // 3. Invalidating slash_arg_cache picks up newly added `/models` entries.
+        let mut cache = SlashArgCache::default();
+        let found_initial = cache
+            .rows_for("models", |cmd| {
+                slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None)
+            })
+            .iter()
+            .any(|r| r.value == "custommock/m3");
+        assert!(!found_initial);
+        cfg.providers
+            .get_mut("custommock")
+            .unwrap()
+            .models
+            .push("m3".into());
+        cache.invalidate();
+        let found_refreshed = cache
+            .rows_for("models", |cmd| {
+                slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid, None)
+            })
+            .iter()
+            .any(|r| r.value == "custommock/m3");
+        assert!(found_refreshed);
+        std::fs::remove_dir_all(paths.config_dir.parent().unwrap()).ok();
     }
 }

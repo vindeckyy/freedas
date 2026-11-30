@@ -1558,7 +1558,8 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
         let effective_variant = variant.or_else(|| cfg.variant.clone());
         let is_plan_turn = collaboration_mode.is_plan() || agent == "plan" || agent == "plan-quick";
         let agent_for_event = agent.clone();
-        let runner = freedas_session::Runner::with_builtin_catalog(db, paths.clone(), cfg.clone());
+        let runner =
+            freedas_session::Runner::with_configured_catalog(db, paths.clone(), cfg.clone());
         let sse_approver = Arc::new(SseApprover {
             session_id: session_id.clone(),
             bus: bus.clone(),
@@ -1819,7 +1820,7 @@ async fn prompt_async(
 /// session-maintenance endpoints.
 fn runner_for(s: &AppState) -> freedas_session::Runner {
     let cfg = s.effective_config();
-    freedas_session::Runner::with_builtin_catalog(s.db.clone(), s.paths.clone(), cfg)
+    freedas_session::Runner::with_configured_catalog(s.db.clone(), s.paths.clone(), cfg)
 }
 
 async fn abort_session(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
@@ -2178,13 +2179,51 @@ fn merge_patch(base: &mut Value, patch: Value) {
     }
 }
 
+fn jsonc_existing_object_at(root: &Value, segments: &[&str]) -> bool {
+    let mut cur = root;
+    for seg in segments {
+        let Some(next) = cur.as_object().and_then(|map| map.get(*seg)) else {
+            return false;
+        };
+        cur = next;
+    }
+    cur.is_object()
+}
+
+fn patch_jsonc_body_segments<'a>(
+    buf: &mut String,
+    prefix: &mut Vec<&'a str>,
+    orig_root: &Value,
+    map: &'a serde_json::Map<String, Value>,
+) -> Result<(), freedas_core::FreedasError> {
+    for (k, v) in map {
+        if k.is_empty() {
+            return Err(freedas_core::FreedasError::Config(
+                "config patch key cannot be empty".into(),
+            ));
+        }
+        prefix.push(k.as_str());
+        if let Some(child_map) = v.as_object() {
+            if !child_map.is_empty() {
+                patch_jsonc_body_segments(buf, prefix, orig_root, child_map)?;
+            } else if !jsonc_existing_object_at(orig_root, prefix) {
+                *buf = freedas_core::config::patch_jsonc_segments(buf, prefix, v)?;
+            }
+        } else {
+            *buf = freedas_core::config::patch_jsonc_segments(buf, prefix, v)?;
+        }
+        prefix.pop();
+    }
+    Ok(())
+}
+
 /// Persist a config patch into the active global config file (`freedas.jsonc`
 /// if present, otherwise `freedas.json`), atomically with `0600` permissions
 /// while preserving existing JSONC comments, then return the redacted effective config.
 async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> ApiResult {
-    if !body.is_object() {
+    let Some(body_map) = body.as_object() else {
         return Err(bad_request("body must be a JSON object"));
-    }
+    };
     // Serialize read-modify-write so concurrent PATCHes cannot lose keys.
     let _guard = s.config_lock.lock().await;
     let path = freedas_core::config::loaded_global_config(&s.paths);
@@ -2193,17 +2232,22 @@ async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> Api
     }
     let (source, mut root): (String, Value) = match tokio::fs::read_to_string(&path).await {
         Ok(text) => {
-            let parsed =
+            let parsed: Option<Value> =
                 jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default())
-                    .ok()
-                    .flatten()
-                    .filter(Value::is_object)
-                    .ok_or_else(|| bad_request("existing config file is not a JSON object"))?;
-            (text, parsed)
+                    .map_err(|error| {
+                    bad_request(format!("existing config file is invalid JSONC: {error}"))
+                })?;
+            let root = match parsed {
+                None => json!({}),
+                Some(v) if v.is_object() => v,
+                Some(_) => return Err(bad_request("existing config file is not a JSON object")),
+            };
+            (text, root)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), json!({})),
         Err(error) => return Err(internal(error)),
     };
+    let orig_root = root.clone();
     merge_patch(&mut root, body.clone());
     // Reject a patch that would leave a document the loader cannot read or validate.
     let mut config: freedas_core::config::Config = serde_json::from_value(root)
@@ -2211,10 +2255,12 @@ async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> Api
     freedas_core::config::validate_and_normalize(&mut config)
         .map_err(|error| bad_request(error.to_string()))?;
 
-    let updated = if source.is_empty() && body.as_object().is_some_and(serde_json::Map::is_empty) {
+    let updated = if source.is_empty() && body_map.is_empty() {
         "{}\n".to_string()
     } else {
-        let patched = freedas_core::config::patch_jsonc_object(&source, &body)
+        let mut patched = source.clone();
+        let mut prefix = Vec::new();
+        patch_jsonc_body_segments(&mut patched, &mut prefix, &orig_root, body_map)
             .map_err(|error| bad_request(error.to_string()))?;
         if source.is_empty() && patched.trim().is_empty() {
             "{}\n".to_string()
@@ -2237,8 +2283,8 @@ async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> Api
     get_config(State(s)).await
 }
 
-async fn list_agents() -> Json<Value> {
-    let agents = freedas_agent::builtin_agents();
+async fn list_agents(State(s): State<AppState>) -> Json<Value> {
+    let agents = freedas_agent::merged_agents(&s.paths.project_root, project_content_trusted(&s));
     Json(json!(
         agents
             .iter()
@@ -3738,8 +3784,8 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .expect("Content-Security-Policy header");
         let html = freedas_web::index_html_decompressed();
-        let style = extract_inline_block(&html, "style").expect("embedded <style> block");
-        let script = extract_inline_block(&html, "script").expect("embedded <script> block");
+        let style = extract_inline_block(html, "style").expect("embedded <style> block");
+        let script = extract_inline_block(html, "script").expect("embedded <script> block");
         let style_src = sha256_csp_source(style.as_bytes());
         let script_src = sha256_csp_source(script.as_bytes());
         assert!(
@@ -4163,6 +4209,205 @@ for line in sys.stdin:
         assert!(on_disk.contains("// Top-level header comment"), "{on_disk}");
         assert!(on_disk.contains("// Keep this model comment"), "{on_disk}");
         assert!(on_disk.contains("/* keep budget comment */"), "{on_disk}");
+
+        // Dotted map keys (`*.env`) and `null` removal must preserve comments
+        // and leave no `"old": null` behind.
+        let (status, added) = send(
+            &server,
+            "PATCH",
+            "/config",
+            Some(
+                r#"{
+                    "permission": {"read": {"*.env": "ask"}},
+                    "providers": {
+                        "old": {"base_url": "http://127.0.0.1:18080/v1", "wire_api": "chat"},
+                        "keep": {"base_url": "http://127.0.0.1:18081/v1", "wire_api": "chat"}
+                    }
+                }"#,
+            ),
+            &hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+
+        // Empty object patch preserves existing entries inside that map.
+        let (status, noop_obj) = send(
+            &server,
+            "PATCH",
+            "/config",
+            Some(r#"{"providers":{}}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{noop_obj}");
+        assert!(noop_obj["providers"].get("keep").is_some(), "{noop_obj}");
+
+        let (status, removed) = send(
+            &server,
+            "PATCH",
+            "/config",
+            Some(r#"{"providers":{"old":null}}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert!(removed["providers"].get("old").is_none(), "{removed}");
+        assert!(removed["providers"].get("keep").is_some(), "{removed}");
+        let rules = removed["permission"]["rules"]
+            .as_array()
+            .expect("permission rules");
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["action"] == "read" && r["resource"] == "*.env" && r["effect"] == "ask"),
+            "{removed}"
+        );
+
+        let on_disk2 = std::fs::read_to_string(&jsonc_path).expect("read jsonc after null delete");
+        assert!(
+            on_disk2.contains("// Top-level header comment"),
+            "{on_disk2}"
+        );
+        assert!(on_disk2.contains("*.env"), "{on_disk2}");
+        assert!(!on_disk2.contains("\"old\""), "{on_disk2}");
+        assert!(on_disk2.contains("\"keep\""), "{on_disk2}");
+    }
+
+    #[tokio::test]
+    async fn runner_for_and_spawn_run_use_configured_catalog_for_custom_providers() {
+        let (_dir, db, paths) = setup();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mock_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"custom-ok\"},\"finish_reason\":null}]}\n\n\
+                         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n\
+                         data: [DONE]\n\n",
+                    ))
+                    .unwrap()
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({
+                "router": { "mode": "auto" },
+                "providers": {
+                    "custommock": {
+                        "base_url": format!("http://{addr}/v1"),
+                        "wire_api": "chat",
+                        "models": ["m1"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write config");
+
+        let state = AppState::new(db.clone(), paths.clone());
+        let runner = runner_for(&state);
+        let entry = runner
+            .catalog()
+            .iter()
+            .find(|m| m.full_id() == "custommock/m1")
+            .expect("custommock/m1 in configured runner catalog");
+        assert_eq!(entry.context, 128_000);
+
+        // Verify live turn execution with router.mode = "auto" (no model pin, no --oss).
+        let server = router(state, Auth::default());
+        let hdr = [("content-type", "application/json")];
+        let (st_create, created) = send(&server, "POST", "/session", Some("{}"), &hdr).await;
+        assert_eq!(st_create, StatusCode::OK, "{created}");
+        let sid = created["id"].as_str().expect("session id").to_string();
+
+        let (st_msg, accepted) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/message"),
+            Some(r#"{"text":"hello","auto":true}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK, "{accepted}");
+
+        let mut reply_text = String::new();
+        for _ in 0..100 {
+            let (st_list, msgs) = send(
+                &server,
+                "GET",
+                &format!("/session/{sid}/message"),
+                None,
+                &[],
+            )
+            .await;
+            assert_eq!(st_list, StatusCode::OK);
+            if let Some(arr) = msgs.as_array()
+                && arr.iter().any(|m| {
+                    m["info"]["role"] == "assistant"
+                        && m["parts"].as_array().is_some_and(|ps| {
+                            ps.iter().any(|p| {
+                                p["type"] == "text"
+                                    && p["data"]["text"]
+                                        .as_str()
+                                        .is_some_and(|t| t.contains("custom-ok"))
+                            })
+                        })
+                })
+            {
+                reply_text = "custom-ok".into();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(reply_text, "custom-ok");
+    }
+
+    #[tokio::test]
+    async fn list_agents_includes_custom_project_agents_when_trusted() {
+        let (_dir, db, paths) = setup();
+        let agents_dir = paths.project_root.join(".freedas").join("agents");
+        std::fs::create_dir_all(&agents_dir).expect("agents dir");
+        std::fs::write(
+            agents_dir.join("reviewer.md"),
+            "---\ndescription: Custom project reviewer\nmode: subagent\n---\nReview carefully.\n",
+        )
+        .expect("write custom agent");
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+
+        let server = app_with_auth(db.clone(), paths.clone(), Auth::default());
+        let (st_untrusted, untrusted_list) = send(&server, "GET", "/agent", None, &[]).await;
+        assert_eq!(st_untrusted, StatusCode::OK);
+        let untrusted_arr = untrusted_list.as_array().expect("agent array");
+        assert!(untrusted_arr.iter().any(|a| a["id"] == "build"));
+        assert!(!untrusted_arr.iter().any(|a| a["id"] == "reviewer"));
+
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({"trust_project_code": true})).unwrap(),
+        )
+        .expect("write trust config");
+
+        let (st_trusted, trusted_list) = send(&server, "GET", "/agent", None, &[]).await;
+        assert_eq!(st_trusted, StatusCode::OK);
+        let trusted_arr = trusted_list.as_array().expect("agent array");
+        assert!(trusted_arr.iter().any(|a| a["id"] == "build"));
+        assert!(
+            trusted_arr
+                .iter()
+                .any(|a| a["id"] == "reviewer" && a["description"] == "Custom project reviewer"),
+            "{trusted_list}"
+        );
     }
 
     #[tokio::test]

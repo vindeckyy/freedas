@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-QgjWIMPdDh5KzGiul/dYAfVW8c9mUEYvVLd3p1wH2Ug='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-SLDFzZTM3bU5FO/E+d6JPJbE8TH9gRHHksHsnipDcDo='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -4027,7 +4027,6 @@ async function handleSseMessage(rawData) {
       event.type === "session.idle" ||
       event.type === "session.stopped" ||
       event.type === "session.error" ||
-      event.type === "message.part.updated" ||
       event.type === "message.updated"
     ) {
       loadSessions();
@@ -4094,8 +4093,8 @@ async function handleSseMessage(rawData) {
         }
       );
     }
+    // Final message reload is handled by session.idle immediately after this event.
     if (state.current) {
-      await loadMessages(state.current);
       await loadUsage(state.current);
     }
     await loadSessions();
@@ -5376,7 +5375,7 @@ PAGES["/models"] = async (root) => {
 };
 
 PAGES["/agents"] = async (root) => {
-  const box = page(root, "Agents", "Built-in agents served by GET /agent.");
+  const box = page(root, "Agents", "Built-in and custom agents served by GET /agent.");
   let agents;
   try {
     agents = await api("/agent");

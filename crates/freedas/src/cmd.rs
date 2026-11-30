@@ -199,27 +199,18 @@ fn launch_tui(
     Ok(())
 }
 
-/// Build the runner from the config the command already loaded, borrowing the
-/// built-in catalog unless local OSS/custom provider discovery is needed.
+/// Build the runner from the config the command already loaded, using the
+/// configured catalog (active auth, custom providers, and local models).
 fn runner(
     p: &Paths,
     d: Arc<Db>,
     cfg: config::Config,
-    use_configured_catalog: bool,
 ) -> Result<freedas_session::Runner, Box<dyn std::error::Error>> {
-    if use_configured_catalog {
-        Ok(freedas_session::Runner::with_configured_catalog(
-            d,
-            p.clone(),
-            cfg,
-        ))
-    } else {
-        Ok(freedas_session::Runner::with_builtin_catalog(
-            d,
-            p.clone(),
-            cfg,
-        ))
-    }
+    Ok(freedas_session::Runner::with_configured_catalog(
+        d,
+        p.clone(),
+        cfg,
+    ))
 }
 
 fn cli_bypass(cli: &Cli) -> bool {
@@ -697,7 +688,8 @@ fn dispatch_debug_cmd(
         Ok(Arc::new(Db::memory()?))
     };
     if what == "prompt" {
-        let runner_inst = runner(p, open_or_mem_db()?, cfg.clone(), false)?;
+        let runner_inst =
+            freedas_session::Runner::new(open_or_mem_db()?, p.clone(), cfg.clone(), Vec::new());
         let preview = runner_inst.preview_prompt(
             project_root,
             cli.agent.as_deref().unwrap_or(&cfg.default_agent),
@@ -738,8 +730,552 @@ fn dispatch_debug_cmd(
     Ok(0)
 }
 
+fn is_sync_db_command(cmd: &Commands) -> bool {
+    matches!(
+        cmd,
+        Commands::Apply { .. }
+            | Commands::Archive { .. }
+            | Commands::Unarchive { .. }
+            | Commands::Delete { .. }
+            | Commands::Session { .. }
+            | Commands::Export { .. }
+            | Commands::Import { .. }
+            | Commands::Stats { .. }
+            | Commands::Sync { .. }
+            | Commands::Router { .. }
+            | Commands::Memory { .. }
+    )
+}
+
+fn dispatch_sync_db_command(
+    cmd: &Commands,
+    p: &Paths,
+    d: &Arc<Db>,
+    project_root: &Path,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    match cmd {
+        Commands::Apply {
+            session_id,
+            check,
+            three_way,
+        } => codex_cmds::run_apply(
+            p,
+            d,
+            project_root,
+            session_id.as_deref(),
+            *check,
+            *three_way,
+        ),
+        Commands::Archive { id } => archive_session_cmd(d, id, true),
+        Commands::Unarchive { id } => archive_session_cmd(d, id, false),
+        Commands::Delete { id, yes: _ } => delete_session_cmd(p, d, id),
+        Commands::Session { command } => match command {
+            crate::SessionCommands::List {
+                all,
+                archived,
+                json,
+            } => {
+                let rows = session_list_rows(d, project_root, *all, *archived)?;
+                if *json {
+                    println!("{}", format_session_list_json(&rows)?);
+                } else {
+                    for s in rows {
+                        let kind = if s.parent_id.is_some() { "sub" } else { "main" };
+                        // Titles carry prompt/API text: drop control chars so an
+                        // ANSI escape cannot move the cursor or fake output.
+                        let title = flat(&s.title);
+                        println!("{}\t{}\t{}\t{}\t{}", s.id, s.status, kind, s.agent, title);
+                    }
+                }
+                Ok(0)
+            }
+            crate::SessionCommands::Archive { id } => archive_session_cmd(d, id, true),
+            crate::SessionCommands::Unarchive { id } => archive_session_cmd(d, id, false),
+            crate::SessionCommands::Delete { id } => delete_session_cmd(p, d, id),
+            crate::SessionCommands::Fork { id, at } => {
+                let pid = d.ensure_project(project_root)?;
+                // Cross-project fork is allowed: it copies the source into the
+                // current project. Only existence is required.
+                if let Some(msg) = check_session(d, id, None)? {
+                    eprintln!("{msg}");
+                    return Ok(2);
+                }
+                let new_id = d.fork_session(&pid, id, at.as_deref())?;
+                println!("{new_id}");
+                Ok(0)
+            }
+            crate::SessionCommands::Rename { id, title } => {
+                let pid = d.ensure_project(project_root)?;
+                if let Some(msg) = check_session(d, id, Some(&pid))? {
+                    eprintln!("{msg}");
+                    return Ok(2);
+                }
+                d.rename_session(id, title)?;
+                println!("renamed {id}");
+                Ok(0)
+            }
+        },
+        Commands::Export {
+            id,
+            unsanitized,
+            output,
+        } => {
+            let text = freedas_db::export_session(
+                d,
+                p,
+                project_root,
+                id.as_deref(),
+                !*unsanitized,
+                "json",
+            )?;
+            if let Some(path) = output {
+                std::fs::write(path, text)?;
+            } else {
+                println!("{text}");
+            }
+            Ok(0)
+        }
+        Commands::Import { file } => {
+            // Session exports can be legitimately large; bound the read so a
+            // pathological file cannot exhaust memory before parsing.
+            const MAX_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
+            let mut text = String::new();
+            use std::io::Read;
+            let fh = std::fs::File::open(file)?;
+            std::io::Read::take(fh, MAX_EXPORT_BYTES).read_to_string(&mut text)?;
+            let v: serde_json::Value = serde_json::from_str(&text)?;
+            let pid = d.ensure_project(project_root)?;
+            let report = d.import_session(&pid, &v)?;
+            println!(
+                "imported session {} from {file} ({} messages, {} parts, {} usage, {} ids remapped)",
+                report.session_id, report.messages, report.parts, report.usage, report.remapped
+            );
+            Ok(0)
+        }
+        Commands::Stats {
+            days,
+            tools,
+            models,
+            project,
+        } => {
+            let project_id = match project.as_deref() {
+                Some(proj) if !proj.is_empty() => {
+                    let root = if std::path::Path::new(proj).is_absolute() {
+                        PathBuf::from(proj)
+                    } else {
+                        project_root.join(proj)
+                    };
+                    Some(d.ensure_project(&root)?)
+                }
+                Some(_) => Some(d.ensure_project(project_root)?),
+                None => None,
+            };
+            if *tools {
+                for t in d.tool_usage_totals(*days, project_id.as_deref())? {
+                    println!(
+                        "{}\tcalls={}\tduration_ms={}",
+                        t.tool, t.calls, t.duration_ms
+                    );
+                }
+                return Ok(0);
+            }
+            // Group by recorded provider/model; `--models` keeps
+            // `freedas/auto` as its own row because that is what was recorded.
+            let totals = d.usage_totals(*days, project_id.as_deref(), None)?;
+            if *models {
+                for t in totals {
+                    println!(
+                        "{}\t{}\tin={}\tout={}\tcost=${:.6}",
+                        flat(&t.provider),
+                        flat(&t.model),
+                        t.input,
+                        t.output,
+                        t.cost
+                    );
+                }
+            } else {
+                for t in totals {
+                    println!(
+                        "{}\t{}\tin={}\tout={}\tcost=${:.4}",
+                        flat(&t.provider),
+                        flat(&t.model),
+                        t.input,
+                        t.output,
+                        t.cost
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Commands::Sync {
+            action,
+            json,
+            dir,
+            memory,
+            global,
+        } => {
+            let root = dir
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| project_root.to_path_buf());
+            if let Some(mem) = memory {
+                // Cap the read itself: parse_memory_import bounds records, but
+                // a multi-GB file would already be in memory by then.
+                const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
+                let text = if mem == "-" {
+                    use std::io::Read;
+                    let mut s = String::new();
+                    std::io::stdin()
+                        .take(MAX_IMPORT_BYTES)
+                        .read_to_string(&mut s)?;
+                    s
+                } else {
+                    use std::io::Read;
+                    let file = std::fs::File::open(mem)?;
+                    let mut s = String::new();
+                    std::io::Read::take(file, MAX_IMPORT_BYTES).read_to_string(&mut s)?;
+                    s
+                };
+                let records = freedas_memory::parse_memory_import(&text);
+                // Project scope by default so an import only affects this project;
+                // `--global` opts into user scope. Every record goes through
+                // `remember`'s gates (length window, secret refusal) and the
+                // parser already capped per-record size and total count.
+                let project_id = if *global {
+                    None
+                } else {
+                    Some(d.ensure_project(&root)?)
+                };
+                let mem = freedas_memory::Memory::new(d.clone(), project_id);
+                let mut imported = 0usize;
+                let mut skipped = 0usize;
+                for (kind, text, created_at) in
+                    records.iter().take(freedas_memory::MAX_IMPORT_RECORDS)
+                {
+                    match mem.remember(kind, text, 0.7) {
+                        Some(id) => {
+                            if let Some(at) = created_at {
+                                let _ = d.set_memory_created_at(&id, *at);
+                            }
+                            imported += 1;
+                        }
+                        None => skipped += 1,
+                    }
+                }
+                println!("imported {imported} memory records (skipped {skipped})");
+                if records.len() >= freedas_memory::MAX_IMPORT_RECORDS {
+                    eprintln!(
+                        "warn: import truncated at {} records",
+                        freedas_memory::MAX_IMPORT_RECORDS
+                    );
+                }
+                if skipped > 0 {
+                    eprintln!(
+                        "warn: skipped {skipped} records outside the length window or containing secrets"
+                    );
+                }
+                return Ok(0);
+            }
+            let apply = match sync_apply(action) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("freedas: {e}");
+                    return Ok(2);
+                }
+            };
+            let entries = freedas_sync::detect(&root);
+            if apply {
+                let (applied, skipped) = freedas_sync::apply(&root)?;
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"applied": applied, "skipped": skipped})
+                    );
+                } else {
+                    println!("synced {applied} entries (skipped {skipped} unchanged)");
+                }
+            } else if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &entries
+                            .iter()
+                            .map(|e| serde_json::json!({
+                                "source": e.source,
+                                "target": e.target,
+                                "kind": e.kind
+                            }))
+                            .collect::<Vec<_>>()
+                    )?
+                );
+            } else {
+                for e in &entries {
+                    println!("{} -> {} ({})", e.source, e.target, e.kind);
+                }
+            }
+            Ok(0)
+        }
+        Commands::Router { command } => {
+            match command {
+                crate::RouterCommands::Explain { last } => {
+                    let pid = d.ensure_project(project_root)?;
+                    let decision = d.last_router_decision(&pid)?;
+                    match (*last, decision) {
+                        (_, Some(meta)) => {
+                            let v: serde_json::Value = serde_json::from_str(&meta)?;
+                            println!("{}", serde_json::to_string_pretty(&v["router"])?);
+                        }
+                        (_, None) => println!("(no router decisions yet)"),
+                    }
+                }
+                crate::RouterCommands::Stats => {
+                    for r in d.router_stats()? {
+                        println!(
+                            "{}\t{}\tattempts={} succ={} fail={} cost=${:.4}",
+                            flat(&r.task_class),
+                            flat(&r.model),
+                            r.attempts,
+                            r.successes,
+                            r.failures,
+                            r.total_cost
+                        );
+                    }
+                }
+            }
+            Ok(0)
+        }
+        Commands::Memory { command } => {
+            // Scoped to the current project unless --global widens it.
+            let mem_scope = |d: &freedas_db::Db,
+                             global: bool|
+             -> Result<Option<String>, Box<dyn std::error::Error>> {
+                if global {
+                    Ok(None)
+                } else {
+                    Ok(Some(d.ensure_project(project_root)?))
+                }
+            };
+            match command {
+                crate::MemoryCommands::List { global } => {
+                    let scope = mem_scope(d, *global)?;
+                    // The id is printed: `memory show` and `memory forget`
+                    // take it, and nothing else prints one.
+                    for (id, kind, text) in d.list_memories(scope.as_deref(), 50)? {
+                        // Distilled model text: redact secrets and drop
+                        // control chars before it reaches the terminal.
+                        println!(
+                            "{id}\t{kind}\t{}",
+                            flat(&freedas_core::redact::redact(&text))
+                        );
+                    }
+                    Ok(0)
+                }
+                crate::MemoryCommands::Show { id, global } => {
+                    match d.get_memory(id)? {
+                        Some((scope, kind, text, confidence, project_id)) => {
+                            let cur = mem_scope(d, *global)?;
+                            if cur.is_some() && scope == "project" && project_id != cur {
+                                return Err(format!(
+                                    "memory {id} belongs to another project; pass --global"
+                                )
+                                .into());
+                            }
+                            println!("{id}\tscope={scope}\tkind={kind}\tconfidence={confidence}");
+                            println!("{}", flat(&freedas_core::redact::redact(&text)));
+                        }
+                        None => println!("memory {id} not found"),
+                    }
+                    Ok(0)
+                }
+                crate::MemoryCommands::Forget { id, global } => {
+                    // Ownership check before delete so one project's CLI
+                    // cannot erase another project's rows.
+                    if let Some((scope, _, _, _, project_id)) = d.get_memory(id)? {
+                        let cur = mem_scope(d, *global)?;
+                        if cur.is_some() && scope == "project" && project_id != cur {
+                            return Err(format!(
+                                "memory {id} belongs to another project; pass --global"
+                            )
+                            .into());
+                        }
+                    }
+                    println!("forgot={}", d.delete_memory(id)?);
+                    Ok(0)
+                }
+                crate::MemoryCommands::Export => {
+                    print!("{}", d.export_memory()?);
+                    Ok(0)
+                }
+            }
+        }
+        _ => unreachable!("guarded by is_sync_db_command"),
+    }
+}
+
+fn handle_agent_cmd(
+    p: &Paths,
+    cfg: &config::Config,
+    project_root: &Path,
+    command: &crate::AgentCommands,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    match command {
+        crate::AgentCommands::List => {
+            for a in freedas_agent::merged_agents(project_root, cfg.trust_project_code) {
+                println!("{}\t{}\t{}", a.id, a.mode, flat(&a.description));
+            }
+            Ok(0)
+        }
+        crate::AgentCommands::Create {
+            global,
+            id,
+            description,
+            mode,
+            model,
+            permission,
+        } => {
+            let dir = if *global {
+                p.config_dir.join("agents")
+            } else {
+                project_root.join(".freedas").join("agents")
+            };
+            if id.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                println!(
+                    "template: {}\npass --id <name> (optionally --description/--mode/--model/--permission) to write it non-interactively",
+                    dir.join("<id>.md").display()
+                );
+                return Ok(0);
+            }
+            let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+            let id = id.clone().unwrap_or_else(|| prompt_line("id", "reviewer"));
+            if id.is_empty() || id.contains("..") || id.starts_with('/') {
+                return Err("agent id must be a relative path".into());
+            }
+            let description = description.clone().unwrap_or_else(|| {
+                if tty {
+                    prompt_line("description", "Review migrations for data loss")
+                } else {
+                    "Review migrations for data loss".into()
+                }
+            });
+            let mode = mode.clone().unwrap_or_else(|| {
+                if tty {
+                    prompt_line("mode (primary|subagent|all)", "primary")
+                } else {
+                    "primary".into()
+                }
+            });
+            let model = model.clone().unwrap_or_else(|| {
+                if tty {
+                    prompt_line("model (blank = inherit)", "")
+                } else {
+                    String::new()
+                }
+            });
+            let mut permission = permission.clone();
+            if permission.is_empty() && tty {
+                let raw = prompt_line(
+                    "permissions (action:resource=effect, comma separated; blank = inherit)",
+                    "",
+                );
+                permission = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            // Frontmatter is `key: value` lines; a newline in any field
+            // would inject extra keys into the generated file.
+            for (name, v) in [
+                ("id", id.as_str()),
+                ("description", description.as_str()),
+                ("mode", mode.as_str()),
+                ("model", model.as_str()),
+            ]
+            .into_iter()
+            .chain(permission.iter().map(|p| ("permission", p.as_str())))
+            {
+                if v.chars().any(|c| c == '\n' || c == '\r') {
+                    return Err(format!("{name} must not contain newlines").into());
+                }
+            }
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join(format!("{id}.md"));
+            if file.exists() {
+                println!("agent already exists: {}", file.display());
+                return Ok(0);
+            }
+            let mut fm = format!("---\ndescription: {description}\nmode: {mode}\n");
+            if !model.trim().is_empty() {
+                fm.push_str(&format!("model: {}\n", model.trim()));
+            }
+            let mut rules = Vec::new();
+            for spec in &permission {
+                let Some((action, rest)) = spec.split_once(':') else {
+                    continue;
+                };
+                let Some((resource, effect)) = rest.split_once('=') else {
+                    continue;
+                };
+                rules.push((action.trim(), resource.trim(), effect.trim()));
+            }
+            if !rules.is_empty() {
+                fm.push_str("permission:\n");
+                for (action, resource, effect) in &rules {
+                    if *resource == "*" {
+                        fm.push_str(&format!("  {action}: {effect}\n"));
+                    } else {
+                        fm.push_str(&format!("  {action}:\n    \"{resource}\": {effect}\n"));
+                    }
+                }
+            }
+            fm.push_str(&format!("---\nYou are the {id} agent. {description}\n"));
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&file, fm)?;
+            println!("created {}", file.display());
+            Ok(0)
+        }
+    }
+}
+
+fn is_sync_subcommand(cmd: &Commands) -> bool {
+    matches!(
+        cmd,
+        Commands::Completion { .. }
+            | Commands::Rules
+            | Commands::Doctor { .. }
+            | Commands::Sandbox { .. }
+            | Commands::Execpolicy { .. }
+            | Commands::Hooks { .. }
+            | Commands::Models { .. }
+            | Commands::Features { .. }
+            | Commands::Debug { .. }
+            | Commands::Logout { .. }
+            | Commands::Agent { .. }
+            | Commands::Login {
+                action: Some(crate::LoginCommands::Status),
+                ..
+            }
+            | Commands::Providers {
+                command: crate::ProvidersCommands::List { .. }
+                    | crate::ProvidersCommands::Logout { .. },
+            }
+    ) || is_sync_db_command(cmd)
+}
+
 fn dispatch_sync_subcommand(
     cli: &Cli,
+    project_root: &Path,
+) -> Option<Result<i32, Box<dyn std::error::Error>>> {
+    let p = paths_ro(project_root.to_path_buf());
+    dispatch_sync_subcommand_with_paths(cli, &p, project_root)
+}
+
+fn dispatch_sync_subcommand_with_paths(
+    cli: &Cli,
+    p: &Paths,
     project_root: &Path,
 ) -> Option<Result<i32, Box<dyn std::error::Error>>> {
     let cmd = cli.command.as_ref()?;
@@ -751,17 +1287,10 @@ fn dispatch_sync_subcommand(
             print!("{RULES}");
             return Some(Ok(0));
         }
-        Commands::Doctor { .. }
-        | Commands::Sandbox { .. }
-        | Commands::Execpolicy { .. }
-        | Commands::Hooks { .. }
-        | Commands::Models { .. }
-        | Commands::Features { .. }
-        | Commands::Debug { .. } => {}
+        other if is_sync_subcommand(other) => {}
         _ => return None,
     }
     Some((|| -> Result<i32, Box<dyn std::error::Error>> {
-        let p = paths_ro(project_root.to_path_buf());
         if let Commands::Features {
             command:
                 crate::FeaturesCommands::Enable { project: false, .. }
@@ -770,16 +1299,16 @@ fn dispatch_sync_subcommand(
         {
             p.ensure_dirs()?;
         }
-        let ((cfg, layers, _), config_err_msg) = load_config_for_command(cli, &p)?;
+        let ((cfg, layers, _), config_err_msg) = load_config_for_command(cli, p)?;
+        if is_sync_db_command(cmd) {
+            p.ensure_dirs()?;
+            let d = Arc::new(db(p)?);
+            return dispatch_sync_db_command(cmd, p, &d, project_root);
+        }
         match cmd {
-            Commands::Doctor { json, summary } => codex_cmds::run_doctor(
-                &p,
-                &cfg,
-                &layers,
-                config_err_msg.as_deref(),
-                *json,
-                *summary,
-            ),
+            Commands::Doctor { json, summary } => {
+                codex_cmds::run_doctor(p, &cfg, &layers, config_err_msg.as_deref(), *json, *summary)
+            }
             Commands::Sandbox {
                 mode,
                 network,
@@ -808,7 +1337,7 @@ fn dispatch_sync_subcommand(
                     json,
                     command,
                 } => codex_cmds::run_execpolicy_check(
-                    &p,
+                    p,
                     cfg.trust_project_code,
                     rules,
                     *json,
@@ -822,13 +1351,13 @@ fn dispatch_sync_subcommand(
                 json,
             } => {
                 if action != "test" {
-                    codex_cmds::run_hooks_sync(&p, &cfg, action, *json)
+                    codex_cmds::run_hooks_sync(p, &cfg, action, *json)
                 } else {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
                     rt.block_on(codex_cmds::run_hooks_cmd(
-                        &p,
+                        p,
                         &cfg,
                         action,
                         event.as_deref(),
@@ -837,7 +1366,7 @@ fn dispatch_sync_subcommand(
                     ))
                 }
             }
-            Commands::Models { json } => handle_models(&p, &cfg, *json),
+            Commands::Models { json } => handle_models(p, &cfg, *json),
             Commands::Features { command } => {
                 let act = match command {
                     crate::FeaturesCommands::List { json } => {
@@ -858,11 +1387,11 @@ fn dispatch_sync_subcommand(
                         }
                     }
                 };
-                codex_cmds::run_features(&p, &cfg, act)
+                codex_cmds::run_features(p, &cfg, act)
             }
             Commands::Debug { what, prompt } => dispatch_debug_cmd(
                 cli,
-                &p,
+                p,
                 project_root,
                 &cfg,
                 &layers,
@@ -870,6 +1399,17 @@ fn dispatch_sync_subcommand(
                 what.as_deref().unwrap_or(""),
                 prompt.as_deref(),
             ),
+            Commands::Login {
+                action: Some(crate::LoginCommands::Status),
+                ..
+            } => handle_login_status(p, &cfg),
+            Commands::Logout { provider } => handle_logout(p, provider.clone()),
+            Commands::Providers { command } => match command {
+                crate::ProvidersCommands::List { json } => handle_providers_list(p, &cfg, *json),
+                crate::ProvidersCommands::Logout { provider } => handle_logout(p, provider.clone()),
+                crate::ProvidersCommands::Login { .. } => unreachable!("async login"),
+            },
+            Commands::Agent { command } => handle_agent_cmd(p, &cfg, project_root, command),
             _ => unreachable!("guarded by subcommand match"),
         }
     })())
@@ -968,37 +1508,27 @@ pub async fn run(
     let ((mut cfg, layers, effective_overrides), _config_err_msg) =
         load_config_for_command(&cli, &p)?;
 
-    // Fast path for non-DB auth/provider commands.
+    // Fast path for async auth/provider login commands (sync status/list/logout
+    // already returned in `dispatch_sync_subcommand`).
     match &cli.command {
         Some(Commands::Login {
             provider,
             with_api_key,
             device_auth,
-            action,
-        }) => match action {
-            Some(crate::LoginCommands::Status) => return handle_login_status(&p, &cfg),
-            None => {
-                return handle_login(&p, &cfg, provider.clone(), *with_api_key, *device_auth).await;
-            }
-        },
-        Some(Commands::Logout { provider }) => {
-            return handle_logout(&p, provider.clone());
+            action: None,
+        }) => {
+            return handle_login(&p, &cfg, provider.clone(), *with_api_key, *device_auth).await;
         }
-        Some(Commands::Providers { command }) => match command {
-            crate::ProvidersCommands::Login {
-                provider,
-                with_api_key,
-                device_auth,
-            } => {
-                return handle_login(&p, &cfg, provider.clone(), *with_api_key, *device_auth).await;
-            }
-            crate::ProvidersCommands::List { json } => {
-                return handle_providers_list(&p, &cfg, *json);
-            }
-            crate::ProvidersCommands::Logout { provider } => {
-                return handle_logout(&p, provider.clone());
-            }
-        },
+        Some(Commands::Providers {
+            command:
+                crate::ProvidersCommands::Login {
+                    provider,
+                    with_api_key,
+                    device_auth,
+                },
+        }) => {
+            return handle_login(&p, &cfg, provider.clone(), *with_api_key, *device_auth).await;
+        }
         _ => {}
     }
 
@@ -1134,21 +1664,34 @@ pub async fn run(
             )
             .await
         }
-        Some(Commands::Apply {
-            session_id,
-            check,
-            three_way,
-        }) => codex_cmds::run_apply(
-            &p,
-            &d,
-            &project_root,
-            session_id.as_deref(),
-            check,
-            three_way,
-        ),
-        Some(Commands::Archive { id }) => archive_session_cmd(&d, &id, true),
-        Some(Commands::Unarchive { id }) => archive_session_cmd(&d, &id, false),
-        Some(Commands::Delete { id, yes: _ }) => delete_session_cmd(&p, &d, &id),
+        Some(
+            Commands::Doctor { .. }
+            | Commands::Sandbox { .. }
+            | Commands::Completion { .. }
+            | Commands::Execpolicy { .. }
+            | Commands::Hooks { .. }
+            | Commands::Rules
+            | Commands::Models { .. }
+            | Commands::Features { .. }
+            | Commands::Debug { .. }
+            | Commands::Login { .. }
+            | Commands::Logout { .. }
+            | Commands::Providers { .. }
+            | Commands::Apply { .. }
+            | Commands::Archive { .. }
+            | Commands::Unarchive { .. }
+            | Commands::Delete { .. }
+            | Commands::Session { .. }
+            | Commands::Export { .. }
+            | Commands::Import { .. }
+            | Commands::Stats { .. }
+            | Commands::Sync { .. }
+            | Commands::Agent { .. }
+            | Commands::Router { .. }
+            | Commands::Memory { .. },
+        ) => {
+            unreachable!("handled before tokio runtime / db open")
+        }
         Some(Commands::Review {
             target,
             format,
@@ -1189,22 +1732,6 @@ pub async fn run(
                 manual,
             })
             .await
-        }
-        Some(
-            Commands::Doctor { .. }
-            | Commands::Sandbox { .. }
-            | Commands::Completion { .. }
-            | Commands::Execpolicy { .. }
-            | Commands::Hooks { .. }
-            | Commands::Rules
-            | Commands::Models { .. }
-            | Commands::Features { .. }
-            | Commands::Debug { .. }
-            | Commands::Login { .. }
-            | Commands::Logout { .. }
-            | Commands::Providers { .. },
-        ) => {
-            unreachable!("handled before db open")
         }
         Some(Commands::Run(run_args)) => {
             let crate::RunArgs {
@@ -1396,357 +1923,6 @@ pub async fn run(
                 }
             }
         }
-        Some(Commands::Session { command }) => match command {
-            crate::SessionCommands::List {
-                all,
-                archived,
-                json,
-            } => {
-                let rows = session_list_rows(&d, &project_root, all, archived)?;
-                if json {
-                    println!("{}", format_session_list_json(&rows)?);
-                } else {
-                    for s in rows {
-                        let kind = if s.parent_id.is_some() { "sub" } else { "main" };
-                        // Titles carry prompt/API text: drop control chars so an
-                        // ANSI escape cannot move the cursor or fake output.
-                        let title = flat(&s.title);
-                        println!("{}\t{}\t{}\t{}\t{}", s.id, s.status, kind, s.agent, title);
-                    }
-                }
-                Ok(0)
-            }
-            crate::SessionCommands::Archive { id } => archive_session_cmd(&d, &id, true),
-            crate::SessionCommands::Unarchive { id } => archive_session_cmd(&d, &id, false),
-            crate::SessionCommands::Delete { id } => delete_session_cmd(&p, &d, &id),
-            crate::SessionCommands::Fork { id, at } => {
-                let pid = d.ensure_project(&project_root)?;
-                // Cross-project fork is allowed: it copies the source into the
-                // current project. Only existence is required.
-                if let Some(msg) = check_session(&d, &id, None)? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                let new_id = d.fork_session(&pid, &id, at.as_deref())?;
-                println!("{}", new_id);
-                Ok(0)
-            }
-            crate::SessionCommands::Rename { id, title } => {
-                let pid = d.ensure_project(&project_root)?;
-                if let Some(msg) = check_session(&d, &id, Some(&pid))? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                d.rename_session(&id, &title)?;
-                println!("renamed {id}");
-                Ok(0)
-            }
-        },
-        Some(Commands::Export {
-            id,
-            unsanitized,
-            output,
-        }) => {
-            let text = freedas_db::export_session(
-                &d,
-                &p,
-                &project_root,
-                id.as_deref(),
-                !unsanitized,
-                "json",
-            )?;
-            if let Some(path) = output {
-                std::fs::write(path, text)?;
-            } else {
-                println!("{text}");
-            }
-            Ok(0)
-        }
-        Some(Commands::Import { file }) => {
-            // Session exports can be legitimately large; bound the read so a
-            // pathological file cannot exhaust memory before parsing.
-            const MAX_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
-            let mut text = String::new();
-            use std::io::Read;
-            let fh = std::fs::File::open(&file)?;
-            std::io::Read::take(fh, MAX_EXPORT_BYTES).read_to_string(&mut text)?;
-            let v: serde_json::Value = serde_json::from_str(&text)?;
-            let pid = d.ensure_project(&project_root)?;
-            let report = d.import_session(&pid, &v)?;
-            println!(
-                "imported session {} from {file} ({} messages, {} parts, {} usage, {} ids remapped)",
-                report.session_id, report.messages, report.parts, report.usage, report.remapped
-            );
-            Ok(0)
-        }
-        Some(Commands::Stats {
-            days,
-            tools,
-            models,
-            project,
-        }) => {
-            let project_id = match project.as_deref() {
-                Some(p) if !p.is_empty() => {
-                    let root = if std::path::Path::new(p).is_absolute() {
-                        PathBuf::from(p)
-                    } else {
-                        project_root.join(p)
-                    };
-                    Some(d.ensure_project(&root)?)
-                }
-                Some(_) => Some(d.ensure_project(&project_root)?),
-                None => None,
-            };
-            if tools {
-                for t in d.tool_usage_totals(days, project_id.as_deref())? {
-                    println!(
-                        "{}\tcalls={}\tduration_ms={}",
-                        t.tool, t.calls, t.duration_ms
-                    );
-                }
-                return Ok(0);
-            }
-            // Group by recorded provider/model; `--models` keeps
-            // `freedas/auto` as its own row because that is what was recorded.
-            let totals = d.usage_totals(days, project_id.as_deref(), None)?;
-            if models {
-                for t in totals {
-                    println!(
-                        "{}\t{}\tin={}\tout={}\tcost=${:.6}",
-                        flat(&t.provider),
-                        flat(&t.model),
-                        t.input,
-                        t.output,
-                        t.cost
-                    );
-                }
-            } else {
-                for t in totals {
-                    println!(
-                        "{}\t{}\tin={}\tout={}\tcost=${:.4}",
-                        flat(&t.provider),
-                        flat(&t.model),
-                        t.input,
-                        t.output,
-                        t.cost
-                    );
-                }
-            }
-            Ok(0)
-        }
-        Some(Commands::Sync {
-            action,
-            json,
-            dir,
-            memory,
-            global,
-        }) => {
-            let root = dir.map(PathBuf::from).unwrap_or(project_root.clone());
-            if let Some(mem) = memory {
-                // Cap the read itself: parse_memory_import bounds records, but
-                // a multi-GB file would already be in memory by then.
-                const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
-                let text = if mem == "-" {
-                    use std::io::Read;
-                    let mut s = String::new();
-                    std::io::stdin()
-                        .take(MAX_IMPORT_BYTES)
-                        .read_to_string(&mut s)?;
-                    s
-                } else {
-                    use std::io::Read;
-                    let file = std::fs::File::open(&mem)?;
-                    let mut s = String::new();
-                    std::io::Read::take(file, MAX_IMPORT_BYTES).read_to_string(&mut s)?;
-                    s
-                };
-                let records = freedas_memory::parse_memory_import(&text);
-                // Project scope by default so an import only affects this project;
-                // `--global` opts into user scope. Every record goes through
-                // `remember`'s gates (length window, secret refusal) and the
-                // parser already capped per-record size and total count.
-                let project_id = if global {
-                    None
-                } else {
-                    Some(d.ensure_project(&root)?)
-                };
-                let mem = freedas_memory::Memory::new(d.clone(), project_id);
-                let mut imported = 0usize;
-                let mut skipped = 0usize;
-                for (kind, text, created_at) in
-                    records.iter().take(freedas_memory::MAX_IMPORT_RECORDS)
-                {
-                    match mem.remember(kind, text, 0.7) {
-                        Some(id) => {
-                            if let Some(at) = created_at {
-                                let _ = d.set_memory_created_at(&id, *at);
-                            }
-                            imported += 1;
-                        }
-                        None => skipped += 1,
-                    }
-                }
-                println!("imported {imported} memory records (skipped {skipped})");
-                if records.len() >= freedas_memory::MAX_IMPORT_RECORDS {
-                    eprintln!(
-                        "warn: import truncated at {} records",
-                        freedas_memory::MAX_IMPORT_RECORDS
-                    );
-                }
-                if skipped > 0 {
-                    eprintln!(
-                        "warn: skipped {skipped} records outside the length window or containing secrets"
-                    );
-                }
-                return Ok(0);
-            }
-            let apply = match sync_apply(&action) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("freedas: {e}");
-                    return Ok(2);
-                }
-            };
-            let entries = freedas_sync::detect(&root);
-            if apply {
-                let (applied, skipped) = freedas_sync::apply(&root)?;
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({"applied": applied, "skipped": skipped})
-                    );
-                } else {
-                    println!("synced {applied} entries (skipped {skipped} unchanged)");
-                }
-            } else if json {
-                println!("{}", serde_json::to_string_pretty(&entries.iter().map(|e| serde_json::json!({"source": e.source, "target": e.target, "kind": e.kind})).collect::<Vec<_>>())?);
-            } else {
-                for e in &entries {
-                    println!("{} -> {} ({})", e.source, e.target, e.kind);
-                }
-            }
-            Ok(0)
-        }
-        Some(Commands::Agent { command }) => match command {
-            crate::AgentCommands::List => {
-                for a in freedas_agent::merged_agents(&project_root, cfg.trust_project_code) {
-                    println!("{}\t{}\t{}", a.id, a.mode, flat(&a.description));
-                }
-                Ok(0)
-            }
-            crate::AgentCommands::Create {
-                global,
-                id,
-                description,
-                mode,
-                model,
-                permission,
-            } => {
-                let dir = if global {
-                    p.config_dir.join("agents")
-                } else {
-                    project_root.join(".freedas").join("agents")
-                };
-                if id.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    println!(
-                        "template: {}\npass --id <name> (optionally --description/--mode/--model/--permission) to write it non-interactively",
-                        dir.join("<id>.md").display()
-                    );
-                    return Ok(0);
-                }
-                let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-                let id = id.unwrap_or_else(|| prompt_line("id", "reviewer"));
-                if id.is_empty() || id.contains("..") || id.starts_with('/') {
-                    return Err("agent id must be a relative path".into());
-                }
-                let description = description.unwrap_or_else(|| {
-                    if tty {
-                        prompt_line("description", "Review migrations for data loss")
-                    } else {
-                        "Review migrations for data loss".into()
-                    }
-                });
-                let mode = mode.unwrap_or_else(|| {
-                    if tty {
-                        prompt_line("mode (primary|subagent|all)", "primary")
-                    } else {
-                        "primary".into()
-                    }
-                });
-                let model = model.unwrap_or_else(|| {
-                    if tty {
-                        prompt_line("model (blank = inherit)", "")
-                    } else {
-                        String::new()
-                    }
-                });
-                let mut permission = permission;
-                if permission.is_empty() && tty {
-                    let raw = prompt_line(
-                        "permissions (action:resource=effect, comma separated; blank = inherit)",
-                        "",
-                    );
-                    permission = raw
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                }
-                // Frontmatter is `key: value` lines; a newline in any field
-                // would inject extra keys into the generated file.
-                for (name, v) in [
-                    ("id", id.as_str()),
-                    ("description", description.as_str()),
-                    ("mode", mode.as_str()),
-                    ("model", model.as_str()),
-                ]
-                .into_iter()
-                .chain(permission.iter().map(|p| ("permission", p.as_str())))
-                {
-                    if v.chars().any(|c| c == '\n' || c == '\r') {
-                        return Err(format!("{name} must not contain newlines").into());
-                    }
-                }
-                std::fs::create_dir_all(&dir)?;
-                let file = dir.join(format!("{id}.md"));
-                if file.exists() {
-                    println!("agent already exists: {}", file.display());
-                    return Ok(0);
-                }
-                let mut fm = format!("---\ndescription: {description}\nmode: {mode}\n");
-                if !model.trim().is_empty() {
-                    fm.push_str(&format!("model: {}\n", model.trim()));
-                }
-                let mut rules = Vec::new();
-                for spec in &permission {
-                    let Some((action, rest)) = spec.split_once(':') else {
-                        continue;
-                    };
-                    let Some((resource, effect)) = rest.split_once('=') else {
-                        continue;
-                    };
-                    rules.push((action.trim(), resource.trim(), effect.trim()));
-                }
-                if !rules.is_empty() {
-                    fm.push_str("permission:\n");
-                    for (action, resource, effect) in &rules {
-                        if *resource == "*" {
-                            fm.push_str(&format!("  {action}: {effect}\n"));
-                        } else {
-                            fm.push_str(&format!("  {action}:\n    \"{resource}\": {effect}\n"));
-                        }
-                    }
-                }
-                fm.push_str(&format!("---\nYou are the {id} agent. {description}\n"));
-                if let Some(parent) = file.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&file, fm)?;
-                println!("created {}", file.display());
-                Ok(0)
-            }
-        },
         Some(Commands::Skill { command }) => match command {
             crate::SkillCommands::List { local, auto } => {
                 if auto {
@@ -2011,49 +2187,19 @@ pub async fn run(
                 };
                 println!("{mark} {id}\t{title}");
             }
-            freedas_server::client::stream_events(&url, |event: serde_json::Value| async move {
-                let kind = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match kind {
-                    "server.lagged" | "server.gap" => println!(
-                        "[warning] the server dropped events; this view may be incomplete"
-                    ),
-                    "message.part.delta" => {
-                        if let Some(t) = event.get("text").and_then(|v| v.as_str()) {
+            let target = target.clone();
+            freedas_server::client::stream_events(&url, move |event: serde_json::Value| {
+                let target = target.clone();
+                async move {
+                    match format_attach_event(&event, target.as_deref()) {
+                        AttachAction::Ignore => {}
+                        AttachAction::Delta(t) => {
                             use std::io::Write;
                             print!("{t}");
                             let _ = std::io::stdout().flush();
                         }
+                        AttachAction::Line(line) => println!("{line}"),
                     }
-                    "message.part.updated" => {
-                        if let Some(t) = event.get("text").and_then(|v| v.as_str())
-                            && !t.is_empty()
-                        {
-                            println!("\n{t}");
-                        }
-                    }
-                    "permission.asked" => println!(
-                        "[permission] {} {} - parked; answer via the web UI or POST /session/{{id}}/permission",
-                        flat(event.get("action").and_then(|v| v.as_str()).unwrap_or("")),
-                        flat(event.get("resource").and_then(|v| v.as_str()).unwrap_or(""))
-                    ),
-                    "session.marker" => {
-                        if let Some(m) = event.get("marker").and_then(|v| v.as_str()) {
-                            println!("[{}]", flat(m));
-                        }
-                    }
-                    "tool.result" => {
-                        if event.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                            println!(
-                                "[tool failed] {}: {}",
-                                flat(event.get("tool").and_then(|v| v.as_str()).unwrap_or("tool")),
-                                event.get("output").and_then(|v| v.as_str()).unwrap_or("")
-                            );
-                        }
-                    }
-                    "session.completed" | "session.error" | "session.idle" | "session.stopped" => {
-                        println!("[{kind}]")
-                    }
-                    _ => {}
                 }
             })
             .await
@@ -2253,99 +2399,6 @@ pub async fn run(
                 }
             }
         }
-        Some(Commands::Router { command }) => {
-            match command {
-                crate::RouterCommands::Explain { last } => {
-                    let pid = d.ensure_project(&project_root)?;
-                    let decision = d.last_router_decision(&pid)?;
-                    match (last, decision) {
-                        (_, Some(meta)) => {
-                            let v: serde_json::Value = serde_json::from_str(&meta)?;
-                            println!("{}", serde_json::to_string_pretty(&v["router"])?);
-                        }
-                        (_, None) => println!("(no router decisions yet)"),
-                    }
-                }
-                crate::RouterCommands::Stats => {
-                    for r in d.router_stats()? {
-                        println!(
-                            "{}\t{}\tattempts={} succ={} fail={} cost=${:.4}",
-                            flat(&r.task_class),
-                            flat(&r.model),
-                            r.attempts,
-                            r.successes,
-                            r.failures,
-                            r.total_cost
-                        );
-                    }
-                }
-            }
-            Ok(0)
-        }
-        Some(Commands::Memory { command }) => {
-            // Scoped to the current project unless --global widens it.
-            let mem_scope = |d: &freedas_db::Db,
-                             global: bool|
-             -> Result<Option<String>, Box<dyn std::error::Error>> {
-                if global {
-                    Ok(None)
-                } else {
-                    Ok(Some(d.ensure_project(&project_root)?))
-                }
-            };
-            match command {
-                crate::MemoryCommands::List { global } => {
-                    let scope = mem_scope(&d, global)?;
-                    // The id is printed: `memory show` and `memory forget`
-                    // take it, and nothing else prints one.
-                    for (id, kind, text) in d.list_memories(scope.as_deref(), 50)? {
-                        // Distilled model text: redact secrets and drop
-                        // control chars before it reaches the terminal.
-                        println!(
-                            "{id}\t{kind}\t{}",
-                            flat(&freedas_core::redact::redact(&text))
-                        );
-                    }
-                    Ok(0)
-                }
-                crate::MemoryCommands::Show { id, global } => {
-                    match d.get_memory(&id)? {
-                        Some((scope, kind, text, confidence, project_id)) => {
-                            let cur = mem_scope(&d, global)?;
-                            if cur.is_some() && scope == "project" && project_id != cur {
-                                return Err(format!(
-                                    "memory {id} belongs to another project; pass --global"
-                                )
-                                .into());
-                            }
-                            println!("{id}\tscope={scope}\tkind={kind}\tconfidence={confidence}");
-                            println!("{}", flat(&freedas_core::redact::redact(&text)));
-                        }
-                        None => println!("memory {id} not found"),
-                    }
-                    Ok(0)
-                }
-                crate::MemoryCommands::Forget { id, global } => {
-                    // Ownership check before delete so one project's CLI
-                    // cannot erase another project's rows.
-                    if let Some((scope, _, _, _, project_id)) = d.get_memory(&id)? {
-                        let cur = mem_scope(&d, global)?;
-                        if cur.is_some() && scope == "project" && project_id != cur {
-                            return Err(format!(
-                                "memory {id} belongs to another project; pass --global"
-                            )
-                            .into());
-                        }
-                    }
-                    println!("forgot={}", d.delete_memory(&id)?);
-                    Ok(0)
-                }
-                crate::MemoryCommands::Export => {
-                    print!("{}", d.export_memory()?);
-                    Ok(0)
-                }
-            }
-        }
         Some(Commands::Bench { command }) => match command {
             crate::BenchCommands::Run {
                 suite,
@@ -2428,7 +2481,7 @@ pub async fn run(
                             dest
                         };
                         // Run the agent on the task.
-                        let bench_runner = freedas_session::Runner::with_builtin_catalog(
+                        let bench_runner = freedas_session::Runner::with_configured_catalog(
                             d.clone(),
                             p.clone(),
                             bench_cfg.clone(),
@@ -3710,8 +3763,7 @@ async fn execute_headless_run(
     }
     let agent_name = agent.unwrap_or_else(|| cfg.default_agent.clone());
     let req_model = model.or_else(|| cli.model.clone());
-    let (oss_model, use_configured_catalog) = match apply_oss_provider(cli, p, cfg, req_model).await
-    {
+    let (oss_model, _) = match apply_oss_provider(cli, p, cfg, req_model).await {
         Ok(pair) => pair,
         Err(e) => {
             let msg = e.to_string();
@@ -3759,7 +3811,7 @@ async fn execute_headless_run(
         cfg.ignore_rules = true;
     }
 
-    let runner_inst = runner(p, d.clone(), cfg.clone(), use_configured_catalog)?;
+    let runner_inst = runner(p, d.clone(), cfg.clone())?;
     let run = runner_inst
         .run_task_opts(
             freedas_session::RunOpts {
@@ -4081,8 +4133,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
     };
     let (auto, manual) = permission_flags(auto, manual, cfg.permission_mode);
     let req_model = model.or_else(|| cli.model.clone());
-    let (oss_model, use_configured_catalog) = match apply_oss_provider(cli, p, cfg, req_model).await
-    {
+    let (oss_model, _) = match apply_oss_provider(cli, p, cfg, req_model).await {
         Ok(pair) => pair,
         Err(e) => {
             let msg = e.to_string();
@@ -4123,7 +4174,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
     }
 
     let use_color = should_color(color, std::io::IsTerminal::is_terminal(&std::io::stderr()));
-    let runner_inst = runner(p, review_db.clone(), cfg.clone(), use_configured_catalog)?;
+    let runner_inst = runner(p, review_db.clone(), cfg.clone())?;
     let res = runner_inst
         .run_task_opts(
             freedas_session::RunOpts {
@@ -5293,8 +5344,97 @@ fn classify_attach_event(event: &serde_json::Value, session_id: &str) -> AttachE
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AttachAction {
+    Ignore,
+    Delta(String),
+    Line(String),
+}
+
+fn format_attach_event(event: &serde_json::Value, target: Option<&str>) -> AttachAction {
+    if let Some(tid) = target {
+        match classify_attach_event(event, tid) {
+            AttachEvent::Ignore => return AttachAction::Ignore,
+            AttachEvent::Gap => {
+                return AttachAction::Line(
+                    "[warning] the server dropped events; this view may be incomplete".into(),
+                );
+            }
+            AttachEvent::Session => {}
+        }
+    }
+    let kind = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "server.lagged" | "server.gap" => AttachAction::Line(
+            "[warning] the server dropped events; this view may be incomplete".into(),
+        ),
+        "message.part.delta" => match event.get("text").and_then(|v| v.as_str()) {
+            Some(t) if !t.is_empty() => AttachAction::Delta(t.to_string()),
+            _ => AttachAction::Ignore,
+        },
+        "message.part.updated" => match event.get("text").and_then(|v| v.as_str()) {
+            Some(t) if !t.is_empty() => AttachAction::Line(format!("\n{t}")),
+            _ => AttachAction::Ignore,
+        },
+        "permission.asked" => {
+            let sid = event
+                .get("sessionID")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("{id}");
+            let perm = event
+                .get("permissionID")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("{perm}");
+            AttachAction::Line(format!(
+                "[permission] {} {} - parked; answer via the web UI or POST /session/{}/permissions/{}",
+                flat(event.get("action").and_then(|v| v.as_str()).unwrap_or("")),
+                flat(event.get("resource").and_then(|v| v.as_str()).unwrap_or("")),
+                flat(sid),
+                flat(perm),
+            ))
+        }
+        "session.marker" => match event.get("marker").and_then(|v| v.as_str()) {
+            Some(m) => AttachAction::Line(format!("[{}]", flat(m))),
+            None => AttachAction::Ignore,
+        },
+        "tool.result" => {
+            if event.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                AttachAction::Line(format!(
+                    "[tool failed] {}: {}",
+                    flat(event.get("tool").and_then(|v| v.as_str()).unwrap_or("tool")),
+                    event.get("output").and_then(|v| v.as_str()).unwrap_or("")
+                ))
+            } else {
+                AttachAction::Ignore
+            }
+        }
+        "session.completed" | "session.error" | "session.idle" | "session.stopped" => {
+            AttachAction::Line(format!("[{kind}]"))
+        }
+        _ => AttachAction::Ignore,
+    }
+}
+
 /// Run one prompt against a server and stream its events until idle.
 async fn attach_run(opts: AttachRun) -> Result<i32, Box<dyn std::error::Error>> {
+    let interactive_tty = !opts.auto && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    attach_run_inner(opts, interactive_tty).await
+}
+
+fn parse_attach_permission_answer(input: &str) -> &'static str {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => "once",
+        "a" | "always" => "always",
+        _ => "reject",
+    }
+}
+
+async fn attach_run_inner(
+    opts: AttachRun,
+    interactive_tty: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
     if opts.format != "json" && opts.format != "text" {
         eprintln!("freedas: --format must be json or text");
         return Ok(2);
@@ -5413,6 +5553,7 @@ async fn attach_run(opts: AttachRun) -> Result<i32, Box<dyn std::error::Error>> 
     // dropped mid-run and the transcript below is truncated, not finished.
     let mut saw_idle = false;
     let mut prompt_finished = false;
+    let mut saw_live_perm_events = false;
     'outer: loop {
         // The server sends SSE keep-alives; a silent connection is dead.
         let chunk = tokio::select! {
@@ -5508,6 +5649,90 @@ async fn attach_run(opts: AttachRun) -> Result<i32, Box<dyn std::error::Error>> 
                                 .collect();
                         }
                     }
+                    "permission.asked" => {
+                        saw_live_perm_events = true;
+                        let perm_id = event
+                            .get("permissionID")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let action = event
+                            .get("action")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("permission")
+                            .to_string();
+                        let resource = event
+                            .get("resource")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if perm_id.is_empty() {
+                            prompt_task.abort();
+                            let msg = format!(
+                                "attach: permission asked ({} {}) without permissionID",
+                                flat(&action),
+                                flat(&resource)
+                            );
+                            if json_mode {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "type": "session.error",
+                                        "sessionID": session_id,
+                                        "error": msg,
+                                    })
+                                );
+                            }
+                            return Err(msg.into());
+                        }
+                        let response = if interactive_tty && !opts.auto {
+                            let act = flat(&action);
+                            let res = flat(&resource);
+                            tokio::task::spawn_blocking(move || {
+                                use std::io::{BufRead, Write};
+                                eprint!("Allow {act} {res}? [y/a/n] ");
+                                let _ = std::io::stderr().flush();
+                                let mut line = String::new();
+                                let _ = std::io::stdin().lock().read_line(&mut line);
+                                parse_attach_permission_answer(&line)
+                            })
+                            .await
+                            .unwrap_or("reject")
+                        } else {
+                            "reject"
+                        };
+                        let perm_url = format!("{base}/session/{session_id}/permissions/{perm_id}");
+                        if let Err(err) = freedas_server::client::request(
+                            &client,
+                            &perm_url,
+                            "POST",
+                            Some(&serde_json::json!({"response": response})),
+                        )
+                        .await
+                        {
+                            prompt_task.abort();
+                            let msg = format!(
+                                "attach: permission asked ({} {}): {}",
+                                flat(&action),
+                                flat(&resource),
+                                scrub_url(&err, &base)
+                            );
+                            if json_mode {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "type": "session.error",
+                                        "sessionID": session_id,
+                                        "error": msg,
+                                    })
+                                );
+                            }
+                            return Err(msg.into());
+                        }
+                    }
+                    "permission.replied" => {
+                        saw_live_perm_events = true;
+                    }
                     "session.error" => {
                         prompt_task.abort();
                         return Err(format!(
@@ -5600,20 +5825,22 @@ async fn attach_run(opts: AttachRun) -> Result<i32, Box<dyn std::error::Error>> 
     for (i, b) in blocked.iter().enumerate() {
         let (action, resource) = b.split_once(": ").unwrap_or(("permission", b.as_str()));
         if json_mode {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "type": "permission.asked", "sessionID": session_id,
-                    "permissionID": format!("perm_{i}"), "action": action, "resource": resource,
-                })
-            );
-            println!(
-                "{}",
-                serde_json::json!({
-                    "type": "permission.replied", "sessionID": session_id,
-                    "permissionID": format!("perm_{i}"), "response": "reject",
-                })
-            );
+            if !saw_live_perm_events {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "permission.asked", "sessionID": session_id,
+                        "permissionID": format!("perm_{i}"), "action": action, "resource": resource,
+                    })
+                );
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "permission.replied", "sessionID": session_id,
+                        "permissionID": format!("perm_{i}"), "response": "reject",
+                    })
+                );
+            }
         } else {
             eprintln!("auto-rejecting {b}");
         }
@@ -7199,6 +7426,390 @@ mod tests {
                 .unwrap(),
                 0
             );
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn attach_format_filters_by_target_and_prints_permissions_route() {
+        let ours_delta = serde_json::json!({
+            "type": "message.part.delta",
+            "sessionID": "ses_target",
+            "text": "hi"
+        });
+        let other_delta = serde_json::json!({
+            "type": "message.part.delta",
+            "sessionID": "ses_other",
+            "text": "leak"
+        });
+        let other_idle = serde_json::json!({
+            "type": "session.idle",
+            "sessionID": "ses_other"
+        });
+        let lagged = serde_json::json!({"type": "server.lagged", "dropped": 2});
+
+        assert_eq!(
+            format_attach_event(&ours_delta, Some("ses_target")),
+            AttachAction::Delta("hi".into())
+        );
+        assert_eq!(
+            format_attach_event(&other_delta, Some("ses_target")),
+            AttachAction::Ignore
+        );
+        assert_eq!(
+            format_attach_event(&other_idle, Some("ses_target")),
+            AttachAction::Ignore
+        );
+        assert!(matches!(
+            format_attach_event(&lagged, Some("ses_target")),
+            AttachAction::Line(line) if line.contains("dropped events")
+        ));
+        assert_eq!(
+            format_attach_event(&other_delta, None),
+            AttachAction::Delta("leak".into())
+        );
+
+        let perm = serde_json::json!({
+            "type": "permission.asked",
+            "sessionID": "ses_target",
+            "permissionID": "perm_42",
+            "action": "bash",
+            "resource": "git push"
+        });
+        assert_eq!(
+            format_attach_event(&perm, Some("ses_target")),
+            AttachAction::Line(
+                "[permission] bash git push - parked; answer via the web UI or POST /session/ses_target/permissions/perm_42".into()
+            )
+        );
+        let perm_generic = serde_json::json!({
+            "type": "permission.asked",
+            "action": "read",
+            "resource": ".env"
+        });
+        assert_eq!(
+            format_attach_event(&perm_generic, None),
+            AttachAction::Line(
+                "[permission] read .env - parked; answer via the web UI or POST /session/{id}/permissions/{perm}".into()
+            )
+        );
+    }
+
+    #[test]
+    fn attach_run_handles_permission_asked_without_hanging() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            async fn run_mock_attach_server(
+                reject_perm_endpoint: bool,
+            ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let seen_reqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let log = seen_reqs.clone();
+                let (sse_tx, _) = tokio::sync::broadcast::channel::<String>(16);
+
+                tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = listener.accept().await {
+                        let log = log.clone();
+                        let sse_tx = sse_tx.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 8192];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                            let first_line = raw.lines().next().unwrap_or("").to_string();
+                            log.lock().unwrap().push(first_line.clone());
+
+                            if first_line.starts_with("GET /session/ses_perm ") {
+                                let body = r#"{"id":"ses_perm"}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if first_line.starts_with("GET /event ") {
+                                let mut sse_rx = sse_tx.subscribe();
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\ndata: {\"type\":\"server.connected\"}\n\n",
+                                    )
+                                    .await;
+                                while let Ok(ev) = sse_rx.recv().await {
+                                    let close = ev.contains("session.idle");
+                                    if sock.write_all(ev.as_bytes()).await.is_err() || close {
+                                        break;
+                                    }
+                                }
+                            } else if first_line.starts_with("POST /session/ses_perm/message ") {
+                                let body = r#"{"accepted":true}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                                let _ = sse_tx.send(
+                                    "data: {\"type\":\"permission.asked\",\"sessionID\":\"ses_perm\",\"permissionID\":\"perm_1\",\"action\":\"bash\",\"resource\":\"git push\"}\n\n".into(),
+                                );
+                            } else if first_line
+                                .starts_with("POST /session/ses_perm/permissions/perm_1 ")
+                            {
+                                if reject_perm_endpoint {
+                                    let body = r#"{"error":"permission endpoint unavailable"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let body = r#"{"ok":true}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                    let _ = sse_tx.send(
+                                        "data: {\"type\":\"permission.replied\",\"sessionID\":\"ses_perm\",\"permissionID\":\"perm_1\",\"response\":\"reject\"}\n\n\
+                                         data: {\"type\":\"message.part.updated\",\"sessionID\":\"ses_perm\",\"text\":\"blocked\",\"completed\":true,\"blocked\":[\"bash: git push\"]}\n\n\
+                                         data: {\"type\":\"session.idle\",\"sessionID\":\"ses_perm\"}\n\n".into(),
+                                    );
+                                }
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                            }
+                        });
+                    }
+                });
+                (format!("http://{addr}"), seen_reqs)
+            }
+
+            assert_eq!(parse_attach_permission_answer("y"), "once");
+            assert_eq!(parse_attach_permission_answer("yes\n"), "once");
+            assert_eq!(parse_attach_permission_answer("a"), "always");
+            assert_eq!(parse_attach_permission_answer("n"), "reject");
+
+            let (base_ok, reqs_ok) = run_mock_attach_server(false).await;
+            let code = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                attach_run_inner(
+                    AttachRun {
+                        base: base_ok,
+                        task: "run git push".into(),
+                        session: Some("ses_perm".into()),
+                        resume_latest: false,
+                        fork: false,
+                        auto: false,
+                        manual: false,
+                        format: "text".into(),
+                        output_last_message: None,
+                        title: None,
+                        agent: None,
+                        model: None,
+                        variant: None,
+                    },
+                    false,
+                ),
+            )
+            .await
+            .expect("attach_run must not hang 300s")
+            .expect("attach_run should finish with blocked exit 3");
+            assert_eq!(code, 3);
+            assert!(
+                reqs_ok
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.starts_with("POST /session/ses_perm/permissions/perm_1 "))
+            );
+
+            let (base_err, _) = run_mock_attach_server(true).await;
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                attach_run_inner(
+                    AttachRun {
+                        base: base_err,
+                        task: "run git push".into(),
+                        session: Some("ses_perm".into()),
+                        resume_latest: false,
+                        fork: false,
+                        auto: false,
+                        manual: false,
+                        format: "text".into(),
+                        output_last_message: None,
+                        title: None,
+                        agent: None,
+                        model: None,
+                        variant: None,
+                    },
+                    false,
+                ),
+            )
+            .await
+            .expect("attach_run error path must not hang 300s")
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("permission asked"), "{err}");
+        });
+    }
+
+    #[test]
+    fn headless_runner_uses_configured_catalog_for_custom_providers_without_oss() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = temp_dir("headless-custom-catalog");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let d = Arc::new(Db::open(&p.db_path()).unwrap());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mock_url = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"headless-custom-ok\"},\"finish_reason\":null}]}\n\n\
+                                data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\n\
+                                data: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}/v1")
+        });
+
+        let mut cfg = config::Config::default();
+        cfg.router.mode = "auto".into();
+        cfg.providers.insert(
+            "custommock".into(),
+            CustomProviderConfig {
+                base_url: mock_url,
+                wire_api: "chat".into(),
+                env_key: None,
+                headers: Default::default(),
+                models: vec!["m1".into()],
+            },
+        );
+        let r = runner(&p, d.clone(), cfg.clone()).unwrap();
+        let entry = r
+            .catalog()
+            .iter()
+            .find(|m| m.full_id() == "custommock/m1")
+            .expect("custommock/m1 in configured headless catalog");
+        assert_eq!(entry.context, 128_000);
+
+        let cli = Cli::parse_from(["freedas", "run", "--skip-git-repo-check", "--auto", "hi"]);
+        let rc = rt
+            .block_on(execute_headless_run(HeadlessRunParams {
+                cli: &cli,
+                p: &p,
+                d: &d,
+                cfg: &mut cfg,
+                project_root: root,
+                task: Some("hi".into()),
+                file: Vec::new(),
+                image: Vec::new(),
+                output_schema: None,
+                output_last_message: None,
+                ephemeral: true,
+                skip_git_repo_check: true,
+                ignore_rules: false,
+                attach: None,
+                title: None,
+                run_worktree: None,
+                continue_: false,
+                session: None,
+                fork: false,
+                explicit_session_id: None,
+                fresh_override: None,
+                agent: None,
+                model: None,
+                variant: None,
+                auto: true,
+                bypass: false,
+                manual: false,
+                format: "json".into(),
+                color: "never".into(),
+            }))
+            .unwrap();
+        assert_eq!(rc, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sync_subcommands_dispatch_before_tokio_runtime() {
+        let dir = temp_dir("sync-dispatch");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let d = Db::open(&p.db_path()).unwrap();
+        let pid = d.ensure_project(&root).unwrap();
+        let sid = d.create_session(&pid, "build", "sync check", None).unwrap();
+        drop(d);
+
+        for args in [
+            vec!["freedas", "providers", "list", "--json"],
+            vec!["freedas", "login", "status"],
+            vec!["freedas", "logout"],
+            vec!["freedas", "session", "list", "--json"],
+            vec!["freedas", "stats"],
+            vec!["freedas", "export", &sid],
+            vec!["freedas", "memory", "list"],
+            vec!["freedas", "router", "stats"],
+            vec!["freedas", "agent", "list"],
+        ] {
+            let cli = Cli::parse_from(&args);
+            let cmd = cli.command.as_ref().unwrap();
+            assert!(is_sync_subcommand(cmd), "expected sync for {args:?}");
+            let res = dispatch_sync_subcommand_with_paths(&cli, &p, &root);
+            assert!(res.is_some(), "expected sync dispatch for {args:?}");
+            let code = res.unwrap().unwrap();
+            let expected = if args == ["freedas", "login", "status"] {
+                1
+            } else {
+                0
+            };
+            assert_eq!(code, expected, "unexpected exit for {args:?}");
+        }
+
+        for async_args in [
+            vec!["freedas", "login"],
+            vec!["freedas", "providers", "login"],
+            vec!["freedas", "run", "hello"],
+            vec!["freedas", "serve"],
+            vec!["freedas", "attach", "http://127.0.0.1:4096"],
+        ] {
+            let cli = Cli::parse_from(&async_args);
+            let cmd = cli.command.as_ref().unwrap();
+            assert!(
+                !is_sync_subcommand(cmd),
+                "expected async for {async_args:?}"
+            );
+            assert!(dispatch_sync_subcommand_with_paths(&cli, &p, &root).is_none());
         }
 
         std::fs::remove_dir_all(&dir).ok();

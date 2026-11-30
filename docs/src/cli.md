@@ -167,7 +167,9 @@ freedas execpolicy check --json -- git push --force
 ## `freedas attach <url>`
 
 Connect a live read-only transcript view to a running `freedas serve`.
-`-c`/`-S`/`--session` picks the target session.
+`-c`/`-S`/`--session` picks the target session and filters SSE events strictly
+to that session; `permission.asked` events print a `POST /session/{id}/permissions/{perm}`
+route hint (while `freedas run --attach` handles permission prompts directly).
 
 ## `freedas pr <number>`
 
@@ -237,8 +239,10 @@ See [Import and sync](./import-sync.md).
 
 ## `freedas models [--json]`
 
-List catalog models the current credentials can actually call (provider
-enabled and key present).
+List catalog models the current configuration and credentials can actually call
+(active credentialed providers, configured `providers.<name>.models`, pinned
+`model`/`small_model`, custom session-history models, and local Ollama/LM Studio
+models).
 
 ## `freedas providers <command>`
 
@@ -312,9 +316,10 @@ not count toward the summary.
 
 Print resolved paths (`config`, `data`, `state`, `cache`, `bin`, `project`, `db`,
 `logs`, `snapshots`, `worktrees`, `plans`) and `sandbox` backend status.
-Sub-targets: `debug db` prints the SQLite path, `debug config` prints the global
-config path, `debug layers` prints JSON config layers and effective settings,
-and `debug prompt [prompt]` prints JSON prompt assembly preview.
+Sub-targets: `debug db` prints the SQLite path even on broken config;
+`debug config`, `debug layers`, and `debug prompt [prompt]` enforce config
+validation (exiting 1 on broken JSONC or `--strict-config` errors) and support
+global flags such as `--agent <id>`.
 
 ## `freedas upgrade [version]`
 

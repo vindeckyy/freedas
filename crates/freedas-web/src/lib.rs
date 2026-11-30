@@ -50,15 +50,20 @@ pub fn index_html_gz() -> &'static [u8] {
     INDEX_HTML_GZ
 }
 
-/// Decompress the embedded gzip SPA HTML on demand for non-gzip clients.
-pub fn index_html_decompressed() -> String {
-    use std::io::Read;
-    let mut decoder = flate2::read::GzDecoder::new(INDEX_HTML_GZ);
-    let mut out = String::new();
-    decoder
-        .read_to_string(&mut out)
-        .expect("embedded index.html.gz is valid gzipped UTF-8");
-    out
+/// Decompress the embedded gzip SPA HTML once and cache it for non-gzip clients.
+pub fn index_html_decompressed() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            use std::io::Read;
+            let mut decoder = flate2::read::GzDecoder::new(INDEX_HTML_GZ);
+            let mut out = String::new();
+            decoder
+                .read_to_string(&mut out)
+                .expect("embedded index.html.gz is valid gzipped UTF-8");
+            out
+        })
+        .as_str()
 }
 
 #[cfg(test)]
@@ -1135,6 +1140,46 @@ function runSpa() {
   assert(JSON.parse(clearMsgPost.body).text.includes("Fresh step") && JSON.parse(clearMsgPost.body).collab_mode === "default",
     "Clear & implement must send plan text in default mode");
 
+  // message.part.updated followed by session.idle must reload messages once (on session.idle)
+  // and background-session message.part.updated + session.idle must reload sessions once.
+  mdSpa.state.current = "ses_1";
+  const dedupMark = copyApiCalls.length;
+  await mdSpa.handleSseMessage(JSON.stringify({
+    type: "message.part.updated",
+    sessionID: "ses_1",
+    text: "Final reply",
+    completed: true,
+  }));
+  await mdSpa.handleSseMessage(JSON.stringify({
+    type: "session.idle",
+    sessionID: "ses_1",
+  }));
+  const msgGetsAfterActiveTurn = copyApiCalls
+    .slice(dedupMark)
+    .filter((c) => c.url === "/session/ses_1/message" && (c.method || "GET") === "GET");
+  assert(
+    msgGetsAfterActiveTurn.length === 1,
+    `expected 1 loadMessages call across message.part.updated + session.idle, got ${msgGetsAfterActiveTurn.length}`
+  );
+  const bgMark = copyApiCalls.length;
+  await mdSpa.handleSseMessage(JSON.stringify({
+    type: "message.part.updated",
+    sessionID: "ses_bg",
+    text: "Background reply",
+    completed: true,
+  }));
+  await mdSpa.handleSseMessage(JSON.stringify({
+    type: "session.idle",
+    sessionID: "ses_bg",
+  }));
+  const bgSessionGets = copyApiCalls
+    .slice(bgMark)
+    .filter((c) => c.url.startsWith("/session?") && (c.method || "GET") === "GET");
+  assert(
+    bgSessionGets.length === 1,
+    `expected 1 loadSessions call across background message.part.updated + session.idle, got ${bgSessionGets.length}`
+  );
+
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
   else delete globalThis.navigator;
   globalThis.fetch = origFetch;
@@ -1184,7 +1229,10 @@ function runSpa() {
             INDEX_HTML.len()
         );
         assert_eq!(index_html_gz(), INDEX_HTML_GZ);
-        assert_eq!(index_html_decompressed(), INDEX_HTML);
+        let first = index_html_decompressed();
+        let second = index_html_decompressed();
+        assert_eq!(first, INDEX_HTML);
+        assert!(std::ptr::eq(first, second));
     }
 
     #[test]
