@@ -824,7 +824,7 @@ fn configured_catalog_from_status(
 }
 
 fn has_header_ignore_ascii_case(headers: &BTreeMap<String, String>, target: &str) -> bool {
-    headers.keys().any(|k| k.eq_ignore_ascii_case(target))
+    crate::has_header_ignore_ascii_case(headers.keys().map(String::as_str), target)
 }
 
 async fn fetch_models_endpoint(
@@ -1064,6 +1064,7 @@ mod tests {
     const TEST_ENV_VARS: &[&str] = &[
         "FREEDAS_TEST_PROVIDER",
         "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
         "OPENAI_CODEX_API_KEY",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_OAUTH_TOKEN",

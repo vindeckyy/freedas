@@ -6,8 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     BoxStream, ChatEvent, ChatRequest, ModelRef, Provider, ProviderError, SseHandler,
-    estimate_input_tokens, http_client, is_loopback_url, missing_auth_message, send_with_retry_for,
-    sse_stream, truncate_body, usage_cost,
+    estimate_input_tokens, http_client, is_loopback_url, missing_auth_message, normalize_v1_base,
+    send_with_retry_for, sse_stream, truncate_body, usage_cost,
 };
 
 pub struct OpenAiResponses {
@@ -22,7 +22,7 @@ pub struct OpenAiResponses {
 impl OpenAiResponses {
     pub fn new(base_url: &str, api_key: Option<String>) -> Self {
         Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: normalize_v1_base(base_url),
             api_key,
             client: http_client(),
             headers: Vec::new(),

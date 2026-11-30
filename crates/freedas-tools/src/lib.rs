@@ -1347,7 +1347,7 @@ impl Tool for Read {
         "read"
     }
     fn description(&self) -> &str {
-        "Read file with line ranges"
+        "Read file"
     }
     fn schema(&self) -> Value {
         json!({
@@ -3761,14 +3761,14 @@ impl Tool for LspTool {
         "lsp"
     }
     fn description(&self) -> &str {
-        "Query LSP"
+        "Query LSP (1-based)"
     }
     fn schema(&self) -> Value {
         json!({"type":"object","properties":{
             "operation":{"type":"string","enum":["diagnostics","hover","definition"]},
             "path":{"type":"string"},
-            "line":{"type":"integer","description":"1-based line"},
-            "col":{"type":"integer","description":"1-based column"}
+            "line":{"type":"integer"},
+            "col":{"type":"integer"}
         },"required":["operation","path"]})
     }
     fn permission_action(&self) -> &str {

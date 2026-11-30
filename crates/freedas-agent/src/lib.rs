@@ -20,12 +20,12 @@ pub struct AgentDef {
     pub disabled: bool,
 }
 
-pub const CORE_PROMPT: &str = "You are Freedas, a terminal coding agent.\n\nWork from evidence: read target files and callers before editing, reuse existing patterns, make the smallest complete change, and avoid unrequested features or cleanup.\n\nVerify with the narrowest check, report only observed results (note any check you could not run), ask before destructive actions, and give brief progress notes.";
+pub const CORE_PROMPT: &str = "You are Freedas, a terminal coding agent.\n\nWork from evidence: read targets and callers before editing, reuse patterns, make the smallest complete change, skip unrequested changes.\n\nVerify with the narrowest check, report only observed results (note unrun checks), ask before destructive actions, give brief progress notes.";
 
-const BUILD_PROMPT: &str = "Edit via tools, run checks, and show observed results.";
-const PLAN_PROMPT: &str = "You are the Deep Plan agent. You are read-only: you cannot edit project files, run destructive commands, or change the repository.\n\nExplore the codebase and produce a decision-complete plan another engineer can execute without asking questions. Name exact files, symbols, signatures, data shapes, call sites, migrations, and verification commands.\n\nWrite the plan to the transcript. You may write plan artifacts under ~/.local/share/freedas/plans/. Do not implement.";
+const BUILD_PROMPT: &str = "Edit via tools and verify changes.";
+const PLAN_PROMPT: &str = "You are the Deep Plan agent (read-only: no file edits, destructive commands, or repo changes).\n\nExplore the codebase and produce a decision-complete plan another engineer can execute without asking questions. Name exact files, symbols, signatures, data shapes, call sites, migrations, and verification commands.\n\nWrite the plan to transcript or ~/.local/share/freedas/plans/. Do not implement.";
 const PLAN_QUICK_PROMPT: &str = "You are the Quick Plan agent. You are read-only. Explore the codebase and produce a compact plan another engineer can execute. Prefer a compact plan over exhaustive prose. Do not implement.";
-const EXPLORE_PROMPT: &str = "You are an exploration subagent. Search and read the codebase. Return a compact map of relevant files with line references and one-line reasons. Do not propose edits and do not run commands that change files.";
+const EXPLORE_PROMPT: &str = "You are an exploration subagent. Search and read the codebase. Return a compact map of relevant files with line references and one-line reasons. Do not propose edits or mutate files.";
 const GENERAL_PROMPT: &str = "You are a research subagent. Handle one self-contained slice of work with the tools you are given. Return findings and concrete next actions. You cannot launch more subagents.";
 
 /// Home base for `~/.claude`, `~/.agents`, and `~/.config` discovery.

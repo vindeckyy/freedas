@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, session_id TEXT NOT NU
 CREATE INDEX IF NOT EXISTS messages_session_created ON messages(session_id, created_at);
 CREATE TABLE IF NOT EXISTS parts (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, idx INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(message_id, idx));
 CREATE INDEX IF NOT EXISTS parts_session_kind ON parts(session_id, kind);
+CREATE INDEX IF NOT EXISTS idx_parts_session_msg ON parts(session_id, message_id, idx);
 CREATE TABLE IF NOT EXISTS permissions (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE, action TEXT NOT NULL, resource TEXT NOT NULL, effect TEXT NOT NULL, scope TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS todos (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL, PRIMARY KEY(session_id, id));
 CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message_id TEXT NOT NULL, commit_sha TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, session_id TEXT NOT NU
 CREATE INDEX IF NOT EXISTS messages_session_created ON messages(session_id, created_at);
 CREATE TABLE IF NOT EXISTS parts (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, idx INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(message_id, idx));
 CREATE INDEX IF NOT EXISTS parts_session_kind ON parts(session_id, kind);
+CREATE INDEX IF NOT EXISTS idx_parts_session_msg ON parts(session_id, message_id, idx);
 CREATE TABLE IF NOT EXISTS permissions (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE, action TEXT NOT NULL, resource TEXT NOT NULL, effect TEXT NOT NULL, scope TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS todos (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL, PRIMARY KEY(session_id, id));
 CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message_id TEXT NOT NULL, commit_sha TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -115,7 +117,26 @@ CREATE INDEX IF NOT EXISTS prompt_history_cwd_created ON prompt_history(cwd, cre
 /// are checked and added via `ALTER TABLE` during migration.
 const SCHEMA_V4_SESSIONS: &str = "
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_parts_session_msg ON parts(session_id, message_id, idx);
 ";
+
+fn ensure_parts_session_msg_index(conn: &Connection) -> Result<()> {
+    let has_idx: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_parts_session_msg'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_idx {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_parts_session_msg ON parts(session_id, message_id, idx)",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -133,6 +154,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         )));
     }
     if version == 4 {
+        ensure_parts_session_msg_index(conn)?;
         return Ok(());
     }
     if version == 0 {
@@ -3368,5 +3390,40 @@ mod tests {
         assert!(m1_parts[2].data.contains("two"));
         assert_eq!(grouped[&m2].len(), 1);
         assert!(grouped[&m2][0].data.contains("reply"));
+    }
+
+    #[test]
+    fn list_parts_for_session_uses_composite_index_without_temp_sort_and_backfills_v4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(BASE_SCHEMA).unwrap();
+            conn.execute("DROP INDEX idx_parts_session_msg", [])
+                .unwrap();
+            conn.pragma_update(None, "user_version", 4).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let conn = db.lock();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT message_id, id, idx, kind, data, created_at \
+                 FROM parts WHERE session_id = ?1 ORDER BY message_id, idx",
+            )
+            .unwrap();
+        let details: Vec<String> = stmt
+            .query_map(params!["ses_1"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let joined = details.join(" | ");
+        assert!(
+            joined.contains("idx_parts_session_msg"),
+            "expected idx_parts_session_msg in query plan: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "expected no temp sort in query plan: {joined}"
+        );
     }
 }

@@ -436,20 +436,7 @@ fn provider_for_model_config_inner(
     let canonical = credentials::normalize_provider_id(provider_id);
     match canonical {
         "anthropic" => {
-            let base = if let Ok(raw) = std::env::var("ANTHROPIC_BASE_URL") {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    "https://api.anthropic.com/v1".to_string()
-                } else {
-                    let normalized = normalize_v1_base(trimmed);
-                    if !endpoint_url_ok(&normalized) {
-                        return None;
-                    }
-                    normalized
-                }
-            } else {
-                "https://api.anthropic.com/v1".to_string()
-            };
+            let base = resolve_env_v1_base("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")?;
             let require_key = !is_loopback_url(&base);
             Some(std::sync::Arc::new(
                 anthropic::Anthropic::with_base_url(&base, key).with_required_auth(require_key),
@@ -470,26 +457,34 @@ fn provider_for_model_config_inner(
                 .with_provider_auth("opencode-zen", true),
         )),
         "openai" => {
+            let base = resolve_env_v1_base("OPENAI_BASE_URL", "https://api.openai.com/v1")?;
             let env_responses = std::env::var("FREEDAS_OPENAI_WIRE_API")
                 .map(|v| v.eq_ignore_ascii_case("responses"))
                 .unwrap_or(false);
             let codex_model = model_id.is_some_and(|id| id.to_ascii_lowercase().contains("codex"));
             if env_responses || codex_model {
-                Some(std::sync::Arc::new(
-                    responses::OpenAiResponses::new("https://api.openai.com/v1", key)
-                        .with_required_auth("openai"),
-                ))
+                let client = responses::OpenAiResponses::new(&base, key);
+                Some(std::sync::Arc::new(if is_loopback_url(&base) {
+                    client
+                } else {
+                    client.with_required_auth("openai")
+                }))
             } else {
                 Some(std::sync::Arc::new(
-                    openai_compatible::OpenAiCompatible::new("https://api.openai.com/v1", key)
+                    openai_compatible::OpenAiCompatible::new(&base, key)
                         .with_provider_auth("openai", true),
                 ))
             }
         }
-        "openai-responses" => Some(std::sync::Arc::new(
-            responses::OpenAiResponses::new("https://api.openai.com/v1", key)
-                .with_required_auth("openai"),
-        )),
+        "openai-responses" => {
+            let base = resolve_env_v1_base("OPENAI_BASE_URL", "https://api.openai.com/v1")?;
+            let client = responses::OpenAiResponses::new(&base, key);
+            Some(std::sync::Arc::new(if is_loopback_url(&base) {
+                client
+            } else {
+                client.with_required_auth("openai")
+            }))
+        }
         "openai-codex" => {
             let env_base = std::env::var("OPENAI_CODEX_BASE_URL")
                 .ok()
@@ -918,6 +913,49 @@ pub fn normalize_v1_base(url: &str) -> String {
     }
 }
 
+fn has_explicit_version_path(url: &str) -> bool {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let Some((_, path)) = after_scheme.split_once('/') else {
+        return false;
+    };
+    let last = path.rsplit('/').next().unwrap_or("");
+    let Some(digits) = last.strip_prefix('v') else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn normalize_openai_compat_base(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    if has_explicit_version_path(trimmed) {
+        trimmed.to_string()
+    } else {
+        normalize_v1_base(trimmed)
+    }
+}
+
+fn resolve_env_v1_base(env_var: &str, default_base: &str) -> Option<String> {
+    let Ok(raw) = std::env::var(env_var) else {
+        return Some(default_base.to_string());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(default_base.to_string());
+    }
+    let normalized = normalize_v1_base(trimmed);
+    if !endpoint_url_ok(&normalized) {
+        return None;
+    }
+    Some(normalized)
+}
+
+pub(crate) fn has_header_ignore_ascii_case<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    target: &str,
+) -> bool {
+    names.into_iter().any(|k| k.eq_ignore_ascii_case(target))
+}
+
 /// Incremental SSE parser for one provider stream.
 pub(crate) trait SseHandler: Send {
     fn event(&mut self, data: &str) -> Vec<Result<ChatEvent, ProviderError>>;
@@ -1216,7 +1254,7 @@ pub mod openai_compatible {
     impl OpenAiCompatible {
         pub fn new(base_url: &str, api_key: Option<String>) -> Self {
             Self {
-                base_url: base_url.trim_end_matches('/').to_string(),
+                base_url: normalize_openai_compat_base(base_url),
                 api_key,
                 client: http_client(),
                 headers: Vec::new(),
@@ -2232,20 +2270,42 @@ pub mod anthropic {
                 output_bytes: 0,
                 finished: false,
             };
+            let has_version = has_header_ignore_ascii_case(
+                self.headers.iter().map(|(k, _)| k.as_str()),
+                "anthropic-version",
+            );
+            let has_auth = has_header_ignore_ascii_case(
+                self.headers.iter().map(|(k, _)| k.as_str()),
+                "authorization",
+            );
+            let has_api_key = has_header_ignore_ascii_case(
+                self.headers.iter().map(|(k, _)| k.as_str()),
+                "x-api-key",
+            );
+            let has_beta = has_header_ignore_ascii_case(
+                self.headers.iter().map(|(k, _)| k.as_str()),
+                "anthropic-beta",
+            );
             let is_oauth = api_key.is_some_and(|k| k.starts_with("sk-ant-oat"));
             let resp = send_with_retry_for(&cancel, Some(provider_hint), || {
                 let mut req = self
                     .client
                     .post(&url)
-                    .header("content-type", "application/json")
-                    .header("anthropic-version", "2023-06-01");
+                    .header("content-type", "application/json");
+                if !has_version {
+                    req = req.header("anthropic-version", "2023-06-01");
+                }
                 if let Some(k) = api_key {
-                    req = if is_oauth {
-                        req.bearer_auth(k)
-                            .header("anthropic-beta", "oauth-2025-04-20")
-                    } else {
-                        req.header("x-api-key", k)
-                    };
+                    if is_oauth {
+                        if !has_auth {
+                            req = req.bearer_auth(k);
+                        }
+                        if !has_beta {
+                            req = req.header("anthropic-beta", "oauth-2025-04-20");
+                        }
+                    } else if !has_api_key && !has_auth {
+                        req = req.header("x-api-key", k);
+                    }
                 }
                 for (name, value) in &self.headers {
                     req = req.header(name.as_str(), value.as_str());
@@ -3976,5 +4036,211 @@ mod tests {
             }
         }
         assert_eq!(collected, "ab");
+    }
+
+    #[tokio::test]
+    async fn openai_base_url_env_and_v1_normalization_route_consistently() {
+        let server = MockServer::start().await;
+        let chat_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"chat-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let resp_sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"resp-ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n";
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "gpt-4o"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(chat_sse))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(sse(resp_sse))
+            .mount(&server)
+            .await;
+
+        let (p_chat, p_resp, p_codex) = {
+            let _lock = crate::test_env::LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let env =
+                crate::test_env::EnvGuard::clear(&["OPENAI_BASE_URL", "FREEDAS_OPENAI_WIRE_API"]);
+
+            // Non-loopback plain http:// must be rejected.
+            env.set("OPENAI_BASE_URL", "http://example.com");
+            assert!(
+                provider_for_config(
+                    "openai",
+                    Some("sk-test".into()),
+                    "http://127.0.0.1:8081/v1",
+                    None
+                )
+                .is_none()
+            );
+            assert!(
+                provider_for_config(
+                    "openai-responses",
+                    Some("sk-test".into()),
+                    "http://127.0.0.1:8081/v1",
+                    None
+                )
+                .is_none()
+            );
+
+            // Bare loopback URI (no /v1 suffix) normalizes to /v1 and allows keyless loopback use.
+            env.set("OPENAI_BASE_URL", &server.uri());
+            let chat = provider_for_config("openai", None, "http://127.0.0.1:8081/v1", None)
+                .expect("loopback openai");
+            let resp =
+                provider_for_config("openai-responses", None, "http://127.0.0.1:8081/v1", None)
+                    .expect("loopback openai-responses");
+            let codex = provider_for_model_config(
+                "openai",
+                "gpt-5.3-codex",
+                None,
+                "http://127.0.0.1:8081/v1",
+                None,
+            )
+            .expect("loopback codex model");
+            (chat, resp, codex)
+        };
+
+        assert_eq!(p_chat.models().await.unwrap(), vec!["gpt-4o"]);
+        assert_eq!(p_resp.models().await.unwrap(), vec!["gpt-4o"]);
+
+        let mut s_chat = p_chat
+            .stream(request("openai", "gpt-4o"), CancellationToken::new())
+            .await
+            .unwrap();
+        let mut chat_txt = String::new();
+        while let Some(ev) = s_chat.next().await {
+            if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                chat_txt.push_str(&t);
+            }
+        }
+        assert_eq!(chat_txt, "chat-ok");
+
+        for (prov, label) in [(p_resp, "openai-responses"), (p_codex, "openai")] {
+            let mut s = prov
+                .stream(request(label, "gpt-5.3-codex"), CancellationToken::new())
+                .await
+                .unwrap();
+            let mut out = String::new();
+            while let Some(ev) = s.next().await {
+                if let ChatEvent::TextDelta(t) = ev.unwrap() {
+                    out.push_str(&t);
+                }
+            }
+            assert_eq!(out, "resp-ok");
+        }
+
+        // Direct constructors without /v1 also normalize /v1 for models/responses/chat,
+        // while preserving explicit versioned paths like /v2 and /v4.
+        let direct_resp = responses::OpenAiResponses::new(&server.uri(), Some("sk".into()));
+        assert_eq!(direct_resp.base_url, format!("{}/v1", server.uri()));
+        assert_eq!(direct_resp.models().await.unwrap(), vec!["gpt-4o"]);
+
+        let direct_compat =
+            openai_compatible::OpenAiCompatible::new(&server.uri(), Some("sk".into()));
+        assert_eq!(direct_compat.base_url, format!("{}/v1", server.uri()));
+        assert_eq!(direct_compat.models().await.unwrap(), vec!["gpt-4o"]);
+
+        let v4 = openai_compatible::OpenAiCompatible::new(
+            "https://api.z.ai/api/coding/paas/v4",
+            Some("sk".into()),
+        );
+        assert_eq!(v4.base_url, "https://api.z.ai/api/coding/paas/v4");
+        let v2 = openai_compatible::OpenAiCompatible::new(
+            "https://qianfan.baidubce.com/v2",
+            Some("sk".into()),
+        );
+        assert_eq!(v2.base_url, "https://qianfan.baidubce.com/v2");
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_deduplicates_custom_headers_case_insensitively() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(sse_body))
+            .mount(&server)
+            .await;
+
+        // 1. Custom Anthropic-Version + X-Api-Key override defaults without duplicate headers.
+        let mut client =
+            anthropic::Anthropic::with_base_url(&server.uri(), Some("sk-ant-default".into()));
+        client.headers = vec![
+            ("Anthropic-Version".into(), "2024-06-01".into()),
+            ("X-Api-Key".into(), "sk-custom-override".into()),
+        ];
+        let mut s1 = client
+            .stream(
+                request("anthropic", "claude-sonnet-4-5"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        while s1.next().await.is_some() {}
+
+        // 2. Custom Authorization skips default x-api-key; OAuth skips default authorization/beta when supplied.
+        let mut oauth_client =
+            anthropic::Anthropic::with_base_url(&server.uri(), Some("sk-ant-oat-default".into()));
+        oauth_client.headers = vec![
+            ("AUTHORIZATION".into(), "Bearer custom-oauth".into()),
+            ("Anthropic-Beta".into(), "custom-beta-1".into()),
+        ];
+        let mut s2 = oauth_client
+            .stream(
+                request("anthropic", "claude-sonnet-4-5"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        while s2.next().await.is_some() {}
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+
+        let versions_0: Vec<&str> = received[0]
+            .headers
+            .get_all("anthropic-version")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(versions_0, vec!["2024-06-01"]);
+
+        let keys_0: Vec<&str> = received[0]
+            .headers
+            .get_all("x-api-key")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(keys_0, vec!["sk-custom-override"]);
+
+        let auths_1: Vec<&str> = received[1]
+            .headers
+            .get_all("authorization")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(auths_1, vec!["Bearer custom-oauth"]);
+        let betas_1: Vec<&str> = received[1]
+            .headers
+            .get_all("anthropic-beta")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(betas_1, vec!["custom-beta-1"]);
+        assert_eq!(received[1].headers.get_all("x-api-key").iter().count(), 0);
     }
 }

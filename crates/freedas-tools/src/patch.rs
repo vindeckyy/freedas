@@ -26,7 +26,7 @@ impl Tool for PatchTool {
         "patch"
     }
     fn description(&self) -> &str {
-        "Apply a unified diff"
+        "Apply unified diff"
     }
     fn schema(&self) -> Value {
         json!({
@@ -145,13 +145,13 @@ impl Tool for ApplyPatchTool {
         "apply_patch"
     }
     fn description(&self) -> &str {
-        "Apply a patch"
+        "Apply *** Begin/End Patch"
     }
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "patch": {"type": "string", "description": "*** Begin Patch...End Patch"}
+                "patch": {"type": "string"}
             },
             "required": ["patch"]
         })
