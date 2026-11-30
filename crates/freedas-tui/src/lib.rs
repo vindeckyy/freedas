@@ -11,7 +11,9 @@ mod clipboard;
 mod composer;
 mod config_panel;
 mod diff_render;
+mod hyperlinks;
 mod markdown;
+mod notify;
 mod onboarding;
 mod paste;
 mod popup;
@@ -1702,7 +1704,7 @@ fn one_line(text: &str, max: usize) -> String {
 fn help_lines(commands: &[SlashCommand]) -> Vec<String> {
     let mut out = vec![
         "session: /new /sessions /rename /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /search /editor /image /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /status /debug /debug-config /changelog /help /exit".to_string(),
-        "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /sandbox /variants /mcps /hooks /ps /stop /login /logout /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
+        "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /approvals /sandbox /variants /mcps /hooks /ps /stop /login /logout /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
         "review: /review /standards-review /standards-audit /ui-review /ui-audit /quick-plan /deep-plan".to_string(),
         "keys: Enter submit (or steer while running) · !<cmd> shell · Shift/Alt+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down multiline or history · PgUp/PgDn scroll · Tab agent/queue · Shift+Tab Default/Plan mode · ? shortcuts".to_string(),
         "keys: Ctrl+R/Ctrl+S history search · Ctrl+F transcript search · Ctrl+T transcript · Ctrl+G editor · Ctrl+Y copy last · Alt+R raw view · Ctrl+V/Alt+V paste image · /vim modal keys".to_string(),
@@ -1795,7 +1797,11 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
             "choose the model and reasoning level (alias: models)",
         ),
         ("models", "alias for /model"),
-        ("permissions", "choose how tool permissions ask"),
+        (
+            "permissions",
+            "choose how tool permissions ask (alias: approvals)",
+        ),
+        ("approvals", "alias for /permissions"),
         (
             "sandbox",
             "inspect or change sandbox policy (read-only, workspace-write, full-access)",
@@ -2112,6 +2118,260 @@ fn mcp_state_label(state: &str) -> &str {
     }
 }
 
+fn mcp_auth_hint(paths: &Paths, name: &str, cfg: &freedas_core::config::McpServerConfig) -> String {
+    if cfg.url.is_some() {
+        if freedas_mcp::credential_for(paths, name).is_some() {
+            "http | auth: stored credential".to_string()
+        } else if cfg.oauth {
+            "http | auth: oauth (freedas mcp auth)".to_string()
+        } else if cfg
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization"))
+        {
+            "http | auth: header".to_string()
+        } else {
+            "http | auth: none".to_string()
+        }
+    } else if cfg.command.is_some() {
+        if cfg.environment.is_empty() {
+            "stdio | auth: local env".to_string()
+        } else {
+            format!("stdio | auth: {} env var(s)", cfg.environment.len())
+        }
+    } else {
+        "unconfigured".to_string()
+    }
+}
+
+fn mcp_detail_summary(
+    paths: &Paths,
+    name: &str,
+    cfg: &freedas_core::config::McpServerConfig,
+    status: &freedas_mcp::ServerStatus,
+    session_disabled: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if session_disabled && status.state != "disabled" {
+        parts.push("session: off".to_string());
+    }
+    parts.push(mcp_auth_hint(paths, name, cfg));
+    let tools_text = status
+        .tools
+        .map(|n| format!("tools: {n}"))
+        .unwrap_or_else(|| "tools: pending".to_string());
+    parts.push(tools_text);
+    if let Some(prompts) = status.prompts {
+        parts.push(format!("prompts: {prompts}"));
+    }
+    if let Some(err) = &status.error {
+        parts.push(format!("err: {}", one_line(err, 44)));
+    }
+    parts.join(" | ")
+}
+
+fn agent_model_summary(a: &freedas_agent::AgentDef, effective_default: Option<&str>) -> String {
+    match a.model.as_deref() {
+        Some(explicit) => explicit.to_string(),
+        None => match effective_default {
+            Some(m) => format!("inherit ({m})"),
+            None => "auto".to_string(),
+        },
+    }
+}
+
+fn agent_permission_summary(a: &freedas_agent::AgentDef) -> String {
+    if a.permissions.is_empty() {
+        return "default".to_string();
+    }
+    let (mut allow, mut ask, mut deny) = (0usize, 0usize, 0usize);
+    let mut read_only = false;
+    for r in &a.permissions {
+        match r.effect.as_str() {
+            "allow" => allow += 1,
+            "ask" => ask += 1,
+            "deny" => {
+                deny += 1;
+                if r.action == "edit" && r.resource == "*" {
+                    read_only = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if read_only {
+        parts.push("read-only".to_string());
+    }
+    if allow > 0 {
+        parts.push(format!("allow:{allow}"));
+    }
+    if ask > 0 {
+        parts.push(format!("ask:{ask}"));
+    }
+    if deny > 0 {
+        parts.push(format!("deny:{deny}"));
+    }
+    if parts.is_empty() {
+        format!("{} rule(s)", a.permissions.len())
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_agent_summary(a: &freedas_agent::AgentDef, effective_default: Option<&str>) -> String {
+    format!(
+        "model={} | perms={} | {}",
+        agent_model_summary(a, effective_default),
+        agent_permission_summary(a),
+        a.description
+    )
+}
+
+fn git_review_branches(root: &std::path::Path) -> Vec<popup::Row> {
+    let Ok(out) = std::process::Command::new("git")
+        .args([
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)\t%(HEAD)\t%(objectname:short)\t%(contents:subject)",
+            "refs/heads",
+            "refs/remotes",
+        ])
+        .current_dir(root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut preferred = Vec::new();
+    let mut others = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.splitn(4, '\t');
+        let Some(refname) = fields.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if refname == "HEAD" || refname.ends_with("/HEAD") {
+            continue;
+        }
+        let head = fields.next().unwrap_or("").trim() == "*";
+        let sha = fields.next().unwrap_or("").trim();
+        let subj = fields.next().unwrap_or("").trim();
+        let display = if head {
+            format!("{refname} (current)")
+        } else {
+            refname.to_string()
+        };
+        let detail = if subj.is_empty() {
+            sha.to_string()
+        } else {
+            format!("{sha} · {}", one_line(subj, 48))
+        };
+        let row = popup::detailed_row(refname, display, detail, refname);
+        if matches!(refname, "main" | "master" | "origin/main" | "origin/master") {
+            preferred.push(row);
+        } else {
+            others.push(row);
+        }
+    }
+    preferred.extend(others);
+    preferred.truncate(40);
+    preferred
+}
+
+fn git_review_commits(root: &std::path::Path) -> Vec<popup::Row> {
+    let Ok(out) = std::process::Command::new("git")
+        .args(["log", "-n", "25", "--no-decorate", "--format=%h\t%s"])
+        .current_dir(root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (sha, subj) = line.split_once('\t')?;
+            let sha = sha.trim();
+            if sha.is_empty() {
+                return None;
+            }
+            let detail = one_line(subj.trim(), 56);
+            let key = format!("{sha} {}", subj.trim());
+            Some(popup::detailed_row(key, sha, detail, sha))
+        })
+        .collect()
+}
+
+fn open_review_picker(kind: popup::Kind, root: &std::path::Path) -> popup::Picker {
+    match kind {
+        popup::Kind::Review => popup::Picker::new(
+            popup::Kind::Review,
+            "Review Target",
+            vec![
+                popup::detailed_row(
+                    "uncommitted changes",
+                    "Uncommitted changes",
+                    "staged, unstaged, and untracked changes",
+                    "__uncommitted__",
+                ),
+                popup::detailed_row(
+                    "against base branch diff",
+                    "Against base branch (diff)",
+                    "compare HEAD against a chosen base branch",
+                    "__branch__",
+                ),
+                popup::detailed_row(
+                    "commit revision",
+                    "Commit / revision",
+                    "review a specific commit or git revision",
+                    "__commit__",
+                ),
+                popup::detailed_row(
+                    "custom review instructions",
+                    "Custom review instructions",
+                    "enter custom focus instructions for the reviewer",
+                    "__custom__",
+                ),
+            ],
+        ),
+        popup::Kind::ReviewBranch => {
+            let mut p = popup::Picker::new(
+                popup::Kind::ReviewBranch,
+                "Review: Base branch",
+                git_review_branches(root),
+            );
+            p.empty_message = Some("No branches found; type a branch or ref name and press Enter.");
+            p
+        }
+        popup::Kind::ReviewCommit => {
+            let mut p = popup::Picker::new(
+                popup::Kind::ReviewCommit,
+                "Review: Commit / revision",
+                git_review_commits(root),
+            );
+            p.empty_message = Some("No commits found; type a revision or PR # and press Enter.");
+            p
+        }
+        popup::Kind::ReviewCustom => {
+            let mut p = popup::Picker::new(
+                popup::Kind::ReviewCustom,
+                "Review: Custom instructions",
+                Vec::new(),
+            );
+            p.empty_message = Some(
+                "Type review focus instructions above (e.g. \"audit auth checks\"), then press Enter.",
+            );
+            p
+        }
+        _ => unreachable!("non-review picker kind"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_picker(
     kind: popup::Kind,
@@ -2186,16 +2446,18 @@ fn open_picker(
             picker
         }
         popup::Kind::Agents => {
+            let default_model = active_model.or(cfg.model.as_deref());
             let mut picker = popup::Picker::new(
                 kind,
                 "Agents",
                 primary_agents(root, cfg.trust_project_code)
                     .into_iter()
                     .map(|a| {
+                        let detail = format_agent_summary(&a, default_model);
                         popup::detailed_row(
                             a.id.clone(),
                             format!("{} [{}]", a.id, a.mode),
-                            a.description,
+                            detail,
                             a.id,
                         )
                     })
@@ -2205,17 +2467,23 @@ fn open_picker(
             picker
         }
         popup::Kind::Mcp => {
-            let statuses = freedas_mcp::status_from_config(cfg);
+            let statuses = freedas_mcp::status_from_config_with_paths(paths, cfg);
             let mut active_values = std::collections::BTreeSet::new();
             let rows = statuses
                 .into_iter()
                 .map(|s| {
-                    let off = s.state == "disabled" || disabled.iter().any(|d| d == &s.name);
+                    let session_off = disabled.iter().any(|d| d == &s.name);
+                    let off = s.state == "disabled" || session_off;
                     if !off {
                         active_values.insert(s.name.clone());
                     }
                     let state_label = mcp_state_label(&s.state);
-                    popup::row(
+                    let detail = cfg
+                        .mcp
+                        .get(&s.name)
+                        .map(|srv| mcp_detail_summary(paths, &s.name, srv, &s, session_off))
+                        .unwrap_or_default();
+                    popup::detailed_row(
                         s.name.clone(),
                         format!(
                             "{} · {}{}",
@@ -2223,6 +2491,7 @@ fn open_picker(
                             state_label,
                             if off { " (off)" } else { "" }
                         ),
+                        detail,
                         s.name,
                     )
                 })
@@ -2233,6 +2502,10 @@ fn open_picker(
                 Some("No MCP servers configured. Add one with: freedas mcp add <name> -- <cmd>");
             picker
         }
+        popup::Kind::Review
+        | popup::Kind::ReviewBranch
+        | popup::Kind::ReviewCommit
+        | popup::Kind::ReviewCustom => open_review_picker(kind, root),
     }
 }
 
@@ -2642,11 +2915,61 @@ fn markdown_export(db: &Db, session_id: &str) -> String {
     out
 }
 
+const IDLE_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
 fn relay_state(paths: &Paths) -> serde_json::Value {
     std::fs::read_to_string(paths.state_dir.join("relay.json"))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| serde_json::json!({"running": false}))
+}
+
+#[derive(Debug, Default)]
+struct RelayStateCache {
+    checked: bool,
+    exists: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    running: bool,
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl RelayStateCache {
+    fn is_running(&mut self, paths: &Paths) -> bool {
+        let path = paths.state_dir.join("relay.json");
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                self.checked = true;
+                self.exists = false;
+                self.len = 0;
+                self.modified = None;
+                self.running = false;
+                return false;
+            }
+        };
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if self.checked && self.exists && self.len == len && self.modified == modified {
+            return self.running;
+        }
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        self.checked = true;
+        self.exists = true;
+        self.len = len;
+        self.modified = modified;
+        self.running = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v["running"].as_bool())
+            .unwrap_or(false);
+        self.running
+    }
 }
 
 /// Write one dotted key to the global config and reload it with the active
@@ -3168,6 +3491,23 @@ fn attach_images_to_composer(
     added
 }
 
+fn is_image_slash_command_paste(composer: &Composer, normalized: &str) -> bool {
+    if normalized.contains('\n') {
+        return false;
+    }
+    let before = composer.text_before_cursor();
+    if before.contains('\n') {
+        return false;
+    }
+    let mut combined = String::with_capacity(before.len() + normalized.len());
+    combined.push_str(before);
+    combined.push_str(normalized);
+    matches!(
+        combined.trim_start().strip_prefix("/image"),
+        Some(rest) if rest.starts_with(char::is_whitespace)
+    )
+}
+
 /// Insert pasted text into `composer`, extracting local image paths as `[Image #N]`
 /// chips and collapsing >=10-line or >=1000-char pastes into placeholders.
 fn apply_pasted_text(
@@ -3178,26 +3518,69 @@ fn apply_pasted_text(
     transcript: &mut Transcript,
 ) {
     let normalized = paste::normalize_pasted_text(raw);
-    let (images, remaining) = paste::extract_pasted_image_paths(&normalized);
-    if !images.is_empty() {
-        let total = images.len();
-        let added = attach_images_to_composer(composer, attached_images, images);
-        if added > 0 {
-            transcript.push(format!("attached {added} image(s)"));
+    if !is_image_slash_command_paste(composer, &normalized) {
+        let (images, remaining) = paste::extract_pasted_image_paths(&normalized);
+        if !images.is_empty() {
+            let total = images.len();
+            let added = attach_images_to_composer(composer, attached_images, images);
+            if added > 0 {
+                transcript.push(format!("attached {added} image(s)"));
+            }
+            if added < total {
+                transcript.push(format!(
+                    "image limit reached (max {}): skipped {} image(s)",
+                    freedas_provider::MAX_IMAGE_COUNT,
+                    total - added
+                ));
+            }
         }
-        if added < total {
-            transcript.push(format!(
-                "image limit reached (max {}): skipped {} image(s)",
-                freedas_provider::MAX_IMAGE_COUNT,
-                total - added
-            ));
+        if remaining.is_empty() {
+            return;
         }
-    }
-    if remaining.is_empty() {
+        let inserted = large_pastes.collapse_if_large(&remaining, composer.text());
+        composer.insert_str(&inserted);
         return;
     }
-    let inserted = large_pastes.collapse_if_large(&remaining, composer.text());
+    let inserted = large_pastes.collapse_if_large(&normalized, composer.text());
     composer.insert_str(&inserted);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_paste_burst_char(
+    paste_burst: &mut paste::PasteBurst,
+    ch: char,
+    now: Instant,
+    composer: &mut Composer,
+    large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut AttachedImageStore,
+    transcript: &mut Transcript,
+    shell_mode: &mut bool,
+) -> bool {
+    match paste_burst.on_char(ch, now) {
+        paste::BurstAction::EmitChar(c) => {
+            composer.insert_char(c);
+            *shell_mode = composer.text().starts_with('!');
+            true
+        }
+        paste::BurstAction::RetroCapture { retro_chars } => {
+            composer.take_chars_before_cursor(retro_chars);
+            *shell_mode = composer.text().starts_with('!');
+            true
+        }
+        paste::BurstAction::Buffered => false,
+        paste::BurstAction::FlushAndEmit { flushed, ch } => {
+            apply_pasted_text(
+                &flushed,
+                composer,
+                large_pastes,
+                attached_images,
+                transcript,
+            );
+            composer.insert_char(ch);
+            *shell_mode = composer.text().starts_with('!');
+            true
+        }
+    }
 }
 
 fn extract_at_mentions(text: &str) -> Vec<String> {
@@ -3339,6 +3722,7 @@ fn canonical_slash_arg_cmd(cmd: &str) -> &str {
         "variant" | "variants" => "variants",
         "agent" | "agents" => "agent",
         "mcp" | "mcps" => "mcp",
+        "permissions" | "approvals" => "permissions",
         "sessions" | "resume" | "fork" | "archive" | "unarchive" | "delete" => "sessions",
         other => other,
     }
@@ -3489,28 +3873,60 @@ fn slash_arg_rows_for_model(
             .into_iter()
             .map(|s| popup::detailed_row(s.id.clone(), s.id.clone(), s.title.clone(), s.id))
             .collect(),
-        "mcp" => freedas_mcp::status_from_config(cfg)
-            .into_iter()
-            .map(|s| {
-                popup::detailed_row(
-                    s.name.clone(),
-                    s.name.clone(),
-                    mcp_state_label(&s.state),
-                    s.name,
-                )
-            })
-            .collect(),
-        "agent" => primary_agents(root, cfg.trust_project_code)
-            .into_iter()
-            .map(|a| {
-                popup::detailed_row(
-                    a.id.clone(),
-                    a.id.clone(),
-                    one_line(&a.description, 48),
-                    a.id,
-                )
-            })
-            .collect(),
+        "permissions" => [
+            ("bypass", "never ask; explicit deny rules still block"),
+            ("auto", "ask only for risky actions"),
+            ("ask", "prompt before every action"),
+        ]
+        .into_iter()
+        .map(|(p, desc)| popup::detailed_row(p, p, desc, p))
+        .collect(),
+        "mcp" => {
+            let mut rows: Vec<popup::Row> = freedas_mcp::status_from_config_with_paths(paths, cfg)
+                .into_iter()
+                .map(|s| {
+                    let detail = cfg
+                        .mcp
+                        .get(&s.name)
+                        .map(|srv| mcp_detail_summary(paths, &s.name, srv, &s, false))
+                        .unwrap_or_else(|| mcp_state_label(&s.state).to_string());
+                    popup::detailed_row(
+                        s.name.clone(),
+                        s.name.clone(),
+                        format!("{} | {detail}", mcp_state_label(&s.state)),
+                        s.name,
+                    )
+                })
+                .collect();
+            rows.push(popup::detailed_row(
+                "status",
+                "status",
+                "show live MCP status, auth hint, tool count, and last error",
+                "status",
+            ));
+            rows
+        }
+        "agent" => {
+            let default_model = active_model.or(cfg.model.as_deref());
+            let mut rows: Vec<popup::Row> = primary_agents(root, cfg.trust_project_code)
+                .into_iter()
+                .map(|a| {
+                    popup::detailed_row(
+                        a.id.clone(),
+                        a.id.clone(),
+                        one_line(&format_agent_summary(&a, default_model), 64),
+                        a.id,
+                    )
+                })
+                .collect();
+            rows.push(popup::detailed_row(
+                "info",
+                "info",
+                "show mode, model, and permission summary for all agents",
+                "info",
+            ));
+            rows
+        }
         _ => Vec::new(),
     }
 }
@@ -3591,7 +4007,7 @@ fn poll_timeout_for_state(
     } else if run_active || has_bg_jobs || login_pending || file_index_pending || has_countdown {
         Duration::from_millis(50)
     } else {
-        Duration::from_millis(1000)
+        IDLE_POLL_TIMEOUT
     }
 }
 
@@ -4445,6 +4861,9 @@ fn sync_startup_onboarding(
     attached_images: &mut AttachedImageStore,
     shell_mode: &mut bool,
 ) -> bool {
+    if !*pending_login_onboarding && deferred_startup_extra.is_none() {
+        return false;
+    }
     sync_startup_onboarding_with(
         || {
             let status = startup_auth_status
@@ -4582,6 +5001,219 @@ fn sync_initial_plan_agent(
     } else if collab_mode.is_plan() {
         *last_non_plan_agent = agent.clone();
         *agent = "plan".to_string();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_permission_mode_change(
+    next_mode: PermissionMode,
+    paths: &Paths,
+    load_opts: &freedas_core::config::LoadOptions,
+    db: &Arc<Db>,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
+    cfg: &mut Config,
+    layers: &mut Vec<freedas_core::config::ConfigLayerInfo>,
+    runner: &mut Option<Arc<freedas_session::Runner>>,
+    auto: &mut bool,
+    manual: &mut bool,
+    transcript: &mut Transcript,
+) {
+    match save_setting_with(
+        paths,
+        load_opts,
+        "permission_mode",
+        serde_json::json!(next_mode.as_str()),
+    ) {
+        Ok((next, next_layers)) => {
+            reload_into(
+                cfg,
+                layers,
+                runner,
+                paths,
+                db,
+                auth_snapshot,
+                next,
+                next_layers,
+            );
+            let (a, m) = next_mode.flags();
+            *auto = a;
+            *manual = m;
+            transcript.push(format!("permissions -> {}", next_mode.as_str()));
+        }
+        Err(e) => transcript.push(format!("permissions not saved: {e}")),
+    }
+}
+
+fn is_safe_mid_run_slash(draft: &str) -> bool {
+    draft
+        .strip_prefix('/')
+        .and_then(|c| c.split_whitespace().next())
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "diff"
+                    | "ps"
+                    | "stop"
+                    | "clean"
+                    | "status"
+                    | "pwd"
+                    | "hooks"
+                    | "debug"
+                    | "debug-config"
+                    | "copy"
+                    | "raw"
+                    | "theme"
+                    | "vim"
+                    | "goal"
+                    | "search"
+                    | "help"
+                    | "timestamps"
+                    | "thinking"
+                    | "btw"
+                    | "side"
+                    | "image"
+            )
+        })
+}
+
+fn push_agents_info(
+    root: &std::path::Path,
+    cfg: &Config,
+    active_agent: &str,
+    active_model: Option<&str>,
+    filter: Option<&str>,
+    transcript: &mut Transcript,
+) {
+    let default_model = active_model.or(cfg.model.as_deref());
+    let agents = primary_agents(root, cfg.trust_project_code);
+    let mut matched = 0usize;
+    for a in &agents {
+        if filter.is_some_and(|f| a.id != f) {
+            continue;
+        }
+        matched += 1;
+        let mark = if a.id == active_agent { "*" } else { " " };
+        transcript.push(format!(
+            "{mark} agent {} [{}] | {}",
+            a.id,
+            a.mode,
+            format_agent_summary(a, default_model)
+        ));
+    }
+    if matched == 0 {
+        if let Some(name) = filter {
+            transcript.push(format!("unknown agent: {name}"));
+        } else {
+            transcript.push("no agents available".into());
+        }
+    }
+}
+
+fn push_mcps_info(
+    paths: &Paths,
+    cfg: &Config,
+    disabled_mcps: &[String],
+    filter: Option<&str>,
+    transcript: &mut Transcript,
+) {
+    let statuses = freedas_mcp::status_from_config_with_paths(paths, cfg);
+    if statuses.is_empty() {
+        transcript
+            .push("no MCP servers configured (add with: freedas mcp add <name> -- <cmd>)".into());
+        return;
+    }
+    let mut matched = 0usize;
+    for s in statuses {
+        if filter.is_some_and(|f| s.name != f) {
+            continue;
+        }
+        matched += 1;
+        let session_off = disabled_mcps.iter().any(|d| d == &s.name);
+        let state_label = if session_off && s.state != "disabled" {
+            "disabled (session)"
+        } else {
+            mcp_state_label(&s.state)
+        };
+        let detail = cfg
+            .mcp
+            .get(&s.name)
+            .map(|srv| mcp_detail_summary(paths, &s.name, srv, &s, session_off))
+            .unwrap_or_default();
+        transcript.push(format!("mcp {}: {state_label} | {detail}", s.name));
+    }
+    if matched == 0
+        && let Some(name) = filter
+    {
+        transcript.push(format!("unknown mcp server: {name}"));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReviewPickerEnter {
+    OpenSubmenu(popup::Kind),
+    StartReview {
+        target: Option<String>,
+        custom_instructions: Option<String>,
+        label: String,
+    },
+    StayOpen,
+}
+
+fn review_picker_enter_outcome(active: &popup::Picker) -> ReviewPickerEnter {
+    match active.kind {
+        popup::Kind::Review => match active.chosen().map(|r| r.value.as_str()) {
+            Some("__uncommitted__") => ReviewPickerEnter::StartReview {
+                target: None,
+                custom_instructions: None,
+                label: "uncommitted changes".to_string(),
+            },
+            Some("__branch__") => ReviewPickerEnter::OpenSubmenu(popup::Kind::ReviewBranch),
+            Some("__commit__") => ReviewPickerEnter::OpenSubmenu(popup::Kind::ReviewCommit),
+            Some("__custom__") => ReviewPickerEnter::OpenSubmenu(popup::Kind::ReviewCustom),
+            _ => ReviewPickerEnter::StayOpen,
+        },
+        popup::Kind::ReviewBranch => {
+            let chosen = active.chosen().map(|r| r.value.clone()).or_else(|| {
+                let typed = active.filter.trim();
+                (!typed.is_empty()).then(|| typed.to_string())
+            });
+            match chosen {
+                Some(branch) => ReviewPickerEnter::StartReview {
+                    label: format!("against {branch}"),
+                    target: Some(branch),
+                    custom_instructions: None,
+                },
+                None => ReviewPickerEnter::StayOpen,
+            }
+        }
+        popup::Kind::ReviewCommit => {
+            let chosen = active.chosen().map(|r| r.value.clone()).or_else(|| {
+                let typed = active.filter.trim();
+                (!typed.is_empty()).then(|| typed.to_string())
+            });
+            match chosen {
+                Some(rev) => ReviewPickerEnter::StartReview {
+                    label: format!("commit {rev}"),
+                    target: Some(rev),
+                    custom_instructions: None,
+                },
+                None => ReviewPickerEnter::StayOpen,
+            }
+        }
+        popup::Kind::ReviewCustom => {
+            let instructions = active.filter.trim().to_string();
+            if instructions.is_empty() {
+                ReviewPickerEnter::StayOpen
+            } else {
+                let label = format!("custom: {}", one_line(&instructions, 36));
+                ReviewPickerEnter::StartReview {
+                    target: None,
+                    custom_instructions: Some(instructions),
+                    label,
+                }
+            }
+        }
+        _ => ReviewPickerEnter::StayOpen,
     }
 }
 
@@ -4831,6 +5463,7 @@ fn event_loop(
     let mut skill_dismissed: Option<String> = None;
     let mut relay_on = false;
     let mut relay_checked: Option<Instant> = None;
+    let mut relay_cache = RelayStateCache::default();
     let mut post_frame1_done = false;
     const ARMED: Duration = Duration::from_secs(3);
     let mut signed_in = auth_status.signed_in;
@@ -4928,6 +5561,112 @@ fn event_loop(
                 worker: Some($handle),
                 cancel: Some($cancel),
             });
+        }};
+    }
+
+    macro_rules! start_review {
+        ($target:expr, $custom_instructions:expr, $label:expr) => {{
+            let label: String = $label;
+            let target_owned: Option<String> = $target;
+            let custom_owned: Option<String> = $custom_instructions;
+            transcript.push(format!("reviewing {label}"));
+            if let Some(prev) = &review_cancel {
+                prev.cancel();
+            }
+            let review_token = tokio_util::sync::CancellationToken::new();
+            review_cancel = Some(review_token.clone());
+            let db2 = db.clone();
+            let paths2 = paths.clone();
+            let cfg2 = cfg.clone();
+            let root2 = project_root.clone();
+            let agent2 = agent.clone();
+            let model2 = model.clone();
+            let variant2 = variant.clone();
+            let auth_snap2 = auth_snapshot.clone();
+            let model_token = review_token.clone();
+            let model_fn = move |prompt: &str| -> String {
+                if model_token.is_cancelled() {
+                    return String::new();
+                }
+                let db2 = db2.clone();
+                let paths2 = paths2.clone();
+                let cfg2 = cfg2.clone();
+                let root2 = root2.clone();
+                let agent2 = agent2.clone();
+                let model2 = model2.clone();
+                let variant2 = variant2.clone();
+                let auth_snap2 = auth_snap2.clone();
+                let prompt = prompt.to_string();
+                let run_token = model_token.clone();
+                std::thread::spawn(move || {
+                    let Ok(rt) = shared_runtime() else {
+                        return String::new();
+                    };
+                    let runner = freedas_session::Runner::with_auth_snapshot(
+                        db2,
+                        paths2,
+                        cfg2.clone(),
+                        &auth_snap2,
+                    );
+                    rt.block_on(runner.run_task_opts(
+                        freedas_session::RunOpts {
+                            project_root: root2,
+                            agent: agent2,
+                            model: model2,
+                            prompt,
+                            auto: true,
+                            manual: false,
+                            workspace: cfg2.workspace.clone(),
+                            session_id: None,
+                            title: Some("review".into()),
+                            variant: variant2,
+                            depth: 0,
+                            parent_id: None,
+                            review_mode: true,
+                            progress: None,
+                            headless: false,
+                            mcp_disabled: Vec::new(),
+                            approver: None,
+                            session_rules: Default::default(),
+                            ..Default::default()
+                        },
+                        run_token,
+                    ))
+                    .map(|x| x.text)
+                    .unwrap_or_default()
+                })
+                .join()
+                .unwrap_or_default()
+            };
+            let root3 = project_root.clone();
+            let bg_token = review_token.clone();
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                if bg_token.is_cancelled() {
+                    let _ = tx.send(BgDone::Review(Err("cancelled".to_string())));
+                    return;
+                }
+                let rt2 = match shared_runtime() {
+                    Ok(rt2) => rt2,
+                    Err(e) => {
+                        let _ = tx.send(BgDone::Review(Err(format!("cannot start runtime: {e}"))));
+                        return;
+                    }
+                };
+                let result = rt2.block_on(freedas_review::run_local_review_with_instructions(
+                    &root3,
+                    target_owned.as_deref(),
+                    custom_owned.as_deref(),
+                    model_fn,
+                ));
+                let out = if bg_token.is_cancelled() {
+                    Err("cancelled".to_string())
+                } else {
+                    Ok(result)
+                };
+                let _ = tx.send(BgDone::Review(out));
+            });
+            spawn_bg!("review", rx, handle, review_token);
         }};
     }
 
@@ -5242,8 +5981,8 @@ fn event_loop(
             panel.notice = None;
             redraw.mark_dirty();
         }
-        if post_frame1_done && relay_checked.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
-            let next_relay = relay_state(&paths)["running"].as_bool().unwrap_or(false);
+        if post_frame1_done && relay_checked.is_some_and(|t| t.elapsed() >= RELAY_POLL_INTERVAL) {
+            let next_relay = relay_cache.is_running(&paths);
             if next_relay != relay_on {
                 relay_on = next_relay;
                 redraw.mark_dirty();
@@ -5429,7 +6168,13 @@ fn event_loop(
                     );
                     scroll = pinned_scroll;
                     prev_pane_layout = next_layout;
-                    view::draw_pane_segments(f, chunks[1], &segments, scroll);
+                    view::draw_pane_segments_with_links(
+                        f,
+                        chunks[1],
+                        &segments,
+                        scroll,
+                        Some(&project_root),
+                    );
                 }
                 if let Some(started) = run_started {
                     let mut act_label = activity.clone();
@@ -5780,7 +6525,7 @@ fn event_loop(
                     usage = next_usage;
                     redraw.mark_dirty();
                 }
-                let next_relay = relay_state(&paths)["running"].as_bool().unwrap_or(false);
+                let next_relay = relay_cache.is_running(&paths);
                 relay_checked = Some(Instant::now());
                 if next_relay != relay_on {
                     relay_on = next_relay;
@@ -5792,6 +6537,22 @@ fn event_loop(
         // Interactive requests from `ChannelApprover` (permissions, QuestionTool, MCP Elicitation).
         if let Some(rx) = &approval_rx {
             while let Ok(req) = rx.try_recv() {
+                let notify_msg = match &req.request {
+                    freedas_session::interactive::ApprovalRequest::Permission(p) => {
+                        format!("Approval needed: {}", p.action)
+                    }
+                    freedas_session::interactive::ApprovalRequest::Question(_) => {
+                        "Question awaiting input".to_string()
+                    }
+                    freedas_session::interactive::ApprovalRequest::Elicitation(_) => {
+                        "MCP input requested".to_string()
+                    }
+                };
+                notify::emit(
+                    &cfg.tui,
+                    notify::NotifyEvent::ApprovalRequested,
+                    &notify_msg,
+                );
                 approval_modal.enqueue(req);
                 redraw.mark_dirty();
             }
@@ -6051,6 +6812,13 @@ fn event_loop(
                     current_session = Some(result.session_id);
                     last_message = last_user_message_id(&db, current_session.as_deref())
                         .or(Some(result.message_id));
+                    if completed {
+                        let summary = last_prompt
+                            .as_deref()
+                            .map(|p| format!("Turn complete: {p}"))
+                            .unwrap_or_else(|| "Turn complete".to_string());
+                        notify::emit(&cfg.tui, notify::NotifyEvent::TurnComplete, &summary);
+                    }
                     slash_arg_cache.invalidate();
                     let marker = project_root.join(".freedas").join(".sync-offered");
                     if !marker.exists() {
@@ -6455,7 +7223,7 @@ fn event_loop(
                 paste_burst.is_active(),
                 run_started.is_some(),
                 !bg_jobs.is_empty(),
-                pending_login.is_some(),
+                pending_login.is_some() || login_rx.is_some(),
                 file_index_rx.is_some(),
                 quit_armed.is_some()
                     || esc_armed.is_some()
@@ -7651,7 +8419,24 @@ fn event_loop(
                         }
                         let mut close = false;
                         match key.code {
-                            KeyCode::Esc => close = true,
+                            KeyCode::Esc => {
+                                if matches!(
+                                    active.kind,
+                                    popup::Kind::ReviewBranch
+                                        | popup::Kind::ReviewCommit
+                                        | popup::Kind::ReviewCustom
+                                ) {
+                                    *active =
+                                        open_review_picker(popup::Kind::Review, &project_root);
+                                } else {
+                                    close = true;
+                                }
+                            }
+                            KeyCode::Char('u') if ctrl => {
+                                active.filter.clear();
+                                active.selected = 0;
+                                active.follow(variant.as_deref());
+                            }
                             KeyCode::Tab | KeyCode::BackTab => {
                                 // Only the Models picker uses Tab: it cycles
                                 // the selected model's reasoning level.
@@ -7660,130 +8445,43 @@ fn event_loop(
                                 }
                             }
                             KeyCode::Enter => {
-                                let chosen = active.chosen().map(|row| {
-                                    (
-                                        active.kind,
-                                        row.value.clone(),
-                                        active.variant_label().map(|s| s.to_string()),
-                                    )
-                                });
-                                match chosen {
-                                    Some((popup::Kind::Models, id, picked_variant)) => {
-                                        let mut failed = false;
-                                        match save_setting_with(
-                                            &paths,
-                                            &load_opts,
-                                            "model",
-                                            serde_json::json!(id),
-                                        ) {
-                                            Ok((next, next_layers)) => {
-                                                reload_into(
-                                                    &mut cfg,
-                                                    &mut layers,
-                                                    &mut runner,
-                                                    &paths,
-                                                    &db,
-                                                    &auth_snapshot,
-                                                    next,
-                                                    next_layers,
-                                                );
-                                                model = Some(id.clone());
-                                            }
-                                            Err(e) => {
-                                                transcript.push(format!("model not saved: {e}"));
-                                                failed = true;
-                                            }
+                                if matches!(
+                                    active.kind,
+                                    popup::Kind::Review
+                                        | popup::Kind::ReviewBranch
+                                        | popup::Kind::ReviewCommit
+                                        | popup::Kind::ReviewCustom
+                                ) {
+                                    match review_picker_enter_outcome(active) {
+                                        ReviewPickerEnter::OpenSubmenu(next_kind) => {
+                                            *active = open_review_picker(next_kind, &project_root);
                                         }
-                                        if !failed {
-                                            if let Some(v) = picked_variant.clone() {
-                                                match save_setting_with(
-                                                    &paths,
-                                                    &load_opts,
-                                                    "variant",
-                                                    serde_json::json!(v),
-                                                ) {
-                                                    Ok((next, next_layers)) => {
-                                                        reload_into(
-                                                            &mut cfg,
-                                                            &mut layers,
-                                                            &mut runner,
-                                                            &paths,
-                                                            &db,
-                                                            &auth_snapshot,
-                                                            next,
-                                                            next_layers,
-                                                        );
-                                                        variant = Some(v);
-                                                    }
-                                                    Err(e) => {
-                                                        transcript.push(format!(
-                                                            "variant not saved: {e}"
-                                                        ));
-                                                        failed = true;
-                                                    }
-                                                }
-                                            } else {
-                                                match save_setting_with(
-                                                    &paths,
-                                                    &load_opts,
-                                                    "variant",
-                                                    serde_json::Value::Null,
-                                                ) {
-                                                    Ok((next, next_layers)) => {
-                                                        reload_into(
-                                                            &mut cfg,
-                                                            &mut layers,
-                                                            &mut runner,
-                                                            &paths,
-                                                            &db,
-                                                            &auth_snapshot,
-                                                            next,
-                                                            next_layers,
-                                                        );
-                                                        variant = None;
-                                                    }
-                                                    Err(e) => transcript
-                                                        .push(format!("variant not cleared: {e}")),
-                                                }
-                                            }
+                                        ReviewPickerEnter::StartReview {
+                                            target,
+                                            custom_instructions,
+                                            label,
+                                        } => {
+                                            start_review!(target, custom_instructions, label);
+                                            close = true;
                                         }
-                                        if !failed {
-                                            let suffix = picked_variant
-                                                .map(|v| format!(" ({v})"))
-                                                .unwrap_or_default();
-                                            transcript.push(format!("model -> {id}{suffix}"));
-                                        }
+                                        ReviewPickerEnter::StayOpen => {}
                                     }
-                                    Some((popup::Kind::Agents, id, _)) => {
-                                        apply_agent_change(
-                                            id.clone(),
-                                            &mut collab_mode,
-                                            &mut agent,
-                                            &mut last_non_plan_agent,
-                                        );
-                                        transcript.push(format!(
-                                            "agent -> {agent} (mode: {})",
-                                            collab_mode.label()
-                                        ));
-                                    }
-                                    Some((popup::Kind::Mcp, name, _)) => {
-                                        toggle_mcp(&mut disabled_mcps, &name);
-                                        transcript.push(format!(
-                                            "mcp {name}: {}",
-                                            if disabled_mcps.iter().any(|d| d == &name) {
-                                                "off"
-                                            } else {
-                                                "on"
-                                            }
-                                        ));
-                                    }
-                                    Some((popup::Kind::Permissions, mode, _)) => {
-                                        if let Some(next_mode) = PermissionMode::parse(&mode) {
+                                } else {
+                                    let chosen = active.chosen().map(|row| {
+                                        (
+                                            active.kind,
+                                            row.value.clone(),
+                                            active.variant_label().map(|s| s.to_string()),
+                                        )
+                                    });
+                                    match chosen {
+                                        Some((popup::Kind::Models, id, picked_variant)) => {
+                                            let mut failed = false;
                                             match save_setting_with(
                                                 &paths,
                                                 &load_opts,
-                                                "permission_mode",
-                                                serde_json::json!(next_mode.as_str()),
+                                                "model",
+                                                serde_json::json!(id),
                                             ) {
                                                 Ok((next, next_layers)) => {
                                                     reload_into(
@@ -7796,22 +8494,133 @@ fn event_loop(
                                                         next,
                                                         next_layers,
                                                     );
-                                                    let (a, m) = next_mode.flags();
-                                                    auto = a;
-                                                    manual = m;
-                                                    transcript.push(format!(
-                                                        "permissions -> {}",
-                                                        next_mode.as_str()
-                                                    ));
+                                                    model = Some(id.clone());
                                                 }
-                                                Err(e) => transcript
-                                                    .push(format!("permissions not saved: {e}")),
+                                                Err(e) => {
+                                                    transcript
+                                                        .push(format!("model not saved: {e}"));
+                                                    failed = true;
+                                                }
+                                            }
+                                            if !failed {
+                                                if let Some(v) = picked_variant.clone() {
+                                                    match save_setting_with(
+                                                        &paths,
+                                                        &load_opts,
+                                                        "variant",
+                                                        serde_json::json!(v),
+                                                    ) {
+                                                        Ok((next, next_layers)) => {
+                                                            reload_into(
+                                                                &mut cfg,
+                                                                &mut layers,
+                                                                &mut runner,
+                                                                &paths,
+                                                                &db,
+                                                                &auth_snapshot,
+                                                                next,
+                                                                next_layers,
+                                                            );
+                                                            variant = Some(v);
+                                                        }
+                                                        Err(e) => {
+                                                            transcript.push(format!(
+                                                                "variant not saved: {e}"
+                                                            ));
+                                                            failed = true;
+                                                        }
+                                                    }
+                                                } else {
+                                                    match save_setting_with(
+                                                        &paths,
+                                                        &load_opts,
+                                                        "variant",
+                                                        serde_json::Value::Null,
+                                                    ) {
+                                                        Ok((next, next_layers)) => {
+                                                            reload_into(
+                                                                &mut cfg,
+                                                                &mut layers,
+                                                                &mut runner,
+                                                                &paths,
+                                                                &db,
+                                                                &auth_snapshot,
+                                                                next,
+                                                                next_layers,
+                                                            );
+                                                            variant = None;
+                                                        }
+                                                        Err(e) => transcript.push(format!(
+                                                            "variant not cleared: {e}"
+                                                        )),
+                                                    }
+                                                }
+                                            }
+                                            if !failed {
+                                                let suffix = picked_variant
+                                                    .map(|v| format!(" ({v})"))
+                                                    .unwrap_or_default();
+                                                transcript.push(format!("model -> {id}{suffix}"));
                                             }
                                         }
+                                        Some((popup::Kind::Agents, id, _)) => {
+                                            apply_agent_change(
+                                                id.clone(),
+                                                &mut collab_mode,
+                                                &mut agent,
+                                                &mut last_non_plan_agent,
+                                            );
+                                            let detail = primary_agents(
+                                                &project_root,
+                                                cfg.trust_project_code,
+                                            )
+                                            .into_iter()
+                                            .find(|a| a.id == agent)
+                                            .map(|a| {
+                                                format_agent_summary(
+                                                    &a,
+                                                    model.as_deref().or(cfg.model.as_deref()),
+                                                )
+                                            })
+                                            .unwrap_or_else(|| {
+                                                format!("mode={}", collab_mode.label())
+                                            });
+                                            transcript.push(format!(
+                                                "agent -> {agent} (mode={} | {detail})",
+                                                collab_mode.label()
+                                            ));
+                                        }
+                                        Some((popup::Kind::Mcp, name, _)) => {
+                                            toggle_mcp(&mut disabled_mcps, &name);
+                                            let on_off = if disabled_mcps.iter().any(|d| d == &name)
+                                            {
+                                                "off"
+                                            } else {
+                                                "on"
+                                            };
+                                            transcript.push(format!("mcp {name}: {on_off}"));
+                                        }
+                                        Some((popup::Kind::Permissions, mode, _)) => {
+                                            if let Some(next_mode) = PermissionMode::parse(&mode) {
+                                                apply_permission_mode_change(
+                                                    next_mode,
+                                                    &paths,
+                                                    &load_opts,
+                                                    &db,
+                                                    &auth_snapshot,
+                                                    &mut cfg,
+                                                    &mut layers,
+                                                    &mut runner,
+                                                    &mut auto,
+                                                    &mut manual,
+                                                    &mut transcript,
+                                                );
+                                            }
+                                        }
+                                        Some((_, _, _)) | None => {}
                                     }
-                                    None => {}
+                                    close = true;
                                 }
-                                close = true;
                             }
                             KeyCode::Up => {
                                 active.selected = active.selected.saturating_sub(1);
@@ -8338,34 +9147,7 @@ fn event_loop(
                                 if draft.is_empty() && attached_images.is_empty() {
                                     continue;
                                 }
-                                let safe_slash = draft
-                                    .strip_prefix('/')
-                                    .and_then(|c| c.split_whitespace().next())
-                                    .is_some_and(|n| {
-                                        matches!(
-                                            n,
-                                            "diff"
-                                                | "ps"
-                                                | "stop"
-                                                | "clean"
-                                                | "status"
-                                                | "pwd"
-                                                | "hooks"
-                                                | "debug"
-                                                | "debug-config"
-                                                | "copy"
-                                                | "raw"
-                                                | "theme"
-                                                | "vim"
-                                                | "goal"
-                                                | "search"
-                                                | "help"
-                                                | "timestamps"
-                                                | "thinking"
-                                                | "btw"
-                                                | "side"
-                                        )
-                                    });
+                                let safe_slash = is_safe_mid_run_slash(&draft);
                                 let is_shell = draft.starts_with('!');
                                 if !safe_slash && !is_shell {
                                     if draft.starts_with('/') {
@@ -9185,15 +9967,44 @@ fn event_loop(
                                                 model.as_deref(),
                                                 &auth_snapshot,
                                             ));
-                                        } else if agents.iter().any(|a| a.id == args) {
+                                        } else if matches!(args, "info" | "list" | "status") {
+                                            push_agents_info(
+                                                &project_root,
+                                                &cfg,
+                                                &agent,
+                                                model.as_deref(),
+                                                None,
+                                                &mut transcript,
+                                            );
+                                        } else if let Some(target) = args
+                                            .strip_prefix("info ")
+                                            .or_else(|| args.strip_prefix("status "))
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            push_agents_info(
+                                                &project_root,
+                                                &cfg,
+                                                &agent,
+                                                model.as_deref(),
+                                                Some(target),
+                                                &mut transcript,
+                                            );
+                                        } else if let Some(found) =
+                                            agents.iter().find(|a| a.id == args).cloned()
+                                        {
                                             apply_agent_change(
                                                 args.to_string(),
                                                 &mut collab_mode,
                                                 &mut agent,
                                                 &mut last_non_plan_agent,
                                             );
+                                            let summary = format_agent_summary(
+                                                &found,
+                                                model.as_deref().or(cfg.model.as_deref()),
+                                            );
                                             transcript.push(format!(
-                                                "agent -> {agent} (mode: {})",
+                                                "agent -> {agent} (mode: {} | {summary})",
                                                 collab_mode.label()
                                             ));
                                         } else {
@@ -9285,17 +10096,38 @@ fn event_loop(
                                             }
                                         }
                                     }
-                                    "permissions" => {
-                                        picker = Some(open_picker(
-                                            popup::Kind::Permissions,
-                                            &paths,
-                                            &project_root,
-                                            &cfg,
-                                            &disabled_mcps,
-                                            &agent,
-                                            model.as_deref(),
-                                            &auth_snapshot,
-                                        ));
+                                    "permissions" | "approvals" => {
+                                        if args.is_empty() {
+                                            picker = Some(open_picker(
+                                                popup::Kind::Permissions,
+                                                &paths,
+                                                &project_root,
+                                                &cfg,
+                                                &disabled_mcps,
+                                                &agent,
+                                                model.as_deref(),
+                                                &auth_snapshot,
+                                            ));
+                                        } else if let Some(next_mode) = PermissionMode::parse(args)
+                                        {
+                                            apply_permission_mode_change(
+                                                next_mode,
+                                                &paths,
+                                                &load_opts,
+                                                &db,
+                                                &auth_snapshot,
+                                                &mut cfg,
+                                                &mut layers,
+                                                &mut runner,
+                                                &mut auto,
+                                                &mut manual,
+                                                &mut transcript,
+                                            );
+                                        } else {
+                                            transcript.push(
+                                                "usage: /permissions [bypass|auto|ask]".into(),
+                                            );
+                                        }
                                     }
                                     "variants" => {
                                         let catalog = auth_snapshot.configured_catalog_with_home(
@@ -9330,16 +10162,43 @@ fn event_loop(
                                                 model.as_deref(),
                                                 &auth_snapshot,
                                             ));
+                                        } else if matches!(args, "info" | "status" | "list") {
+                                            push_mcps_info(
+                                                &paths,
+                                                &cfg,
+                                                &disabled_mcps,
+                                                None,
+                                                &mut transcript,
+                                            );
+                                        } else if let Some(target) = args
+                                            .strip_prefix("info ")
+                                            .or_else(|| args.strip_prefix("status "))
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            push_mcps_info(
+                                                &paths,
+                                                &cfg,
+                                                &disabled_mcps,
+                                                Some(target),
+                                                &mut transcript,
+                                            );
                                         } else if cfg.mcp.contains_key(args) {
-                                            if let Some(pos) =
-                                                disabled_mcps.iter().position(|d| d == args)
+                                            toggle_mcp(&mut disabled_mcps, args);
+                                            let on_off = if disabled_mcps.iter().any(|d| d == args)
                                             {
-                                                disabled_mcps.remove(pos);
-                                                transcript.push(format!("mcp {args}: on"));
+                                                "off"
                                             } else {
-                                                disabled_mcps.push(args.to_string());
-                                                transcript.push(format!("mcp {args}: off"));
-                                            }
+                                                "on"
+                                            };
+                                            transcript.push(format!("mcp {args}: {on_off}"));
+                                            push_mcps_info(
+                                                &paths,
+                                                &cfg,
+                                                &disabled_mcps,
+                                                Some(args),
+                                                &mut transcript,
+                                            );
                                         } else {
                                             transcript.push(format!("unknown mcp server: {args}"));
                                         }
@@ -9446,122 +10305,16 @@ fn event_loop(
                                         transcript.push("upgrading…".into());
                                     }
                                     "review" => {
-                                        let label = if args.is_empty() {
-                                            "uncommitted changes".to_string()
+                                        if args.trim().is_empty() {
+                                            picker = Some(open_review_picker(
+                                                popup::Kind::Review,
+                                                &project_root,
+                                            ));
                                         } else {
-                                            args.to_string()
-                                        };
-                                        transcript.push(format!("reviewing {label}"));
-                                        if let Some(prev) = &review_cancel {
-                                            prev.cancel();
+                                            let target = args.trim().to_string();
+                                            let label = target.clone();
+                                            start_review!(Some(target), None, label);
                                         }
-                                        let review_token =
-                                            tokio_util::sync::CancellationToken::new();
-                                        review_cancel = Some(review_token.clone());
-                                        let db2 = db.clone();
-                                        let paths2 = paths.clone();
-                                        let cfg2 = cfg.clone();
-                                        let root2 = project_root.clone();
-                                        let agent2 = agent.clone();
-                                        let model2 = model.clone();
-                                        let variant2 = variant.clone();
-                                        let auth_snap2 = auth_snapshot.clone();
-                                        let model_token = review_token.clone();
-                                        let model_fn = move |prompt: &str| -> String {
-                                            if model_token.is_cancelled() {
-                                                return String::new();
-                                            }
-                                            let db2 = db2.clone();
-                                            let paths2 = paths2.clone();
-                                            let cfg2 = cfg2.clone();
-                                            let root2 = root2.clone();
-                                            let agent2 = agent2.clone();
-                                            let model2 = model2.clone();
-                                            let variant2 = variant2.clone();
-                                            let auth_snap2 = auth_snap2.clone();
-                                            let prompt = prompt.to_string();
-                                            let run_token = model_token.clone();
-                                            std::thread::spawn(move || {
-                                                let Ok(rt) = shared_runtime() else {
-                                                    return String::new();
-                                                };
-                                                let runner =
-                                                    freedas_session::Runner::with_auth_snapshot(
-                                                        db2,
-                                                        paths2,
-                                                        cfg2.clone(),
-                                                        &auth_snap2,
-                                                    );
-                                                rt.block_on(runner.run_task_opts(
-                                                    freedas_session::RunOpts {
-                                                        project_root: root2,
-                                                        agent: agent2,
-                                                        model: model2,
-                                                        prompt,
-                                                        auto: true,
-                                                        manual: false,
-                                                        workspace: cfg2.workspace.clone(),
-                                                        session_id: None,
-                                                        title: Some("review".into()),
-                                                        variant: variant2,
-                                                        depth: 0,
-                                                        parent_id: None,
-                                                        review_mode: true,
-                                                        progress: None,
-                                                        headless: false,
-                                                        mcp_disabled: Vec::new(),
-                                                        approver: None,
-                                                        session_rules: Default::default(),
-                                                        ..Default::default()
-                                                    },
-                                                    run_token,
-                                                ))
-                                                .map(|x| x.text)
-                                                .unwrap_or_default()
-                                            })
-                                            .join()
-                                            .unwrap_or_default()
-                                        };
-                                        let target_owned = if args.trim().is_empty() {
-                                            None
-                                        } else {
-                                            Some(args.trim().to_string())
-                                        };
-                                        let root3 = project_root.clone();
-                                        let bg_token = review_token.clone();
-                                        let (tx, rx) = mpsc::channel();
-                                        let handle = std::thread::spawn(move || {
-                                            if bg_token.is_cancelled() {
-                                                let _ = tx.send(BgDone::Review(Err(
-                                                    "cancelled".to_string()
-                                                )));
-                                                return;
-                                            }
-                                            let rt2 = match shared_runtime() {
-                                                Ok(rt2) => rt2,
-                                                Err(e) => {
-                                                    let _ = tx.send(BgDone::Review(Err(format!(
-                                                        "cannot start runtime: {e}"
-                                                    ))));
-                                                    return;
-                                                }
-                                            };
-                                            let result = rt2.block_on(
-                                                freedas_review::run_local_review_target(
-                                                    &root3,
-                                                    target_owned.as_deref(),
-                                                    model_fn,
-                                                ),
-                                            );
-                                            if bg_token.is_cancelled() {
-                                                let _ = tx.send(BgDone::Review(Err(
-                                                    "cancelled".to_string()
-                                                )));
-                                            } else {
-                                                let _ = tx.send(BgDone::Review(Ok(result)));
-                                            }
-                                        });
-                                        spawn_bg!("review", rx, handle, review_token);
                                     }
                                     "standards-review" | "standards-audit" | "ui-review"
                                     | "ui-audit" => {
@@ -9998,9 +10751,16 @@ fn event_loop(
                                             "last_error={}",
                                             last_error.as_deref().unwrap_or("none")
                                         ));
-                                        for s in freedas_mcp::status_from_config(&cfg) {
+                                        for s in
+                                            freedas_mcp::status_from_config_with_paths(&paths, &cfg)
+                                        {
+                                            let err_note = s
+                                                .error
+                                                .as_deref()
+                                                .map(|e| format!(" err={}", one_line(e, 48)))
+                                                .unwrap_or_default();
                                             transcript.push(format!(
-                                                "mcp {} {} tools={} prompts={}",
+                                                "mcp {} {} tools={} prompts={}{err_note}",
                                                 s.name,
                                                 s.state,
                                                 s.tools_label(),
@@ -11312,29 +12072,18 @@ fn event_loop(
                         }
                         KeyCode::Char('j') if ctrl => composer.newline(),
                         KeyCode::Char(c) if !ctrl && !alt => {
-                            match paste_burst.on_char(c, Instant::now()) {
-                                paste::BurstAction::EmitChar(ch) => {
-                                    composer.insert_char(ch);
-                                    if composer.text().starts_with('!') {
-                                        shell_mode = true;
-                                    }
-                                }
-                                paste::BurstAction::Buffered => {
-                                    redraw.dirty = prev_dirty;
-                                }
-                                paste::BurstAction::FlushAndEmit { flushed, ch } => {
-                                    apply_pasted_text(
-                                        &flushed,
-                                        &mut composer,
-                                        &mut large_pastes,
-                                        &mut attached_images,
-                                        &mut transcript,
-                                    );
-                                    composer.insert_char(ch);
-                                    if composer.text().starts_with('!') {
-                                        shell_mode = true;
-                                    }
-                                }
+                            let dirty = apply_paste_burst_char(
+                                &mut paste_burst,
+                                c,
+                                Instant::now(),
+                                &mut composer,
+                                &mut large_pastes,
+                                &mut attached_images,
+                                &mut transcript,
+                                &mut shell_mode,
+                            );
+                            if !dirty {
+                                redraw.dirty = prev_dirty;
                             }
                         }
                         _ => {}
@@ -11974,22 +12723,19 @@ mod keymap_tests {
         // Simulate fast-typed `/status\r` (<10ms/char).
         for (i, ch) in "/status".chars().enumerate() {
             let now = t0 + Duration::from_millis(i as u64 * 2);
-            match paste_burst.on_char(ch, now) {
-                paste::BurstAction::EmitChar(c) => composer.insert_char(c),
-                paste::BurstAction::Buffered => {}
-                paste::BurstAction::FlushAndEmit { flushed, ch } => {
-                    apply_pasted_text(
-                        &flushed,
-                        &mut composer,
-                        &mut large_pastes,
-                        &mut attached_images,
-                        &mut transcript,
-                    );
-                    composer.insert_char(ch);
-                }
-            }
+            let mut shell_mode = false;
+            let _ = apply_paste_burst_char(
+                &mut paste_burst,
+                ch,
+                now,
+                &mut composer,
+                &mut large_pastes,
+                &mut attached_images,
+                &mut transcript,
+                &mut shell_mode,
+            );
         }
-        assert_eq!(composer.text(), "/s");
+        assert_eq!(composer.text(), "");
         assert!(paste_burst.is_active());
 
         let enter_key =
@@ -12092,6 +12838,133 @@ mod keymap_tests {
     }
 
     #[test]
+    fn paste_burst_retro_captures_rapid_image_command_without_leaking_prefix() {
+        let paths = temp_paths("paste-image-retro");
+        let img_path = paths.project_root.join("test.png");
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut composer = Composer::default();
+        let mut paste_burst = paste::PasteBurst::new();
+        let mut large_pastes = paste::LargePasteStore::default();
+        let mut attached_images = AttachedImageStore::default();
+        let mut transcript = Transcript::new();
+        let mut shell_mode = false;
+        let t0 = Instant::now();
+
+        let cmd = format!("/image {}", img_path.display());
+        let mut chars = cmd.chars().enumerate();
+        // Char 0 ('/') and Char 1 ('i') emit initially, then Char 2 ('m') retro-captures `/i`.
+        let (_, c0) = chars.next().unwrap();
+        assert!(apply_paste_burst_char(
+            &mut paste_burst,
+            c0,
+            t0,
+            &mut composer,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut transcript,
+            &mut shell_mode,
+        ));
+        assert_eq!(composer.text(), "/");
+
+        let (_, c1) = chars.next().unwrap();
+        assert!(apply_paste_burst_char(
+            &mut paste_burst,
+            c1,
+            t0 + Duration::from_millis(2),
+            &mut composer,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut transcript,
+            &mut shell_mode,
+        ));
+        assert_eq!(composer.text(), "/i");
+
+        let (_, c2) = chars.next().unwrap();
+        assert!(apply_paste_burst_char(
+            &mut paste_burst,
+            c2,
+            t0 + Duration::from_millis(4),
+            &mut composer,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut transcript,
+            &mut shell_mode,
+        ));
+        // Retro-capture reclaimed `/i` from composer cleanly without leaking `/i`.
+        assert_eq!(composer.text(), "");
+        assert!(paste_burst.is_active());
+
+        for (i, ch) in chars {
+            let dirty = apply_paste_burst_char(
+                &mut paste_burst,
+                ch,
+                t0 + Duration::from_millis(i as u64 * 2),
+                &mut composer,
+                &mut large_pastes,
+                &mut attached_images,
+                &mut transcript,
+                &mut shell_mode,
+            );
+            assert!(!dirty);
+            assert_eq!(composer.text(), "");
+        }
+
+        // Tick after flush timeout restores the full `/image <path>` without stripping path into [Image #1].
+        let flushed = paste_burst
+            .tick(t0 + Duration::from_millis(500))
+            .expect("burst flushes after timeout");
+        apply_pasted_text(
+            &flushed,
+            &mut composer,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut transcript,
+        );
+        assert_eq!(composer.text(), cmd);
+        assert!(attached_images.is_empty());
+
+        // Also test exact literal `/image /tmp/test.png` char-by-char input.
+        composer.clear();
+        paste_burst.reset();
+        for (i, ch) in "/image /tmp/test.png".chars().enumerate() {
+            let _ = apply_paste_burst_char(
+                &mut paste_burst,
+                ch,
+                t0 + Duration::from_secs(1) + Duration::from_millis(i as u64 * 2),
+                &mut composer,
+                &mut large_pastes,
+                &mut attached_images,
+                &mut transcript,
+                &mut shell_mode,
+            );
+            assert!(
+                !composer.text().starts_with("/im"),
+                "unexpected prefix leak: {:?}",
+                composer.text()
+            );
+        }
+        assert_eq!(composer.text(), "");
+        let enter_key =
+            crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+        assert!(flush_burst_for_key(
+            enter_key,
+            false,
+            false,
+            false,
+            &mut paste_burst,
+            &mut composer,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut transcript,
+        ));
+        assert_eq!(composer.text(), "/image /tmp/test.png");
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
     fn sandbox_completions_and_normalization_align_without_rejects() {
         let paths = temp_paths("sandbox-norm");
         let db = Db::open(&paths.db_path()).unwrap();
@@ -12183,8 +13056,30 @@ mod keymap_tests {
         );
         assert_eq!(
             poll_timeout_for_state(false, false, false, false, false, false, false),
-            Duration::from_millis(1000)
+            IDLE_POLL_TIMEOUT
         );
+
+        let paths = temp_paths("relay-cache");
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let mut cache = RelayStateCache::default();
+        assert!(!cache.is_running(&paths));
+        assert!(!cache.is_running(&paths));
+        assert_eq!(cache.reads, 0);
+
+        let relay_path = paths.state_dir.join("relay.json");
+        std::fs::write(&relay_path, r#"{"running":true}"#).unwrap();
+        assert!(cache.is_running(&paths));
+        assert!(cache.is_running(&paths));
+        assert_eq!(cache.reads, 1);
+
+        std::fs::write(&relay_path, r#"{"running":false,"note":"updated"}"#).unwrap();
+        assert!(!cache.is_running(&paths));
+        assert_eq!(cache.reads, 2);
+
+        std::fs::remove_file(&relay_path).unwrap();
+        assert!(!cache.is_running(&paths));
+        assert_eq!(cache.reads, 2);
+        std::fs::remove_dir_all(&paths.project_root).ok();
     }
 
     #[test]
@@ -14421,5 +15316,212 @@ mod keymap_tests {
             .unwrap()
         });
         assert_eq!(out, 42);
+    }
+
+    #[test]
+    fn approvals_alias_and_safe_slash_include_image_and_permissions() {
+        assert!(builtin_commands().iter().any(|(n, _)| *n == "approvals"));
+        assert!(help_lines(&[]).iter().any(|l| l.contains("/approvals")));
+        assert_eq!(canonical_slash_arg_cmd("approvals"), "permissions");
+
+        let paths = temp_paths("approvals-alias");
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let cfg = Config::default();
+        let rows = slash_arg_rows(
+            "approvals",
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &db,
+            &pid,
+            None,
+        );
+        let values: Vec<&str> = rows.iter().map(|r| r.value.as_str()).collect();
+        assert_eq!(values, vec!["bypass", "auto", "ask"]);
+
+        assert!(is_safe_mid_run_slash("/image /tmp/shot.png"));
+        assert!(is_safe_mid_run_slash("/image clear"));
+        assert!(is_safe_mid_run_slash("/diff"));
+        assert!(!is_safe_mid_run_slash("/model"));
+        assert!(!is_safe_mid_run_slash("plain steering prompt"));
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn review_without_args_opens_interactive_target_picker_with_submenus() {
+        let paths = temp_paths("review-picker");
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&paths.project_root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        std::fs::write(paths.project_root.join("a.txt"), "hello\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "initial commit",
+        ]);
+
+        let mut p = open_review_picker(popup::Kind::Review, &paths.project_root);
+        assert_eq!(p.rows.len(), 4);
+        let labels: Vec<&str> = p.rows.iter().map(|r| r.display.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Uncommitted changes",
+                "Against base branch (diff)",
+                "Commit / revision",
+                "Custom review instructions",
+            ]
+        );
+        assert_eq!(
+            review_picker_enter_outcome(&p),
+            ReviewPickerEnter::StartReview {
+                target: None,
+                custom_instructions: None,
+                label: "uncommitted changes".into(),
+            }
+        );
+
+        p.selected = 1;
+        assert_eq!(
+            review_picker_enter_outcome(&p),
+            ReviewPickerEnter::OpenSubmenu(popup::Kind::ReviewBranch)
+        );
+        let branch_p = open_review_picker(popup::Kind::ReviewBranch, &paths.project_root);
+        assert!(branch_p.rows.iter().any(|r| r.value == "main"));
+        assert!(matches!(
+            review_picker_enter_outcome(&branch_p),
+            ReviewPickerEnter::StartReview {
+                target: Some(ref t),
+                custom_instructions: None,
+                ..
+            } if t == "main"
+        ));
+
+        p.selected = 2;
+        assert_eq!(
+            review_picker_enter_outcome(&p),
+            ReviewPickerEnter::OpenSubmenu(popup::Kind::ReviewCommit)
+        );
+        let commit_p = open_review_picker(popup::Kind::ReviewCommit, &paths.project_root);
+        assert_eq!(commit_p.rows.len(), 1);
+        assert!(commit_p.rows[0].detail.contains("initial commit"));
+        assert!(matches!(
+            review_picker_enter_outcome(&commit_p),
+            ReviewPickerEnter::StartReview {
+                target: Some(_),
+                custom_instructions: None,
+                ..
+            }
+        ));
+
+        p.selected = 3;
+        assert_eq!(
+            review_picker_enter_outcome(&p),
+            ReviewPickerEnter::OpenSubmenu(popup::Kind::ReviewCustom)
+        );
+        let mut custom_p = open_review_picker(popup::Kind::ReviewCustom, &paths.project_root);
+        assert_eq!(
+            review_picker_enter_outcome(&custom_p),
+            ReviewPickerEnter::StayOpen
+        );
+        custom_p.filter = "check edge cases".into();
+        assert_eq!(
+            review_picker_enter_outcome(&custom_p),
+            ReviewPickerEnter::StartReview {
+                target: None,
+                custom_instructions: Some("check edge cases".into()),
+                label: "custom: check edge cases".into(),
+            }
+        );
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn mcps_and_agents_info_and_picker_include_rich_metadata() {
+        let paths = temp_paths("rich-info");
+        let auth_snapshot = freedas_provider::AuthSnapshot::default();
+        let mut cfg = Config::default();
+        cfg.mcp.insert(
+            "docs".into(),
+            freedas_core::config::McpServerConfig {
+                url: Some("https://mcp.example.com".into()),
+                oauth: true,
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "local".into(),
+            freedas_core::config::McpServerConfig {
+                command: Some(vec!["node".into()]),
+                environment: [("TOKEN".into(), "x".into())].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        let mut transcript = Transcript::new();
+        push_mcps_info(&paths, &cfg, &["local".into()], None, &mut transcript);
+        let out = transcript.text();
+        assert!(out.contains("mcp docs:"), "{out}");
+        assert!(out.contains("oauth (freedas mcp auth)"), "{out}");
+        assert!(out.contains("tools: pending"), "{out}");
+        assert!(out.contains("mcp local: disabled (session)"), "{out}");
+        assert!(out.contains("1 env var(s)"), "{out}");
+
+        let agent_picker = open_picker(
+            popup::Kind::Agents,
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &[],
+            "build",
+            Some("openai/gpt-5"),
+            &auth_snapshot,
+        );
+        let plan_row = agent_picker
+            .rows
+            .iter()
+            .find(|r| r.value == "plan")
+            .unwrap();
+        assert!(
+            plan_row.detail.contains("model=inherit (openai/gpt-5)"),
+            "{:?}",
+            plan_row.detail
+        );
+        assert!(
+            plan_row.detail.contains("perms=read-only"),
+            "{:?}",
+            plan_row.detail
+        );
+
+        let mut agent_tr = Transcript::new();
+        push_agents_info(
+            &paths.project_root,
+            &cfg,
+            "plan",
+            Some("openai/gpt-5"),
+            None,
+            &mut agent_tr,
+        );
+        let aout = agent_tr.text();
+        assert!(aout.contains("* agent plan [primary]"), "{aout}");
+        assert!(aout.contains("perms=read-only"), "{aout}");
+        std::fs::remove_dir_all(&paths.project_root).ok();
     }
 }

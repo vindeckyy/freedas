@@ -20,6 +20,10 @@ pub(crate) const LARGE_PASTE_LINE_THRESHOLD: usize = 10;
 pub(crate) enum BurstAction {
     /// Normal typing: insert this character into the composer immediately.
     EmitChar(char),
+    /// Burst mode engaged: the caller must reclaim the last `retro_chars` chars
+    /// emitted before the cursor; all of them (plus this char) are now held
+    /// inside [`PasteBurst`].
+    RetroCapture { retro_chars: usize },
     /// Active paste burst: the character was buffered inside [`PasteBurst`].
     Buffered,
     /// A prior burst had already timed out when this normal keystroke arrived;
@@ -36,6 +40,7 @@ pub(crate) struct PasteBurst {
     min_chars: usize,
     last_char_at: Option<Instant>,
     consecutive_fast: usize,
+    retro_window: String,
     active: bool,
     last_burst_at: Option<Instant>,
     buffer: String,
@@ -69,6 +74,7 @@ impl PasteBurst {
             min_chars: min_chars.max(1),
             last_char_at: None,
             consecutive_fast: 0,
+            retro_window: String::new(),
             active: false,
             last_burst_at: None,
             buffer: String::new(),
@@ -107,6 +113,8 @@ impl PasteBurst {
             let flushed = self.flush();
             self.last_char_at = Some(now);
             self.consecutive_fast = 1;
+            self.retro_window.clear();
+            self.retro_window.push(ch);
             return match flushed {
                 Some(text) => BurstAction::FlushAndEmit { flushed: text, ch },
                 None => BurstAction::EmitChar(ch),
@@ -116,19 +124,28 @@ impl PasteBurst {
         let is_fast = self
             .last_char_at
             .is_some_and(|last| now.saturating_duration_since(last) <= self.char_interval);
-        self.consecutive_fast = if is_fast {
-            self.consecutive_fast + 1
+        if is_fast {
+            self.consecutive_fast += 1;
         } else {
-            1
-        };
+            self.consecutive_fast = 1;
+            self.retro_window.clear();
+        }
         self.last_char_at = Some(now);
 
         if self.consecutive_fast >= self.min_chars {
             self.active = true;
             self.last_burst_at = Some(now);
+            let retro_chars = self.retro_window.chars().count();
+            self.buffer.push_str(&self.retro_window);
+            self.retro_window.clear();
             self.buffer.push(ch);
-            BurstAction::Buffered
+            if retro_chars > 0 {
+                BurstAction::RetroCapture { retro_chars }
+            } else {
+                BurstAction::Buffered
+            }
         } else {
+            self.retro_window.push(ch);
             BurstAction::EmitChar(ch)
         }
     }
@@ -172,6 +189,7 @@ impl PasteBurst {
     pub(crate) fn flush(&mut self) -> Option<String> {
         self.active = false;
         self.consecutive_fast = 0;
+        self.retro_window.clear();
         self.last_char_at = None;
         self.last_burst_at = None;
         if self.buffer.is_empty() {
@@ -185,6 +203,7 @@ impl PasteBurst {
     pub(crate) fn reset(&mut self) {
         self.active = false;
         self.consecutive_fast = 0;
+        self.retro_window.clear();
         self.last_char_at = None;
         self.last_burst_at = None;
         self.buffer.clear();
@@ -734,10 +753,10 @@ mod tests {
         );
         assert!(!burst.is_active());
 
-        // 3rd rapid char triggers burst mode.
+        // 3rd rapid char triggers burst mode and retro-captures the prior 2 chars.
         assert_eq!(
             burst.on_char('c', t0 + Duration::from_millis(4)),
-            BurstAction::Buffered
+            BurstAction::RetroCapture { retro_chars: 2 }
         );
         assert!(burst.is_active());
         assert_eq!(
@@ -763,7 +782,7 @@ mod tests {
         // Expires 120ms after the last burst event (t0 + 100ms).
         assert_eq!(
             burst.tick(t0 + Duration::from_millis(220)),
-            Some("cd\ne\n".to_string())
+            Some("abcd\ne\n".to_string())
         );
         assert!(!burst.is_active());
         assert!(!burst.on_enter(t0 + Duration::from_millis(225)));
@@ -775,14 +794,17 @@ mod tests {
         let t0 = Instant::now();
         burst.on_char('1', t0);
         burst.on_char('2', t0 + Duration::from_millis(2));
-        burst.on_char('3', t0 + Duration::from_millis(4));
+        assert_eq!(
+            burst.on_char('3', t0 + Duration::from_millis(4)),
+            BurstAction::RetroCapture { retro_chars: 2 }
+        );
         assert!(burst.is_active());
 
         let late = burst.on_char('x', t0 + Duration::from_millis(200));
         assert_eq!(
             late,
             BurstAction::FlushAndEmit {
-                flushed: "3".to_string(),
+                flushed: "123".to_string(),
                 ch: 'x',
             }
         );
@@ -795,10 +817,42 @@ mod tests {
         let t0 = Instant::now();
         burst.on_char('x', t0);
         burst.on_char('y', t0 + Duration::from_millis(1));
-        burst.on_char('z', t0 + Duration::from_millis(2));
-        assert_eq!(burst.flush(), Some("z".to_string()));
+        assert_eq!(
+            burst.on_char('z', t0 + Duration::from_millis(2)),
+            BurstAction::RetroCapture { retro_chars: 2 }
+        );
+        assert_eq!(burst.flush(), Some("xyz".to_string()));
         assert!(!burst.is_active());
         assert_eq!(burst.flush(), None);
+    }
+
+    #[test]
+    fn retro_capture_recovers_after_slow_gap_and_prefix() {
+        let mut burst = PasteBurst::new();
+        let t0 = Instant::now();
+        // Two fast chars followed by a slow pause must NOT retro-capture on the 3rd char.
+        assert_eq!(burst.on_char('a', t0), BurstAction::EmitChar('a'));
+        assert_eq!(
+            burst.on_char('b', t0 + Duration::from_millis(2)),
+            BurstAction::EmitChar('b')
+        );
+        assert_eq!(
+            burst.on_char('c', t0 + Duration::from_millis(40)),
+            BurstAction::EmitChar('c')
+        );
+        assert!(!burst.is_active());
+
+        // Followed immediately by 2 more rapid chars: retro-captures 'c' and 'd', holding "cde".
+        assert_eq!(
+            burst.on_char('d', t0 + Duration::from_millis(42)),
+            BurstAction::EmitChar('d')
+        );
+        assert_eq!(
+            burst.on_char('e', t0 + Duration::from_millis(44)),
+            BurstAction::RetroCapture { retro_chars: 2 }
+        );
+        assert!(burst.is_active());
+        assert_eq!(burst.flush(), Some("cde".to_string()));
     }
 
     #[test]

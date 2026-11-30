@@ -108,6 +108,25 @@ impl Composer {
         &self.text
     }
 
+    pub(crate) fn text_before_cursor(&self) -> &str {
+        let end = self.byte_idx(self.cursor);
+        &self.text[..end]
+    }
+
+    /// Reclaim up to `count` chars immediately before the cursor (used by `PasteBurst` retro-capture).
+    pub(crate) fn take_chars_before_cursor(&mut self, count: usize) -> String {
+        if count == 0 || self.cursor == 0 {
+            return String::new();
+        }
+        let end = self.cursor.min(self.char_count());
+        let start = end.saturating_sub(count);
+        let (from, to) = (self.byte_idx(start), self.byte_idx(end));
+        let taken = self.text[from..to].to_string();
+        self.text.replace_range(from..to, "");
+        self.cursor = start;
+        taken
+    }
+
     pub(crate) fn cursor(&self) -> usize {
         self.cursor
     }

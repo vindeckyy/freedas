@@ -441,12 +441,16 @@ fn prefixed_token(text: &str, cursor: usize, prefix: char) -> Option<(usize, usi
     Some((start, end, query.to_string()))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Models,
     Agents,
     Mcp,
     Permissions,
+    Review,
+    ReviewBranch,
+    ReviewCommit,
+    ReviewCustom,
 }
 
 pub(crate) struct Picker {
@@ -726,9 +730,8 @@ pub(crate) fn draw_completion_loading(f: &mut Frame, anchor: Rect) {
 
 fn footer_height(kind: Kind) -> u16 {
     match kind {
-        Kind::Models => 2,
-        Kind::Permissions => 1,
-        Kind::Agents | Kind::Mcp => 1,
+        Kind::Models | Kind::Agents | Kind::Mcp | Kind::Review => 2,
+        Kind::Permissions | Kind::ReviewBranch | Kind::ReviewCommit | Kind::ReviewCustom => 1,
     }
 }
 
@@ -852,7 +855,47 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
                 hint_area,
             );
         }
-        Kind::Permissions | Kind::Agents | Kind::Mcp => {
+        Kind::Agents | Kind::Mcp => {
+            let [detail_area, hint_area] =
+                Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(footer_area);
+            let detail_text = picker
+                .chosen()
+                .map(|row| truncate_width(&row.detail, footer_area.width as usize))
+                .unwrap_or_default();
+            f.render_widget(Paragraph::new(detail_text).style(style::dim()), detail_area);
+            f.render_widget(
+                Paragraph::new("Up/Down move · Enter apply · Esc cancel").style(style::dim()),
+                hint_area,
+            );
+        }
+        Kind::Review => {
+            let [detail_area, hint_area] =
+                Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(footer_area);
+            let detail_text = picker
+                .chosen()
+                .map(|row| truncate_width(&row.detail, footer_area.width as usize))
+                .unwrap_or_default();
+            f.render_widget(Paragraph::new(detail_text).style(style::dim()), detail_area);
+            f.render_widget(
+                Paragraph::new("Up/Down move · Enter select · Esc cancel").style(style::dim()),
+                hint_area,
+            );
+        }
+        Kind::ReviewBranch | Kind::ReviewCommit => {
+            f.render_widget(
+                Paragraph::new("Up/Down move · Type name/ref · Enter review · Esc back")
+                    .style(style::dim()),
+                footer_area,
+            );
+        }
+        Kind::ReviewCustom => {
+            f.render_widget(
+                Paragraph::new("Type instructions · Enter start review · Esc back")
+                    .style(style::dim()),
+                footer_area,
+            );
+        }
+        Kind::Permissions => {
             f.render_widget(
                 Paragraph::new("Up/Down move · Enter apply · Esc cancel").style(style::dim()),
                 footer_area,

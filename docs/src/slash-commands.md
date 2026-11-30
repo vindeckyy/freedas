@@ -50,7 +50,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 
 - `/model` - Open the model picker (`Tab`/`Shift+Tab` cycles reasoning variants). Alias: `/models`.
 - `/variants` - Switch the model variant.
-- `/permissions` - Choose how tool permissions ask: `bypass`, `auto`, or `ask`; the choice is saved to the global config.
+- `/permissions` - Choose how tool permissions ask: `bypass`, `auto`, or `ask`; the choice is saved to the global config. Alias: `/approvals`.
 - `/sandbox [read-only|workspace-write|full-access]` - Inspect or change the session sandbox policy.
 
 ## Setup and account
@@ -71,7 +71,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 ## Review and planning
 
 - `/plan [task]` - Switch to the `plan` agent, optionally sending an inline task.
-- `/review` - Review uncommitted changes, a commit, a branch, or a pull request.
+- `/review` - Review uncommitted changes, a commit, a branch, or a pull request (opens an interactive target picker when invoked without arguments).
 - `/standards-review` - Review the current changes for over-engineering; return a delete list.
 - `/standards-audit` - Audit the whole repository for over-engineering.
 - `/ui-review` - Review the current changes for UI and UX issues.
@@ -88,7 +88,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/credits`, `/usage`, `/org`, `/workspace`, and `/remote` use the control plane and relay when reachable; without them they print the stored state or an error.
 - `/mcps <name>` toggles one server without editing config.
 - `/sync` lists the detected sources and applies them on Enter; the first session in a workspace offers the import once.
-- While a turn is running, `Enter` on plain text queues a steer message for the next step boundary; `/diff`, `/ps`, `/stop`, `/clean`, `/status`, `/pwd`, `/hooks`, `/debug`, `/debug-config`, `/copy`, `/raw`, `/theme`, `/vim`, `/goal`, `/search`, `/help`, `/timestamps`, `/thinking`, `/btw`, and `/side` still run immediately.
+- While a turn is running, `Enter` on plain text queues a steer message for the next step boundary; `/diff`, `/ps`, `/stop`, `/clean`, `/status`, `/pwd`, `/hooks`, `/debug`, `/debug-config`, `/copy`, `/raw`, `/theme`, `/vim`, `/goal`, `/search`, `/help`, `/timestamps`, `/thinking`, `/btw`, `/side`, and `/image` still run immediately.
 
 Built-in commands reserve these names in `BUILTIN_COMMANDS`, so custom
 definitions or skills with the same name are ignored: `new`, `clear`,
@@ -98,7 +98,7 @@ definitions or skills with the same name are ignored: `new`, `clear`,
 `copy`, `timestamps`, `thinking`, `theme`, `vim`, `raw`, `status`, `statusline`,
 `debug`, `debug-config`, `changelog`, `help`, `exit`, `quit`, `q`, `init`,
 `sync`, `adopt`, `config`, `agents`, `plan`, `model`, `models`, `variants`,
-`permissions`, `sandbox`, `mcps`, `hooks`, `ps`, `stop`, `clean`, `login`,
+`permissions`, `approvals`, `sandbox`, `mcps`, `hooks`, `ps`, `stop`, `clean`, `login`,
 `logout`, `credits`, `usage`, `workspace`, `billing`, `org`, `orgs`,
 `switch-org`, `remote`, `rc`, `update`, `code-standards`, `ui-standards`,
 `review`, `standards-review`, `standards-audit`, `ui-review`, `ui-audit`,

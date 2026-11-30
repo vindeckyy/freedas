@@ -684,6 +684,16 @@ pub(crate) fn draw_pane_segments(
     segments: &[&[Line<'static>]],
     scroll: u16,
 ) {
+    draw_pane_segments_with_links(f, area, segments, scroll, None);
+}
+
+pub(crate) fn draw_pane_segments_with_links(
+    f: &mut Frame,
+    area: Rect,
+    segments: &[&[Line<'static>]],
+    scroll: u16,
+    link_root: Option<&std::path::Path>,
+) {
     let height = area.height as usize;
     if height == 0 {
         return;
@@ -706,6 +716,9 @@ pub(crate) fn draw_pane_segments(
         }
     }
     f.render_widget(Paragraph::new(visible), area);
+    if crate::hyperlinks::osc8_supported() {
+        crate::hyperlinks::apply_osc8_to_buffer(f.buffer_mut(), area, link_root);
+    }
 }
 
 fn overlay_block(title: impl Into<String>) -> Block<'static> {
@@ -2667,7 +2680,10 @@ mod tests {
             let _ = draw_config(f, a, &panel);
         });
         assert!(inactive_cfg.contains("Press / to filter"), "{inactive_cfg}");
-        assert!(inactive_cfg.contains("1/59"), "{inactive_cfg}");
+        assert!(
+            inactive_cfg.contains(&format!("1/{}", panel.matches().len())),
+            "{inactive_cfg}"
+        );
 
         panel.query = "quality_floor".to_string();
         panel.select(0);

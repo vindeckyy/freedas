@@ -101,6 +101,8 @@ const KEYS: [(&str, &[(&str, &str)]); 9] = [
             ("no_alt_screen", "tui.no_alt_screen"),
             ("statusline", "tui.statusline"),
             ("collaboration_mode", "tui.collaboration_mode"),
+            ("notifications", "tui.notifications"),
+            ("notification_method", "tui.notification_method"),
             ("hooks_enabled", "hooks_enabled"),
             ("notify", "notify"),
             ("mcp_defer_threshold", "mcp_defer_threshold"),
@@ -248,6 +250,7 @@ pub(crate) fn allowed_values(path: &str) -> Option<&'static [&'static str]> {
         "sandbox.network" => Some(&["deny", "allow"]),
         "theme" => Some(&["dark", "light", "high-contrast", "mono"]),
         "tui.collaboration_mode" => Some(&["default", "plan"]),
+        "tui.notification_method" => Some(&["auto", "osc9", "bel", "off"]),
         _ => None,
     }
 }
@@ -332,6 +335,15 @@ pub(crate) fn parse_edit_value(row: &Row, raw: &str) -> Result<Value, String> {
                 "deny" => Ok(json!("deny")),
                 _ => Err(format!(
                     "invalid sandbox.network `{text}` (expected allow or deny)"
+                )),
+            },
+            "tui.notification_method" => match text.to_ascii_lowercase().as_str() {
+                "auto" => Ok(json!("auto")),
+                "osc9" => Ok(json!("osc9")),
+                "bel" => Ok(json!("bel")),
+                "off" | "none" => Ok(json!("off")),
+                _ => Err(format!(
+                    "invalid tui.notification_method `{text}` (expected auto, osc9, bel, or off)"
                 )),
             },
             "model"
@@ -826,6 +838,9 @@ mod tests {
         assert_eq!(find("tui.no_alt_screen").kind, Kind::Bool);
         assert_eq!(find("tui.statusline").kind, Kind::List);
         assert_eq!(find("tui.collaboration_mode").kind, Kind::Text);
+        assert_eq!(find("tui.notifications").kind, Kind::Bool);
+        assert_eq!(find("tui.notification_method").kind, Kind::Text);
+        assert_eq!(value_text(find("tui.notification_method")), "auto");
         assert_eq!(find("project_doc_max_bytes").kind, Kind::Number);
         assert_eq!(find("project_doc_fallback_filenames").kind, Kind::List);
         assert_eq!(find("project_root_markers").kind, Kind::List);

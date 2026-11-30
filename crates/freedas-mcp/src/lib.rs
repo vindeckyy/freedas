@@ -65,6 +65,104 @@ fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Cached
     &CACHE
 }
 
+/// Last observed connection/listing status per configured server (covering
+/// direct connections outside `cached_connect` as well as last error messages).
+#[derive(Debug, Clone)]
+struct RuntimeStatus {
+    server_name: String,
+    data_dir: std::path::PathBuf,
+    config_key: String,
+    state: String,
+    tools: Option<usize>,
+    prompts: Option<usize>,
+    error: Option<String>,
+}
+
+fn runtime_statuses() -> &'static std::sync::Mutex<std::collections::HashMap<String, RuntimeStatus>>
+{
+    static STATUS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, RuntimeStatus>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    &STATUS
+}
+
+fn record_connect_status(
+    paths: &freedas_core::paths::Paths,
+    name: &str,
+    cfg: &freedas_core::config::McpServerConfig,
+    outcome: Result<(), &str>,
+) {
+    let ckey = cache_key(paths, name);
+    let key = config_key(cfg);
+    let mut map = runtime_statuses().lock().expect("mcp runtime statuses");
+    let prev_same = map.get(&ckey).filter(|entry| entry.config_key == key);
+    let (tools, prompts) = match outcome {
+        Ok(()) => (
+            prev_same.and_then(|entry| entry.tools),
+            prev_same.and_then(|entry| entry.prompts),
+        ),
+        Err(_) => (None, None),
+    };
+    let (state, error) = match outcome {
+        Ok(()) => ("connected".to_string(), None),
+        Err(msg) => ("error".to_string(), Some(msg.to_string())),
+    };
+    map.insert(
+        ckey,
+        RuntimeStatus {
+            server_name: name.to_string(),
+            data_dir: paths.data_dir.clone(),
+            config_key: key,
+            state,
+            tools,
+            prompts,
+            error,
+        },
+    );
+}
+
+fn record_tools_status(server_name: &str, outcome: Result<usize, &str>) {
+    let mut map = runtime_statuses().lock().expect("mcp runtime statuses");
+    for entry in map.values_mut().filter(|e| e.server_name == server_name) {
+        match outcome {
+            Ok(n) => {
+                entry.tools = Some(n);
+                entry.error = None;
+            }
+            Err(err) => {
+                entry.error = Some(err.to_string());
+            }
+        }
+    }
+    if let Ok(n) = outcome {
+        let mut cached = cache().lock().expect("mcp cache");
+        for entry in cached.values_mut().filter(|e| e.server_name == server_name) {
+            entry.tools = Some(n);
+        }
+    }
+}
+
+fn record_prompts_status(server_name: &str, outcome: Result<usize, &str>) {
+    let mut map = runtime_statuses().lock().expect("mcp runtime statuses");
+    for entry in map.values_mut().filter(|e| e.server_name == server_name) {
+        match outcome {
+            Ok(n) => {
+                entry.prompts = Some(n);
+                entry.error = None;
+            }
+            Err(err) => {
+                entry.error = Some(err.to_string());
+            }
+        }
+    }
+    if let Ok(n) = outcome {
+        let mut cached = cache().lock().expect("mcp cache");
+        for entry in cached.values_mut().filter(|e| e.server_name == server_name) {
+            entry.prompts = Some(n);
+        }
+    }
+}
+
 /// Approval store for project-sourced MCP servers, mirroring the plugin trust
 /// file: one hash per server, re-approved whenever the config changes.
 const TRUST_FILE: &str = "trusted_mcp.json";
@@ -556,8 +654,11 @@ pub async fn connect_configured_with_options(
     allow_project_code: bool,
     elicitation: Option<ElicitationHandler>,
 ) -> Result<McpServer, String> {
-    ensure_mcp_trusted_in(&mcp_trust_file(paths), name, cfg, allow_project_code)?;
-    if let Some(url) = &cfg.url {
+    if let Err(err) = ensure_mcp_trusted_in(&mcp_trust_file(paths), name, cfg, allow_project_code) {
+        record_connect_status(paths, name, cfg, Err(&err));
+        return Err(err);
+    }
+    let result = if let Some(url) = &cfg.url {
         connect_http_with_handler(
             name,
             url,
@@ -579,7 +680,12 @@ pub async fn connect_configured_with_options(
         .await
     } else {
         Err(format!("no url or command for mcp server {name}"))
+    };
+    match &result {
+        Ok(_) => record_connect_status(paths, name, cfg, Ok(())),
+        Err(err) => record_connect_status(paths, name, cfg, Err(err)),
     }
+    result
 }
 
 /// Connect every enabled server and list its prompts as slash commands named
@@ -642,6 +748,17 @@ pub async fn discover_slash_commands_with_paths(
                     entry.prompts = Some(result.prompts.len());
                     entry.tools = tools;
                 }
+                if let Some(entry) = runtime_statuses()
+                    .lock()
+                    .expect("mcp runtime statuses")
+                    .get_mut(&ckey)
+                {
+                    entry.prompts = Some(result.prompts.len());
+                    if let Some(t) = tools {
+                        entry.tools = Some(t);
+                    }
+                    entry.error = None;
+                }
                 out.extend(result.prompts.into_iter().map(|prompt| {
                     SlashPrompt {
                         name: format!("{name}:{}", prompt.name),
@@ -662,6 +779,7 @@ pub async fn discover_slash_commands_with_paths(
             Err(e) => {
                 // The cached connection may be dead; the next call reconnects.
                 cache().lock().expect("mcp cache").remove(&ckey);
+                record_connect_status(paths, name, cfg, Err(&e));
                 eprintln!("mcp {name}: prompts: {e}");
             }
         }
@@ -771,16 +889,26 @@ async fn guarded_call<T, E: std::fmt::Display>(
 }
 
 pub async fn list_tools(server: &McpServer) -> Result<ListToolsResult, String> {
-    guarded_call(server, "tools/list", server.client.list_tools(None)).await
+    let result = guarded_call(server, "tools/list", server.client.list_tools(None)).await;
+    match &result {
+        Ok(res) => record_tools_status(&server.name, Ok(res.tools.len())),
+        Err(err) => record_tools_status(&server.name, Err(err)),
+    }
+    result
 }
 
 pub async fn list_prompts(server: &McpServer) -> Result<Vec<String>, String> {
-    let result = guarded_call(server, "prompts/list", server.client.list_prompts(None)).await?;
-    Ok(result
-        .prompts
-        .into_iter()
-        .map(|p| p.name.to_string())
-        .collect())
+    let result = guarded_call(server, "prompts/list", server.client.list_prompts(None)).await;
+    match &result {
+        Ok(res) => {
+            record_prompts_status(&server.name, Ok(res.prompts.len()));
+            Ok(res.prompts.iter().map(|p| p.name.to_string()).collect())
+        }
+        Err(err) => {
+            record_prompts_status(&server.name, Err(err));
+            Err(err.clone())
+        }
+    }
 }
 
 /// Resolve and expand an MCP slash prompt (`<server>:<prompt>`) via
@@ -1096,6 +1224,7 @@ fn type_name(value: &serde_json::Value) -> &'static str {
 
 pub fn status_from_config(config: &freedas_core::config::Config) -> Vec<ServerStatus> {
     let cache = cache().lock().expect("mcp cache");
+    let runtime = runtime_statuses().lock().expect("mcp runtime statuses");
     config
         .mcp
         .iter()
@@ -1104,18 +1233,29 @@ pub fn status_from_config(config: &freedas_core::config::Config) -> Vec<ServerSt
             let cached = cache
                 .values()
                 .find(|c| c.server_name == *name && c.config_key == key);
+            let live = runtime
+                .values()
+                .find(|r| r.server_name == *name && r.config_key == key);
+            let (state, tools, prompts, error) = if cfg.disabled {
+                ("disabled".into(), None, None, None)
+            } else if let Some(c) = cached {
+                (
+                    "connected".into(),
+                    c.tools.or_else(|| live.and_then(|r| r.tools)),
+                    c.prompts.or_else(|| live.and_then(|r| r.prompts)),
+                    live.and_then(|r| r.error.clone()),
+                )
+            } else if let Some(r) = live {
+                (r.state.clone(), r.tools, r.prompts, r.error.clone())
+            } else {
+                ("unknown".into(), None, None, None)
+            };
             ServerStatus {
                 name: name.clone(),
-                state: if cfg.disabled {
-                    "disabled".into()
-                } else if cached.is_some() {
-                    "connected".into()
-                } else {
-                    "unknown".into()
-                },
-                tools: cached.and_then(|c| c.tools),
-                prompts: cached.and_then(|c| c.prompts),
-                error: None,
+                state,
+                tools,
+                prompts,
+                error,
             }
         })
         .collect()
@@ -1126,6 +1266,7 @@ pub fn status_from_config_with_paths(
     config: &freedas_core::config::Config,
 ) -> Vec<ServerStatus> {
     let cache = cache().lock().expect("mcp cache");
+    let runtime = runtime_statuses().lock().expect("mcp runtime statuses");
     config
         .mcp
         .iter()
@@ -1135,18 +1276,29 @@ pub fn status_from_config_with_paths(
             let cached = cache
                 .get(&ckey)
                 .filter(|c| c.data_dir == paths.data_dir && c.config_key == key);
+            let live = runtime
+                .get(&ckey)
+                .filter(|r| r.data_dir == paths.data_dir && r.config_key == key);
+            let (state, tools, prompts, error) = if cfg.disabled {
+                ("disabled".into(), None, None, None)
+            } else if let Some(c) = cached {
+                (
+                    "connected".into(),
+                    c.tools.or_else(|| live.and_then(|r| r.tools)),
+                    c.prompts.or_else(|| live.and_then(|r| r.prompts)),
+                    live.and_then(|r| r.error.clone()),
+                )
+            } else if let Some(r) = live {
+                (r.state.clone(), r.tools, r.prompts, r.error.clone())
+            } else {
+                ("unknown".into(), None, None, None)
+            };
             ServerStatus {
                 name: name.clone(),
-                state: if cfg.disabled {
-                    "disabled".into()
-                } else if cached.is_some() {
-                    "connected".into()
-                } else {
-                    "unknown".into()
-                },
-                tools: cached.and_then(|c| c.tools),
-                prompts: cached.and_then(|c| c.prompts),
-                error: None,
+                state,
+                tools,
+                prompts,
+                error,
             }
         })
         .collect()
@@ -1499,6 +1651,14 @@ for line in sys.stdin:
                 "text": "hello from " + uri,
             }]
         }
+    elif method == "tools/list":
+        result = {
+            "tools": [{
+                "name": "ask",
+                "description": "Ask user",
+                "inputSchema": {"type": "object", "properties": {}},
+            }]
+        }
     elif method == "tools/call":
         elicit_req = {
             "jsonrpc": "2.0",
@@ -1578,6 +1738,30 @@ for line in sys.stdin:
             tool_res["content"][0]["text"].as_str(),
             Some("elicited:ok-42")
         );
+
+        let tools = list_tools(&srv).await.unwrap();
+        assert_eq!(tools.tools.len(), 1);
+        let mut live_cfg = freedas_core::config::Config::default();
+        live_cfg.mcp.insert("res".into(), cfg);
+        let bad_cfg = McpServerConfig {
+            command: Some(vec!["/nonexistent-freedas-mcp-bin".into()]),
+            ..McpServerConfig::default()
+        };
+        live_cfg.mcp.insert("broken".into(), bad_cfg.clone());
+        let err = connect_configured_with_options(&paths, "broken", &bad_cfg, None, true, None)
+            .await
+            .err()
+            .expect("broken command must fail");
+        assert!(!err.is_empty());
+        let statuses = status_from_config_with_paths(&paths, &live_cfg);
+        let res_status = statuses.iter().find(|s| s.name == "res").unwrap();
+        assert_eq!(res_status.state, "connected");
+        assert_eq!(res_status.tools, Some(1));
+        assert_eq!(res_status.error, None);
+        let broken_status = statuses.iter().find(|s| s.name == "broken").unwrap();
+        assert_eq!(broken_status.state, "error");
+        assert!(broken_status.error.is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

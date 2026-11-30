@@ -161,7 +161,20 @@ pub async fn run_local_review_target(
     target: Option<&str>,
     model_fn: impl Fn(&str) -> String + Send + 'static,
 ) -> ReviewResult {
-    match run_review(project_root, target, None, model_fn).await {
+    run_local_review_with_instructions(project_root, target, None, model_fn).await
+}
+
+/// Like [`run_local_review_target`], optionally steering the review with custom
+/// focus instructions. When `target` is `None` and the working tree is clean,
+/// custom-instruction reviews fall back to inspecting `HEAD`.
+pub async fn run_local_review_with_instructions(
+    project_root: &Path,
+    target: Option<&str>,
+    custom_instructions: Option<&str>,
+    model_fn: impl Fn(&str) -> String + Send + 'static,
+) -> ReviewResult {
+    let cleaned_instructions = custom_instructions.map(str::trim).filter(|s| !s.is_empty());
+    match run_review(project_root, target, cleaned_instructions, None, model_fn).await {
         Ok(result) => result,
         Err(error) => failed_result(error),
     }
@@ -202,6 +215,7 @@ pub async fn run_worker_review_target(
     run_review(
         project_root,
         target,
+        None,
         Some(ReviewJob {
             policy,
             repo,
@@ -216,18 +230,36 @@ pub async fn run_worker_review_target(
 async fn run_review(
     project_root: &Path,
     target: Option<&str>,
+    custom_instructions: Option<&str>,
     job: Option<ReviewJob<'_>>,
     model_fn: impl Fn(&str) -> String + Send + 'static,
 ) -> Result<ReviewResult, String> {
     let pin = job.as_ref().and_then(|job| job.head_sha);
     let token = job.as_ref().and_then(|job| job.token);
-    let diff = collect_diff(project_root, target, pin, token)
-        .await
-        .map_err(|error| format!("could not read diff: {error}"))?;
-    let (extra, _linked) = match job {
+    let diff = match collect_diff(project_root, target, pin, token).await {
+        Ok(diff) => diff,
+        Err(error) if target.is_none() && custom_instructions.is_some() => {
+            collect_diff(project_root, Some("HEAD"), pin, token)
+                .await
+                .map_err(|_| format!("could not read diff: {error}"))?
+        }
+        Err(error) => return Err(format!("could not read diff: {error}")),
+    };
+    let (mut extra, _linked) = match job {
         Some(job) => review_sections(project_root, &diff, job.policy, job.repo, job.token).await,
         None => (String::new(), Vec::new()),
     };
+    if let Some(instructions) = custom_instructions {
+        if !extra.is_empty() && !extra.ends_with('\n') {
+            extra.push('\n');
+        }
+        if !extra.is_empty() {
+            extra.push('\n');
+        }
+        extra.push_str("## Custom Review Instructions\n\n");
+        extra.push_str(instructions);
+        extra.push('\n');
+    }
     let prompt = review_prompt(&diff, &extra);
     let ranges = diff_ranges(&diff);
     // The model call blocks; run it on the blocking pool so worker tasks do
@@ -2294,6 +2326,36 @@ mod tests {
 
         let formatted = result.format_findings();
         assert_eq!(formatted, "fresh.rs:2: high: unused binding. remove it");
+    }
+
+    #[tokio::test]
+    async fn custom_review_instructions_added_to_prompt_and_falls_back_to_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        two_commit_repo(root);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen2 = seen.clone();
+        let result = run_local_review_with_instructions(
+            root,
+            None,
+            Some("Check error handling and integer overflow"),
+            move |prompt| {
+                *seen2.lock().unwrap() = prompt.to_string();
+                finding_json("app.rs", 2)
+            },
+        )
+        .await;
+        let captured = seen.lock().unwrap().clone();
+        assert!(
+            captured.contains("## Custom Review Instructions"),
+            "{captured}"
+        );
+        assert!(
+            captured.contains("Check error handling and integer overflow"),
+            "{captured}"
+        );
+        assert!(captured.contains("app.rs"), "{captured}");
+        assert_eq!(result.summary, "1 finding(s) in 1 file(s)");
     }
 
     fn commit(root: &Path, message: &str) {

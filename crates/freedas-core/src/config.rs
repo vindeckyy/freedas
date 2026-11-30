@@ -161,8 +161,26 @@ impl Default for Config {
     }
 }
 
+/// Desktop notification preference for `tui.notifications`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum TuiNotifications {
+    Enabled(bool),
+    Events(Vec<String>),
+}
+
+impl Default for TuiNotifications {
+    fn default() -> Self {
+        Self::Enabled(true)
+    }
+}
+
+fn default_notification_method() -> String {
+    "auto".to_string()
+}
+
 /// Optional TUI behavior and display preferences.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct TuiConfig {
     /// Disable alternate screen (`--no-alt-screen` inline scrollback viewport).
@@ -172,6 +190,24 @@ pub struct TuiConfig {
     pub statusline: Option<Vec<String>>,
     /// Preferred collaboration mode (e.g. `"default"`, `"plan"`).
     pub collaboration_mode: Option<String>,
+    /// Desktop notification filter: `true`, `false`, or list of event names
+    /// (such as `"agent-turn-complete"` and `"approval-requested"`).
+    pub notifications: TuiNotifications,
+    /// Terminal notification transport (`"auto"`, `"osc9"`, `"bel"`, `"off"`).
+    #[serde(default = "default_notification_method")]
+    pub notification_method: String,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            no_alt_screen: false,
+            statusline: None,
+            collaboration_mode: None,
+            notifications: TuiNotifications::default(),
+            notification_method: default_notification_method(),
+        }
+    }
 }
 
 impl Config {
