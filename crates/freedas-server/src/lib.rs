@@ -90,6 +90,8 @@ pub struct AppState {
     config_lock: Arc<tokio::sync::Mutex<()>>,
     /// Config loading options (project config toggle, `--profile`, `--config` overrides).
     config_options: freedas_core::config::LoadOptions,
+    /// Signalled on Ctrl-C / SIGTERM so open SSE streams exit promptly.
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl AppState {
@@ -109,6 +111,7 @@ impl AppState {
                 disable_project: project_config_disabled(),
                 ..Default::default()
             },
+            shutdown: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -2219,6 +2222,56 @@ fn patch_jsonc_body_segments<'a>(
     Ok(())
 }
 
+/// Atomically write a config file with `0600` permissions (and `0700` parent
+/// when creating or tightening directories).
+async fn write_private_config(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = tokio::fs::metadata(parent).await
+                && meta.permissions().mode() & 0o077 != 0
+            {
+                let _ = tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .await;
+            }
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("freedas.jsonc");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{stamp}", std::process::id()));
+    let write = async {
+        use tokio::io::AsyncWriteExt;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).await?;
+        file.write_all(content.as_bytes()).await?;
+        file.sync_all().await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
+        }
+        tokio::fs::rename(&tmp, path).await
+    };
+    if let Err(err) = write.await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Persist a config patch into the active global config file (`freedas.jsonc`
 /// if present, otherwise `freedas.json`), atomically with `0600` permissions
 /// while preserving existing JSONC comments, then return the redacted effective config.
@@ -2229,9 +2282,6 @@ async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> Api
     // Serialize read-modify-write so concurrent PATCHes cannot lose keys.
     let _guard = s.config_lock.lock().await;
     let path = freedas_core::config::loaded_global_config(&s.paths);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(internal)?;
-    }
     let (source, mut root): (String, Value) = match tokio::fs::read_to_string(&path).await {
         Ok(text) => {
             let parsed: Option<Value> =
@@ -2270,17 +2320,9 @@ async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> Api
             patched
         }
     };
-    let tmp = path.with_extension("jsonc.tmp");
-    let write = async {
-        tokio::fs::write(&tmp, updated.as_bytes()).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
-        }
-        tokio::fs::rename(&tmp, &path).await
-    };
-    write.await.map_err(internal)?;
+    write_private_config(&path, &updated)
+        .await
+        .map_err(internal)?;
     drop(_guard);
     get_config(State(s)).await
 }
@@ -2583,6 +2625,9 @@ async fn sse_events(
         None => Vec::new(),
     };
     let stream = async_stream::stream! {
+        if s.shutdown.is_cancelled() {
+            return;
+        }
         yield Ok(axum::response::sse::Event::default().data(
             serde_json::to_string(&json!({"type": "server.connected"})).unwrap_or_default(),
         ));
@@ -2626,24 +2671,28 @@ async fn sse_events(
             yield Ok(sse_event(&payload));
         }
         loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let id = event.get("id").and_then(Value::as_u64).unwrap_or(0);
-                    if id <= sent {
-                        continue;
+            tokio::select! {
+                biased;
+                _ = s.shutdown.cancelled() => break,
+                msg = rx.recv() => match msg {
+                    Ok(event) => {
+                        let id = event.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        if id <= sent {
+                            continue;
+                        }
+                        sent = id;
+                        yield Ok(sse_event(&event));
                     }
-                    sent = id;
-                    yield Ok(sse_event(&event));
+                    Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                        // Stream-only marker: never enters the EventLog and never
+                        // moves `sent`, so the client resumes from what it has.
+                        yield Ok(sse_event(&json!({
+                            "type": "server.lagged",
+                            "dropped": dropped,
+                        })));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(dropped)) => {
-                    // Stream-only marker: never enters the EventLog and never
-                    // moves `sent`, so the client resumes from what it has.
-                    yield Ok(sse_event(&json!({
-                        "type": "server.lagged",
-                        "dropped": dropped,
-                    })));
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     };
@@ -2804,6 +2853,7 @@ async fn shutdown_signal(state: AppState) {
         drain_pending(&state.pending_perms, id);
         drain_pending_questions(&state.pending_questions, id);
     }
+    state.shutdown.cancel();
     for token in state.aborts.lock().expect("aborts").values() {
         token.cancel();
     }
@@ -4453,6 +4503,187 @@ for line in sys.stdin:
             );
         }
     }
+
+    #[tokio::test]
+    async fn sse_stream_closes_promptly_when_shutdown_token_cancels() {
+        let (_dir, db, paths) = setup();
+        let state = AppState::new(db, paths);
+        let response = sse_events(State(state.clone()), HeaderMap::new())
+            .await
+            .into_response();
+        let mut stream = response.into_body().into_data_stream();
+
+        let first = tokio::time::timeout(std::time::Duration::from_millis(500), stream.next())
+            .await
+            .expect("connected frame timeout")
+            .expect("connected frame")
+            .expect("bytes");
+        assert!(String::from_utf8_lossy(&first).contains("server.connected"));
+
+        let cancel = state.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            cancel.cancel();
+        });
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("SSE stream must terminate promptly on shutdown cancel");
+        assert!(ended.is_none(), "expected closed SSE stream, got {ended:?}");
+
+        // Streams opened after shutdown cancel also close immediately.
+        let post_response = sse_events(State(state), HeaderMap::new())
+            .await
+            .into_response();
+        let mut post_stream = post_response.into_body().into_data_stream();
+        let post_ended =
+            tokio::time::timeout(std::time::Duration::from_millis(500), post_stream.next())
+                .await
+                .expect("post-cancel SSE stream must terminate");
+        assert!(post_ended.is_none());
+    }
+
+    #[tokio::test]
+    async fn post_mcp_preserves_jsonc_comments_and_enforces_0600() {
+        let (_dir, db, paths) = setup();
+        let jsonc_dir = paths.project_root.join(".freedas");
+        std::fs::create_dir_all(&jsonc_dir).expect("mkdir");
+        let jsonc_path = jsonc_dir.join("freedas.jsonc");
+        std::fs::write(
+            &jsonc_path,
+            "// Project MCP config comment\n{\n  \"mcp\": {\n    // Existing server comment\n    \"old\": {\"type\": \"local\", \"command\": [\"echo\", \"old\"]}\n  }\n}\n",
+        )
+        .expect("write seed jsonc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&jsonc_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+        }
+
+        let server = app_with_auth(db, paths, Auth::default());
+        let hdr = [("content-type", "application/json")];
+        let (st, resp) = send(
+            &server,
+            "POST",
+            "/mcp",
+            Some(r#"{"name":"acme.docs","config":{"type":"local","command":["echo","docs"]}}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert_eq!(resp["ok"], json!(true));
+
+        let on_disk = std::fs::read_to_string(&jsonc_path).expect("read updated jsonc");
+        assert!(
+            on_disk.contains("// Project MCP config comment"),
+            "{on_disk}"
+        );
+        assert!(on_disk.contains("// Existing server comment"), "{on_disk}");
+        let parsed: Value = jsonc_parser::parse_to_serde_value::<Value>(
+            &on_disk,
+            &jsonc_parser::ParseOptions::default(),
+        )
+        .expect("valid jsonc");
+        assert_eq!(parsed["mcp"]["old"]["command"], json!(["echo", "old"]));
+        assert_eq!(
+            parsed["mcp"]["acme.docs"]["command"],
+            json!(["echo", "docs"])
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&jsonc_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 permissions, got {mode:o}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_models_reflects_anthropic_wire_api_refresh_and_context_overrides() {
+        let (_dir, db, paths) = setup();
+        std::fs::create_dir_all(&paths.data_dir).expect("data dir");
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        freedas_provider::save_api_key(&paths.data_dir, "anthproxy", "sk-ant-srv-99")
+            .expect("save api key");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mock_app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let api_key = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let version = headers
+                    .get("anthropic-version")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if api_key == "sk-ant-srv-99" && version == "2023-06-01" {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "data": [{ "id": "claude-proxy-4" }] })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": "missing anthropic headers" })),
+                    )
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({
+                "context_limit": 250_000,
+                "providers": {
+                    "anthproxy": {
+                        "base_url": format!("http://{addr}/v1"),
+                        "wire_api": "anthropic",
+                        "models": ["pinned-m"],
+                        "model_context_window": 300_000
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write config");
+
+        let server = app_with_auth(db, paths, Auth::default());
+        let (status, refreshed) = send(&server, "GET", "/model?refresh=true", None, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        let arr = refreshed.as_array().expect("models array");
+        let discovered = arr
+            .iter()
+            .find(|m| m["full_id"] == "anthproxy/claude-proxy-4")
+            .expect("discovered anthropic model");
+        assert_eq!(discovered["configured"], true);
+        assert_eq!(discovered["wire_api"], "anthropic");
+        assert_eq!(discovered["context"], 300_000);
+
+        let pinned = arr
+            .iter()
+            .find(|m| m["full_id"] == "anthproxy/pinned-m")
+            .expect("pinned anthropic model");
+        assert_eq!(pinned["wire_api"], "anthropic");
+        assert_eq!(pinned["context"], 300_000);
+
+        let builtin_gpt = arr
+            .iter()
+            .find(|m| m["full_id"] == "openai/gpt-4o")
+            .expect("builtin gpt-4o");
+        assert_eq!(builtin_gpt["context"], 250_000);
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -5155,12 +5386,19 @@ struct ModelQuery {
     refresh: Option<bool>,
 }
 
-fn model_entry(model: &freedas_catalog::ModelInfo, configured: bool) -> Value {
+fn model_entry(
+    model: &freedas_catalog::ModelInfo,
+    configured: bool,
+    wire_api: Option<&str>,
+) -> Value {
     let mut v = serde_json::to_value(model).unwrap_or_default();
     if let Some(map) = v.as_object_mut() {
         map.insert("full_id".into(), json!(model.full_id()));
         map.insert("configured".into(), json!(configured));
         map.insert("routable".into(), json!(model.routable()));
+        if let Some(wire) = wire_api {
+            map.insert("wire_api".into(), json!(wire));
+        }
     }
     v
 }
@@ -5191,18 +5429,27 @@ async fn list_models(State(s): State<AppState>, Query(q): Query<ModelQuery>) -> 
             }
         }
     }
+    let wire_for = |provider: &str| cfg.providers.get(provider).map(|p| p.wire_api.as_str());
     let configured_ids: std::collections::HashSet<(&str, &str)> = configured
         .iter()
         .map(|m| (m.provider.as_ref(), m.id.as_ref()))
         .collect();
-    let mut out: Vec<Value> = configured.iter().map(|m| model_entry(m, true)).collect();
+    let mut out: Vec<Value> = configured
+        .iter()
+        .map(|m| model_entry(m, true, wire_for(m.provider.as_ref())))
+        .collect();
     if q.configured != Some(true) {
-        for m in freedas_catalog::builtin() {
-            if cfg.provider_enabled(&m.provider)
-                && !configured_ids.contains(&(m.provider.as_ref(), m.id.as_ref()))
-            {
-                out.push(model_entry(m, false));
-            }
+        let mut unconfigured: Vec<freedas_catalog::ModelInfo> = freedas_catalog::builtin()
+            .iter()
+            .filter(|m| {
+                cfg.provider_enabled(&m.provider)
+                    && !configured_ids.contains(&(m.provider.as_ref(), m.id.as_ref()))
+            })
+            .cloned()
+            .collect();
+        freedas_provider::apply_context_window_overrides(&mut unconfigured, Some(&cfg));
+        for m in &unconfigured {
+            out.push(model_entry(m, false, wire_for(m.provider.as_ref())));
         }
     }
     Json(json!(out))
@@ -5390,15 +5637,23 @@ struct AddMcp {
     config: Value,
 }
 
-/// Merge one server into the project config's `mcp` map. JSONC is parsed with
-/// comments intact and rewritten as plain JSON (same tradeoff as permissions).
+/// Merge one server into the project config's `mcp` map while preserving
+/// existing JSONC comments and enforcing `0600` permissions.
 async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResult {
-    if body.name.trim().is_empty() {
+    let name = body.name.trim();
+    if name.is_empty() {
         return Err(bad_request("name required"));
     }
+    let entry = if body.config.is_null() {
+        json!({})
+    } else if body.config.is_object() {
+        body.config
+    } else {
+        return Err(bad_request("config must be a JSON object"));
+    };
     // A registered URL makes the server dial it; refuse endpoints that point
     // at internal infrastructure before the config is written.
-    if let Some(url) = body.config.get("url").and_then(Value::as_str) {
+    if let Some(url) = entry.get("url").and_then(Value::as_str) {
         mcp_url_allowed(url).await.map_err(bad_request)?;
     }
     let _guard = s.config_lock.lock().await;
@@ -5414,39 +5669,33 @@ async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResu
         .find(|p| p.exists())
         .cloned()
         .unwrap_or_else(|| root.join(".freedas").join("freedas.jsonc"));
-    let mut config: Value = match std::fs::read_to_string(&path) {
+    let (source, existing_root): (String, Value) = match tokio::fs::read_to_string(&path).await {
         Ok(text) => {
-            jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default())
-                .ok()
-                .flatten()
-                .filter(Value::is_object)
-                .ok_or_else(|| bad_request("existing config file is not a JSON object"))?
+            let parsed: Option<Value> =
+                jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default())
+                    .map_err(|error| {
+                    bad_request(format!("existing config file is invalid JSONC: {error}"))
+                })?;
+            let root = match parsed {
+                None => json!({}),
+                Some(v) if v.is_object() => v,
+                Some(_) => return Err(bad_request("existing config file is not a JSON object")),
+            };
+            (text, root)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), json!({})),
         Err(error) => return Err(internal(error)),
     };
-    let Some(root) = config.as_object_mut() else {
-        return Err(bad_request("existing config file is not a JSON object"));
-    };
-    let mcp = root.entry("mcp").or_insert_with(|| json!({}));
-    let Some(mcp) = mcp.as_object_mut() else {
+    if let Some(mcp_val) = existing_root.get("mcp")
+        && !mcp_val.is_object()
+    {
         return Err(bad_request("`mcp` is not an object"));
-    };
-    mcp.insert(
-        body.name.clone(),
-        if body.config.is_null() {
-            json!({})
-        } else {
-            body.config
-        },
-    );
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(internal)?;
     }
-    let tmp = path.with_extension("jsonc.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&config).map_err(internal)?)
+    let updated = freedas_core::config::patch_jsonc_segments(&source, &["mcp", name], &entry)
+        .map_err(|error| bad_request(error.to_string()))?;
+    write_private_config(&path, &updated)
+        .await
         .map_err(internal)?;
-    std::fs::rename(&tmp, &path).map_err(internal)?;
     Ok(Json(json!({"ok": true, "path": path})))
 }
 

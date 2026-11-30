@@ -228,6 +228,16 @@ function makeElement(id) {
     setSelectionRange(a, b) { state.selectionStart = a; state.selectionEnd = b; },
     select() {},
     contains: (node) => Boolean(node && (node === base || children.includes(node))),
+    querySelector(sel) {
+      for (const c of children) {
+        if (!c || typeof c !== "object") continue;
+        if (sel.startsWith(".") && c.className && String(c.className).split(/\s+/).includes(sel.slice(1))) return c;
+        if (sel.startsWith("#") && (c.id === sel.slice(1) || c.getAttribute?.("id") === sel.slice(1))) return c;
+        const hit = c.querySelector?.(sel);
+        if (hit) return hit;
+      }
+      return null;
+    },
     querySelectorAll: () => [],
     closest: () => null,
     focus() { activeId = state.id; },
@@ -336,7 +346,7 @@ function runSpa() {
       refreshAll, controlToken, renameSession, forkSession, deleteSession,
       compactSession, buildSessionExport, stopRun, apiErrorMessage, loadSessions,
       renderMarkdown, parseImageDataUrl, addPendingImageItem, renderImageChips,
-      setSessionMode, getSessionMode, renderPlanBar, loadMessages, handleSseMessage
+      setSessionMode, getSessionMode, renderPlanBar, loadMessages, handleSseMessage, loadModels
     };`)();
   return globalThis.__testSpa;
 }
@@ -1178,6 +1188,108 @@ function runSpa() {
   assert(
     bgSessionGets.length === 1,
     `expected 1 loadSessions call across background message.part.updated + session.idle, got ${bgSessionGets.length}`
+  );
+
+  // 24. messagesSeq guard: overlapping submitPrompt + message.updated fetches never regress transcript state.
+  let resolveStaleGet = null;
+  let rejectStaleGet = null;
+  let messageGetIndex = 0;
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    const method = options.method || "GET";
+    if (u === "/session/ses_1/message" && method === "GET") {
+      messageGetIndex += 1;
+      if (messageGetIndex === 1) {
+        return new Promise((resolve) => {
+          resolveStaleGet = () => resolve({
+            ok: true, status: 200, headers: { get: () => "application/json" },
+            json: async () => [{ info: { id: "m1", role: "user" }, parts: [{ type: "text", data: { text: "stale-only-user" } }] }],
+          });
+        });
+      }
+      if (messageGetIndex === 2) {
+        return {
+          ok: true, status: 200, headers: { get: () => "application/json" },
+          json: async () => [
+            { info: { id: "m1", role: "user" }, parts: [{ type: "text", data: { text: "user-prompt" } }] },
+            { info: { id: "m2", role: "assistant" }, parts: [{ type: "text", data: { text: "latest-assistant-reply" } }] },
+          ],
+        };
+      }
+      if (messageGetIndex === 3) {
+        return new Promise((_, reject) => {
+          rejectStaleGet = () => reject(new Error("stale network drop"));
+        });
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [
+          { info: { id: "m1", role: "user" }, parts: [{ type: "text", data: { text: "user-prompt" } }] },
+          { info: { id: "m2", role: "assistant" }, parts: [{ type: "text", data: { text: "fresh-after-error" } }] },
+        ],
+      };
+    }
+    return origFetch(url, options);
+  };
+  mdSpa.state.current = "ses_1";
+  const stalePromise = mdSpa.loadMessages("ses_1");
+  await mdSpa.handleSseMessage(JSON.stringify({ type: "message.updated", sessionID: "ses_1" }));
+  assert(collectAllText(element("transcript")).includes("latest-assistant-reply"), "expected newer loadMessages to render assistant reply");
+  assert(typeof resolveStaleGet === "function", "expected first loadMessages fetch still pending");
+  resolveStaleGet();
+  await stalePromise;
+  const textAfterStale = collectAllText(element("transcript"));
+  assert(textAfterStale.includes("latest-assistant-reply"), "stale loadMessages response must not overwrite newer transcript");
+  assert(!textAfterStale.includes("stale-only-user"), "stale response text must not replace newer transcript");
+
+  element("banners").replaceChildren();
+  const staleErrPromise = mdSpa.loadMessages("ses_1");
+  await mdSpa.loadMessages("ses_1");
+  assert(collectAllText(element("transcript")).includes("fresh-after-error"), "expected fresh transcript rendered");
+  rejectStaleGet();
+  await staleErrPromise;
+  assert(collectAllText(element("transcript")).includes("fresh-after-error"), "stale rejection must not wipe newer transcript");
+  assert(element("banners").children.length === 0, "stale loadMessages failure must not raise an error banner");
+
+  // 25. #/models and #refresh-models call /model?refresh=true so newly discovered models appear live.
+  let refreshPhase = 1;
+  const modelUrls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u.startsWith("/model")) {
+      modelUrls.push(u);
+      const list = refreshPhase === 1
+        ? [{ id: "m1", full_id: "custom/m1", configured: true, variants: [], tier: "mid", context: 128000 }]
+        : [
+            { id: "m1", full_id: "custom/m1", configured: true, variants: [], tier: "mid", context: 128000 },
+            { id: "live-2", full_id: "custom/live-2", configured: true, variants: ["high"], tier: "mid", context: 250000 },
+          ];
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => list };
+    }
+    if (u === "/provider") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => [{ id: "custom", connected: true, detail: "custom", login_methods: [] }] };
+    }
+    if (u === "/config") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ model: "custom/m1" }) };
+    }
+    return origFetch(url, options);
+  };
+  globalThis.location.hash = "#/models";
+  await mdSpa.route();
+  assert(modelUrls.includes("/model?refresh=true"), "expected #/models to fetch /model?refresh=true, got " + JSON.stringify(modelUrls));
+  assert(mdSpa.state.models.some((m) => m.full_id === "custom/m1"), "expected initial discovered model");
+  const refreshBtn = collectTags(element("page"), "button").find((b) => b.getAttribute("id") === "refresh-models");
+  assert(Boolean(refreshBtn), "expected #refresh-models button on #/models");
+  refreshPhase = 2;
+  const markRefresh = modelUrls.length;
+  refreshBtn.dispatchEvent("click", {});
+  await flush();
+  assert(modelUrls.slice(markRefresh).includes("/model?refresh=true"), "expected Refresh models button to call /model?refresh=true");
+  assert(mdSpa.state.models.some((m) => m.full_id === "custom/live-2"), "expected live-discovered model in state.models");
+  assert(collectAllText(element("page")).includes("custom/live-2"), "expected live-discovered model rendered in #/models table");
+  assert(
+    collectTags(element("model-select"), "option").some((o) => o.value === "custom/live-2"),
+    "expected live-discovered model synced into #model-select"
   );
 
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);

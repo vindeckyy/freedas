@@ -88,7 +88,7 @@ __freedas_complete() {
             35:'--target'|35:'--cd'|35:'-C'|35:'--profile'|35:'-p'|35:'--config'|35:'--set'|35:'--sandbox'|35:'-s'|35:'--add-dir'|35:'--local-provider'|35:'--agent') takes_val=1 ;;
             36:'--cd'|36:'-C'|36:'--profile'|36:'-p'|36:'--config'|36:'--set'|36:'--sandbox'|36:'-s'|36:'--add-dir'|36:'--local-provider'|36:'--agent') takes_val=1 ;;
             37:'--rules'|37:'-r'|37:'--cd'|37:'-C'|37:'--profile'|37:'-p'|37:'--config'|37:'--set'|37:'--sandbox'|37:'-s'|37:'--add-dir'|37:'--local-provider'|37:'--agent') takes_val=1 ;;
-            41:'--cd'|41:'-C'|41:'--profile'|41:'-p'|41:'--config'|41:'--set'|41:'--sandbox'|41:'-s'|41:'--add-dir'|41:'--local-provider'|41:'--agent') takes_val=1 ;;
+            41:'--session'|41:'-S'|41:'--cd'|41:'-C'|41:'--profile'|41:'-p'|41:'--config'|41:'--set'|41:'--sandbox'|41:'-s'|41:'--add-dir'|41:'--local-provider'|41:'--agent') takes_val=1 ;;
             42:'--cd'|42:'-C'|42:'--profile'|42:'-p'|42:'--config'|42:'--set'|42:'--sandbox'|42:'-s'|42:'--add-dir'|42:'--local-provider'|42:'--agent') takes_val=1 ;;
             43:'--cd'|43:'-C'|43:'--profile'|43:'-p'|43:'--config'|43:'--set'|43:'--sandbox'|43:'-s'|43:'--add-dir'|43:'--local-provider'|43:'--agent') takes_val=1 ;;
             44:'--cd'|44:'-C'|44:'--profile'|44:'-p'|44:'--config'|44:'--set'|44:'--sandbox'|44:'-s'|44:'--add-dir'|44:'--local-provider'|44:'--agent') takes_val=1 ;;
@@ -612,6 +612,7 @@ __freedas_complete() {
             37:'--sandbox'|37:'-s') __freedas_match "$cur" 'read-only' 'workspace-write' 'full-access'; return 0 ;;
             37:'--local-provider') __freedas_match "$cur" 'ollama' 'lmstudio' 'lm-studio'; return 0 ;;
             37:'--agent') return 0 ;;
+            41:'--session'|41:'-S') return 0 ;;
             41:'--profile'|41:'-p') return 0 ;;
             41:'--config'|41:'--set') return 0 ;;
             41:'--sandbox'|41:'-s') __freedas_match "$cur" 'read-only' 'workspace-write' 'full-access'; return 0 ;;
@@ -1113,6 +1114,7 @@ __freedas_complete() {
                 37:'--sandbox') __freedas_match_eq "$eq_flag" "$eq_val" 'read-only' 'workspace-write' 'full-access'; return 0 ;;
                 37:'--local-provider') __freedas_match_eq "$eq_flag" "$eq_val" 'ollama' 'lmstudio' 'lm-studio'; return 0 ;;
                 37:'--agent') return 0 ;;
+                41:'--session') return 0 ;;
                 41:'--profile') return 0 ;;
                 41:'--config'|41:'--set') return 0 ;;
                 41:'--sandbox') __freedas_match_eq "$eq_flag" "$eq_val" 'read-only' 'workspace-write' 'full-access'; return 0 ;;
@@ -1470,7 +1472,7 @@ __freedas_complete() {
                 35) __freedas_match "$cur" '--target' '--json' '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 36) __freedas_match "$cur" '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 37) __freedas_match "$cur" '--rules' '-r' '--json' '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
-                41) __freedas_match "$cur" '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
+                41) __freedas_match "$cur" '--continue' '-c' '--session' '-S' '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 42) __freedas_match "$cur" '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 43) __freedas_match "$cur" '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 44) __freedas_match "$cur" '--all' '--archived' '--json' '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
@@ -1567,7 +1569,7 @@ __freedas_complete() {
                 36) __freedas_match "$cur" 'check' 'help' '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 37) __freedas_match "$cur" '--rules' '-r' '--json' '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 38) __freedas_match "$cur" 'check' 'help' ;;
-                41) __freedas_match "$cur" '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
+                41) __freedas_match "$cur" '--continue' '-c' '--session' '-S' '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 42) __freedas_match "$cur" '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 43) __freedas_match "$cur" 'list' 'delete' 'archive' 'unarchive' 'fork' 'rename' 'help' '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;
                 44) __freedas_match "$cur" '--all' '--archived' '--json' '--cd' '-C' '--profile' '-p' '--config' '--set' '--sandbox' '-s' '--add-dir' '--full-auto' '--no-alt-screen' '--oss' '--local-provider' '--strict-config' '--agent' '--help' '-h' ;;

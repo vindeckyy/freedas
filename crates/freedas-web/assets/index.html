@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-SLDFzZTM3bU5FO/E+d6JPJbE8TH9gRHHksHsnipDcDo='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-MO2gR+H1gJUvtwy8uwp0r/V6VdYS5pwltOpcB6buaqA='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -2652,7 +2652,10 @@ function renderMarkdown(text) {
   return box;
 }
 
+let messagesSeq = 0;
+
 async function loadMessages(id) {
+  const seq = ++messagesSeq;
   const transcript = $("transcript");
   const isNewSession = transcript.dataset.sessionId !== id;
   if (isNewSession) {
@@ -2667,6 +2670,7 @@ async function loadMessages(id) {
     const res = await api(`/session/${id}/message`);
     messages = Array.isArray(res) ? res : [];
   } catch (err) {
+    if (seq !== messagesSeq) return;
     if (err && err.authGen !== undefined && err.authGen !== authGeneration) return;
     if (state.current !== id) return;
     if (err.status === 401) {
@@ -2688,9 +2692,8 @@ async function loadMessages(id) {
     banner("error", "Could not load this transcript: " + apiErrorMessage(err), "Retry", () => loadMessages(id));
     return;
   }
-  // The user may have switched sessions while this fetch was in flight: a
-  // stale transcript must not replace the one that is open now.
-  if (state.current !== id) return;
+  // A newer loadMessages call or session switch superseded this response.
+  if (seq !== messagesSeq || state.current !== id) return;
   transcript.replaceChildren();
   state.hasMessages = messages.some((m) => m.info.role === "user");
   const isRunning = state.sessionStatus === "running";
@@ -2990,6 +2993,7 @@ function setSessionHeaderActionsVisible(visible) {
 }
 
 function clearSelectedSessionView() {
+  messagesSeq += 1;
   state.current = null;
   state.hasMessages = false;
   state.pendingImages = [];
@@ -3129,10 +3133,10 @@ function rememberSessionModel() {
   setSessionModel(state.current, $("model-select").value, $("variant-select").value);
 }
 
-async function loadModels() {
+async function loadModels(refresh = false) {
   try {
     const [models, cfg] = await Promise.all([
-      api("/model").catch(() => []),
+      api(refresh ? "/model?refresh=true" : "/model").catch(() => []),
       api("/config").catch(() => null),
     ]);
     state.models = Array.isArray(models) ? models : [];
@@ -5249,7 +5253,7 @@ PAGES["/models"] = async (root) => {
   try {
     [providers, models, cfg] = await Promise.all([
       api("/provider"),
-      api("/model").catch(() => []),
+      api("/model?refresh=true").catch(() => []),
       api("/config"),
     ]);
   } catch (err) {
@@ -5257,9 +5261,12 @@ PAGES["/models"] = async (root) => {
     return;
   }
   const providerList = Array.isArray(providers) ? providers : [];
-  const modelList = Array.isArray(models) ? models : [];
+  let modelList = Array.isArray(models) ? models : [];
   state.models = modelList;
   state.config = cfg;
+  syncComposerModelForSession(state.current);
+  populateModelSelect($("new-model-select"), "");
+  updateVariantSelect($("new-model-select"), $("new-variant-select"), "");
 
   box.append(el("dl", { class: "kv" },
     el("dt", { text: "model" }), el("dd", { text: cfg.model || "auto (router)" }),
@@ -5305,7 +5312,7 @@ PAGES["/models"] = async (root) => {
       });
       authKey.value = "";
       authStatus.textContent = "Saved credential for " + res.id + (res.masked_preview ? " (" + res.masked_preview + ")" : "") + ".";
-      await loadModels();
+      await loadModels(true);
       await route();
     } catch (err) {
       authStatus.textContent = "Save failed: " + apiErrorMessage(err);
@@ -5345,7 +5352,7 @@ PAGES["/models"] = async (root) => {
                 }
                 try {
                   await api("/config", { method: "PATCH", body: JSON.stringify({ model: m.full_id }) });
-                  await loadModels();
+                  await loadModels(true);
                   await route();
                 } catch (err) {
                   authStatus.textContent = "Could not set default model: " + apiErrorMessage(err);
@@ -5363,13 +5370,27 @@ PAGES["/models"] = async (root) => {
         : el("p", { class: "muted", text: "No models match this filter." })
     );
   };
+  const refreshBtn = el("button", { id: "refresh-models", type: "button", text: "Refresh models" });
+  refreshBtn.addEventListener("click", async () => {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "Refreshing...";
+    try {
+      await loadModels(true);
+      modelList = state.models;
+      drawCatalog();
+    } finally {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "Refresh models";
+    }
+  });
   filterInput.addEventListener("input", drawCatalog);
   configuredOnly.addEventListener("change", drawCatalog);
   box.append(
     el("div", { class: "actions" },
       el("label", { for: "model-filter", class: "muted", text: "Filter" }),
       filterInput,
-      el("label", { class: "check" }, configuredOnly, el("span", { text: "Configured only" }))),
+      el("label", { class: "check" }, configuredOnly, el("span", { text: "Configured only" })),
+      refreshBtn),
     catalogBox);
   drawCatalog();
 };

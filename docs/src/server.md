@@ -41,7 +41,7 @@ All JSON, camelCase.
 | GET | `/vcs` | branch, default branch, status |
 | GET/PATCH | `/config` | Read / update effective config |
 | GET | `/agent` | Agents |
-| GET | `/model` | Catalog models and reasoning variants (`?configured=true` filters to ready providers) |
+| GET | `/model` | Catalog models and reasoning variants (`?configured=true` filters to ready providers; `?refresh=true` probes configured custom `/v1/models` endpoints live) |
 | GET | `/provider` | Known providers, active auth status, and login methods |
 | GET | `/provider/auth` | Supported API key, OAuth, and local auth methods per provider |
 | PUT | `/auth/{id}` | Set a credential |
@@ -61,7 +61,7 @@ All JSON, camelCase.
 | GET | `/session/{id}/children` | Child sessions |
 | GET | `/session/{id}/todo` | Todos |
 | GET | `/session/{id}/message` | List messages |
-| POST | `/session/{id}/message` | Admit a prompt (`{"text","auto","manual","model","variant","output_schema","goal"}`) and stream on `/event` |
+| POST | `/session/{id}/message` | Admit a prompt (`{"text","auto","manual","agent","collab_mode","model","variant","output_schema","goal","images"}`) and stream on `/event` |
 | POST | `/session/{id}/prompt_async` | Alias that admits a prompt and streams on `/event` |
 | POST | `/session/{id}/command` | Run a slash command (`{"name","args"}`) |
 | POST | `/session/{id}/shell` | Run a shell command through the permission-checked bash tool |
@@ -104,7 +104,7 @@ may be incomplete.
 
 ## Clients
 
-- `freedas attach <url>` - a live read-only transcript view of a running server.
+- `freedas attach [-c | -S <id>] <url>` - stream live read-only session events from a running server.
 - `freedas run --attach <url> "<task>"` - send a prompt and stream events.
 - `freedas web` - the SPA served by this server at `/`.
 - `freedas acp` - an ACP client in a separate process speaks to the same session runner.
@@ -118,5 +118,6 @@ a 502 from a proxy); a prompt is never retried, so a second run cannot start.
 `POST /session/{id}/archive` and `/unarchive` hide or restore a session while
 it is idle. `POST /session/{id}/steer` queues a non-empty text message (16 KiB
 maximum, 32 queued messages maximum) for the active run; it returns 409 when
-no run is active or the queue is full. Prompt posts accept optional
-`output_schema` and `goal` fields.
+no run is active or the queue is full. Prompt posts (`POST /session/{id}/message`)
+accept optional `agent`, `collab_mode` (`"default"` or `"plan"`), `images`
+(`ImageInput` objects or base64 data URLs), `output_schema`, and `goal` fields.

@@ -2155,7 +2155,11 @@ pub async fn run(
             }
             Ok(0)
         }
-        Some(Commands::Attach { url }) => {
+        Some(Commands::Attach {
+            url,
+            continue_,
+            session,
+        }) => {
             if cli.worktree.is_some() {
                 eprintln!("freedas: --worktree cannot be used with attach");
                 return Ok(2);
@@ -2164,16 +2168,13 @@ pub async fn run(
             let sessions = freedas_server::client::list_sessions(&url)
                 .await
                 .map_err(|e| scrub_url(&e, &url))?;
-            let mut target = cli.session.clone();
-            if target.is_none() && cli.continue_ {
-                // Most recent root session; child (subagent) rows never resume.
-                target = sessions
-                    .iter()
-                    .find(|s| s.get("parentID").is_none_or(|p| p.is_null()))
-                    .and_then(|s| s.get("id"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-            }
+            let target = resolve_attach_target(
+                &sessions,
+                session.as_deref(),
+                continue_,
+                cli.session.as_deref(),
+                cli.continue_,
+            );
             println!("attached to {}", display_url(&url));
             for s in &sessions {
                 let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -5345,6 +5346,26 @@ fn classify_attach_event(event: &serde_json::Value, session_id: &str) -> AttachE
     }
 }
 
+fn resolve_attach_target(
+    sessions: &[serde_json::Value],
+    sub_session: Option<&str>,
+    sub_continue: bool,
+    root_session: Option<&str>,
+    root_continue: bool,
+) -> Option<String> {
+    let explicit = sub_session.or(root_session).map(str::to_string);
+    if explicit.is_some() || !(sub_continue || root_continue) {
+        return explicit;
+    }
+    // Most recent root session; child (subagent) rows never resume.
+    sessions
+        .iter()
+        .find(|s| s.get("parentID").is_none_or(|p| p.is_null()))
+        .and_then(|s| s.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum AttachAction {
     Ignore,
@@ -7815,5 +7836,35 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn attach_target_resolution_prefers_subcommand_or_root_session_and_skips_children_on_continue()
+    {
+        let sessions = vec![
+            serde_json::json!({"id": "ses_child", "parentID": "ses_root_1"}),
+            serde_json::json!({"id": "ses_root_1", "parentID": null}),
+            serde_json::json!({"id": "ses_root_0"}),
+        ];
+        assert_eq!(
+            resolve_attach_target(&sessions, Some("ses_explicit"), false, None, false).as_deref(),
+            Some("ses_explicit")
+        );
+        assert_eq!(
+            resolve_attach_target(&sessions, None, false, Some("ses_root_flag"), false).as_deref(),
+            Some("ses_root_flag")
+        );
+        assert_eq!(
+            resolve_attach_target(&sessions, None, true, None, false).as_deref(),
+            Some("ses_root_1")
+        );
+        assert_eq!(
+            resolve_attach_target(&sessions, None, false, None, true).as_deref(),
+            Some("ses_root_1")
+        );
+        assert_eq!(
+            resolve_attach_target(&sessions, None, false, None, false),
+            None
+        );
     }
 }

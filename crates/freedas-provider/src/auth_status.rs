@@ -761,6 +761,25 @@ fn append_configured_custom_models(
     }
 }
 
+/// Apply `providers.<name>.model_context_window` or top-level `model_context_window`
+/// (aliased as `context_limit`) onto matching catalog entries.
+pub fn apply_context_window_overrides(models: &mut [ModelInfo], config: Option<&Config>) {
+    let Some(cfg) = config else {
+        return;
+    };
+    for m in models {
+        let override_ctx = cfg
+            .providers
+            .get(m.provider.as_ref())
+            .and_then(|p| p.model_context_window)
+            .or(cfg.model_context_window);
+        if let Some(ctx) = override_ctx.filter(|&c| c > 0) {
+            m.context = ctx;
+            m.max_output = m.max_output.min(ctx);
+        }
+    }
+}
+
 fn configured_catalog_from_status(
     status: &ActiveAuthStatus,
     home: Option<&Path>,
@@ -779,6 +798,7 @@ fn configured_catalog_from_status(
             .cloned()
             .collect();
         append_configured_custom_models(&mut out, status, config, extra_models);
+        apply_context_window_overrides(&mut out, config);
         return out;
     }
 
@@ -799,19 +819,12 @@ fn configured_catalog_from_status(
     };
     let mut out = freedas_catalog::catalog_for_configured(&configured_ids, disabled, &extra);
     append_configured_custom_models(&mut out, status, config, extra_models);
-    if let Some(cfg) = config {
-        for m in &mut out {
-            let override_ctx = cfg
-                .providers
-                .get(m.provider.as_ref())
-                .and_then(|p| p.model_context_window)
-                .or(cfg.model_context_window);
-            if let Some(ctx) = override_ctx.filter(|&c| c > 0) {
-                m.context = ctx;
-            }
-        }
-    }
+    apply_context_window_overrides(&mut out, config);
     out
+}
+
+fn has_header_ignore_ascii_case(headers: &BTreeMap<String, String>, target: &str) -> bool {
+    headers.keys().any(|k| k.eq_ignore_ascii_case(target))
 }
 
 async fn fetch_models_endpoint(
@@ -821,6 +834,7 @@ async fn fetch_models_endpoint(
     extra_headers: &BTreeMap<String, String>,
     timeout: Duration,
     context_override: Option<u64>,
+    wire_api: Option<&str>,
 ) -> Result<Vec<ModelInfo>, ProviderError> {
     if !endpoint_url_ok(resolved_base) {
         return Err(ProviderError {
@@ -837,8 +851,27 @@ async fn fetch_models_endpoint(
     };
     let url = format!("{resolved_base}/models");
     let mut req = http_client().get(&url);
+    let is_anthropic = wire_api == Some("anthropic");
+    if is_anthropic && !has_header_ignore_ascii_case(extra_headers, "anthropic-version") {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
     if let Some(key) = bearer_key.map(str::trim).filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
+        if is_anthropic {
+            if key.starts_with("sk-ant-oat") {
+                if !has_header_ignore_ascii_case(extra_headers, "authorization") {
+                    req = req.bearer_auth(key);
+                }
+                if !has_header_ignore_ascii_case(extra_headers, "anthropic-beta") {
+                    req = req.header("anthropic-beta", "oauth-2025-04-20");
+                }
+            } else if !has_header_ignore_ascii_case(extra_headers, "x-api-key")
+                && !has_header_ignore_ascii_case(extra_headers, "authorization")
+            {
+                req = req.header("x-api-key", key);
+            }
+        } else if !has_header_ignore_ascii_case(extra_headers, "authorization") {
+            req = req.bearer_auth(key);
+        }
     }
     for (name, value) in extra_headers {
         req = req.header(name.as_str(), value.as_str());
@@ -921,6 +954,7 @@ pub async fn discover_local_models(
         &BTreeMap::new(),
         timeout,
         None,
+        None,
     )
     .await
 }
@@ -957,6 +991,7 @@ pub async fn discover_custom_models(
         &custom.headers,
         timeout,
         custom.model_context_window,
+        Some(custom.wire_api.as_str()),
     )
     .await
 }
@@ -990,6 +1025,7 @@ pub async fn discover_configured_custom_models(
                 .or_else(|| snapshot.credential_key_for(prov));
             let headers = &custom.headers;
             let context_override = custom.model_context_window.or(config.model_context_window);
+            let wire_api = custom.wire_api.as_str();
             async move {
                 fetch_models_endpoint(
                     prov,
@@ -998,6 +1034,7 @@ pub async fn discover_configured_custom_models(
                     headers,
                     timeout,
                     context_override,
+                    Some(wire_api),
                 )
                 .await
                 .unwrap_or_default()
@@ -1490,6 +1527,47 @@ mod tests {
                 .context,
             300_000
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn discover_anthropic_wire_api_custom_models_sends_x_api_key_and_version() {
+        let dir = temp_dir("discover-anthropic-custom");
+        crate::credentials::save_api_key(&dir, "anthproxy", "sk-ant-proxy-77").unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(wiremock::matchers::header("x-api-key", "sk-ant-proxy-77"))
+            .and(wiremock::matchers::header(
+                "anthropic-version",
+                "2023-06-01",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "claude-proxy-sonnet"}]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut cfg = Config {
+            model_context_window: Some(250_000),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "anthproxy".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{}/v1", server.uri()),
+                wire_api: "anthropic".into(),
+                env_key: None,
+                headers: BTreeMap::new(),
+                models: Vec::new(),
+                model_context_window: None,
+            },
+        );
+        let found = discover_configured_custom_models(&dir, &cfg, Duration::from_millis(500)).await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].full_id(), "anthproxy/claude-proxy-sonnet");
+        assert_eq!(found[0].context, 250_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

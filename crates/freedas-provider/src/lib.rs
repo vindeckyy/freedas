@@ -2633,10 +2633,11 @@ pub mod responses;
 
 pub use auth_status::{
     ActiveAuthStatus, AuthSnapshot, AuthSource, LoginMethodInfo, LoginMethodKind,
-    ProviderAuthStatus, active_auth_status, configured_catalog, configured_catalog_with_extras,
-    configured_catalog_with_home, configured_providers, discover_configured_custom_models,
-    discover_custom_models, discover_local_models, is_provider_configured, known_provider_ids,
-    provider_login_method_summary, provider_login_methods,
+    ProviderAuthStatus, active_auth_status, apply_context_window_overrides, configured_catalog,
+    configured_catalog_with_extras, configured_catalog_with_home, configured_providers,
+    discover_configured_custom_models, discover_custom_models, discover_local_models,
+    is_provider_configured, known_provider_ids, provider_login_method_summary,
+    provider_login_methods,
 };
 pub use credentials::{
     SaveKeyOutcome, masked_key_preview, normalize_provider_id, save_api_key,

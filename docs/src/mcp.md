@@ -44,13 +44,27 @@ Both forms write the `mcp` map into the project `.freedas/freedas.json` (or
 `.freedas/freedas.jsonc` when present); pass `--global` to write to the user
 global config instead. For `https://` remote URLs without
 `--bearer-token-env-var`, `mcp add` runs a short OAuth discovery check and
-records `"oauth": true` when discovery succeeds.
-MCP servers fail closed until approved by SHA-256 config hash in
-`<data>/trusted_mcp.json` (or `FREEDAS_MCP_TRUST=1`, `trust_project_code`, or
-`FREEDAS_TRUST_PROJECT_CODE=1`), and changing command, URL, or headers
-requires re-approval; project-layer config never starts or dials an unapproved
-server. Remote HTTP URLs must use `https://` (`http://` is permitted only for
-loopback hosts `127.0.0.1`, `::1`, and `localhost`).
+records `"oauth": true` when discovery succeeds. The server `POST /mcp` route
+likewise updates `.freedas/freedas.jsonc` with JSONC-comment-preserving patches
+and `0600` file permissions.
+
+Operator-authored MCP entries in user global config (`~/.config/freedas/freedas.json(c)`)
+are trusted automatically, whereas project-layer MCP entries from
+`.freedas/freedas.json(c)` (or project-root `freedas.json(c)`) are
+repository-controlled and fail closed until approved:
+
+- In interactive TUI sessions, choosing **Always allow** (`[A]` / `2`) persists
+  the server's SHA-256 config hash to `<data>/trusted_mcp.json`, while
+  **Allow once** connects for the current run only without persisting.
+- Headless runs require a matching SHA-256 hash in `<data>/trusted_mcp.json` or
+  explicit opt-in via `FREEDAS_MCP_TRUST=1`, `trust_project_code`, or
+  `FREEDAS_TRUST_PROJECT_CODE=1`.
+- Changing a project server's command, URL, headers, or environment changes its
+  SHA-256 hash and requires re-approval; unapproved project-layer servers never
+  spawn or dial.
+
+Remote HTTP URLs must use `https://` (`http://` is permitted only for loopback
+hosts `127.0.0.1`, `::1`, and `localhost`).
 
 ## Manage
 

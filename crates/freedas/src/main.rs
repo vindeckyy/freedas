@@ -455,8 +455,17 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ExecpolicyCommands,
     },
-    /// Connect the TUI to a running server
-    Attach { url: String },
+    /// Stream live events from a running server
+    Attach {
+        /// Server base URL (for example `http://127.0.0.1:4096`)
+        url: String,
+        /// Continue the most recent root session on the server
+        #[arg(long, short = 'c')]
+        continue_: bool,
+        /// Filter events to a specific session ID on the server
+        #[arg(long, short = 'S', value_name = "ID", value_hint = clap::ValueHint::Other)]
+        session: Option<String>,
+    },
     /// Check out a pull request and start
     Pr { number: u64 },
     /// Session management
@@ -968,7 +977,7 @@ Commands:
   completion  Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
   hooks       Inspect or test lifecycle hooks (`hooks.json`)
   execpolicy  Evaluate prefix execution policy rules (`.rules`)
-  attach      Connect the TUI to a running server
+  attach      Stream live events from a running server
   pr          Check out a pull request and start
   session     Session management
   export      Export a session as JSON
@@ -1077,7 +1086,7 @@ Commands:
   completion  Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
   hooks       Inspect or test lifecycle hooks (`hooks.json`)
   execpolicy  Evaluate prefix execution policy rules (`.rules`)
-  attach      Connect the TUI to a running server
+  attach      Stream live events from a running server
   pr          Check out a pull request and start
   session     Session management
   export      Export a session as JSON
@@ -1525,6 +1534,7 @@ mod tests {
             vec!["run", "resume"],
             vec!["run", "fork"],
             vec!["completion"],
+            vec!["attach"],
         ] {
             let mut cur = &root;
             for seg in &path {
@@ -1703,5 +1713,73 @@ mod tests {
         let review_after =
             Cli::parse_from(["freedas", "review", "--uncommitted", "--agent", "plan"]);
         assert_eq!(review_after.agent.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn attach_supports_session_and_continue_flags_before_or_after_subcommand() {
+        Cli::command().debug_assert();
+
+        let attach_s_before_url = Cli::parse_from([
+            "freedas",
+            "attach",
+            "-S",
+            "ses_123",
+            "http://127.0.0.1:4096",
+        ]);
+        assert!(matches!(
+            attach_s_before_url.command,
+            Some(Commands::Attach {
+                ref url,
+                continue_: false,
+                session: Some(ref sid),
+            }) if url == "http://127.0.0.1:4096" && sid == "ses_123"
+        ));
+
+        let attach_s_after_url = Cli::parse_from([
+            "freedas",
+            "attach",
+            "http://127.0.0.1:4096",
+            "-S",
+            "ses_456",
+        ]);
+        assert!(matches!(
+            attach_s_after_url.command,
+            Some(Commands::Attach {
+                ref url,
+                continue_: false,
+                session: Some(ref sid),
+            }) if url == "http://127.0.0.1:4096" && sid == "ses_456"
+        ));
+
+        let attach_c = Cli::parse_from(["freedas", "attach", "-c", "http://127.0.0.1:4096"]);
+        assert!(matches!(
+            attach_c.command,
+            Some(Commands::Attach {
+                ref url,
+                continue_: true,
+                session: None,
+            }) if url == "http://127.0.0.1:4096"
+        ));
+
+        let root_s_before_attach = Cli::parse_from([
+            "freedas",
+            "-S",
+            "ses_root",
+            "attach",
+            "http://127.0.0.1:4096",
+        ]);
+        assert_eq!(root_s_before_attach.session.as_deref(), Some("ses_root"));
+        assert!(matches!(
+            root_s_before_attach.command,
+            Some(Commands::Attach {
+                ref url,
+                continue_: false,
+                session: None,
+            }) if url == "http://127.0.0.1:4096"
+        ));
+
+        assert!(!STATIC_ROOT_HELP_SHORT.contains("Connect the TUI"));
+        assert!(!STATIC_ROOT_HELP_LONG.contains("Connect the TUI"));
+        assert!(STATIC_ROOT_HELP_SHORT.contains("Stream live events from a running server"));
     }
 }

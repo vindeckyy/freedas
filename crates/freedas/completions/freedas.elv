@@ -366,6 +366,8 @@ var _freedas_val_flags = [
     &'37:--add-dir'=$true
     &'37:--local-provider'=$true
     &'37:--agent'=$true
+    &'41:--session'=$true
+    &'41:-S'=$true
     &'41:--cd'=$true
     &'41:-C'=$true
     &'41:--profile'=$true
@@ -1543,7 +1545,7 @@ fn _freedas_node_0 {|cur prev_flag eq_flag eq_val|
             set matched = (+ $matched 1)
         }
         if (str:has-prefix 'attach' $cur) {
-            edit:complex-candidate 'attach' &display='attach (Connect the TUI to a running server)'
+            edit:complex-candidate 'attach' &display='attach (Stream live events from a running server)'
             set matched = (+ $matched 1)
         }
         if (str:has-prefix 'pr' $cur) {
@@ -6946,7 +6948,10 @@ fn _freedas_node_40 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_41 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (or (eq $prev_flag '--profile') (eq $prev_flag '-p')) {
+        if (or (eq $prev_flag '--session') (eq $prev_flag '-S')) {
+            return
+        }
+        elif (or (eq $prev_flag '--profile') (eq $prev_flag '-p')) {
             return
         }
         elif (or (eq $prev_flag '--config') (eq $prev_flag '--set')) {
@@ -6983,7 +6988,10 @@ fn _freedas_node_41 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--profile') {
+        if (eq $eq_flag '--session') {
+            return
+        }
+        elif (eq $eq_flag '--profile') {
             return
         }
         elif (or (eq $eq_flag '--config') (eq $eq_flag '--set')) {
@@ -7026,6 +7034,22 @@ fn _freedas_node_41 {|cur prev_flag eq_flag eq_val|
     }
     var matched = 0
     if (not (str:has-prefix $cur '-')) {
+    }
+    if (str:has-prefix '--continue' $cur) {
+        edit:complex-candidate '--continue' &display='--continue (Continue the most recent root session on the server)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '-c' $cur) {
+        edit:complex-candidate '-c' &display='-c (Continue the most recent root session on the server)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--session' $cur) {
+        edit:complex-candidate '--session' &display='--session (Filter events to a specific session ID on the server)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '-S' $cur) {
+        edit:complex-candidate '-S' &display='-S (Filter events to a specific session ID on the server)'
+        set matched = (+ $matched 1)
     }
     if (str:has-prefix '--cd' $cur) {
         edit:complex-candidate '--cd' &display='--cd (Working directory override)'
@@ -18709,7 +18733,7 @@ fn _freedas_node_166 {|cur prev_flag eq_flag eq_val|
             set matched = (+ $matched 1)
         }
         if (str:has-prefix 'attach' $cur) {
-            edit:complex-candidate 'attach' &display='attach (Connect the TUI to a running server)'
+            edit:complex-candidate 'attach' &display='attach (Stream live events from a running server)'
             set matched = (+ $matched 1)
         }
         if (str:has-prefix 'pr' $cur) {

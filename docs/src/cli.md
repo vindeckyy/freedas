@@ -28,8 +28,9 @@ prefills the TUI composer as an initial prompt (or reads stdin when `-`).
 | `-m, --model <provider/model>` | Pin the model |
 | `--variant <name>` | Reasoning variant |
 | `-i, --image <file>` | Attach png/jpeg/webp/gif image(s) (repeatable or comma-separated) |
-| `--auto` | Approve asks that are not denied (aliases `--yolo`, `--dangerously-bypass-approvals-and-sandbox`; conflicts with `--manual`) |
-| `--manual` | Ask before every action (conflicts with `--auto`) |
+| `--auto` | Approve permission asks automatically while keeping the configured OS sandbox (explicit `deny` rules still block; conflicts with `--manual`) |
+| `--dangerously-bypass-approvals-and-sandbox` | Disable all permission approvals and OS sandbox isolation (alias `--yolo`; forces `sandbox.mode=off` and `sandbox.policy=full-access`; conflicts with `--manual`) |
+| `--manual` | Ask before every action (conflicts with `--auto` and `--yolo`) |
 | `-V, --version` | Print version |
 
 `fd` is the same invocation when the installer added the shell function.
@@ -63,7 +64,7 @@ UTF-16 BOMs; combined prompts append `<stdin>...</stdin>`).
 | `--worktree [name]` | Create a worktree first |
 | `-c, --continue` / `-S, --session <id>` / `--fork` | Session resume/fork |
 | `--agent <id>` / `-m, --model` / `--variant <name>` | Agent/model pin |
-| `--auto` / `--manual` | Permission mode |
+| `--auto` / `--yolo` / `--manual` | Permission and sandbox mode (`--yolo` / `--dangerously-bypass-approvals-and-sandbox` also disables OS sandboxing) |
 
 Nested `exec` subcommands also run headlessly:
 
@@ -164,12 +165,14 @@ for machine-readable output:
 freedas execpolicy check --json -- git push --force
 ```
 
-## `freedas attach <url>`
+## `freedas attach [-c | -S <id>] <url>`
 
-Connect a live read-only transcript view to a running `freedas serve`.
-`-c`/`-S`/`--session` picks the target session and filters SSE events strictly
-to that session; `permission.asked` events print a `POST /session/{id}/permissions/{perm}`
-route hint (while `freedas run --attach` handles permission prompts directly).
+Stream live read-only session events from a running `freedas serve` to stdout
+(this does not launch the TUI). `-c`/`--continue` selects the most recent root
+session and `-S`/`--session <id>` selects a specific session ID (accepted either
+before or after `attach <url>`), filtering SSE events strictly to that session;
+`permission.asked` events print a `POST /session/{id}/permissions/{perm}` route
+hint (while `freedas run --attach` handles permission prompts directly).
 
 ## `freedas pr <number>`
 

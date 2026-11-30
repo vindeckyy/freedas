@@ -391,6 +391,8 @@ $scriptBlock = {
             '37:--add-dir' { $takesVal = $true; break }
             '37:--local-provider' { $takesVal = $true; break }
             '37:--agent' { $takesVal = $true; break }
+            '41:--session' { $takesVal = $true; break }
+            '41:-S' { $takesVal = $true; break }
             '41:--cd' { $takesVal = $true; break }
             '41:-C' { $takesVal = $true; break }
             '41:--profile' { $takesVal = $true; break }
@@ -5394,7 +5396,7 @@ $scriptBlock = {
             $completions += [System.Management.Automation.CompletionResult]::new('completion', 'completion', 'Command', 'Generate shell completion scripts (bash, zsh, fish, powershell, elvish)')
             $completions += [System.Management.Automation.CompletionResult]::new('hooks', 'hooks', 'Command', 'Inspect or test lifecycle hooks (`hooks.json`)')
             $completions += [System.Management.Automation.CompletionResult]::new('execpolicy', 'execpolicy', 'Command', 'Evaluate prefix execution policy rules (`.rules`)')
-            $completions += [System.Management.Automation.CompletionResult]::new('attach', 'attach', 'Command', 'Connect the TUI to a running server')
+            $completions += [System.Management.Automation.CompletionResult]::new('attach', 'attach', 'Command', 'Stream live events from a running server')
             $completions += [System.Management.Automation.CompletionResult]::new('pr', 'pr', 'Command', 'Check out a pull request and start')
             $completions += [System.Management.Automation.CompletionResult]::new('session', 'session', 'Command', 'Session management')
             $completions += [System.Management.Automation.CompletionResult]::new('export', 'export', 'Command', 'Export a session as JSON')
@@ -6171,6 +6173,10 @@ $scriptBlock = {
             break
         }
         41 {
+            $completions += [System.Management.Automation.CompletionResult]::new('--continue', '--continue', 'ParameterName', 'Continue the most recent root session on the server')
+            $completions += [System.Management.Automation.CompletionResult]::new('-c', '-c', 'ParameterName', 'Continue the most recent root session on the server')
+            $completions += [System.Management.Automation.CompletionResult]::new('--session', '--session', 'ParameterName', 'Filter events to a specific session ID on the server')
+            $completions += [System.Management.Automation.CompletionResult]::new('-S', '-S', 'ParameterName', 'Filter events to a specific session ID on the server')
             $completions += [System.Management.Automation.CompletionResult]::new('--cd', '--cd', 'ParameterName', 'Working directory override')
             $completions += [System.Management.Automation.CompletionResult]::new('-C', '-C', 'ParameterName', 'Working directory override')
             $completions += [System.Management.Automation.CompletionResult]::new('--profile', '--profile', 'ParameterName', 'Named configuration profile from freedas.jsonc')
@@ -7816,7 +7822,7 @@ $scriptBlock = {
             $completions += [System.Management.Automation.CompletionResult]::new('completion', 'completion', 'Command', 'Generate shell completion scripts (bash, zsh, fish, powershell, elvish)')
             $completions += [System.Management.Automation.CompletionResult]::new('hooks', 'hooks', 'Command', 'Inspect or test lifecycle hooks (`hooks.json`)')
             $completions += [System.Management.Automation.CompletionResult]::new('execpolicy', 'execpolicy', 'Command', 'Evaluate prefix execution policy rules (`.rules`)')
-            $completions += [System.Management.Automation.CompletionResult]::new('attach', 'attach', 'Command', 'Connect the TUI to a running server')
+            $completions += [System.Management.Automation.CompletionResult]::new('attach', 'attach', 'Command', 'Stream live events from a running server')
             $completions += [System.Management.Automation.CompletionResult]::new('pr', 'pr', 'Command', 'Check out a pull request and start')
             $completions += [System.Management.Automation.CompletionResult]::new('session', 'session', 'Command', 'Session management')
             $completions += [System.Management.Automation.CompletionResult]::new('export', 'export', 'Command', 'Export a session as JSON')

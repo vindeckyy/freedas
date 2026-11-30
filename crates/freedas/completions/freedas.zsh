@@ -1001,7 +1001,7 @@ _freedas_cmd_166() {
                 'completion:Generate shell completion scripts (bash, zsh, fish, powershell, elvish)'
                 'hooks:Inspect or test lifecycle hooks (`hooks.json`)'
                 'execpolicy:Evaluate prefix execution policy rules (`.rules`)'
-                'attach:Connect the TUI to a running server'
+                'attach:Stream live events from a running server'
                 'pr:Check out a pull request and start'
                 'session:Session management'
                 'export:Export a session as JSON'
@@ -3689,6 +3689,10 @@ _freedas_cmd_42() {
 _freedas_cmd_41() {
     local ret=1
     _arguments -s -S \
+        '(--continue -c)--continue[Continue the most recent root session on the server]' \
+        '(--continue -c)-c[Continue the most recent root session on the server]' \
+        '(--session -S)--session=[Filter events to a specific session ID on the server]:ID: ' \
+        '(--session -S)-S[Filter events to a specific session ID on the server]:ID: ' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
         '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \
@@ -4833,7 +4837,7 @@ _freedas() {
                 'completion:Generate shell completion scripts (bash, zsh, fish, powershell, elvish)'
                 'hooks:Inspect or test lifecycle hooks (`hooks.json`)'
                 'execpolicy:Evaluate prefix execution policy rules (`.rules`)'
-                'attach:Connect the TUI to a running server'
+                'attach:Stream live events from a running server'
                 'pr:Check out a pull request and start'
                 'session:Session management'
                 'export:Export a session as JSON'

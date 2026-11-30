@@ -2384,4 +2384,34 @@ mod tests {
         );
         assert_eq!(handle2.join().unwrap(), ApprovalDecision::Reject);
     }
+
+    #[test]
+    fn mcp_trust_always_renders_trusted_mcp_note_and_skips_config_rule_persist() {
+        let (approver, rx) = channel_approver();
+        let handle = std::thread::spawn(move || {
+            let req = PermissionRequest::new(
+                "mcp_trust",
+                "proj-mcp",
+                Some("command: npx -y @acme/mcp-server"),
+            );
+            approver.ask_permission(&req)
+        });
+        let mut modal = ApprovalModal::new();
+        let t0 = Instant::now();
+        modal.enqueue_at(rx.recv().unwrap(), t0);
+
+        let rendered = render_modal(&modal, 90, 24);
+        assert!(
+            rendered.contains("always saves this server approval hash to trusted_mcp.json"),
+            "{rendered}"
+        );
+
+        let past = t0 + Duration::from_millis(350);
+        let res = modal.handle_key_at(key(KeyCode::Char('A')), past);
+        let outcome = res.outcome.expect("outcome");
+        assert_eq!(outcome.summary, "always trusted MCP server: proj-mcp");
+        assert!(outcome.remember.is_none());
+        assert!(!outcome.rejected);
+        assert_eq!(handle.join().unwrap(), ApprovalDecision::Always);
+    }
 }
