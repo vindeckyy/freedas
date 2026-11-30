@@ -274,6 +274,36 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+  .tool-call-list {
+    display: grid;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .tool-call-item {
+    padding: 6px 8px;
+    border-radius: var(--radius);
+    background: var(--panel-2);
+    font: 12px/1.45 var(--mono);
+  }
+  .tool-call-head {
+    color: var(--text);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .tool-call-args {
+    margin: 4px 0 0;
+    padding: 0;
+    background: none;
+    color: var(--muted);
+  }
+  .tool-raw {
+    margin-top: 8px;
+    background: var(--ink);
+  }
+  #diff-panel:focus:not(:focus-visible),
+  #perm-dialog:focus:not(:focus-visible) {
+    outline: none;
+  }
   .live {
     display: grid;
     grid-template-columns: 72px minmax(0, 1fr);
@@ -670,7 +700,7 @@
     <ol class="transcript" id="transcript" hidden role="log" aria-live="polite" aria-relevant="additions"></ol>
     <div class="live" id="live" hidden><span class="role">freedas</span><span class="live-text" id="live-text"></span></div>
 
-    <aside class="diff-drawer" id="diff-panel" hidden role="region" aria-labelledby="diff-title">
+    <aside class="diff-drawer" id="diff-panel" tabindex="-1" hidden role="region" aria-labelledby="diff-title">
       <div class="diff-head">
         <h2 id="diff-title">Session diff</h2>
         <span class="count" id="diff-count"></span>
@@ -744,7 +774,7 @@
   </form>
 </dialog>
 
-<dialog id="perm-dialog" aria-labelledby="perm-title" aria-describedby="perm-body">
+<dialog id="perm-dialog" tabindex="-1" aria-labelledby="perm-title" aria-describedby="perm-body">
   <h2 id="perm-title">Permission requested</h2>
   <p id="perm-body"></p>
   <p id="perm-danger" class="banner error" role="alert" hidden></p>
@@ -753,8 +783,8 @@
   <div class="row">
     <button type="button" id="perm-deny">Deny [n]</button>
     <button type="button" id="perm-prefix" hidden>Allow prefix [p]</button>
-    <button type="button" id="perm-always">Allow always [a]</button>
-    <button type="button" class="primary" id="perm-once">Allow once [y]</button>
+    <button type="button" id="perm-always">Allow always [A]</button>
+    <button type="button" class="primary" id="perm-once">Allow once [y/a]</button>
   </div>
 </dialog>
 
@@ -778,13 +808,40 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+function loadSessionModels() {
+  try {
+    const raw = localStorage.getItem("freedas.sessionModels");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function saveSessionModels() {
+  try {
+    localStorage.setItem("freedas.sessionModels", JSON.stringify(state.sessionModels));
+  } catch {
+    // Storage may be unavailable in private or stubbed contexts.
+  }
+}
+function setSessionModel(id, model, variant) {
+  if (!id) return;
+  if (!model && !variant) {
+    delete state.sessionModels[id];
+  } else {
+    state.sessionModels[id] = { model: model || "", variant: variant || "" };
+  }
+  saveSessionModels();
+}
+
 const state = {
   sessions: [],
   sessionsError: "",
   agents: [],
   models: [],
   config: null,
-  sessionModels: {},
+  sessionModels: loadSessionModels(),
   current: null,
   running: false,
   live: "",
@@ -1259,8 +1316,10 @@ async function loadMessages(id) {
       } else if (part.type === "reasoning" && part.data.text) {
         body.append(collapsible("reasoning", part.data.text));
       } else if (part.type === "tool") {
-        const calls = (part.data.calls || []).join(", ");
-        body.append(collapsible("tool " + (calls || ""), JSON.stringify(part.data, null, 2)));
+        body.append(renderToolPart(part.data));
+      } else if (part.type === "tool_result") {
+        const card = renderToolResultPart(part.data);
+        if (card) body.append(card);
       } else if (part.type === "compaction") {
         const p = document.createElement("p");
         p.className = "text";
@@ -1296,6 +1355,135 @@ function collapsible(label, text) {
   pre.textContent = text;
   d.append(s, pre);
   return d;
+}
+
+function clampInline(raw, maxLen = 56) {
+  const flat = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  return flat.length > maxLen ? flat.slice(0, maxLen - 3) + "..." : flat;
+}
+
+function parseToolArgs(raw) {
+  if (raw == null) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  return raw;
+}
+
+function toolArgHint(args) {
+  if (args == null) return "";
+  if (typeof args === "string") return clampInline(args);
+  if (typeof args !== "object") return clampInline(args);
+  const keys = ["path", "file_path", "file", "command", "cmd", "pattern", "query", "url", "question", "session_id", "id"];
+  for (const key of keys) {
+    if (args[key] != null && args[key] !== "") {
+      return clampInline(args[key]);
+    }
+  }
+  if (Array.isArray(args.files) && args.files.length) {
+    return clampInline(args.files.join(", "));
+  }
+  for (const val of Object.values(args)) {
+    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+      const text = clampInline(val);
+      if (text) return text;
+    }
+  }
+  return "";
+}
+
+function normalizeToolCalls(data) {
+  if (!data || typeof data !== "object") return [];
+  if (Array.isArray(data.calls) && data.calls.length) {
+    return data.calls.map((c) => {
+      if (typeof c === "string") return { name: c, args: null };
+      if (!c || typeof c !== "object") return { name: "tool", args: c };
+      return {
+        id: c.id || "",
+        name: c.name || c.tool || "tool",
+        args: parseToolArgs(c.arguments !== undefined ? c.arguments : c.input),
+      };
+    });
+  }
+  if (data.name || data.tool) {
+    return [{
+      id: data.call_id || data.id || "",
+      name: data.name || data.tool,
+      args: parseToolArgs(data.arguments !== undefined ? data.arguments : data.input),
+    }];
+  }
+  return [];
+}
+
+function summarizeToolCalls(calls) {
+  if (!calls.length) return "tool call";
+  const parts = calls.map((c) => {
+    const hint = toolArgHint(c.args);
+    return hint ? c.name + " " + hint : c.name;
+  });
+  if (parts.length === 1) return "tool: " + parts[0];
+  const shown = parts.slice(0, 2).join(", ");
+  const extra = parts.length > 2 ? " (+" + (parts.length - 2) + " more)" : "";
+  return "tools (" + parts.length + "): " + shown + extra;
+}
+
+function renderToolPart(data) {
+  const calls = normalizeToolCalls(data);
+  const d = document.createElement("details");
+  const s = document.createElement("summary");
+  s.textContent = summarizeToolCalls(calls);
+  d.append(s);
+
+  if (calls.length) {
+    const list = document.createElement("div");
+    list.className = "tool-call-list";
+    for (const c of calls) {
+      const item = document.createElement("div");
+      item.className = "tool-call-item";
+      const head = document.createElement("div");
+      head.className = "tool-call-head";
+      const hint = toolArgHint(c.args);
+      head.textContent = hint ? c.name + " (" + hint + ")" : c.name;
+      item.append(head);
+      if (c.args !== null && c.args !== undefined && c.args !== "") {
+        const pre = document.createElement("pre");
+        pre.className = "tool-call-args";
+        pre.textContent = typeof c.args === "string" ? c.args : JSON.stringify(c.args, null, 2);
+        item.append(pre);
+      }
+      list.append(item);
+    }
+    d.append(list);
+  }
+
+  const rawDetails = document.createElement("details");
+  rawDetails.className = "tool-raw";
+  const rawSummary = document.createElement("summary");
+  rawSummary.textContent = "Raw details";
+  const rawPre = document.createElement("pre");
+  rawPre.textContent = JSON.stringify(data || {}, null, 2);
+  rawDetails.append(rawSummary, rawPre);
+  d.append(rawDetails);
+  return d;
+}
+
+function renderToolResultPart(data) {
+  if (!data || typeof data !== "object") return null;
+  const output = typeof data.output === "string" ? data.output : "";
+  const tool = data.tool || "tool";
+  if (!output && !tool) return null;
+  const lines = output ? output.split("\n").length : 0;
+  const label = output
+    ? "output: " + tool + " (" + lines + (lines === 1 ? " line" : " lines") + ")"
+    : "output: " + tool;
+  return collapsible(label, output || JSON.stringify(data, null, 2));
 }
 
 async function loadUsage(id) {
@@ -1417,10 +1605,7 @@ function syncComposerModelForSession(id) {
 
 function rememberSessionModel() {
   if (!state.current) return;
-  state.sessionModels[state.current] = {
-    model: $("model-select").value,
-    variant: $("variant-select").value,
-  };
+  setSessionModel(state.current, $("model-select").value, $("variant-select").value);
 }
 
 async function loadModels() {
@@ -1437,6 +1622,55 @@ async function loadModels() {
   syncComposerModelForSession(state.current);
   populateModelSelect($("new-model-select"), "");
   updateVariantSelect($("new-model-select"), $("new-variant-select"), "");
+}
+
+function resolveModelArg(rawArg) {
+  const arg = rawArg.trim();
+  const lower = arg.toLowerCase();
+  if (!arg || lower === "auto" || lower === "default" || lower === "freedas/auto") {
+    return "";
+  }
+  const exact = state.models.find((m) => String(m.full_id || "").toLowerCase() === lower);
+  if (exact) return exact.full_id;
+  const byId = state.models.filter((m) => String(m.id || "").toLowerCase() === lower);
+  const configuredHit = byId.find((m) => m.configured);
+  if (configuredHit) return configuredHit.full_id;
+  if (byId.length === 1) return byId[0].full_id;
+  if (arg.includes("/")) return arg;
+  return null;
+}
+
+function handleModelCommand(text, isRunning) {
+  const arg = (text === "/models" || text === "/model") ? "" : text.slice(7).trim();
+  if (!arg) {
+    $("prompt").value = "";
+    if (isRunning) {
+      banner("note", "Finish or stop the active run before switching models.");
+    } else {
+      $("model-select").focus();
+    }
+    return;
+  }
+  if (isRunning) {
+    banner("note", "Finish or stop the active run before switching models.");
+    return;
+  }
+  const tokens = arg.split(/\s+/);
+  let resolved = resolveModelArg(arg);
+  let variantArg = "";
+  if (resolved === null && tokens.length === 2) {
+    resolved = resolveModelArg(tokens[0]);
+    variantArg = tokens[1];
+  }
+  if (resolved === null) {
+    banner("error", "Unknown model: " + arg + ". Pass provider/model or choose from the Model menu.");
+    return;
+  }
+  const validVariant = resolved && variantArg && modelVariantsFor(resolved).includes(variantArg) ? variantArg : "";
+  setSessionModel(state.current, resolved, validVariant);
+  syncComposerModelForSession(state.current);
+  $("prompt").value = "";
+  banner("note", resolved ? "Session model set to " + resolved + (validVariant ? " (" + validVariant + ")" : "") + "." : "Session model set to auto (router).");
 }
 
 async function sendPrompt(event) {
@@ -1463,6 +1697,10 @@ async function submitPrompt(text) {
     if (text === "/diff") {
       $("prompt").value = "";
       await loadDiff();
+      return;
+    }
+    if (text === "/models" || text === "/model" || text.startsWith("/model ")) {
+      handleModelCommand(text, true);
       return;
     }
     $("send").disabled = true;
@@ -1505,9 +1743,8 @@ async function submitPrompt(text) {
     openNewDialog();
     return;
   }
-  if (text === "/models" || text === "/model") {
-    $("prompt").value = "";
-    $("model-select").focus();
+  if (text === "/models" || text === "/model" || text.startsWith("/model ")) {
+    handleModelCommand(text, false);
     return;
   }
   setStatus("running");
@@ -1599,10 +1836,7 @@ async function createSession(agent, modelChoice, variantChoice) {
       body: JSON.stringify({ title: "New session", agent }),
     });
     if (modelChoice) {
-      state.sessionModels[created.id] = {
-        model: modelChoice,
-        variant: variantChoice || "",
-      };
+      setSessionModel(created.id, modelChoice, variantChoice || "");
     }
     await loadSessions();
     location.hash = "#/session/" + created.id;
@@ -1624,10 +1858,14 @@ async function loadDiff() {
   const sessionId = state.current;
   const scope = ($("diff-scope") && $("diff-scope").value) || "auto";
   const body = $("diff-body");
+  const wasHidden = $("diff-panel").hidden;
   $("diff-count").textContent = "loading...";
   body.replaceChildren(el("p", { class: "muted", text: "Loading diff..." }));
   $("diff-panel").hidden = false;
   $("show-diff").setAttribute("aria-expanded", "true");
+  if (wasHidden) {
+    ($("close-diff") || $("diff-panel")).focus();
+  }
   try {
     const data = await api(`/session/${sessionId}/diff?scope=${encodeURIComponent(scope)}`);
     if (state.current !== sessionId) return;
@@ -1728,6 +1966,13 @@ async function redoLastTurn() {
   }
 }
 
+function isNearBottom(container, threshold = 48) {
+  const sh = Number(container.scrollHeight) || 0;
+  const st = Number(container.scrollTop) || 0;
+  const ch = Number(container.clientHeight) || 0;
+  return sh - st - ch <= threshold;
+}
+
 async function probeEvents() {
   try {
     const res = await fetch("/event", { method: "GET", headers: { accept: "text/event-stream" } });
@@ -1812,11 +2057,12 @@ function connect() {
       return;
     }
     if (event.type === "message.part.delta") {
+      const t = $("transcript");
+      const shouldScroll = isNearBottom(t);
       state.live += event.text || "";
       $("live").hidden = false;
       $("live-text").textContent = state.live;
-      const t = $("transcript");
-      t.scrollTop = t.scrollHeight;
+      if (shouldScroll) t.scrollTop = t.scrollHeight;
     } else if (event.type === "session.steered") {
       state.live += "\n[steer] " + (event.text || "") + "\n";
       $("live").hidden = false;
@@ -1896,7 +2142,7 @@ function connect() {
 
 $("composer").addEventListener("submit", sendPrompt);
 $("prompt").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
     $("composer").requestSubmit();
   }
@@ -1922,6 +2168,7 @@ document.addEventListener("keydown", (e) => {
 
 const permQueue = [];
 let permActive = null;
+let permOpenedAt = 0;
 
 function replyPermission(request, response, prefix) {
   const payload = { response };
@@ -1972,6 +2219,8 @@ function showNextPermission() {
   $("perm-always").hidden = Boolean(permActive.danger_reason);
   $("perm-error").hidden = true;
   $("perm-dialog").showModal();
+  permOpenedAt = Date.now();
+  $("perm-dialog").focus();
 }
 
 async function answerPermission(response, prefix) {
@@ -2035,13 +2284,20 @@ $("perm-dialog").addEventListener("cancel", (event) => {
 });
 $("perm-dialog").addEventListener("keydown", (event) => {
   if (!permActive || $("perm-once").disabled || event.altKey || event.ctrlKey || event.metaKey) return;
-  const k = event.key.toLowerCase();
-  if (k === "y") { event.preventDefault(); answerPermission("once"); }
-  else if (k === "a" && !$("perm-always").hidden) { event.preventDefault(); answerPermission("always"); }
-  else if (k === "p" && !$("perm-prefix").hidden && Array.isArray(permActive.suggested_prefix)) {
+  const k = event.key;
+  const lower = k.toLowerCase();
+  if (Date.now() - permOpenedAt < 300) {
+    if (lower === "y" || lower === "a" || lower === "p" || lower === "n" || k === "Enter" || k === " ") {
+      event.preventDefault();
+    }
+    return;
+  }
+  if (lower === "y" || k === "a") { event.preventDefault(); answerPermission("once"); }
+  else if (k === "A" && !$("perm-always").hidden) { event.preventDefault(); answerPermission("always"); }
+  else if (lower === "p" && !$("perm-prefix").hidden && Array.isArray(permActive.suggested_prefix)) {
     event.preventDefault();
     answerPermission("allow_prefix", permActive.suggested_prefix);
-  } else if (k === "n") { event.preventDefault(); answerPermission("reject"); }
+  } else if (lower === "n") { event.preventDefault(); answerPermission("reject"); }
 });
 
 const questionQueue = [];
@@ -2229,10 +2485,7 @@ PAGES["/new"] = async (root) => {
       const chosenModel = modelSelect.value || undefined;
       const chosenVariant = variantSelect.value || undefined;
       if (chosenModel) {
-        state.sessionModels[created.id] = {
-          model: chosenModel,
-          variant: chosenVariant || "",
-        };
+        setSessionModel(created.id, chosenModel, chosenVariant || "");
       }
       await api(`/session/${created.id}/message`, {
         method: "POST",
@@ -2404,7 +2657,8 @@ PAGES["/models"] = async (root) => {
                 : "-";
               const action = el("button", { type: "button", text: state.current ? "Use in session" : "Set default", onclick: async () => {
                 if (state.current) {
-                  state.sessionModels[state.current] = { model: m.full_id, variant: "" };
+                  setSessionModel(state.current, m.full_id, "");
+                  syncComposerModelForSession(state.current);
                   location.hash = "#/session/" + state.current;
                   return;
                 }
@@ -3529,6 +3783,7 @@ async function route() {
     $("page").hidden = true;
     if (id) {
       if (id !== state.current) await selectSession(id);
+      else syncComposerModelForSession(id);
     } else if (!state.current && state.sessions.length) {
       await selectSession(state.sessions[0].id);
     } else if (!state.sessions.length) {

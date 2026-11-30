@@ -212,6 +212,7 @@ pub(crate) struct RunArgs {
     pub command: Option<ExecCommands>,
     /// Task prompt (reads stdin when omitted or `-`)
     pub task: Option<String>,
+    /// Output format (`text` or `json`)
     #[arg(long, global = true, default_value = "text", value_parser = ["json", "text"])]
     pub format: String,
     /// Emit JSON Lines events to stdout (shorthand for `--format json`)
@@ -220,7 +221,8 @@ pub(crate) struct RunArgs {
     /// Colorize terminal output (`auto`, `always`, `never`)
     #[arg(long = "color", global = true, default_value = "auto", value_parser = ["auto", "always", "never"])]
     pub color: String,
-    #[arg(long, short = 'f')]
+    /// File(s) to append to the prompt (repeatable)
+    #[arg(long, short = 'f', value_name = "FILE")]
     pub file: Vec<String>,
     /// Image(s) to attach to the prompt (png, jpeg, webp, gif)
     #[arg(long = "image", short = 'i', global = true, value_delimiter = ',')]
@@ -248,24 +250,34 @@ pub(crate) struct RunArgs {
     /// Ignore user execpolicy `.rules` files
     #[arg(long = "ignore-rules", global = true)]
     pub ignore_rules: bool,
-    #[arg(long)]
+    /// Attach to a running Freedas server URL instead of running locally
+    #[arg(long, value_name = "URL")]
     pub attach: Option<String>,
-    #[arg(long, global = true)]
+    /// Custom title for the session
+    #[arg(long, global = true, value_name = "TITLE")]
     pub title: Option<String>,
-    #[arg(long, global = true)]
+    /// Run inside a git worktree (optional branch/worktree name)
+    #[arg(long, global = true, value_name = "NAME")]
     pub worktree: Option<Option<String>>,
+    /// Continue the most recent session in this project
     #[arg(long, short = 'c')]
     pub continue_: bool,
+    /// Resume a specific session ID
     #[arg(long, short = 'S', value_name = "ID")]
     pub session: Option<String>,
+    /// Fork the target session before running
     #[arg(long)]
     pub fork: bool,
-    #[arg(long, global = true)]
+    /// Agent profile for the run (e.g. build, plan, explore)
+    #[arg(long, global = true, value_name = "AGENT")]
     pub agent: Option<String>,
-    #[arg(long, short = 'm', global = true)]
+    /// Pin the model as `provider/model`
+    #[arg(long, short = 'm', global = true, value_name = "MODEL")]
     pub model: Option<String>,
-    #[arg(long, global = true)]
+    /// Reasoning variant for the model
+    #[arg(long, global = true, value_name = "VARIANT")]
     pub variant: Option<String>,
+    /// Approve permission asks automatically (excludes explicit deny rules)
     #[arg(
         long,
         global = true,
@@ -274,6 +286,7 @@ pub(crate) struct RunArgs {
         conflicts_with = "manual"
     )]
     pub auto: bool,
+    /// Prompt before every permissioned action
     #[arg(long, global = true, conflicts_with = "auto")]
     pub manual: bool,
 }
@@ -287,6 +300,7 @@ pub(crate) enum Commands {
     Review {
         #[command(flatten)]
         target: ReviewTargetArgs,
+        /// Output format (`text` or `json`)
         #[arg(long, default_value = "text", value_parser = ["json", "text"])]
         format: String,
         /// Emit JSON Lines events to stdout (shorthand for `--format json`)
@@ -295,15 +309,19 @@ pub(crate) enum Commands {
         /// Colorize terminal output (`auto`, `always`, `never`)
         #[arg(long = "color", default_value = "auto", value_parser = ["auto", "always", "never"])]
         color: String,
+        /// Write the final review output to a file
         #[arg(long = "output-last-message", short = 'o', value_name = "FILE")]
         output_last_message: Option<String>,
         /// Run in memory without persisting session files to SQLite
         #[arg(long)]
         ephemeral: bool,
-        #[arg(long, short = 'm')]
+        /// Pin the model as `provider/model`
+        #[arg(long, short = 'm', value_name = "MODEL")]
         model: Option<String>,
-        #[arg(long)]
+        /// Reasoning variant for the model
+        #[arg(long, value_name = "VARIANT")]
         variant: Option<String>,
+        /// Approve permission asks automatically (excludes explicit deny rules)
         #[arg(
             long,
             visible_alias = "yolo",
@@ -311,6 +329,7 @@ pub(crate) enum Commands {
             conflicts_with = "manual"
         )]
         auto: bool,
+        /// Prompt before every permissioned action
         #[arg(long, conflicts_with = "auto")]
         manual: bool,
     },
@@ -388,8 +407,12 @@ pub(crate) enum Commands {
     },
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     Completion {
+        /// Target shell (`bash`, `zsh`, `fish`, `powershell`, or `elvish`)
         #[arg(default_value = "bash")]
         shell: String,
+        /// Binary name(s) to register completions for (defaults to `freedas`)
+        #[arg(long = "bin-name", value_name = "NAME", value_delimiter = ',')]
+        bin_name: Vec<String>,
     },
     /// Inspect or test lifecycle hooks (`hooks.json`)
     Hooks {
@@ -869,6 +892,24 @@ pub(crate) fn resolve_project_and_prompt(
     Ok((freedas_core::paths::find_project_root(Path::new(".")), None))
 }
 
+fn version_line() -> &'static str {
+    concat!("freedas ", env!("CARGO_PKG_VERSION"))
+}
+
+fn handle_version_fast_path() -> bool {
+    let mut args = std::env::args_os();
+    let _prog = args.next();
+    if matches!(
+        args.next().as_deref().and_then(|s| s.to_str()),
+        Some("--version" | "-V")
+    ) && args.next().is_none()
+    {
+        println!("{}", version_line());
+        return true;
+    }
+    false
+}
+
 fn main() {
     // Unix pipes should terminate output-producing commands quietly when the
     // consumer closes them, not turn `println!` into a panic. Rust ignores
@@ -878,12 +919,21 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
-    // Parse CLI before starting Tokio or initializing tracing so `--version`,
-    // `--help`, and pure-sync commands exit in ~3ms with minimal RSS.
+    // Zero-overhead fast path before Clap command-tree construction.
+    if handle_version_fast_path() {
+        return;
+    }
+
+    // Parse CLI before starting Tokio or initializing tracing so `--help` and
+    // pure-sync commands exit in ~3ms with minimal RSS.
     let cli = Cli::parse();
 
-    if let Some(Commands::Completion { ref shell }) = cli.command {
-        match codex_cmds::run_completion(shell) {
+    if let Some(Commands::Completion {
+        ref shell,
+        ref bin_name,
+    }) = cli.command
+    {
+        match codex_cmds::run_completion(shell, bin_name) {
             Ok(0) => return,
             Ok(code) => std::process::exit(code),
             Err(e) => {
@@ -932,5 +982,85 @@ fn main() {
             eprintln!("freedas: {e:#}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn version_fast_path_matches_clap_output() {
+        let cmd = Cli::command();
+        let clap_ver = cmd.render_version().to_string();
+        assert_eq!(format!("{}\n", version_line()), clap_ver);
+    }
+
+    #[test]
+    fn exec_review_and_completion_flags_all_have_descriptions() {
+        let mut root = Cli::command();
+        root.build();
+        for path in [
+            vec!["run"],
+            vec!["review"],
+            vec!["run", "review"],
+            vec!["run", "resume"],
+            vec!["run", "fork"],
+            vec!["completion"],
+        ] {
+            let mut cur = &root;
+            for seg in &path {
+                cur = cur
+                    .get_subcommands()
+                    .find(|s| s.get_name() == *seg)
+                    .unwrap_or_else(|| panic!("missing subcommand {seg} in {path:?}"));
+            }
+            for arg in cur.get_arguments() {
+                if arg.is_hide_set() {
+                    continue;
+                }
+                let help = arg
+                    .get_help()
+                    .or_else(|| arg.get_long_help())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                assert!(
+                    !help.trim().is_empty(),
+                    "missing help text for {:?} on {path:?}",
+                    arg.get_id()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn completion_parses_optional_bin_name() {
+        let def = Cli::parse_from(["freedas", "completion", "zsh"]);
+        assert!(matches!(
+            def.command,
+            Some(Commands::Completion { shell, bin_name }) if shell == "zsh" && bin_name.is_empty()
+        ));
+
+        let custom = Cli::parse_from(["freedas", "completion", "zsh", "--bin-name", "fd"]);
+        assert!(matches!(
+            custom.command,
+            Some(Commands::Completion { shell, bin_name }) if shell == "zsh" && bin_name == vec!["fd"]
+        ));
+
+        let multi = Cli::parse_from([
+            "freedas",
+            "completion",
+            "bash",
+            "--bin-name",
+            "freedas",
+            "--bin-name",
+            "fd",
+        ]);
+        assert!(matches!(
+            multi.command,
+            Some(Commands::Completion { shell, bin_name })
+                if shell == "bash" && bin_name == vec!["freedas", "fd"]
+        ));
     }
 }

@@ -291,17 +291,23 @@ fn collect_node(cmd: &clap::Command, next_id: &mut usize) -> CmdNode {
     }
 }
 
-fn posix_sq(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
+fn push_sq(out: &mut String, raw: &str, sq_esc: &str, esc_backslash: bool) {
     out.push('\'');
     for ch in raw.chars() {
         if ch == '\'' {
-            out.push_str("'\\''");
+            out.push_str(sq_esc);
+        } else if esc_backslash && ch == '\\' {
+            out.push_str("\\\\");
         } else {
             out.push(ch);
         }
     }
     out.push('\'');
+}
+
+fn posix_sq(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    push_sq(&mut out, raw, "'\\''", false);
     out
 }
 
@@ -310,7 +316,7 @@ fn push_quoted_list(buf: &mut String, items: &[String]) {
         if idx > 0 {
             buf.push(' ');
         }
-        buf.push_str(&posix_sq(item));
+        push_sq(buf, item, "'\\''", false);
     }
 }
 
@@ -335,9 +341,49 @@ fn node_flag_words(node: &CmdNode) -> Vec<String> {
     words
 }
 
-// ---------------------------------------------------------------------------
-// Bash generator
-// ---------------------------------------------------------------------------
+fn emit_bash_pv_cases(
+    out: &mut String,
+    nodes: &[&CmdNode],
+    ns: &str,
+    indent: &str,
+    longs_only: bool,
+) {
+    for node in nodes {
+        for opt in &node.options {
+            if !opt.takes_values || opt.possible_values.is_empty() {
+                continue;
+            }
+            let flags = if longs_only {
+                opt.all_long_flags()
+            } else {
+                opt.all_flags()
+            };
+            if flags.is_empty() {
+                continue;
+            }
+            out.push_str(indent);
+            for (idx, f) in flags.iter().enumerate() {
+                if idx > 0 {
+                    out.push('|');
+                }
+                let _ = write!(out, "{}:", node.id);
+                push_sq(out, f, "'\\''", false);
+            }
+            if longs_only {
+                let _ = write!(out, ") {ns}_match_eq \"$eq_flag\" \"$eq_val\" ");
+            } else {
+                let _ = write!(out, ") {ns}_match \"$cur\" ");
+            }
+            for (idx, pv) in opt.possible_values.iter().enumerate() {
+                if idx > 0 {
+                    out.push(' ');
+                }
+                push_sq(out, &pv.name, "'\\''", false);
+            }
+            out.push_str(" ;;\n");
+        }
+    }
+}
 
 fn render_bash(root: &CmdNode, bins: &[String]) -> String {
     let ns = format!("__{}", sanitize_ident(&bins[0]));
@@ -497,27 +543,7 @@ fn render_bash(root: &CmdNode, bins: &[String]) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "    if [ -n \"$active_flag\" ]; then");
     let _ = writeln!(out, "        case \"$node:$active_flag\" in");
-    for node in &nodes {
-        for opt in &node.options {
-            if !opt.takes_values || opt.possible_values.is_empty() {
-                continue;
-            }
-            let pats: Vec<String> = opt
-                .all_flags()
-                .iter()
-                .map(|f| format!("{}:{}", node.id, posix_sq(f)))
-                .collect();
-            let vals: Vec<String> = opt
-                .possible_values
-                .iter()
-                .map(|pv| pv.name.clone())
-                .collect();
-            let mut line = format!("            {}) {ns}_match \"$cur\" ", pats.join("|"));
-            push_quoted_list(&mut line, &vals);
-            line.push_str(" ;;");
-            let _ = writeln!(out, "{line}");
-        }
-    }
+    emit_bash_pv_cases(&mut out, &nodes, &ns, "            ", false);
     let _ = writeln!(out, "        esac");
     let _ = writeln!(out, "        if [ \"${{#COMPREPLY[@]}}\" -eq 0 ]; then");
     let _ = writeln!(out, "            compopt -o default 2>/dev/null || true");
@@ -530,33 +556,7 @@ fn render_bash(root: &CmdNode, bins: &[String]) -> String {
     let _ = writeln!(out, "            local eq_flag=\"${{cur%%=*}}\"");
     let _ = writeln!(out, "            local eq_val=\"${{cur#*=}}\"");
     let _ = writeln!(out, "            case \"$node:$eq_flag\" in");
-    for node in &nodes {
-        for opt in &node.options {
-            if !opt.takes_values || opt.possible_values.is_empty() {
-                continue;
-            }
-            let longs = opt.all_long_flags();
-            if longs.is_empty() {
-                continue;
-            }
-            let pats: Vec<String> = longs
-                .iter()
-                .map(|f| format!("{}:{}", node.id, posix_sq(f)))
-                .collect();
-            let vals: Vec<String> = opt
-                .possible_values
-                .iter()
-                .map(|pv| pv.name.clone())
-                .collect();
-            let mut line = format!(
-                "                {}) {ns}_match_eq \"$eq_flag\" \"$eq_val\" ",
-                pats.join("|")
-            );
-            push_quoted_list(&mut line, &vals);
-            line.push_str(" ;;");
-            let _ = writeln!(out, "{line}");
-        }
-    }
+    emit_bash_pv_cases(&mut out, &nodes, &ns, "                ", true);
     let _ = writeln!(out, "            esac");
     let _ = writeln!(out, "            if [ \"${{#COMPREPLY[@]}}\" -eq 0 ]; then");
     let _ = writeln!(
@@ -887,29 +887,21 @@ fn render_zsh(root: &CmdNode, bins: &[String]) -> String {
 
 fn fish_sq(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
-    out.push('\'');
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
+    push_sq(&mut out, raw, "\\'", true);
     out
 }
 
 fn collect_paths<'a>(
     node: &'a CmdNode,
-    ancestors: Vec<&'a CmdNode>,
+    stack: &mut Vec<&'a CmdNode>,
     out: &mut Vec<Vec<&'a CmdNode>>,
 ) {
-    let mut path = ancestors;
-    path.push(node);
-    out.push(path.clone());
+    stack.push(node);
+    out.push(stack.clone());
     for sub in &node.subcommands {
-        collect_paths(sub, path.clone(), out);
+        collect_paths(sub, stack, out);
     }
+    stack.pop();
 }
 
 fn fish_condition_for_path(path: &[&CmdNode], all_paths: &[Vec<&CmdNode>]) -> String {
@@ -1036,7 +1028,8 @@ fn emit_fish_opt_line(
 
 fn render_fish(root: &CmdNode, bins: &[String]) -> String {
     let mut paths = Vec::new();
-    collect_paths(root, Vec::new(), &mut paths);
+    let mut stack = Vec::new();
+    collect_paths(root, &mut stack, &mut paths);
 
     let mut out = String::new();
     let _ = writeln!(out, "# Fish completion for {}", bins.join(", "));
@@ -1117,15 +1110,7 @@ fn render_fish(root: &CmdNode, bins: &[String]) -> String {
 
 fn pwsh_sq(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
-    out.push('\'');
-    for ch in raw.chars() {
-        if ch == '\'' {
-            out.push_str("''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
+    push_sq(&mut out, raw, "''", false);
     out
 }
 
@@ -1135,6 +1120,22 @@ fn pwsh_tooltip(text: &str, fallback: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+fn emit_pwsh_result(
+    out: &mut String,
+    indent: &str,
+    completion_expr: &str,
+    list_item: &str,
+    kind: &str,
+    tip: &str,
+) {
+    let _ = writeln!(
+        out,
+        "{indent}$completions += [System.Management.Automation.CompletionResult]::new({completion_expr}, {}, '{kind}', {})",
+        pwsh_sq(list_item),
+        pwsh_sq(tip)
+    );
 }
 
 fn render_powershell(root: &CmdNode, bins: &[String]) -> String {
@@ -1258,12 +1259,14 @@ fn render_powershell(root: &CmdNode, bins: &[String]) -> String {
                 let _ = writeln!(out, "            {} {{", pwsh_sq(&key));
                 for pv in &opt.possible_values {
                     let tip = pwsh_tooltip(&pv.help, &pv.name);
-                    let _ = writeln!(
-                        out,
-                        "                $completions += [System.Management.Automation.CompletionResult]::new({}, {}, 'ParameterValue', {})",
-                        pwsh_sq(&pv.name),
-                        pwsh_sq(&pv.name),
-                        pwsh_sq(&tip)
+                    let quoted = pwsh_sq(&pv.name);
+                    emit_pwsh_result(
+                        &mut out,
+                        "                ",
+                        &quoted,
+                        &pv.name,
+                        "ParameterValue",
+                        &tip,
                     );
                 }
                 let _ = writeln!(out, "                break");
@@ -1303,17 +1306,18 @@ fn render_powershell(root: &CmdNode, bins: &[String]) -> String {
                 let _ = writeln!(out, "            {} {{", pwsh_sq(&key));
                 for pv in &opt.possible_values {
                     let tip = pwsh_tooltip(&pv.help, &pv.name);
+                    let quoted = pwsh_sq(&pv.name);
                     let _ = writeln!(
                         out,
-                        "                if ({}.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {{",
-                        pwsh_sq(&pv.name)
+                        "                if ({quoted}.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {{"
                     );
-                    let _ = writeln!(
-                        out,
-                        "                    $completions += [System.Management.Automation.CompletionResult]::new(\"$eqFlag=\" + {}, {}, 'ParameterValue', {})",
-                        pwsh_sq(&pv.name),
-                        pwsh_sq(&pv.name),
-                        pwsh_sq(&tip)
+                    emit_pwsh_result(
+                        &mut out,
+                        "                    ",
+                        &format!("\"$eqFlag=\" + {quoted}"),
+                        &pv.name,
+                        "ParameterValue",
+                        &tip,
                     );
                     let _ = writeln!(out, "                }}");
                 }
@@ -1333,36 +1337,35 @@ fn render_powershell(root: &CmdNode, bins: &[String]) -> String {
         for sub in &node.subcommands {
             for name in sub.all_names() {
                 let tip = pwsh_tooltip(&sub.about, &name);
-                let _ = writeln!(
-                    out,
-                    "            $completions += [System.Management.Automation.CompletionResult]::new({}, {}, 'Command', {})",
-                    pwsh_sq(&name),
-                    pwsh_sq(&name),
-                    pwsh_sq(&tip)
-                );
+                let quoted = pwsh_sq(&name);
+                emit_pwsh_result(&mut out, "            ", &quoted, &name, "Command", &tip);
             }
         }
         for pos in &node.positionals {
             for pv in &pos.possible_values {
                 let tip = pwsh_tooltip(&pv.help, &pv.name);
-                let _ = writeln!(
-                    out,
-                    "            $completions += [System.Management.Automation.CompletionResult]::new({}, {}, 'ParameterValue', {})",
-                    pwsh_sq(&pv.name),
-                    pwsh_sq(&pv.name),
-                    pwsh_sq(&tip)
+                let quoted = pwsh_sq(&pv.name);
+                emit_pwsh_result(
+                    &mut out,
+                    "            ",
+                    &quoted,
+                    &pv.name,
+                    "ParameterValue",
+                    &tip,
                 );
             }
         }
         for opt in &node.options {
             for flag in opt.all_flags() {
                 let tip = pwsh_tooltip(&opt.help, &flag);
-                let _ = writeln!(
-                    out,
-                    "            $completions += [System.Management.Automation.CompletionResult]::new({}, {}, 'ParameterName', {})",
-                    pwsh_sq(&flag),
-                    pwsh_sq(&flag),
-                    pwsh_sq(&tip)
+                let quoted = pwsh_sq(&flag);
+                emit_pwsh_result(
+                    &mut out,
+                    "            ",
+                    &quoted,
+                    &flag,
+                    "ParameterName",
+                    &tip,
                 );
             }
         }

@@ -511,8 +511,8 @@ pub async fn run(
                 command,
             );
         }
-        Some(Commands::Completion { shell }) => {
-            return codex_cmds::run_completion(shell);
+        Some(Commands::Completion { shell, bin_name }) => {
+            return codex_cmds::run_completion(shell, bin_name);
         }
         Some(Commands::Execpolicy { command }) => match command {
             crate::ExecpolicyCommands::Check {
@@ -2937,17 +2937,20 @@ async fn execute_headless_run(
         return Ok(5);
     }
 
+    let project_display = project_root.display().to_string();
+    if session_id.is_none() {
+        let fallback = prompt.chars().take(80).collect::<String>();
+        let created = d.create_session_with(
+            &pid,
+            &agent_name,
+            title.as_deref().unwrap_or(&fallback),
+            cfg.workspace.as_deref(),
+            Some(&project_display),
+            false,
+        )?;
+        session_id = Some(created);
+    }
     if format == "json" {
-        if session_id.is_none() {
-            let fallback = prompt.chars().take(80).collect::<String>();
-            let created = d.create_session(
-                &pid,
-                &agent_name,
-                title.as_deref().unwrap_or(&fallback),
-                cfg.workspace.as_deref(),
-            )?;
-            session_id = Some(created);
-        }
         println!(
             "{}",
             serde_json::json!({
@@ -2958,7 +2961,6 @@ async fn execute_headless_run(
         );
     }
 
-    let project_display = project_root.display().to_string();
     let prompt_excerpt: String = prompt.chars().take(200).collect();
     let started_at = freedas_core::paths::now_ms();
     let use_color = should_color(&color, std::io::IsTerminal::is_terminal(&std::io::stderr()));
@@ -3158,6 +3160,22 @@ async fn execute_review(
     auto: bool,
     manual: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
+    if !codex_cmds::is_inside_git_repo(project_root) {
+        let msg = format!("{} is not inside a git repository", project_root.display());
+        if format == "json" {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "type": "session.error",
+                    "sessionID": "",
+                    "error": msg,
+                })
+            );
+        }
+        eprintln!("freedas review: {msg}");
+        return Ok(1);
+    }
+
     let custom_prompt = match target.prompt.as_deref() {
         Some("-") => match read_stdin_prompt(StdinPromptMode::Required) {
             Ok(t) => t.map(|s| cap_prompt_source(s.trim())),
@@ -3211,11 +3229,18 @@ async fn execute_review(
         .or_else(|| cli.variant.clone())
         .or_else(|| cfg.variant.clone());
 
-    let mut session_id = None;
+    let pid = d.ensure_project(project_root)?;
+    let cwd_display = project_root.display().to_string();
+    let created = d.create_session_with(
+        &pid,
+        "explore",
+        "review",
+        cfg.workspace.as_deref(),
+        Some(&cwd_display),
+        false,
+    )?;
+    let session_id = Some(created.clone());
     if format == "json" {
-        let pid = d.ensure_project(project_root)?;
-        let created = d.create_session(&pid, "explore", "review", cfg.workspace.as_deref())?;
-        session_id = Some(created.clone());
         println!(
             "{}",
             serde_json::json!({
@@ -3323,6 +3348,25 @@ async fn execute_review(
     Ok(blocked_exit_code(&r.blocked))
 }
 
+fn format_models_text(cat: &[freedas_catalog::ModelInfo]) -> String {
+    if cat.is_empty() {
+        return "(no models configured; set OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY, or run freedas login)".to_string();
+    }
+    cat.iter()
+        .map(|m| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                m.tier,
+                m.full_id(),
+                m.context,
+                m.max_output,
+                m.quality
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn handle_models(
     p: &Paths,
     cfg: &config::Config,
@@ -3342,16 +3386,7 @@ fn handle_models(
     if json {
         println!("{}", serde_json::to_string_pretty(&cat)?);
     } else {
-        for m in cat {
-            println!(
-                "{}\t{}\t{}\t{}\t{}",
-                m.tier,
-                m.full_id(),
-                m.context,
-                m.max_output,
-                m.quality
-            );
-        }
+        println!("{}", format_models_text(&cat));
     }
     Ok(0)
 }
@@ -3649,18 +3684,37 @@ async fn handle_login(
     }
 }
 
+fn extra_masked_preview_col(detail: &str, masked_preview: Option<&str>) -> String {
+    masked_preview
+        .filter(|m| !m.is_empty() && !detail.contains(*m))
+        .map(|m| format!("\t{m}"))
+        .unwrap_or_default()
+}
+
+fn format_login_status_row(prov: &freedas_provider::ProviderAuthStatus) -> String {
+    let preview = extra_masked_preview_col(&prov.detail, prov.masked_preview.as_deref());
+    format!("{}\t{}{}", prov.provider, prov.detail, preview)
+}
+
+fn format_provider_list_row(prov: &freedas_provider::ProviderAuthStatus) -> String {
+    let state = if !prov.enabled {
+        "disabled"
+    } else if prov.expired {
+        "expired"
+    } else {
+        "ready"
+    };
+    let preview = extra_masked_preview_col(&prov.detail, prov.masked_preview.as_deref());
+    format!("{}\t{}\t{}{}", prov.provider, state, prov.detail, preview)
+}
+
 fn handle_login_status(p: &Paths, cfg: &config::Config) -> Result<i32, Box<dyn std::error::Error>> {
     let status = freedas_provider::active_auth_status(&p.data_dir, Some(cfg));
     for prov in &status.providers {
         if !prov.enabled {
             continue;
         }
-        let preview = prov
-            .masked_preview
-            .as_deref()
-            .map(|m| format!("\t{m}"))
-            .unwrap_or_default();
-        println!("{}\t{}{}", prov.provider, prov.detail, preview);
+        println!("{}", format_login_status_row(prov));
     }
     if !status.signed_in {
         println!("Not logged in (run `freedas login` or set an env key such as OPENAI_API_KEY)");
@@ -3684,19 +3738,7 @@ fn handle_providers_list(
         return Ok(0);
     }
     for prov in &status.providers {
-        let state = if !prov.enabled {
-            "disabled"
-        } else if prov.expired {
-            "expired"
-        } else {
-            "ready"
-        };
-        let preview = prov
-            .masked_preview
-            .as_deref()
-            .map(|m| format!("\t{m}"))
-            .unwrap_or_default();
-        println!("{}\t{}\t{}{}", prov.provider, state, prov.detail, preview);
+        println!("{}", format_provider_list_row(prov));
     }
     Ok(0)
 }
@@ -5425,6 +5467,107 @@ mod tests {
             }))
         ));
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empty_models_list_prints_actionable_hint_and_succeeds() {
+        let dir = temp_dir("empty-models");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let cfg = config::Config::default();
+
+        let text = format_models_text(&[]);
+        assert!(text.contains("no models configured"), "{text}");
+        assert!(text.contains("OPENAI_API_KEY"), "{text}");
+        assert!(text.contains("freedas login"), "{text}");
+        assert_eq!(handle_models(&p, &cfg, false).unwrap(), 0);
+        assert_eq!(handle_models(&p, &cfg, true).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn provider_status_and_list_do_not_duplicate_masked_key_preview() {
+        use freedas_provider::{AuthSource, ProviderAuthStatus};
+
+        let env_prov = ProviderAuthStatus {
+            provider: "openai".into(),
+            enabled: true,
+            source: AuthSource::EnvVar("OPENAI_API_KEY".into()),
+            sources: vec![AuthSource::EnvVar("OPENAI_API_KEY".into())],
+            masked_preview: Some("sk-***3456".into()),
+            detail: "env OPENAI_API_KEY (sk-***3456)".into(),
+            expired: false,
+            supports_chat: true,
+        };
+        let list_row = format_provider_list_row(&env_prov);
+        assert_eq!(list_row, "openai\tready\tenv OPENAI_API_KEY (sk-***3456)");
+        assert_eq!(list_row.matches("sk-***3456").count(), 1);
+        let status_row = format_login_status_row(&env_prov);
+        assert_eq!(status_row, "openai\tenv OPENAI_API_KEY (sk-***3456)");
+        assert_eq!(status_row.matches("sk-***3456").count(), 1);
+
+        let oauth_prov = ProviderAuthStatus {
+            provider: "openai-codex".into(),
+            enabled: true,
+            source: AuthSource::OAuthFile,
+            sources: vec![AuthSource::OAuthFile],
+            masked_preview: Some("tok***9876".into()),
+            detail: "oauth (user@example.com)".into(),
+            expired: false,
+            supports_chat: true,
+        };
+        let oauth_list = format_provider_list_row(&oauth_prov);
+        assert_eq!(
+            oauth_list,
+            "openai-codex\tready\toauth (user@example.com)\ttok***9876"
+        );
+    }
+
+    #[test]
+    fn non_interactive_session_is_hidden_from_default_resume_last() {
+        let dir = temp_dir("headless-non-interactive");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let d = Db::open(&p.db_path()).unwrap();
+        let pid = d.ensure_project(&root).unwrap();
+        let interactive_sid = d
+            .create_session(&pid, "build", "interactive", None)
+            .unwrap();
+        let headless_sid = d
+            .create_session_with(&pid, "build", "headless", None, None, false)
+            .unwrap();
+
+        let default_last = d
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::Project(pid.clone()),
+                include_archived: false,
+                only_archived: false,
+                include_non_interactive: false,
+                search: None,
+                limit: 1,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(default_last.len(), 1);
+        assert_eq!(default_last[0].id, interactive_sid);
+
+        let with_non_interactive = d
+            .query_sessions(&SessionListFilter {
+                scope: SessionScope::Project(pid),
+                include_archived: false,
+                only_archived: false,
+                include_non_interactive: true,
+                search: None,
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert!(with_non_interactive.iter().any(|s| s.id == headless_sid));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

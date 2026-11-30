@@ -455,9 +455,23 @@ pub async fn run_hooks_cmd(
 }
 
 /// Generate shell completion scripts dynamically from Clap's command tree.
-pub fn run_completion(shell: &str) -> Result<i32, Box<dyn std::error::Error>> {
+pub fn run_completion(
+    shell: &str,
+    bin_names: &[String],
+) -> Result<i32, Box<dyn std::error::Error>> {
     let cmd = crate::Cli::command();
-    match crate::completion::generate(&cmd, shell, &["freedas", "fd"]) {
+    let custom: Vec<&str> = bin_names
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let bins = if custom.is_empty() {
+        vec!["freedas"]
+    } else {
+        custom
+    };
+    match crate::completion::generate(&cmd, shell, &bins) {
         Ok(script) => {
             print!("{script}");
             Ok(0)
@@ -1264,8 +1278,16 @@ pub fn build_review_prompt(
         Ok(())
     };
 
-    let (scope_desc, mut diff) = if let Some(sha) = commit {
+    if let Some(sha) = commit {
         validate_revision(sha, "commit")?;
+    } else if let Some(branch) = base {
+        validate_revision(branch, "base")?;
+    }
+    if !is_inside_git_repo(project_root) {
+        return Err(format!("{} is not inside a git repository", project_root.display()).into());
+    }
+
+    let (scope_desc, mut diff) = if let Some(sha) = commit {
         let label = match commit_title {
             Some(t) => format!("commit {sha} ({t})"),
             None => format!("commit {sha}"),
@@ -1277,7 +1299,6 @@ pub fn build_review_prompt(
             git_out(&["show", "--no-color", "--patch", sha, "--"])?,
         )
     } else if let Some(branch) = base {
-        validate_revision(branch, "base")?;
         let range = format!("{branch}...HEAD");
         (
             format!("changes against base branch `{branch}`"),
@@ -1588,5 +1609,38 @@ mod tests {
                 assert!(script.contains(expected), "{sh} missing {expected}");
             }
         }
+    }
+
+    #[test]
+    fn default_completion_only_targets_freedas_not_fd() {
+        let cmd = crate::Cli::command();
+        let zsh = crate::completion::generate(&cmd, "zsh", &["freedas"]).unwrap();
+        assert!(zsh.starts_with("#compdef freedas\n"), "{zsh}");
+        assert!(!zsh.contains("#compdef freedas fd"));
+
+        let bash = crate::completion::generate(&cmd, "bash", &["freedas"]).unwrap();
+        assert!(bash.contains("complete -F __freedas_complete 'freedas'"));
+        assert!(!bash.contains(" 'fd'"));
+
+        let fish = crate::completion::generate(&cmd, "fish", &["freedas"]).unwrap();
+        assert!(fish.contains("complete -c 'freedas'"));
+        assert!(!fish.contains("complete -c 'fd'"));
+
+        let pwsh = crate::completion::generate(&cmd, "powershell", &["freedas"]).unwrap();
+        assert!(pwsh.contains("-CommandName @('freedas')"));
+        assert!(!pwsh.contains("'fd'"));
+
+        let elvish = crate::completion::generate(&cmd, "elvish", &["freedas"]).unwrap();
+        assert!(elvish.contains("arg-completer[freedas]"));
+        assert!(!elvish.contains("arg-completer[fd]"));
+    }
+
+    #[test]
+    fn review_prompt_reports_not_inside_git_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = build_review_prompt(dir.path(), false, None, None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not inside a git repository"), "{err}");
     }
 }
