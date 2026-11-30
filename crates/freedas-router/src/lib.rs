@@ -428,7 +428,7 @@ pub fn select_with(
         if !m.tools || m.context < needed {
             return Err(RouterError::NoModel { needed });
         }
-        let tier = m.tier.clone();
+        let tier = m.tier.to_string();
         let quality = effective_quality(m, learned, learn, class);
         let cost = candidate(ctx, m, quality, class).cost;
         if let Some(remaining) = ctx.workspace_remaining_usd
@@ -555,8 +555,8 @@ pub fn select_with(
     if learn
         && seeded_rand(session_hint, ctx.step) < 0.10
         && let Some(second) = ranked.iter().skip(1).find(|c| {
-            (c.model.provider.as_str(), c.model.id.as_str())
-                != (primary.model.provider.as_str(), primary.model.id.as_str())
+            (c.model.provider.as_ref(), c.model.id.as_ref())
+                != (primary.model.provider.as_ref(), primary.model.id.as_ref())
         })
     {
         final_choice = *second;
@@ -566,7 +566,7 @@ pub fn select_with(
         model: final_choice.model.full_id(),
         task_class: class,
         score: sc,
-        tier: final_choice.model.tier.clone(),
+        tier: final_choice.model.tier.to_string(),
         reason: format!(
             "class={class:?} floor={floor:.2} eff_q={:.2} escalations={escalations}",
             final_choice.quality
@@ -613,8 +613,8 @@ mod tests {
     ) -> ModelInfo {
         ModelInfo {
             provider: "test".into(),
-            id: id.into(),
-            name: id.into(),
+            id: id.to_string().into(),
+            name: id.to_string().into(),
             context,
             max_output: 8_000,
             cost_input,
@@ -626,7 +626,7 @@ mod tests {
             vision: false,
             quality,
             tier: "mid".into(),
-            variants: vec![],
+            variants: std::borrow::Cow::Borrowed(&[]),
         }
     }
 
@@ -876,7 +876,7 @@ mod tests {
         // The base catalog keeps this test independent of provider listings.
         let cat: Vec<_> = freedas_catalog::builtin()
             .iter()
-            .filter(|m| !matches!(m.provider.as_str(), "opencode-go" | "opencode-zen"))
+            .filter(|m| !matches!(m.provider.as_ref(), "opencode-go" | "opencode-zen"))
             .cloned()
             .collect();
         let mut c = ctx();

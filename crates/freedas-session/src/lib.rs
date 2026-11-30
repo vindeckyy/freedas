@@ -7,7 +7,7 @@ mod mcp_resources;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use instructions::{
@@ -114,6 +114,35 @@ pub struct RunResult {
 /// reasoning part, never render them as assistant text.
 pub type ProgressSink = std::sync::Arc<dyn Fn(String) + Send + Sync>;
 
+/// Live steering message injected between tool steps, optionally carrying images.
+#[derive(Debug, Clone, Default)]
+pub struct SteerMessage {
+    pub text: String,
+    pub images: Vec<freedas_provider::ImageInput>,
+    pub image_paths: Vec<PathBuf>,
+}
+
+impl SteerMessage {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<String> for SteerMessage {
+    fn from(text: String) -> Self {
+        Self::new(text)
+    }
+}
+
+impl From<&str> for SteerMessage {
+    fn from(text: &str) -> Self {
+        Self::new(text)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct RunOpts {
     pub project_root: PathBuf,
@@ -149,7 +178,7 @@ pub struct RunOpts {
     /// Optional JSON Schema enforcing structured final output.
     pub output_schema: Option<serde_json::Value>,
     /// Optional live steering queue drained between tool steps.
-    pub steer_queue: Option<Arc<Mutex<VecDeque<String>>>>,
+    pub steer_queue: Option<Arc<Mutex<VecDeque<SteerMessage>>>>,
     /// Optional persistent session goal reminder.
     pub goal: Option<String>,
     /// Rich interactive approver (prefix amendments, structured questions,
@@ -163,6 +192,9 @@ pub struct RunOpts {
     /// relative paths resolve against `project_root`. Loaded at run start
     /// and appended after `images`, within the run's image budget.
     pub image_paths: Vec<PathBuf>,
+    /// Ephemeral runs keep state in memory and skip shadow-git snapshots and
+    /// disk skill writes.
+    pub ephemeral: bool,
 }
 /// Per-project async mutex: shadow snapshots (`git add -A` reads the whole
 /// tree), filesystem tool writes, and undo/redo restores must not interleave
@@ -843,6 +875,7 @@ impl Runner {
             events,
             collaboration_mode,
             image_paths,
+            ephemeral,
         } = opts;
         let mut images = images;
         // Plan posture: the user's `Plan` mode, or a plan agent.
@@ -871,48 +904,7 @@ impl Runner {
         };
         // Attached image files load here, within the run's image budget, so
         // CLI `-i` and TUI `[Image #N]` share one path.
-        if !image_paths.is_empty() {
-            let mut bytes: usize = images
-                .iter()
-                .map(freedas_provider::image_decoded_size_estimate)
-                .sum();
-            for path in &image_paths {
-                let abs = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    project_root.join(path)
-                };
-                if images.len() >= freedas_provider::MAX_IMAGE_COUNT {
-                    warn(
-                        format!(
-                            "image {} skipped: at most {} images per turn",
-                            path.display(),
-                            freedas_provider::MAX_IMAGE_COUNT
-                        ),
-                        "images",
-                    );
-                    continue;
-                }
-                match freedas_provider::load_image_file(&abs) {
-                    Ok(img) => {
-                        let size = freedas_provider::image_decoded_size_estimate(&img);
-                        if bytes + size > freedas_provider::MAX_TOTAL_IMAGE_BYTES {
-                            warn(
-                                format!(
-                                    "image {} skipped: attachment budget reached",
-                                    path.display()
-                                ),
-                                "images",
-                            );
-                            continue;
-                        }
-                        bytes += size;
-                        images.push(img);
-                    }
-                    Err(e) => warn(format!("image {}: {e}", path.display()), "images"),
-                }
-            }
-        }
+        load_image_attachments(&project_root, &image_paths, &mut images, &warn);
         // Subagent runs keep their transcript out of session-end learning.
         let is_subagent = parent_id.is_some();
         let agent = agent.as_str();
@@ -1202,6 +1194,9 @@ impl Runner {
         {
             let branch = freedas_git::branch(&project_root);
             let branch = if branch.is_empty() { "none" } else { &branch };
+            if branch != "none" {
+                let _ = self.db.set_session_git_branch(&session_id, branch);
+            }
             let sandbox = if plan_posture && sandbox_enabled(&self.config, headless) {
                 "read-only"
             } else {
@@ -1228,16 +1223,31 @@ impl Runner {
                 &hook_extra_context.join("\n"),
             ));
         }
+        // Tool-facing config and rules, computed once per run. Plan mode
+        // layers the read-only planning posture over the chosen agent: the
+        // plan agent's rules apply after the agent's own, and the filesystem
+        // policy becomes read-only (the plans dir stays writable).
+        let mut tool_config = self.config.clone();
+        let mut tool_agent_rules = agent_def
+            .as_ref()
+            .map(|a| a.permissions.clone())
+            .unwrap_or_default();
+        if collaboration_mode.is_plan() && !interactive::is_plan_agent(agent) {
+            tool_config.sandbox.policy = "read-only".into();
+            if let Some(plan) = freedas_agent::find(&agents, "plan") {
+                tool_agent_rules.extend(plan.permissions.iter().cloned());
+            }
+        }
         // The registry is built once: the browser tool in it owns a process
         // that must survive across steps.
-        let mut tools: Vec<ToolSchema> = registry
-            .iter()
-            .map(|t| ToolSchema {
-                name: t.name().into(),
-                description: t.description().into(),
-                schema: t.schema(),
-            })
-            .collect();
+        let allow_question = !headless || approver.is_some() || interactive.is_some();
+        let mut tools = build_advertised_tools(
+            &registry,
+            &tool_config,
+            &tool_agent_rules,
+            plan_posture,
+            allow_question,
+        );
         // MCP bridge: connect configured servers and expose their tools.
         for plugin in &plugins {
             let _ = plugin.initialize();
@@ -1318,8 +1328,7 @@ impl Runner {
                         "query": {"type": "string"},
                         "limit": {"type": "integer"}
                     },
-                    "required": ["query"],
-                    "additionalProperties": false
+                    "required": ["query"]
                 }),
             });
         } else {
@@ -1369,21 +1378,6 @@ impl Runner {
         // lock right before the first mutating tool call, so a read-only run
         // pays no `git add -A` at all. One capture per message.
         let mut snapshot_done = false;
-        // Tool-facing config and rules, computed once per run. Plan mode
-        // layers the read-only planning posture over the chosen agent: the
-        // plan agent's rules apply after the agent's own, and the filesystem
-        // policy becomes read-only (the plans dir stays writable).
-        let mut tool_config = self.config.clone();
-        let mut tool_agent_rules = agent_def
-            .as_ref()
-            .map(|a| a.permissions.clone())
-            .unwrap_or_default();
-        if collaboration_mode.is_plan() && !interactive::is_plan_agent(agent) {
-            tool_config.sandbox.policy = "read-only".into();
-            if let Some(plan) = freedas_agent::find(&agents, "plan") {
-                tool_agent_rules.extend(plan.permissions.iter().cloned());
-            }
-        }
 
         'run: for step in 0..self.config.max_steps {
             if cancel.is_cancelled() {
@@ -1922,27 +1916,14 @@ impl Runner {
                 // Live mid-turn steering: if the user steered the run while
                 // the model finished this step, inject their message and continue.
                 if let Some(steered) = drain_steer(&steer_queue) {
-                    for msg in steered {
-                        if let Ok(um) = self.db.add_message(
-                            &session_id,
-                            "user",
-                            &serde_json::json!({"steered": true}),
-                        ) {
-                            self.persist_part(
-                                &session_id,
-                                &um,
-                                "text",
-                                &serde_json::json!({"text": msg}),
-                            );
-                        }
-                        if let Some(p) = &progress {
-                            p(format!(
-                                "\u{1}steered: {}",
-                                msg.chars().take(60).collect::<String>()
-                            ));
-                        }
-                        messages.push(ChatMessage::new("user", msg));
-                    }
+                    self.append_steered_messages(
+                        &session_id,
+                        &project_root,
+                        steered,
+                        &mut messages,
+                        &progress,
+                        &warn,
+                    );
                     continue 'run;
                 }
                 completed = true;
@@ -1980,7 +1961,7 @@ impl Runner {
                 auto,
                 manual,
                 read_hashes: read_hashes.clone(),
-                sandbox: sandbox_enabled(&self.config, headless),
+                sandbox: sandbox_enabled(&tool_config, headless),
                 session_rules: session_rules.clone(),
                 bypass: false,
                 plans_dir: Some(self.paths.plans_dir()),
@@ -2076,7 +2057,7 @@ impl Runner {
                     call_idx = batch_end;
                     let mut prepared = Vec::with_capacity(slice.len());
                     for (call_id, name, args) in slice {
-                        report_tool_started(&progress, &events, call_id, name);
+                        report_tool_started(&progress, &events, call_id, name, args);
                         let mut cur_args = args.clone();
                         let mut blocked_msg: Option<String> = None;
                         for plugin in &plugins {
@@ -2244,7 +2225,7 @@ impl Runner {
                 call_idx += 1;
                 // Announce the call before dispatch so UIs can show a running
                 // tool instead of only learning about it at completion.
-                report_tool_started(&progress, &events, call_id, name);
+                report_tool_started(&progress, &events, call_id, name, args);
                 let mut args = args.clone();
                 for plugin in &plugins {
                     // A `tool.before` hook returns `{"input": ...}`. The rewrite
@@ -2681,7 +2662,7 @@ impl Runner {
                             // First mutation of this message: capture the tree
                             // it mutates. The guard is already held, so the
                             // capture and the write are one critical section.
-                            if !snapshot_done {
+                            if !ephemeral && !snapshot_done {
                                 snapshot_done = true;
                                 // The snapshot is best effort: undo is
                                 // unavailable without it, but a broken
@@ -2921,27 +2902,14 @@ impl Runner {
                 );
             }
             if let Some(steered) = drain_steer(&steer_queue) {
-                for msg in steered {
-                    if let Ok(um) = self.db.add_message(
-                        &session_id,
-                        "user",
-                        &serde_json::json!({"steered": true}),
-                    ) {
-                        self.persist_part(
-                            &session_id,
-                            &um,
-                            "text",
-                            &serde_json::json!({"text": msg}),
-                        );
-                    }
-                    if let Some(p) = &progress {
-                        p(format!(
-                            "\u{1}steered: {}",
-                            msg.chars().take(60).collect::<String>()
-                        ));
-                    }
-                    messages.push(ChatMessage::new("user", msg));
-                }
+                self.append_steered_messages(
+                    &session_id,
+                    &project_root,
+                    steered,
+                    &mut messages,
+                    &progress,
+                    &warn,
+                );
             }
         }
         // Step budget exhausted mid-tool-loop: one final call with tools
@@ -3079,8 +3047,9 @@ impl Runner {
             }
         }
         // Skill learner: draft a skill from a successful multi-tool run only;
-        // one-shot prompts are not a workflow worth reusing.
-        if !is_subagent && completed && tool_calls_total >= 3 {
+        // one-shot prompts are not a workflow worth reusing, and ephemeral runs
+        // keep no durable side effects on disk.
+        if !ephemeral && !is_subagent && completed && tool_calls_total >= 3 {
             let name = freedas_skill::learner::draft_name(prompt);
             let rendered = freedas_skill::learner::render_skill(&name, prompt, &final_text);
             // Learned output carries `freedas/needs-review: true`
@@ -3388,14 +3357,10 @@ impl Runner {
             system.push(s);
         }
         let registry = tool_registry();
-        let tools: Vec<ToolSchema> = registry
-            .iter()
-            .map(|t| ToolSchema {
-                name: t.name().into(),
-                description: t.description().into(),
-                schema: t.schema(),
-            })
-            .collect();
+        let agent_rules = agent_def.map(|a| a.permissions.as_slice()).unwrap_or(&[]);
+        let plan_posture = interactive::is_plan_agent(agent);
+        let tools =
+            build_advertised_tools(&registry, &self.config, agent_rules, plan_posture, true);
         let messages = prompt
             .map(|p| vec![ChatMessage::new("user", p)])
             .unwrap_or_default();
@@ -3568,13 +3533,14 @@ fn usable_catalog_with_snapshot(
     let keep: Vec<bool> = catalog
         .iter()
         .map(|m| {
-            if let Some(&known) = memo.get(&m.provider) {
+            let prov = m.provider.as_ref();
+            if let Some(&known) = memo.get(prov) {
                 return known;
             }
-            let usable = config.provider_enabled(&m.provider)
+            let usable = config.provider_enabled(prov)
                 && (fake
-                    || config.providers.contains_key(&m.provider)
-                    || matches!(m.provider.as_str(), "ollama" | "lmstudio")
+                    || config.providers.contains_key(prov)
+                    || matches!(prov, "ollama" | "lmstudio")
                     || {
                         let snap = match snapshot {
                             Some(s) => s,
@@ -3582,9 +3548,9 @@ fn usable_catalog_with_snapshot(
                                 freedas_provider::AuthSnapshot::load(&paths.data_dir)
                             }),
                         };
-                        snap.has_credential_for(&m.provider)
+                        snap.has_credential_for(prov)
                     });
-            memo.insert(m.provider.clone(), usable);
+            memo.insert(prov.to_string(), usable);
             usable
         })
         .collect();
@@ -3672,16 +3638,29 @@ fn sandbox_enabled(config: &Config, _headless: bool) -> bool {
         return false;
     }
     !matches!(config.sandbox.mode.as_str(), "off" | "false" | "disabled")
+        && !matches!(
+            config.sandbox.policy.as_str(),
+            "full-access" | "danger-full-access"
+        )
 }
 
 /// Filesystem posture shown to the model and UIs for this run.
 fn sandbox_posture(config: &Config, headless: bool) -> &'static str {
+    if matches!(
+        config.sandbox.policy.as_str(),
+        "full-access" | "danger-full-access"
+    ) {
+        return if matches!(config.sandbox.mode.as_str(), "off" | "false" | "disabled") {
+            "off"
+        } else {
+            "full-access"
+        };
+    }
     if !sandbox_enabled(config, headless) {
         return "off";
     }
     match config.sandbox.policy.as_str() {
         "read-only" | "readonly" => "read-only",
-        "full-access" | "danger-full-access" => "full-access",
         _ => "workspace-write",
     }
 }
@@ -3718,6 +3697,37 @@ fn chosen_context_limit(catalog: &[ModelInfo], model: Option<&str>, _config: &Co
 
 /// Rough token estimate (four characters per token) for the whole request,
 /// including the system prompt and tool schemas.
+fn build_advertised_tools(
+    registry: &[Box<dyn freedas_tools::Tool>],
+    config: &Config,
+    agent_rules: &[freedas_core::config::PermissionRule],
+    plan_posture: bool,
+    allow_question: bool,
+) -> Vec<ToolSchema> {
+    registry
+        .iter()
+        .filter(|t| {
+            let name = t.name();
+            if name == "question" && !allow_question {
+                return false;
+            }
+            if freedas_tools::is_tool_unconditionally_denied(
+                config,
+                agent_rules,
+                t.permission_action(),
+            ) {
+                return plan_posture && name == "write";
+            }
+            true
+        })
+        .map(|t| ToolSchema {
+            name: t.name().into(),
+            description: t.description().into(),
+            schema: t.schema(),
+        })
+        .collect()
+}
+
 fn estimate_tokens(system: &[String], tools: &[ToolSchema], messages: &[ChatMessage]) -> u64 {
     let system_chars: usize = system.iter().map(|s| s.len()).sum();
     let tool_chars: usize = tools
@@ -3853,7 +3863,7 @@ fn stored_message(role: &str, parts: &[(String, serde_json::Value)]) -> Option<S
     if role == "system" {
         return (!text.trim().is_empty()).then_some(Stored::System(text));
     }
-    if text.trim().is_empty() && calls.is_empty() && call_id.is_none() {
+    if text.trim().is_empty() && images.is_empty() && calls.is_empty() && call_id.is_none() {
         return None;
     }
     let mut msg = ChatMessage::new(role, text);
@@ -4967,16 +4977,33 @@ fn report_tool_started(
     events: &Option<RunEventSink>,
     call_id: &str,
     name: &str,
+    args: &serde_json::Value,
 ) {
     if let Some(p) = progress {
         p(format!("\u{1}{name}"));
     }
+    let kind = ToolKind::for_tool(name);
+    let command = if kind == ToolKind::Command {
+        args.get("command")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let path = args
+        .get("path")
+        .or_else(|| args.get("file"))
+        .or_else(|| args.get("cwd"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     interactive::emit(
         events,
         RunEvent::ToolStarted {
             call_id: call_id.to_string(),
             tool: name.to_string(),
-            kind: ToolKind::for_tool(name),
+            kind,
+            command,
+            path,
         },
     );
 }
@@ -5009,13 +5036,144 @@ fn clamp_chars(s: &str, max: usize) -> String {
     }
 }
 
-fn drain_steer(queue: &Option<Arc<Mutex<VecDeque<String>>>>) -> Option<Vec<String>> {
+fn load_image_attachments(
+    project_root: &Path,
+    image_paths: &[PathBuf],
+    images: &mut Vec<freedas_provider::ImageInput>,
+    warn: &dyn Fn(String, &str),
+) {
+    if image_paths.is_empty() {
+        return;
+    }
+    let mut bytes: usize = images
+        .iter()
+        .map(freedas_provider::image_decoded_size_estimate)
+        .sum();
+    for path in image_paths {
+        let abs = if path.is_absolute() {
+            path.clone()
+        } else {
+            project_root.join(path)
+        };
+        if images.len() >= freedas_provider::MAX_IMAGE_COUNT {
+            warn(
+                format!(
+                    "image {} skipped: at most {} images per turn",
+                    path.display(),
+                    freedas_provider::MAX_IMAGE_COUNT
+                ),
+                "images",
+            );
+            continue;
+        }
+        match freedas_provider::load_image_file(&abs) {
+            Ok(img) => {
+                let size = freedas_provider::image_decoded_size_estimate(&img);
+                if bytes + size > freedas_provider::MAX_TOTAL_IMAGE_BYTES {
+                    warn(
+                        format!(
+                            "image {} skipped: attachment budget reached",
+                            path.display()
+                        ),
+                        "images",
+                    );
+                    continue;
+                }
+                bytes += size;
+                images.push(img);
+            }
+            Err(e) => warn(format!("image {}: {e}", path.display()), "images"),
+        }
+    }
+}
+
+fn drain_steer(queue: &Option<Arc<Mutex<VecDeque<SteerMessage>>>>) -> Option<Vec<SteerMessage>> {
     let q = queue.as_ref()?;
     let mut guard = q.lock().ok()?;
     if guard.is_empty() {
         return None;
     }
     Some(guard.drain(..).collect())
+}
+
+impl Runner {
+    fn append_steered_messages(
+        &self,
+        session_id: &str,
+        project_root: &Path,
+        steered: Vec<SteerMessage>,
+        messages: &mut Vec<ChatMessage>,
+        progress: &Option<ProgressSink>,
+        warn: &dyn Fn(String, &str),
+    ) {
+        for mut msg in steered {
+            let mut kept_images = Vec::with_capacity(msg.images.len());
+            let mut used_bytes = 0usize;
+            for img in msg.images {
+                if kept_images.len() >= freedas_provider::MAX_IMAGE_COUNT {
+                    warn(
+                        format!(
+                            "steered image skipped: at most {} images per turn",
+                            freedas_provider::MAX_IMAGE_COUNT
+                        ),
+                        "images",
+                    );
+                    continue;
+                }
+                let size = freedas_provider::image_decoded_size_estimate(&img);
+                if used_bytes + size > freedas_provider::MAX_TOTAL_IMAGE_BYTES {
+                    warn(
+                        "steered image skipped: attachment budget reached".into(),
+                        "images",
+                    );
+                    continue;
+                }
+                used_bytes += size;
+                kept_images.push(img);
+            }
+            load_image_attachments(project_root, &msg.image_paths, &mut kept_images, warn);
+            msg.images = kept_images;
+            if msg.text.trim().is_empty() && msg.images.is_empty() {
+                continue;
+            }
+            if let Ok(um) =
+                self.db
+                    .add_message(session_id, "user", &serde_json::json!({"steered": true}))
+            {
+                self.persist_part(
+                    session_id,
+                    &um,
+                    "text",
+                    &serde_json::json!({"text": &msg.text}),
+                );
+                if !msg.images.is_empty()
+                    && let Ok(images_json) = serde_json::to_value(&msg.images)
+                {
+                    self.persist_part(
+                        session_id,
+                        &um,
+                        "images",
+                        &serde_json::json!({"images": images_json}),
+                    );
+                }
+            }
+            if let Some(p) = progress {
+                let preview = if msg.text.trim().is_empty() {
+                    format!("[{} image(s)]", msg.images.len())
+                } else if msg.images.is_empty() {
+                    msg.text.chars().take(60).collect::<String>()
+                } else {
+                    format!(
+                        "{} [+{} image(s)]",
+                        msg.text.chars().take(48).collect::<String>(),
+                        msg.images.len()
+                    )
+                };
+                p(format!("\u{1}steered: {preview}"));
+            }
+            messages.push(ChatMessage::new("user", msg.text).with_images(msg.images));
+        }
+    }
 }
 
 fn extract_image_metadata(meta: &serde_json::Value) -> Option<freedas_provider::ImageInput> {
@@ -5857,7 +6015,9 @@ mod tests {
             Config::default(),
             freedas_catalog::builtin_catalog(),
         );
-        let steer = Arc::new(Mutex::new(VecDeque::from(["ECHO:steered-ok".to_string()])));
+        let steer = Arc::new(Mutex::new(VecDeque::from([SteerMessage::from(
+            "ECHO:steered-ok",
+        )])));
         let res = runner
             .run_task_opts(
                 RunOpts {
@@ -5890,6 +6050,130 @@ mod tests {
         assert_eq!(side, "side-answer");
         // Side questions must not mutate the persisted session transcript.
         assert_eq!(db.list_messages(&res.session_id).unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn image_only_turn_and_steered_image_persist_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let img_path = root.join("pixel.png");
+        // Minimal valid 1x1 PNG bytes.
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&img_path, png).unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let paths = Paths::resolve(root.clone());
+        let runner = Runner::new(
+            db.clone(),
+            paths,
+            Config::default(),
+            freedas_catalog::builtin_catalog(),
+        );
+        let steer = Arc::new(Mutex::new(VecDeque::from([SteerMessage {
+            text: String::new(),
+            images: Vec::new(),
+            image_paths: vec![PathBuf::from("pixel.png")],
+        }])));
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("fake/fake-1".into()),
+                    prompt: String::new(),
+                    auto: true,
+                    image_paths: vec![img_path],
+                    steer_queue: Some(steer),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let msgs = db.list_messages(&res.session_id).unwrap();
+        assert!(
+            msgs.len() >= 3,
+            "expected user + steered user + assistant messages"
+        );
+        let (_, restored) = load_history(&db, &res.session_id, "");
+        let image_users: Vec<&ChatMessage> = restored
+            .iter()
+            .filter(|m| m.role == "user" && !m.images.is_empty())
+            .collect();
+        assert_eq!(image_users.len(), 2);
+        assert!(image_users[0].content.is_empty());
+        assert!(image_users[1].content.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_run_skips_shadow_snapshots_and_cross_db_fork_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut paths = Paths::resolve(root.clone());
+        paths.data_dir = data_dir.clone();
+        paths.config_dir = dir.path().join("cfg");
+
+        let disk_db = Arc::new(Db::open(&data_dir.join("freedas.db")).unwrap());
+        let pid = disk_db.ensure_project(&root).unwrap();
+        let orig_sid = disk_db.create_session(&pid, "build", "seed", None).unwrap();
+        let um = disk_db
+            .add_message(&orig_sid, "user", &serde_json::json!({}))
+            .unwrap();
+        disk_db
+            .add_part(
+                &orig_sid,
+                &um,
+                0,
+                "text",
+                &serde_json::json!({"text": "seed"}),
+            )
+            .unwrap();
+
+        let mem_db = Arc::new(Db::memory().unwrap());
+        let mem_pid = mem_db.ensure_project(&root).unwrap();
+        let forked_sid = disk_db
+            .fork_session_to(&mem_db, &mem_pid, &orig_sid, None)
+            .unwrap();
+
+        let runner = Runner::new(
+            mem_db.clone(),
+            paths,
+            Config::default(),
+            freedas_catalog::builtin_catalog(),
+        );
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("fake/fake-1".into()),
+                    prompt: "WRITE:ephem.txt:hi".into(),
+                    auto: true,
+                    session_id: Some(forked_sid.clone()),
+                    ephemeral: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+        assert_eq!(
+            std::fs::read_to_string(root.join("ephem.txt")).unwrap(),
+            "hi"
+        );
+        assert!(!data_dir.join("snapshots").exists());
+        assert_eq!(disk_db.list_messages(&orig_sid).unwrap().len(), 1);
+        assert!(mem_db.list_messages(&forked_sid).unwrap().len() >= 2);
     }
 
     #[tokio::test]
@@ -6054,6 +6338,11 @@ mod tests {
         cfg.sandbox.mode = "off".into();
         assert!(!sandbox_enabled(&cfg, false));
         assert_eq!(sandbox_posture(&cfg, false), "off");
+
+        let mut full_cfg = Config::default();
+        full_cfg.sandbox.policy = "full-access".into();
+        assert!(!sandbox_enabled(&full_cfg, false));
+        assert!(!sandbox_enabled(&full_cfg, true));
     }
 
     #[test]
@@ -6803,5 +7092,59 @@ mod tests {
             );
             assert_eq!(deny_app.asked.lock().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn agent_tool_filtering_and_prompt_budget_stay_lean() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = tool_registry();
+        let agents = freedas_agent::builtin_agents();
+        let cfg = Config::default();
+
+        let build = freedas_agent::find(&agents, "build").unwrap();
+        let build_tools = build_advertised_tools(&reg, &cfg, &build.permissions, false, true);
+        let tokens = estimate_tokens(std::slice::from_ref(&build.system), &build_tools, &[]);
+        assert!(tokens <= 1000, "build base prompt tokens = {tokens}");
+        for t in &build_tools {
+            assert!(
+                t.schema.get("additionalProperties").is_none(),
+                "tool {} still emits unused additionalProperties",
+                t.name
+            );
+        }
+
+        let headless_tools = build_advertised_tools(&reg, &cfg, &build.permissions, false, false);
+        assert!(
+            headless_tools.iter().all(|t| t.name != "question"),
+            "question tool must be omitted when non-interactive"
+        );
+
+        let explore = freedas_agent::find(&agents, "explore").unwrap();
+        let explore_tools = build_advertised_tools(&reg, &cfg, &explore.permissions, false, false);
+        for forbidden in [
+            "write",
+            "edit",
+            "patch",
+            "apply_patch",
+            "bash",
+            "task",
+            "question",
+        ] {
+            assert!(
+                explore_tools.iter().all(|t| t.name != forbidden),
+                "explore unexpectedly advertised {forbidden}"
+            );
+        }
+
+        let plan = freedas_agent::find(&agents, "plan").unwrap();
+        let plan_tools = build_advertised_tools(&reg, &cfg, &plan.permissions, true, true);
+        assert!(plan_tools.iter().any(|t| t.name == "write"));
+        for forbidden in ["edit", "patch", "apply_patch", "task"] {
+            assert!(
+                plan_tools.iter().all(|t| t.name != forbidden),
+                "plan unexpectedly advertised {forbidden}"
+            );
+        }
+        let _ = dir;
     }
 }

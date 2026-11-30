@@ -30,7 +30,6 @@ freedas-tui = { path = "../freedas-tui" }
 freedas-server = { path = "../freedas-server" }
 freedas-acp = { path = "../freedas-acp" }
 freedas-relay = { path = "../freedas-relay" }
-freedas-review = { path = "../freedas-review" }
 freedas-sandbox = { path = "../freedas-sandbox" }
 freedas-bench = { path = "../freedas-bench" }
 clap.workspace = true

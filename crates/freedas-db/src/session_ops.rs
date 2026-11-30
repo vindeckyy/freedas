@@ -103,6 +103,7 @@ struct RawSessionMeta {
     status: String,
     cwd: String,
     project_root: String,
+    git_branch: Option<String>,
     model_provider: Option<String>,
     model_id: Option<String>,
     model_variant: Option<String>,
@@ -143,6 +144,7 @@ fn enrich_session_summary(conn: &Connection, raw: RawSessionMeta) -> Result<Sess
         status: raw.status,
         cwd: raw.cwd,
         project_root: raw.project_root,
+        git_branch: raw.git_branch,
         model,
         model_provider: raw.model_provider,
         model_id: raw.model_id,
@@ -222,202 +224,46 @@ impl Db {
     ) -> Result<String> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let (title, agent, workspace_id): (String, String, Option<String>) = tx.query_row(
-            "SELECT title, agent, workspace_id FROM sessions WHERE id = ?1",
-            params![session_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let new_id = format!("ses_{}", ulid::Ulid::new());
-        let now = freedas_core::paths::now_ms();
-        tx.execute(
-            "INSERT INTO sessions (id, project_id, parent_id, title, agent, workspace_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?7)",
-            params![new_id, project_id, session_id, format!("{title} (fork)"), agent, workspace_id, now],
-        )?;
-        // (created_at, rowid) identifies the boundary; timestamps alone collide.
-        let cutoff: Option<(i64, i64)> = match up_to_message {
-            Some(upto) => Some(tx.query_row(
-                "SELECT created_at, rowid FROM messages WHERE id = ?1 AND session_id = ?2",
-                params![upto, session_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?),
-            None => None,
-        };
-        type MessageRow = (
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-            i64,
-            i64,
-        );
-        let messages: Vec<MessageRow> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, role, model, usage, error, metadata, created_at, rowid FROM messages WHERE session_id = ?1 ORDER BY created_at, rowid",
-            )?;
-            stmt.query_map(params![session_id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        let mut msg_map: HashMap<String, String> = HashMap::new();
-        for (old_id, role, model, usage, error, metadata, created_at, rowid) in messages {
-            if let Some((at, boundary)) = cutoff
-                && (created_at > at || (created_at == at && rowid > boundary))
-            {
-                continue;
-            }
-            let new_msg = format!("msg_{}", ulid::Ulid::new());
-            msg_map.insert(old_id.clone(), new_msg.clone());
-            tx.execute(
-                "INSERT INTO messages (id, session_id, role, model, usage, error, metadata, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![new_msg, new_id, role, model, usage, error, metadata, created_at],
-            )?;
-            let parts: Vec<(i64, String, String, i64)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT idx, kind, data, created_at FROM parts WHERE message_id = ?1 ORDER BY idx",
-                )?;
-                stmt.query_map(params![old_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            for (idx, kind, data, part_at) in parts {
-                let new_part = format!("prt_{}", ulid::Ulid::new());
-                tx.execute(
-                    "INSERT INTO parts (id, session_id, message_id, idx, kind, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![new_part, new_id, new_msg, idx, kind, data, part_at],
-                )?;
-            }
-        }
-        // Usage rows carry no message id and are written just after their
-        // message, so the fork keeps everything before the *next* message.
-        // `(created_at, rowid)` breaks timestamp ties the same way messages do.
-        let usage_cutoff: (i64, i64) = match cutoff {
-            Some((at, boundary)) => tx
-                .query_row(
-                    "SELECT created_at, rowid FROM messages WHERE session_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3)) ORDER BY created_at, rowid LIMIT 1",
-                    params![session_id, at, boundary],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .ok()
-                .unwrap_or((i64::MAX, i64::MAX)),
-            None => (i64::MAX, i64::MAX),
-        };
-        type UsageRow = (
-            Option<String>,
-            String,
-            String,
-            i64,
-            i64,
-            i64,
-            i64,
-            f64,
-            String,
-            i64,
-        );
-        let usage: Vec<UsageRow> = {
-            let mut stmt = tx.prepare(
-                "SELECT workspace_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at FROM usage WHERE session_id = ?1 AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3)) ORDER BY created_at, rowid",
-            )?;
-            stmt.query_map(params![session_id, usage_cutoff.0, usage_cutoff.1], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        for (ws, provider, model, input, output, cache_read, cache_write, cost, kind, created_at) in
-            usage
-        {
-            tx.execute(
-                "INSERT INTO usage (id, session_id, workspace_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    format!("usg_{}", ulid::Ulid::new()),
-                    new_id,
-                    ws,
-                    provider,
-                    model,
-                    input,
-                    output,
-                    cache_read,
-                    cache_write,
-                    cost,
-                    kind,
-                    created_at
-                ],
-            )?;
-        }
-        // Snapshots point at messages, so remap them onto the forked copies;
-        // snapshots past the fork point have no mapped message and stay behind.
-        let snaps: Vec<(String, String, i64)> = {
-            let mut stmt = tx.prepare(
-                "SELECT message_id, commit_sha, created_at FROM snapshots WHERE session_id = ?1 ORDER BY created_at, rowid",
-            )?;
-            stmt.query_map(params![session_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        for (old_mid, commit_sha, created_at) in snaps {
-            if let Some(new_mid) = msg_map.get(&old_mid) {
-                tx.execute(
-                    "INSERT INTO snapshots (id, session_id, message_id, commit_sha, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        format!("snp_{}", ulid::Ulid::new()),
-                        new_id,
-                        new_mid,
-                        commit_sha,
-                        created_at
-                    ],
-                )?;
-            }
-        }
-        // Session-scoped permission rows follow the fork with a remapped session
-        // id. `redo_stack` is transient and intentionally not copied.
-        let perms: Vec<(String, String, String, i64)> = {
-            let mut stmt = tx.prepare(
-                "SELECT action, resource, effect, created_at FROM permissions WHERE session_id = ?1 AND scope = 'session' ORDER BY created_at, rowid",
-            )?;
-            stmt.query_map(params![session_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        for (action, resource, effect, created_at) in perms {
-            tx.execute(
-                "INSERT INTO permissions (id, session_id, action, resource, effect, scope, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'session', ?6)",
-                params![
-                    format!("prm_{}", ulid::Ulid::new()),
-                    new_id,
-                    action,
-                    resource,
-                    effect,
-                    created_at
-                ],
-            )?;
-        }
+        let payload = fork_collect(&tx, session_id, up_to_message)?;
+        let new_id = fork_insert(&tx, project_id, Some(session_id), payload)?;
         tx.commit()?;
         Ok(new_id)
+    }
+
+    /// Fork `session_id` from `self` into `dest` (for example seeding an
+    /// in-memory ephemeral run from a persistent session).
+    pub fn fork_session_to(
+        &self,
+        dest: &Db,
+        dest_project_id: &str,
+        session_id: &str,
+        up_to_message: Option<&str>,
+    ) -> Result<String> {
+        if std::ptr::eq(self, dest) {
+            return self.fork_session(dest_project_id, session_id, up_to_message);
+        }
+        let payload = {
+            let src = self.lock();
+            fork_collect(&src, session_id, up_to_message)?
+        };
+        let mut dst = dest.lock();
+        let tx = dst.transaction()?;
+        let new_id = fork_insert(&tx, dest_project_id, None, payload)?;
+        tx.commit()?;
+        Ok(new_id)
+    }
+
+    /// Record the active git branch on a session's metadata JSON.
+    pub fn set_session_git_branch(&self, session_id: &str, branch: &str) -> Result<bool> {
+        let clean = branch.trim();
+        if clean.is_empty() || clean == "none" {
+            return Ok(false);
+        }
+        let updated = self.lock().execute(
+            "UPDATE sessions SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.git_branch', ?1) WHERE id = ?2",
+            params![clean, session_id],
+        )?;
+        Ok(updated > 0)
     }
 
     /// Create a session with optional working directory and interactive flag.
@@ -708,6 +554,7 @@ impl Db {
         let sql = format!(
             "SELECT s.id, s.project_id, s.parent_id, s.title, s.agent, s.status, \
                     COALESCE(NULLIF(s.cwd, ''), p.root), p.root, \
+                    NULLIF(json_extract(s.metadata, '$.git_branch'), ''), \
                     s.model_provider, s.model_id, s.model_variant, s.archived, s.interactive, \
                     s.created_at, s.updated_at \
              FROM sessions s \
@@ -730,13 +577,14 @@ impl Db {
                     status: r.get(5)?,
                     cwd: r.get(6)?,
                     project_root: r.get(7)?,
-                    model_provider: r.get(8)?,
-                    model_id: r.get(9)?,
-                    model_variant: r.get(10)?,
-                    archived: r.get::<_, i64>(11)? != 0,
-                    interactive: r.get::<_, i64>(12)? != 0,
-                    created_at: r.get(13)?,
-                    updated_at: r.get(14)?,
+                    git_branch: r.get(8)?,
+                    model_provider: r.get(9)?,
+                    model_id: r.get(10)?,
+                    model_variant: r.get(11)?,
+                    archived: r.get::<_, i64>(12)? != 0,
+                    interactive: r.get::<_, i64>(13)? != 0,
+                    created_at: r.get(14)?,
+                    updated_at: r.get(15)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
@@ -760,6 +608,7 @@ impl Db {
             .query_row(
                 "SELECT s.id, s.project_id, s.parent_id, s.title, s.agent, s.status, \
                         COALESCE(NULLIF(s.cwd, ''), p.root), p.root, \
+                        NULLIF(json_extract(s.metadata, '$.git_branch'), ''), \
                         s.model_provider, s.model_id, s.model_variant, s.archived, s.interactive, \
                         s.created_at, s.updated_at \
                  FROM sessions s \
@@ -776,17 +625,284 @@ impl Db {
                         status: r.get(5)?,
                         cwd: r.get(6)?,
                         project_root: r.get(7)?,
-                        model_provider: r.get(8)?,
-                        model_id: r.get(9)?,
-                        model_variant: r.get(10)?,
-                        archived: r.get::<_, i64>(11)? != 0,
-                        interactive: r.get::<_, i64>(12)? != 0,
-                        created_at: r.get(13)?,
-                        updated_at: r.get(14)?,
+                        git_branch: r.get(8)?,
+                        model_provider: r.get(9)?,
+                        model_id: r.get(10)?,
+                        model_variant: r.get(11)?,
+                        archived: r.get::<_, i64>(12)? != 0,
+                        interactive: r.get::<_, i64>(13)? != 0,
+                        created_at: r.get(14)?,
+                        updated_at: r.get(15)?,
                     })
                 },
             )
             .optional()?;
         raw.map(|r| enrich_session_summary(&conn, r)).transpose()
     }
+}
+
+type ForkPart = (i64, String, String, i64);
+type ForkMessage = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    Vec<ForkPart>,
+);
+type ForkUsage = (
+    Option<String>,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    f64,
+    String,
+    i64,
+);
+
+struct ForkPayload {
+    title: String,
+    agent: String,
+    workspace_id: Option<String>,
+    cwd: Option<String>,
+    metadata: String,
+    messages: Vec<ForkMessage>,
+    usage: Vec<ForkUsage>,
+    snapshots: Vec<(String, String, i64)>,
+    permissions: Vec<(String, String, String, i64)>,
+}
+
+fn fork_collect(
+    conn: &Connection,
+    session_id: &str,
+    up_to_message: Option<&str>,
+) -> Result<ForkPayload> {
+    let (title, agent, workspace_id, cwd, metadata): (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = conn.query_row(
+        "SELECT title, agent, workspace_id, cwd, metadata FROM sessions WHERE id = ?1",
+        params![session_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    // (created_at, rowid) identifies the boundary; timestamps alone collide.
+    let cutoff: Option<(i64, i64)> = match up_to_message {
+        Some(upto) => Some(conn.query_row(
+            "SELECT created_at, rowid FROM messages WHERE id = ?1 AND session_id = ?2",
+            params![upto, session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?),
+        None => None,
+    };
+    type MessageRow = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        i64,
+    );
+    let raw_msgs: Vec<MessageRow> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, role, model, usage, error, metadata, created_at, rowid FROM messages WHERE session_id = ?1 ORDER BY created_at, rowid",
+        )?;
+        stmt.query_map(params![session_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let mut part_stmt = conn.prepare(
+        "SELECT idx, kind, data, created_at FROM parts WHERE message_id = ?1 ORDER BY idx",
+    )?;
+    let mut messages = Vec::new();
+    for (old_id, role, model, usage, error, msg_meta, created_at, rowid) in raw_msgs {
+        if let Some((at, boundary)) = cutoff
+            && (created_at > at || (created_at == at && rowid > boundary))
+        {
+            continue;
+        }
+        let parts: Vec<(i64, String, String, i64)> = part_stmt
+            .query_map(params![old_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        messages.push((
+            old_id, role, model, usage, error, msg_meta, created_at, parts,
+        ));
+    }
+    // Usage rows carry no message id and are written just after their
+    // message, so the fork keeps everything before the *next* message.
+    // `(created_at, rowid)` breaks timestamp ties the same way messages do.
+    let usage_cutoff: (i64, i64) = match cutoff {
+        Some((at, boundary)) => conn
+            .query_row(
+                "SELECT created_at, rowid FROM messages WHERE session_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3)) ORDER BY created_at, rowid LIMIT 1",
+                params![session_id, at, boundary],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+            .unwrap_or((i64::MAX, i64::MAX)),
+        None => (i64::MAX, i64::MAX),
+    };
+    let usage = {
+        let mut stmt = conn.prepare(
+            "SELECT workspace_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at FROM usage WHERE session_id = ?1 AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3)) ORDER BY created_at, rowid",
+        )?;
+        stmt.query_map(params![session_id, usage_cutoff.0, usage_cutoff.1], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let snapshots = {
+        let mut stmt = conn.prepare(
+            "SELECT message_id, commit_sha, created_at FROM snapshots WHERE session_id = ?1 ORDER BY created_at, rowid",
+        )?;
+        stmt.query_map(params![session_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let permissions = {
+        let mut stmt = conn.prepare(
+            "SELECT action, resource, effect, created_at FROM permissions WHERE session_id = ?1 AND scope = 'session' ORDER BY created_at, rowid",
+        )?;
+        stmt.query_map(params![session_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    Ok(ForkPayload {
+        title,
+        agent,
+        workspace_id,
+        cwd,
+        metadata,
+        messages,
+        usage,
+        snapshots,
+        permissions,
+    })
+}
+
+fn fork_insert(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: &str,
+    parent_id: Option<&str>,
+    payload: ForkPayload,
+) -> Result<String> {
+    let new_id = format!("ses_{}", ulid::Ulid::new());
+    let now = freedas_core::paths::now_ms();
+    tx.execute(
+        "INSERT INTO sessions (id, project_id, parent_id, title, agent, workspace_id, status, cwd, metadata, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?8, ?9, ?9)",
+        params![
+            new_id,
+            project_id,
+            parent_id,
+            format!("{} (fork)", payload.title),
+            payload.agent,
+            payload.workspace_id,
+            payload.cwd,
+            payload.metadata,
+            now
+        ],
+    )?;
+    let mut msg_map: HashMap<String, String> = HashMap::new();
+    for (old_id, role, model, usage, error, metadata, created_at, parts) in payload.messages {
+        let new_msg = format!("msg_{}", ulid::Ulid::new());
+        msg_map.insert(old_id, new_msg.clone());
+        tx.execute(
+            "INSERT INTO messages (id, session_id, role, model, usage, error, metadata, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![new_msg, new_id, role, model, usage, error, metadata, created_at],
+        )?;
+        for (idx, kind, data, part_at) in parts {
+            let new_part = format!("prt_{}", ulid::Ulid::new());
+            tx.execute(
+                "INSERT INTO parts (id, session_id, message_id, idx, kind, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![new_part, new_id, new_msg, idx, kind, data, part_at],
+            )?;
+        }
+    }
+    for (ws, provider, model, input, output, cache_read, cache_write, cost, kind, created_at) in
+        payload.usage
+    {
+        tx.execute(
+            "INSERT INTO usage (id, session_id, workspace_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                format!("usg_{}", ulid::Ulid::new()),
+                new_id,
+                ws,
+                provider,
+                model,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                cost,
+                kind,
+                created_at
+            ],
+        )?;
+    }
+    // Snapshots point at messages, so remap them onto the forked copies;
+    // snapshots past the fork point have no mapped message and stay behind.
+    for (old_mid, commit_sha, created_at) in payload.snapshots {
+        if let Some(new_mid) = msg_map.get(&old_mid) {
+            tx.execute(
+                "INSERT INTO snapshots (id, session_id, message_id, commit_sha, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    format!("snp_{}", ulid::Ulid::new()),
+                    new_id,
+                    new_mid,
+                    commit_sha,
+                    created_at
+                ],
+            )?;
+        }
+    }
+    // Session-scoped permission rows follow the fork with a remapped session
+    // id. `redo_stack` is transient and intentionally not copied.
+    for (action, resource, effect, created_at) in payload.permissions {
+        tx.execute(
+            "INSERT INTO permissions (id, session_id, action, resource, effect, scope, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'session', ?6)",
+            params![
+                format!("prm_{}", ulid::Ulid::new()),
+                new_id,
+                action,
+                resource,
+                effect,
+                created_at
+            ],
+        )?;
+    }
+    Ok(new_id)
 }

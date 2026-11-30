@@ -10,8 +10,12 @@ use freedas_core::config::{self, CustomProviderConfig, PermissionMode};
 use freedas_core::paths::Paths;
 use freedas_db::{Db, SessionListFilter, SessionScope, SessionSummary};
 
+fn paths_ro(project_root: PathBuf) -> Paths {
+    Paths::resolve(project_root)
+}
+
 fn paths(project_root: PathBuf) -> Result<Paths, Box<dyn std::error::Error>> {
-    let p = Paths::resolve(project_root);
+    let p = paths_ro(project_root);
     p.ensure_dirs()?;
     Ok(p)
 }
@@ -218,13 +222,53 @@ fn runner(
     }
 }
 
+fn cli_bypass(cli: &Cli) -> bool {
+    cli.dangerously_bypass_approvals_and_sandbox
+        || match &cli.command {
+            Some(Commands::Run(r)) => r.dangerously_bypass_approvals_and_sandbox,
+            Some(Commands::Resume(a) | Commands::Fork(a)) => {
+                a.dangerously_bypass_approvals_and_sandbox
+            }
+            Some(Commands::Review {
+                dangerously_bypass_approvals_and_sandbox,
+                ..
+            }) => *dangerously_bypass_approvals_and_sandbox,
+            _ => false,
+        }
+}
+
+fn resolve_cli_add_dir(base: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    };
+    joined.canonicalize().unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for comp in joined.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                c => out.push(c.as_os_str()),
+            }
+        }
+        out
+    })
+}
+
 /// Collect CLI overrides excluding `--add-dir` (which appends onto loaded roots).
 fn build_base_overrides(cli: &Cli) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut effective_overrides = Vec::new();
     if cli.no_alt_screen {
         effective_overrides.push("tui.no_alt_screen=true".into());
     }
-    if let Some(sbx) = &cli.sandbox {
+    if cli_bypass(cli) {
+        effective_overrides.push("sandbox.policy=full-access".into());
+        effective_overrides.push("sandbox.mode=off".into());
+    } else if let Some(sbx) = &cli.sandbox {
         let normalized = config::normalize_sandbox_policy(sbx)?;
         effective_overrides.push(format!("sandbox.policy={normalized}"));
         if normalized == "full-access" {
@@ -271,9 +315,13 @@ fn load_effective_config(
     let (mut cfg, layers) = config::load_detailed_with_strict(&cfg_paths, &load_opts, strict)
         .map_err(|e| format!("config: {}", scrub_home(&e.to_string())))?;
     if !cli.add_dir.is_empty() {
+        let add_base = cli.cd.as_deref().map(Path::new).unwrap_or(&p.project_root);
         for dir in &cli.add_dir {
-            if !cfg.sandbox.writable_roots.contains(dir) {
-                cfg.sandbox.writable_roots.push(dir.clone());
+            let resolved = resolve_cli_add_dir(add_base, dir)
+                .to_string_lossy()
+                .to_string();
+            if !cfg.sandbox.writable_roots.contains(&resolved) {
+                cfg.sandbox.writable_roots.push(resolved);
             }
         }
         let json_dirs = serde_json::to_string(&cfg.sandbox.writable_roots)?;
@@ -504,14 +552,262 @@ fn reopen_tty_stdin() -> std::io::Result<()> {
     }
 }
 
-/// Fast synchronous TUI entry for the common `freedas` launch (no subcommand
-/// or worktree/session/OSS flags): skips initializing a Tokio runtime and opens
-/// SQLite and config exactly once.
-pub fn try_run_tui_sync(
+fn load_config_for_command(
+    cli: &Cli,
+    p: &Paths,
+) -> Result<(LoadedConfigTriple, Option<String>), Box<dyn std::error::Error>> {
+    let (strict_cfg, ignore_user_cfg) = command_config_flags(cli);
+    match load_effective_config(cli, p, strict_cfg, ignore_user_cfg) {
+        Ok(triple) => Ok((triple, None)),
+        Err(e) => {
+            let msg = scrub_home(&e.to_string());
+            // Broken configuration must fail closed for every executing or
+            // network-facing command. Only read-only diagnostics and commands
+            // that do not consume policy configuration may continue with
+            // defaults so the operator can repair the file.
+            let diagnostic = matches!(
+                &cli.command,
+                Some(Commands::Doctor { .. })
+                    | Some(Commands::Completion { .. })
+                    | Some(Commands::Debug { .. })
+                    | Some(Commands::Rules)
+                    | Some(Commands::Upgrade { .. })
+                    | Some(Commands::Uninstall { .. })
+            );
+            if !diagnostic {
+                return Err(msg.into());
+            }
+            Ok(((Default::default(), Vec::new(), Vec::new()), Some(msg)))
+        }
+    }
+}
+
+fn dispatch_debug_cmd(
+    cli: &Cli,
+    p: &Paths,
+    project_root: &Path,
+    cfg: &config::Config,
+    layers: &[config::ConfigLayerInfo],
+    what: &str,
+    prompt: Option<&str>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if what == "layers" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "layers": layers,
+                "effective": {
+                    "model": cfg.model,
+                    "small_model": cfg.small_model,
+                    "variant": cfg.variant,
+                    "profile": cfg.profile,
+                    "permission_mode": cfg.permission_mode,
+                    "sandbox": cfg.sandbox,
+                    "hooks_enabled": cfg.hooks_enabled,
+                    "ignore_rules": cfg.ignore_rules,
+                    "mcp_defer_threshold": cfg.mcp_defer_threshold,
+                    "max_steps": cfg.max_steps,
+                }
+            }))?
+        );
+        return Ok(0);
+    }
+    let open_or_mem_db = || -> Result<Arc<Db>, Box<dyn std::error::Error>> {
+        if p.db_path().exists()
+            && let Ok(opened) = Db::open(&p.db_path())
+        {
+            return Ok(Arc::new(opened));
+        }
+        Ok(Arc::new(Db::memory()?))
+    };
+    if what == "prompt" {
+        let runner_inst = runner(p, open_or_mem_db()?, cfg.clone(), false)?;
+        let preview = runner_inst.preview_prompt(
+            project_root,
+            cli.agent.as_deref().unwrap_or(&cfg.default_agent),
+            prompt,
+        );
+        println!("{}", serde_json::to_string_pretty(&preview)?);
+        return Ok(0);
+    }
+    println!("config: {}", p.global_config().display());
+    println!("data: {}", p.data_dir.display());
+    println!("state: {}", p.state_dir.display());
+    println!("cache: {}", p.cache_dir.display());
+    println!("bin: {}", p.bin_dir.display());
+    println!("project: {}", project_root.display());
+    println!("db: {}", p.db_path().display());
+    println!("sandbox: {}", freedas_sandbox::status());
+    let pid = if p.db_path().exists() {
+        Db::open(&p.db_path())
+            .ok()
+            .and_then(|opened| opened.ensure_project(project_root).ok())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        Db::memory()
+            .and_then(|m| m.ensure_project(project_root))
+            .unwrap_or_else(|_| "prj_uninitialized".to_string())
+    });
+    println!("logs: {}", p.state_dir.join("logs").display());
+    println!("snapshots: {}", p.snapshot_dir(&pid).display());
+    println!("worktrees: {}", p.worktree_dir(&pid).display());
+    println!("plans: {}", p.plans_dir().display());
+    match what {
+        "db" => println!("{}", p.db_path().display()),
+        "config" => println!("{}", p.global_config().display()),
+        _ => {}
+    }
+    Ok(0)
+}
+
+fn dispatch_sync_subcommand(
+    cli: &Cli,
+    project_root: &Path,
+) -> Option<Result<i32, Box<dyn std::error::Error>>> {
+    let cmd = cli.command.as_ref()?;
+    match cmd {
+        Commands::Completion { shell, bin_name } => {
+            return Some(codex_cmds::run_completion(shell, bin_name));
+        }
+        Commands::Rules => {
+            print!("{RULES}");
+            return Some(Ok(0));
+        }
+        Commands::Doctor { .. }
+        | Commands::Sandbox { .. }
+        | Commands::Execpolicy { .. }
+        | Commands::Hooks { .. }
+        | Commands::Models { .. }
+        | Commands::Features { .. }
+        | Commands::Debug { .. } => {}
+        _ => return None,
+    }
+    Some((|| -> Result<i32, Box<dyn std::error::Error>> {
+        let p = paths_ro(project_root.to_path_buf());
+        if let Commands::Features {
+            command:
+                crate::FeaturesCommands::Enable { project: false, .. }
+                | crate::FeaturesCommands::Disable { project: false, .. },
+        } = cmd
+        {
+            p.ensure_dirs()?;
+        }
+        let ((cfg, layers, _), config_err_msg) = load_config_for_command(cli, &p)?;
+        match cmd {
+            Commands::Doctor { json, summary } => codex_cmds::run_doctor(
+                &p,
+                &cfg,
+                &layers,
+                config_err_msg.as_deref(),
+                *json,
+                *summary,
+            ),
+            Commands::Sandbox {
+                mode,
+                network,
+                print_profile,
+                command,
+            } => {
+                let add_base = cli.cd.as_deref().map(Path::new).unwrap_or(project_root);
+                let extra_dirs: Vec<PathBuf> = cli
+                    .add_dir
+                    .iter()
+                    .map(|d| resolve_cli_add_dir(add_base, d))
+                    .collect();
+                codex_cmds::run_sandbox(
+                    project_root,
+                    &cfg,
+                    mode.as_deref().or(cli.sandbox.as_deref()),
+                    network.as_deref(),
+                    &extra_dirs,
+                    *print_profile,
+                    command,
+                )
+            }
+            Commands::Execpolicy { command } => match command {
+                crate::ExecpolicyCommands::Check {
+                    rules,
+                    json,
+                    command,
+                } => codex_cmds::run_execpolicy_check(
+                    &p,
+                    cfg.trust_project_code,
+                    rules,
+                    *json,
+                    command,
+                ),
+            },
+            Commands::Hooks {
+                action,
+                event,
+                target,
+                json,
+            } => {
+                if action != "test" {
+                    codex_cmds::run_hooks_sync(&p, &cfg, action, *json)
+                } else {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(codex_cmds::run_hooks_cmd(
+                        &p,
+                        &cfg,
+                        action,
+                        event.as_deref(),
+                        target.as_deref(),
+                        *json,
+                    ))
+                }
+            }
+            Commands::Models { json } => handle_models(&p, &cfg, *json),
+            Commands::Features { command } => {
+                let act = match command {
+                    crate::FeaturesCommands::List { json } => {
+                        codex_cmds::FeaturesAction::List { json: *json }
+                    }
+                    crate::FeaturesCommands::Enable { feature, project } => {
+                        codex_cmds::FeaturesAction::Set {
+                            feature,
+                            enable: true,
+                            project: *project,
+                        }
+                    }
+                    crate::FeaturesCommands::Disable { feature, project } => {
+                        codex_cmds::FeaturesAction::Set {
+                            feature,
+                            enable: false,
+                            project: *project,
+                        }
+                    }
+                };
+                codex_cmds::run_features(&p, &cfg, act)
+            }
+            Commands::Debug { what, prompt } => dispatch_debug_cmd(
+                cli,
+                &p,
+                project_root,
+                &cfg,
+                &layers,
+                what,
+                prompt.as_deref(),
+            ),
+            _ => unreachable!("guarded by subcommand match"),
+        }
+    })())
+}
+
+/// Fast synchronous CLI entry for sync/read-only subcommands and plain
+/// interactive TUI startup: skips initializing a Tokio runtime when possible.
+pub fn try_run_cli_sync(
     cli: &Cli,
     project_root: PathBuf,
     root_prompt: Option<String>,
 ) -> Option<Result<i32, Box<dyn std::error::Error>>> {
+    if let Some(res) = dispatch_sync_subcommand(cli, &project_root) {
+        return Some(res);
+    }
     if cli.command.is_some()
         || cli.worktree.is_some()
         || cli.continue_
@@ -542,8 +838,8 @@ pub fn try_run_tui_sync(
             load_effective_config(cli, &p, cli.strict_config, false)?;
         let d = Arc::new(db(&p)?);
         let pid = d.ensure_project(&project_root)?;
-        let (auto, manual) =
-            permission_flags(cli.auto || cli.full_auto, cli.manual, cfg.permission_mode);
+        let cli_auto = cli.auto || cli.full_auto || cli.dangerously_bypass_approvals_and_sandbox;
+        let (auto, manual) = permission_flags(cli_auto, cli.manual, cfg.permission_mode);
         let no_alt = cli.no_alt_screen || cfg.tui.no_alt_screen;
         let opts = freedas_tui::TuiOptions {
             project_root,
@@ -588,128 +884,15 @@ pub async fn run(
     project_root: PathBuf,
     root_prompt: Option<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
+    if let Some(res) = dispatch_sync_subcommand(&cli, &project_root) {
+        return res;
+    }
     let p = paths(project_root.clone())?;
-    let (strict_cfg, ignore_user_cfg) = command_config_flags(&cli);
+    let ((mut cfg, layers, effective_overrides), _config_err_msg) =
+        load_config_for_command(&cli, &p)?;
 
-    let mut config_err_msg: Option<String> = None;
-    let (mut cfg, layers, effective_overrides) =
-        match load_effective_config(&cli, &p, strict_cfg, ignore_user_cfg) {
-            Ok(triple) => triple,
-            Err(e) => {
-                let msg = scrub_home(&e.to_string());
-                // Broken configuration must fail closed for every executing or
-                // network-facing command. Only read-only diagnostics and commands
-                // that do not consume policy configuration may continue with
-                // defaults so the operator can repair the file.
-                let diagnostic = matches!(
-                    &cli.command,
-                    Some(Commands::Doctor { .. })
-                        | Some(Commands::Completion { .. })
-                        | Some(Commands::Debug { .. })
-                        | Some(Commands::Rules)
-                        | Some(Commands::Upgrade { .. })
-                        | Some(Commands::Uninstall { .. })
-                );
-                if !diagnostic {
-                    return Err(msg.into());
-                }
-                config_err_msg = Some(msg);
-                (Default::default(), Vec::new(), Vec::new())
-            }
-        };
-
-    // Fast path for commands that do not need the persistent SQLite database.
+    // Fast path for non-DB auth/provider commands.
     match &cli.command {
-        Some(Commands::Doctor { json, summary }) => {
-            return codex_cmds::run_doctor(
-                &p,
-                &cfg,
-                &layers,
-                config_err_msg.as_deref(),
-                *json,
-                *summary,
-            );
-        }
-        Some(Commands::Sandbox {
-            mode,
-            network,
-            print_profile,
-            command,
-        }) => {
-            let extra_dirs: Vec<PathBuf> = cli.add_dir.iter().map(PathBuf::from).collect();
-            return codex_cmds::run_sandbox(
-                &project_root,
-                &cfg,
-                mode.as_deref().or(cli.sandbox.as_deref()),
-                network.as_deref(),
-                &extra_dirs,
-                *print_profile,
-                command,
-            );
-        }
-        Some(Commands::Completion { shell, bin_name }) => {
-            return codex_cmds::run_completion(shell, bin_name);
-        }
-        Some(Commands::Execpolicy { command }) => match command {
-            crate::ExecpolicyCommands::Check {
-                rules,
-                json,
-                command,
-            } => {
-                return codex_cmds::run_execpolicy_check(
-                    &p,
-                    cfg.trust_project_code,
-                    rules,
-                    *json,
-                    command,
-                );
-            }
-        },
-        Some(Commands::Hooks {
-            action,
-            event,
-            target,
-            json,
-        }) => {
-            return codex_cmds::run_hooks_cmd(
-                &p,
-                &cfg,
-                action,
-                event.as_deref(),
-                target.as_deref(),
-                *json,
-            )
-            .await;
-        }
-        Some(Commands::Rules) => {
-            print!("{RULES}");
-            return Ok(0);
-        }
-        Some(Commands::Models { json }) => {
-            return handle_models(&p, &cfg, *json);
-        }
-        Some(Commands::Features { command }) => {
-            let act = match command {
-                crate::FeaturesCommands::List { json } => {
-                    codex_cmds::FeaturesAction::List { json: *json }
-                }
-                crate::FeaturesCommands::Enable { feature, project } => {
-                    codex_cmds::FeaturesAction::Set {
-                        feature,
-                        enable: true,
-                        project: *project,
-                    }
-                }
-                crate::FeaturesCommands::Disable { feature, project } => {
-                    codex_cmds::FeaturesAction::Set {
-                        feature,
-                        enable: false,
-                        project: *project,
-                    }
-                }
-            };
-            return codex_cmds::run_features(&p, &cfg, act);
-        }
         Some(Commands::Login {
             provider,
             with_api_key,
@@ -757,7 +940,8 @@ pub async fn run(
         db(&p)?
     });
     let cli_worktree = cli.worktree.clone();
-    let cli_auto = cli.auto || cli.full_auto;
+    let cli_bypass_mode = cli_bypass(&cli);
+    let cli_auto = cli.auto || cli.full_auto || cli.dangerously_bypass_approvals_and_sandbox;
 
     match cli.command.clone() {
         None => {
@@ -898,6 +1082,7 @@ pub async fn run(
             model,
             variant,
             auto,
+            dangerously_bypass_approvals_and_sandbox,
             manual,
         }) => {
             let effective_format = if json || format == "json" {
@@ -922,7 +1107,8 @@ pub async fn run(
                 agent: None,
                 model,
                 variant,
-                auto,
+                auto: auto || dangerously_bypass_approvals_and_sandbox,
+                bypass: cli_bypass_mode || dangerously_bypass_approvals_and_sandbox,
                 manual,
             })
             .await
@@ -936,6 +1122,7 @@ pub async fn run(
             | Commands::Rules
             | Commands::Models { .. }
             | Commands::Features { .. }
+            | Commands::Debug { .. }
             | Commands::Login { .. }
             | Commands::Logout { .. }
             | Commands::Providers { .. },
@@ -967,6 +1154,7 @@ pub async fn run(
                 model,
                 variant,
                 auto,
+                dangerously_bypass_approvals_and_sandbox,
                 manual,
             } = *run_args;
             let effective_format = if json || format == "json" {
@@ -976,6 +1164,23 @@ pub async fn run(
             };
             if effective_format != "json" && effective_format != "text" {
                 eprintln!("freedas: --format must be json or text");
+                return Ok(2);
+            }
+            let bypass = cli_bypass_mode || dangerously_bypass_approvals_and_sandbox;
+            let auto = auto || dangerously_bypass_approvals_and_sandbox;
+            if let Some(ExecCommands::Resume { .. } | ExecCommands::Fork { .. }) = &command
+                && (continue_ || session.is_some() || fork || !file.is_empty() || attach.is_some())
+            {
+                let verb = if matches!(command, Some(ExecCommands::Fork { .. })) {
+                    "fork"
+                } else {
+                    "resume"
+                };
+                let msg = format!(
+                    "freedas exec {verb}: cannot combine -c/--continue, -S/--session, --fork, -f/--file, or --attach"
+                );
+                emit_json_error(effective_format == "json", "", &msg);
+                eprintln!("{msg}");
                 return Ok(2);
             }
             match command {
@@ -998,6 +1203,7 @@ pub async fn run(
                         model,
                         variant,
                         auto,
+                        bypass,
                         manual,
                     })
                     .await
@@ -1035,6 +1241,7 @@ pub async fn run(
                         model,
                         variant,
                         auto,
+                        bypass,
                         manual,
                     })
                     .await
@@ -1072,6 +1279,7 @@ pub async fn run(
                         model,
                         variant,
                         auto,
+                        bypass,
                         manual,
                     })
                     .await
@@ -1088,6 +1296,7 @@ pub async fn run(
                         image,
                         output_schema,
                         output_last_message,
+                        ephemeral,
                         skip_git_repo_check,
                         ignore_rules,
                         attach,
@@ -1102,6 +1311,7 @@ pub async fn run(
                         model,
                         variant,
                         auto,
+                        bypass,
                         manual,
                         format: effective_format.to_string(),
                         color,
@@ -2228,59 +2438,6 @@ pub async fn run(
                 Ok(0)
             }
         },
-        Some(Commands::Debug { what, prompt }) => {
-            if what == "layers" {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "layers": layers,
-                        "effective": {
-                            "model": cfg.model,
-                            "small_model": cfg.small_model,
-                            "variant": cfg.variant,
-                            "profile": cfg.profile,
-                            "permission_mode": cfg.permission_mode,
-                            "sandbox": cfg.sandbox,
-                            "hooks_enabled": cfg.hooks_enabled,
-                            "mcp_defer_threshold": cfg.mcp_defer_threshold,
-                            "max_steps": cfg.max_steps,
-                        }
-                    }))?
-                );
-                return Ok(0);
-            }
-            if what == "prompt" {
-                let runner_inst = runner(&p, d.clone(), cfg.clone(), false)?;
-                let preview = runner_inst.preview_prompt(
-                    &project_root,
-                    cli.agent.as_deref().unwrap_or(&cfg.default_agent),
-                    prompt.as_deref(),
-                );
-                println!("{}", serde_json::to_string_pretty(&preview)?);
-                return Ok(0);
-            }
-            println!("config: {}", p.global_config().display());
-            println!("data: {}", p.data_dir.display());
-            println!("state: {}", p.state_dir.display());
-            println!("cache: {}", p.cache_dir.display());
-            println!("bin: {}", p.bin_dir.display());
-            println!("project: {}", project_root.display());
-            println!("db: {}", p.db_path().display());
-            println!("sandbox: {}", freedas_sandbox::status());
-            let pid = d.ensure_project(&project_root)?;
-            println!("logs: {}", p.state_dir.join("logs").display());
-            println!("snapshots: {}", p.snapshot_dir(&pid).display());
-            println!("worktrees: {}", p.worktree_dir(&pid).display());
-            println!("plans: {}", p.plans_dir().display());
-            if !what.is_empty() {
-                match what.as_str() {
-                    "db" => println!("{}", p.db_path().display()),
-                    "config" => println!("{}", p.global_config().display()),
-                    _ => {}
-                }
-            }
-            Ok(0)
-        }
         Some(Commands::Upgrade { version }) => {
             let target = version.unwrap_or_else(|| "latest".to_string());
             let base = std::env::var("FREEDAS_RELEASE_BASE")
@@ -2557,12 +2714,52 @@ struct ResumePlan {
     resume_cwd_mismatch: Option<PathBuf>,
 }
 
+fn resolve_session_summary(
+    d: &Db,
+    pid: &str,
+    query: &str,
+    all: bool,
+    include_non_interactive: bool,
+) -> Result<Result<SessionSummary, (i32, String)>, Box<dyn std::error::Error>> {
+    if let Some(summary) = d.get_session_any_project(query)? {
+        return Ok(Ok(summary));
+    }
+    let rows = d.query_sessions(&SessionListFilter {
+        scope: if all {
+            SessionScope::All
+        } else {
+            SessionScope::Project(pid.to_string())
+        },
+        include_archived: false,
+        only_archived: false,
+        include_non_interactive,
+        search: Some(query.to_string()),
+        limit: 500,
+        offset: 0,
+    })?;
+    let mut exact: Vec<SessionSummary> = rows.into_iter().filter(|s| s.title == query).collect();
+    if exact.len() == 1 {
+        return Ok(Ok(exact.pop().expect("len == 1")));
+    }
+    if exact.len() > 1 {
+        return Ok(Err((
+            2,
+            format!(
+                "freedas: ambiguous session title `{query}` ({} matches); specify session ID",
+                exact.len()
+            ),
+        )));
+    }
+    Ok(Err((2, format!("freedas: session {query} not found"))))
+}
+
 fn plan_interactive_resume_or_fork(
     d: &Db,
     project_root: &Path,
     current_pid: &str,
     summary: Option<SessionSummary>,
     fork_mode: bool,
+    explicit_cd: bool,
 ) -> Result<ResumePlan, Box<dyn std::error::Error>> {
     let Some(summary) = summary else {
         return Ok(ResumePlan {
@@ -2573,6 +2770,22 @@ fn plan_interactive_resume_or_fork(
             resume_cwd_mismatch: None,
         });
     };
+    if explicit_cd {
+        let target_root = project_root.to_path_buf();
+        let target_pid = current_pid.to_string();
+        let target_sid = if fork_mode {
+            d.fork_session(&target_pid, &summary.id, None)?
+        } else {
+            summary.id
+        };
+        return Ok(ResumePlan {
+            target_root,
+            target_pid,
+            target_sid: Some(target_sid),
+            open_picker: false,
+            resume_cwd_mismatch: None,
+        });
+    }
     let session_cwd = session_recorded_cwd(&summary);
     if cwds_differ(&session_cwd, project_root) {
         // Keep the user's current project_root and defer any fork until the
@@ -2644,11 +2857,13 @@ async fn handle_resume_or_fork(
     let tty = tui_tty_available(used_dash);
 
     let summary = if let Some(sid) = session_id {
-        let Some(summary) = d.get_session_any_project(&sid)? else {
-            eprintln!("freedas: session {sid} not found");
-            return Ok(2);
-        };
-        Some(summary)
+        match resolve_session_summary(d, &pid, &sid, args.all, args.include_non_interactive)? {
+            Ok(s) => Some(s),
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                return Ok(code);
+            }
+        }
     } else if args.last {
         let found = d.query_sessions(&SessionListFilter {
             scope: if args.all {
@@ -2680,14 +2895,27 @@ async fn handle_resume_or_fork(
         None
     };
 
+    let mut combined_images = cli.image.clone();
+    combined_images.extend(args.image.clone());
+    let bypass = cli.dangerously_bypass_approvals_and_sandbox
+        || args.dangerously_bypass_approvals_and_sandbox;
+    let cli_auto = cli.auto || cli.full_auto || cli.dangerously_bypass_approvals_and_sandbox;
+    let args_auto = args.auto || args.dangerously_bypass_approvals_and_sandbox;
+
     if tty {
         if used_dash {
             reopen_tty_stdin()?;
         }
-        let plan = plan_interactive_resume_or_fork(d, project_root, &pid, summary, fork_mode)?;
-        let cli_auto = cli.auto || cli.full_auto;
-        let (auto_in, manual_in) = if args.auto || args.manual {
-            (args.auto, args.manual)
+        let plan = plan_interactive_resume_or_fork(
+            d,
+            project_root,
+            &pid,
+            summary,
+            fork_mode,
+            cli.cd.is_some(),
+        )?;
+        let (auto_in, manual_in) = if args_auto || args.manual {
+            (args_auto, args.manual)
         } else {
             (cli_auto, cli.manual)
         };
@@ -2716,7 +2944,7 @@ async fn handle_resume_or_fork(
             config_overrides: effective_overrides,
         };
         let image_paths =
-            resolve_and_validate_cli_image_paths(&cli.image, Some(&opts.project_root))?;
+            resolve_and_validate_cli_image_paths(&combined_images, Some(&opts.project_root))?;
         let extra = TuiLaunchExtra {
             initial_prompt,
             open_resume_picker: plan.open_picker,
@@ -2738,8 +2966,57 @@ async fn handle_resume_or_fork(
             extra,
         )?;
     } else if let Some(summary) = summary {
+        let target_root = if cli.cd.is_some() {
+            project_root.to_path_buf()
+        } else {
+            resolve_session_workspace(&summary, project_root)
+        };
+        let target_pid = if cli.cd.is_some() {
+            pid
+        } else {
+            summary.project_id.clone()
+        };
+        if initial_prompt.is_some() || !combined_images.is_empty() {
+            let target_sid = if fork_mode {
+                d.fork_session(&target_pid, &summary.id, None)?
+            } else {
+                summary.id
+            };
+            return execute_headless_run(HeadlessRunParams {
+                cli,
+                p,
+                d,
+                cfg,
+                project_root: target_root,
+                task: initial_prompt.or_else(|| (!combined_images.is_empty()).then(String::new)),
+                file: Vec::new(),
+                image: combined_images,
+                output_schema: None,
+                output_last_message: None,
+                ephemeral: false,
+                skip_git_repo_check: false,
+                ignore_rules: false,
+                attach: None,
+                title: None,
+                run_worktree: None,
+                continue_: false,
+                session: None,
+                fork: false,
+                explicit_session_id: Some(target_sid),
+                fresh_override: Some(fork_mode),
+                agent: cli.agent.clone(),
+                model: args.model,
+                variant: args.variant,
+                auto: args_auto,
+                bypass,
+                manual: args.manual,
+                format: "text".to_string(),
+                color: "auto".to_string(),
+            })
+            .await;
+        }
         let target_sid = if fork_mode {
-            d.fork_session(&summary.project_id, &summary.id, None)?
+            d.fork_session(&target_pid, &summary.id, None)?
         } else {
             summary.id
         };
@@ -2851,34 +3128,91 @@ fn make_progress_sink(
     }
 }
 
-struct ConfigDirEnvGuard {
-    dir: PathBuf,
-    prev: Option<std::ffi::OsString>,
-}
-
-impl ConfigDirEnvGuard {
-    fn isolate() -> Result<Self, Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("freedas-norules-{}", ulid::Ulid::new()));
-        std::fs::create_dir_all(&dir)?;
-        let prev = std::env::var_os("FREEDAS_CONFIG_DIR");
-        // Single-threaded tokio current_thread runtime in CLI run before worker spawn.
-        unsafe {
-            std::env::set_var("FREEDAS_CONFIG_DIR", &dir);
-        }
-        Ok(Self { dir, prev })
+fn emit_json_error(json_mode: bool, session_id: &str, msg: &str) {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "session.error",
+                "sessionID": session_id,
+                "error": msg,
+            })
+        );
     }
 }
 
-impl Drop for ConfigDirEnvGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.prev {
-                Some(v) => std::env::set_var("FREEDAS_CONFIG_DIR", v),
-                None => std::env::remove_var("FREEDAS_CONFIG_DIR"),
+fn preopen_output_file(path: Option<&str>) -> Result<(), String> {
+    let Some(p) = path else {
+        return Ok(());
+    };
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(p)
+        .map(|_| ())
+        .map_err(|e| format!("cannot open --output-last-message `{}`: {e}", scrub_home(p)))
+}
+
+fn make_run_event_sink(json_mode: bool, sid: String) -> freedas_session::RunEventSink {
+    Arc::new(move |ev: &freedas_session::RunEvent| {
+        if !json_mode {
+            return;
+        }
+        use freedas_session::RunEvent;
+        match ev {
+            RunEvent::ToolStarted {
+                call_id,
+                tool,
+                kind,
+                command,
+                path,
+            } => {
+                let mut payload = serde_json::json!({
+                    "type": "tool.started",
+                    "sessionID": sid,
+                    "callID": call_id,
+                    "tool": tool,
+                    "kind": kind,
+                });
+                if let Some(cmd) = command {
+                    payload["command"] = serde_json::Value::String(cmd.clone());
+                }
+                if let Some(p) = path {
+                    payload["path"] = serde_json::Value::String(p.clone());
+                }
+                println!("{payload}");
             }
+            RunEvent::InstructionsLoaded {
+                sources,
+                truncated,
+                trust,
+            } => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "instructions.loaded",
+                        "sessionID": sid,
+                        "sources": sources,
+                        "truncated": truncated,
+                        "trust": trust,
+                    })
+                );
+            }
+            RunEvent::CollaborationMode { mode } => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "collaboration_mode.changed",
+                        "sessionID": sid,
+                        "mode": mode,
+                    })
+                );
+            }
+            // ToolCompleted and Warning already flow through `make_progress_sink`.
+            _ => {}
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    })
 }
 
 struct ExecSessionParams<'a> {
@@ -2907,6 +3241,7 @@ struct ExecSessionParams<'a> {
     model: Option<String>,
     variant: Option<String>,
     auto: bool,
+    bypass: bool,
     manual: bool,
 }
 
@@ -2914,8 +3249,11 @@ async fn execute_exec_session(
     params: ExecSessionParams<'_>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let verb = if params.fork_mode { "fork" } else { "resume" };
-    if params.ephemeral {
-        eprintln!("freedas exec {verb}: --ephemeral cannot be used with an existing session");
+    let json_mode = params.format == "json";
+    if params.ephemeral && !params.fork_mode {
+        let msg = "freedas exec resume: --ephemeral cannot be used with exec resume (use exec --ephemeral fork)";
+        emit_json_error(json_mode, "", msg);
+        eprintln!("{msg}");
         return Ok(2);
     }
     let (session_id, prompt) = match resolve_exec_session_args(
@@ -2927,17 +3265,25 @@ async fn execute_exec_session(
     ) {
         Ok(pair) => pair,
         Err((code, msg)) => {
+            emit_json_error(json_mode, "", &msg);
             eprintln!("{msg}");
             return Ok(code);
         }
     };
     let pid = params.d.ensure_project(params.project_root)?;
     let summary = if let Some(sid) = session_id {
-        match params.d.get_session_any_project(&sid)? {
-            Some(s) => s,
-            None => {
-                eprintln!("freedas: session {sid} not found");
-                return Ok(2);
+        match resolve_session_summary(
+            params.d,
+            &pid,
+            &sid,
+            params.all,
+            params.include_non_interactive,
+        )? {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                emit_json_error(json_mode, "", &msg);
+                eprintln!("{msg}");
+                return Ok(code);
             }
         }
     } else if params.last {
@@ -2957,31 +3303,52 @@ async fn execute_exec_session(
         match found.into_iter().next() {
             Some(s) => s,
             None => {
-                eprintln!(
+                let msg = format!(
                     "freedas exec {verb}: no saved sessions{}",
                     if params.all { "" } else { " for this project" }
                 );
+                emit_json_error(json_mode, "", &msg);
+                eprintln!("{msg}");
                 return Ok(1);
             }
         }
     } else {
-        eprintln!("freedas exec {verb}: pass <SESSION_ID> or --last");
+        let msg = format!("freedas exec {verb}: pass <SESSION_ID> or --last");
+        emit_json_error(json_mode, "", &msg);
+        eprintln!("{msg}");
         return Ok(2);
     };
 
-    let target_root = resolve_session_workspace(&summary, params.project_root);
-    let target_sid = if params.fork_mode {
-        params
-            .d
-            .fork_session(&summary.project_id, &summary.id, None)?
+    let target_root = if params.cli.cd.is_some() {
+        params.project_root.to_path_buf()
     } else {
-        summary.id
+        resolve_session_workspace(&summary, params.project_root)
+    };
+    let (run_db, target_sid) = if params.ephemeral && params.fork_mode {
+        let mem = Arc::new(Db::memory()?);
+        let mem_pid = mem.ensure_project(&target_root)?;
+        let sid = params
+            .d
+            .fork_session_to(&mem, &mem_pid, &summary.id, None)?;
+        (mem, sid)
+    } else {
+        let sid = if params.fork_mode {
+            let fork_pid = if params.cli.cd.is_some() {
+                params.d.ensure_project(&target_root)?
+            } else {
+                summary.project_id.clone()
+            };
+            params.d.fork_session(&fork_pid, &summary.id, None)?
+        } else {
+            summary.id
+        };
+        (params.d.clone(), sid)
     };
 
     execute_headless_run(HeadlessRunParams {
         cli: params.cli,
         p: params.p,
-        d: params.d,
+        d: &run_db,
         cfg: params.cfg,
         project_root: target_root,
         task: prompt,
@@ -2989,6 +3356,7 @@ async fn execute_exec_session(
         image: params.image,
         output_schema: params.output_schema,
         output_last_message: params.output_last_message,
+        ephemeral: params.ephemeral,
         skip_git_repo_check: params.skip_git_repo_check,
         ignore_rules: params.ignore_rules,
         attach: None,
@@ -3003,6 +3371,7 @@ async fn execute_exec_session(
         model: params.model,
         variant: params.variant,
         auto: params.auto,
+        bypass: params.bypass,
         manual: params.manual,
         format: params.format,
         color: params.color,
@@ -3021,6 +3390,7 @@ struct HeadlessRunParams<'a> {
     image: Vec<String>,
     output_schema: Option<String>,
     output_last_message: Option<String>,
+    ephemeral: bool,
     skip_git_repo_check: bool,
     ignore_rules: bool,
     attach: Option<String>,
@@ -3035,6 +3405,7 @@ struct HeadlessRunParams<'a> {
     model: Option<String>,
     variant: Option<String>,
     auto: bool,
+    bypass: bool,
     manual: bool,
     format: String,
     color: String,
@@ -3054,6 +3425,7 @@ async fn execute_headless_run(
         image,
         output_schema,
         output_last_message,
+        ephemeral,
         skip_git_repo_check,
         ignore_rules,
         attach,
@@ -3068,24 +3440,48 @@ async fn execute_headless_run(
         model,
         variant,
         auto,
+        bypass,
         manual,
         format,
         color,
     } = params;
 
-    let cli_auto = cli.auto || cli.full_auto;
+    let json_mode = format == "json";
+    let err_sid = explicit_session_id.clone().unwrap_or_default();
+    let err_sid = err_sid.as_str();
+    let cli_auto = cli.auto || cli.full_auto || cli.dangerously_bypass_approvals_and_sandbox;
     let (auto, manual) = if auto || manual {
         (auto, manual)
     } else {
         (cli_auto, cli.manual)
     };
     let (auto, manual) = permission_flags(auto, manual, cfg.permission_mode);
+    let bypass = bypass || cli_bypass(cli);
     let variant = variant
         .or_else(|| cli.variant.clone())
         .or_else(|| cfg.variant.clone());
 
-    let parsed_schema = load_output_schema(output_schema.as_deref())?;
-    let image_paths = resolve_and_validate_cli_image_paths(&image, Some(&project_root))?;
+    if let Err(msg) = preopen_output_file(output_last_message.as_deref()) {
+        emit_json_error(json_mode, err_sid, &msg);
+        eprintln!("freedas: {msg}");
+        return Ok(1);
+    }
+
+    let parsed_schema = match load_output_schema(output_schema.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            emit_json_error(json_mode, err_sid, &msg);
+            return Err(msg.into());
+        }
+    };
+    let image_paths = match resolve_and_validate_cli_image_paths(&image, Some(&project_root)) {
+        Ok(v) => v,
+        Err(msg) => {
+            emit_json_error(json_mode, err_sid, &msg);
+            return Err(msg.into());
+        }
+    };
 
     let mut prompt_base = match task.as_deref() {
         Some("-") | None => None,
@@ -3103,7 +3499,9 @@ async fn execute_headless_run(
                 prompt_base.get_or_insert_with(String::new).push_str(&entry);
             }
             Err(e) => {
-                return Err(format!("cannot read {}: {e}", scrub_home(f)).into());
+                let msg = format!("cannot read {}: {e}", scrub_home(f));
+                emit_json_error(json_mode, err_sid, &msg);
+                return Err(msg.into());
             }
         }
     }
@@ -3116,27 +3514,36 @@ async fn execute_headless_run(
     let stdin_text = match read_stdin_prompt(stdin_mode) {
         Ok(v) => v,
         Err((code, msg)) => {
+            emit_json_error(json_mode, err_sid, &msg);
             eprintln!("freedas run: {msg}");
             return Ok(code);
         }
     };
     let prompt = combine_prompt_with_stdin(prompt_base.as_deref(), stdin_text.as_deref());
     if prompt.trim().is_empty() && image_paths.is_empty() {
-        eprintln!("freedas run: provide a task prompt or pipe input on stdin");
+        let msg = "freedas run: provide a task prompt or pipe input on stdin";
+        emit_json_error(json_mode, err_sid, msg);
+        eprintln!("{msg}");
         return Ok(2);
     }
 
     if let Some(url) = attach {
         if !image_paths.is_empty() || parsed_schema.is_some() {
-            eprintln!("freedas: --image and --output-schema are not supported with --attach");
+            let msg = "freedas: --image and --output-schema are not supported with --attach";
+            emit_json_error(json_mode, err_sid, msg);
+            eprintln!("{msg}");
             return Ok(2);
         }
         if fork && session.is_none() && !continue_ {
-            eprintln!("freedas: --fork requires --continue or --session");
+            let msg = "freedas: --fork requires --continue or --session";
+            emit_json_error(json_mode, err_sid, msg);
+            eprintln!("{msg}");
             return Ok(2);
         }
         if run_worktree.is_some() || cli.worktree.is_some() {
-            eprintln!("freedas: --worktree cannot be used with --attach");
+            let msg = "freedas: --worktree cannot be used with --attach";
+            emit_json_error(json_mode, err_sid, msg);
+            eprintln!("{msg}");
             return Ok(2);
         }
         let code = attach_run(AttachRun {
@@ -3161,21 +3568,12 @@ async fn execute_headless_run(
     }
 
     if !skip_git_repo_check
-        && !auto
+        && !bypass
         && !is_inside_git_repo(&project_root)
         && !config::is_project_trusted(p, &project_root)
     {
         let msg = "not inside a trusted directory or git repository and --skip-git-repo-check was not specified";
-        if format == "json" {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "type": "session.error",
-                    "sessionID": explicit_session_id.as_deref().unwrap_or_default(),
-                    "error": msg,
-                })
-            );
-        }
+        emit_json_error(json_mode, err_sid, msg);
         eprintln!("freedas: {msg}");
         return Ok(1);
     }
@@ -3192,7 +3590,9 @@ async fn execute_headless_run(
     };
 
     if fork && session.is_none() && !continue_ {
-        eprintln!("freedas: --fork requires --continue or --session");
+        let msg = "freedas: --fork requires --continue or --session";
+        emit_json_error(json_mode, err_sid, msg);
+        eprintln!("{msg}");
         return Ok(2);
     }
     let pid = d.ensure_project(&project_root)?;
@@ -3204,6 +3604,7 @@ async fn execute_headless_run(
         // Sessions are project-scoped: an id from another project would
         // resume with this project's root and corrupt both histories.
         if let Some(msg) = check_session(d, &sid, Some(&pid))? {
+            emit_json_error(json_mode, err_sid, &msg);
             eprintln!("{msg}");
             return Ok(2);
         }
@@ -3218,16 +3619,28 @@ async fn execute_headless_run(
     if let Some(name) = &agent {
         let agents = freedas_agent::merged_agents(&project_root, cfg.trust_project_code);
         if freedas_agent::find(&agents, name).is_none() {
-            eprintln!("freedas: unknown agent: {name}");
+            let msg = format!("freedas: unknown agent: {name}");
+            emit_json_error(json_mode, err_sid, &msg);
+            eprintln!("{msg}");
             return Ok(2);
         }
     }
     let agent_name = agent.unwrap_or_else(|| cfg.default_agent.clone());
     let req_model = model.or_else(|| cli.model.clone());
-    let (oss_model, use_configured_catalog) = apply_oss_provider(cli, p, cfg, req_model).await?;
+    let (oss_model, use_configured_catalog) = match apply_oss_provider(cli, p, cfg, req_model).await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            let msg = e.to_string();
+            emit_json_error(json_mode, err_sid, &msg);
+            return Err(msg.into());
+        }
+    };
     let model_opt = oss_model.filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap");
     if cfg.sandbox.mode == "on" && !freedas_sandbox::available() {
-        eprintln!("sandbox required but unavailable");
+        let msg = "sandbox required but unavailable";
+        emit_json_error(json_mode, err_sid, msg);
+        eprintln!("{msg}");
         return Ok(5);
     }
 
@@ -3244,12 +3657,13 @@ async fn execute_headless_run(
         )?;
         session_id = Some(created);
     }
-    if format == "json" {
+    let sid_for_events = session_id.clone().unwrap_or_default();
+    if json_mode {
         println!(
             "{}",
             serde_json::json!({
                 "type": "session.started",
-                "sessionID": session_id.as_deref().unwrap_or_default(),
+                "sessionID": sid_for_events,
                 "timestamp": freedas_core::paths::now_ms(),
             })
         );
@@ -3258,11 +3672,9 @@ async fn execute_headless_run(
     let prompt_excerpt: String = prompt.chars().take(200).collect();
     let started_at = freedas_core::paths::now_ms();
     let use_color = should_color(&color, std::io::IsTerminal::is_terminal(&std::io::stderr()));
-    let _rules_guard = if ignore_rules {
-        Some(ConfigDirEnvGuard::isolate()?)
-    } else {
-        None
-    };
+    if ignore_rules {
+        cfg.ignore_rules = true;
+    }
 
     let runner_inst = runner(p, d.clone(), cfg.clone(), use_configured_catalog)?;
     let run = runner_inst
@@ -3282,24 +3694,25 @@ async fn execute_headless_run(
                 parent_id: None,
                 review_mode: false,
                 progress: Some(make_progress_sink(
-                    format == "json",
-                    session_id.clone().unwrap_or_default(),
+                    json_mode,
+                    sid_for_events.clone(),
                     use_color,
                 )),
+                events: Some(make_run_event_sink(json_mode, sid_for_events)),
                 headless: true,
                 mcp_disabled: Vec::new(),
                 approver: if auto || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                     None
                 } else {
                     Some(Arc::new(StdinApprover {
-                        json_events: (format == "json")
-                            .then(|| session_id.clone().unwrap_or_default()),
+                        json_events: json_mode.then(|| session_id.clone().unwrap_or_default()),
                     })
                         as Arc<dyn freedas_tools::PermissionApprover>)
                 },
                 session_rules: Default::default(),
                 image_paths,
                 output_schema: parsed_schema,
+                ephemeral,
                 ..Default::default()
             },
             {
@@ -3313,23 +3726,20 @@ async fn execute_headless_run(
             },
         )
         .await;
-    drop(_rules_guard);
 
     let r = match run {
         Ok(r) => r,
         Err(e) => {
-            if format == "json" {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "type": "session.error",
-                        "sessionID": session_id.as_deref().unwrap_or_default(),
-                        "error": e.to_string(),
-                    })
-                );
-            }
+            emit_json_error(
+                json_mode,
+                session_id.as_deref().unwrap_or_default(),
+                &e.to_string(),
+            );
             match e {
-                freedas_core::FreedasError::BudgetExceeded => return Ok(4),
+                freedas_core::FreedasError::BudgetExceeded => {
+                    eprintln!("freedas: token/cost budget exceeded");
+                    return Ok(4);
+                }
                 freedas_core::FreedasError::SandboxUnavailable(m) => {
                     eprintln!("sandbox unavailable: {m}");
                     return Ok(5);
@@ -3345,7 +3755,7 @@ async fn execute_headless_run(
     if let Some(out_path) = &output_last_message {
         std::fs::write(out_path, &r.text)?;
     }
-    if format == "json" {
+    if json_mode {
         emit_json_run_completion(d, &r);
     } else {
         if r.text.is_empty() {
@@ -3360,7 +3770,9 @@ async fn execute_headless_run(
             eprintln!("auto-rejecting {b}");
         }
     }
-    report_session_metadata(p, d, &r, &project_display, &prompt_excerpt, started_at).await;
+    if !ephemeral {
+        report_session_metadata(p, d, &r, &project_display, &prompt_excerpt, started_at).await;
+    }
     Ok(blocked_exit_code(&r.blocked))
 }
 
@@ -3462,6 +3874,7 @@ struct ReviewRunParams<'a> {
     model: Option<String>,
     variant: Option<String>,
     auto: bool,
+    bypass: bool,
     manual: bool,
 }
 
@@ -3484,24 +3897,35 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
         model,
         variant,
         auto,
+        bypass,
         manual,
     } = params;
 
-    let parsed_schema = load_output_schema(output_schema.as_deref())?;
-    let image_paths = resolve_and_validate_cli_image_paths(&image, Some(project_root))?;
+    let json_mode = format == "json";
+    if let Err(msg) = preopen_output_file(output_last_message.as_deref()) {
+        emit_json_error(json_mode, "", &msg);
+        eprintln!("freedas review: {msg}");
+        return Ok(1);
+    }
+    let parsed_schema = match load_output_schema(output_schema.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            emit_json_error(json_mode, "", &msg);
+            return Err(msg.into());
+        }
+    };
+    let image_paths = match resolve_and_validate_cli_image_paths(&image, Some(project_root)) {
+        Ok(v) => v,
+        Err(msg) => {
+            emit_json_error(json_mode, "", &msg);
+            return Err(msg.into());
+        }
+    };
 
     if !codex_cmds::is_inside_git_repo(project_root) {
         let msg = format!("{} is not inside a git repository", project_root.display());
-        if format == "json" {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "type": "session.error",
-                    "sessionID": "",
-                    "error": msg,
-                })
-            );
-        }
+        emit_json_error(json_mode, "", &msg);
         eprintln!("freedas review: {msg}");
         return Ok(1);
     }
@@ -3510,6 +3934,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
         Some("-") => match read_stdin_prompt(StdinPromptMode::Required) {
             Ok(t) => t.map(|s| cap_prompt_source(s.trim())),
             Err((code, msg)) => {
+                emit_json_error(json_mode, "", &msg);
                 eprintln!("freedas review: {msg}");
                 return Ok(code);
             }
@@ -3518,6 +3943,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
             let stdin_extra = match read_stdin_prompt(StdinPromptMode::OptionalAppend) {
                 Ok(v) => v,
                 Err((code, msg)) => {
+                    emit_json_error(json_mode, "", &msg);
                     eprintln!("freedas review: {msg}");
                     return Ok(code);
                 }
@@ -3530,6 +3956,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
         None => match read_stdin_prompt(StdinPromptMode::OptionalAppend) {
             Ok(v) => v.map(|s| cap_prompt_source(s.trim())),
             Err((code, msg)) => {
+                emit_json_error(json_mode, "", &msg);
                 eprintln!("freedas review: {msg}");
                 return Ok(code);
             }
@@ -3548,7 +3975,9 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
     if let Some(name) = &agent {
         let agents = freedas_agent::merged_agents(project_root, cfg.trust_project_code);
         if freedas_agent::find(&agents, name).is_none() {
-            eprintln!("freedas: unknown agent: {name}");
+            let msg = format!("freedas: unknown agent: {name}");
+            emit_json_error(json_mode, "", &msg);
+            eprintln!("{msg}");
             return Ok(2);
         }
     }
@@ -3560,7 +3989,8 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
         .unwrap_or("review")
         .to_string();
 
-    let cli_auto = cli.auto || cli.full_auto;
+    let cli_auto = cli.auto || cli.full_auto || cli.dangerously_bypass_approvals_and_sandbox;
+    let _bypass = bypass || cli_bypass(cli);
     let (auto, manual) = if auto || manual {
         (auto, manual)
     } else {
@@ -3568,7 +3998,15 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
     };
     let (auto, manual) = permission_flags(auto, manual, cfg.permission_mode);
     let req_model = model.or_else(|| cli.model.clone());
-    let (oss_model, use_configured_catalog) = apply_oss_provider(cli, p, cfg, req_model).await?;
+    let (oss_model, use_configured_catalog) = match apply_oss_provider(cli, p, cfg, req_model).await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            let msg = e.to_string();
+            emit_json_error(json_mode, "", &msg);
+            return Err(msg.into());
+        }
+    };
     let model_opt = oss_model.filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap");
     let variant = variant
         .or_else(|| cli.variant.clone())
@@ -3590,7 +4028,7 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
         false,
     )?;
     let session_id = Some(created.clone());
-    if format == "json" {
+    if json_mode {
         println!(
             "{}",
             serde_json::json!({
@@ -3617,14 +4055,12 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
                 title: Some(session_title),
                 variant,
                 review_mode: true,
-                progress: Some(make_progress_sink(
-                    format == "json",
-                    session_id.clone().unwrap_or_default(),
-                    use_color,
-                )),
+                progress: Some(make_progress_sink(json_mode, created.clone(), use_color)),
+                events: Some(make_run_event_sink(json_mode, created)),
                 headless: true,
                 image_paths,
                 output_schema: parsed_schema,
+                ephemeral,
                 ..Default::default()
             },
             tokio_util::sync::CancellationToken::new(),
@@ -3634,24 +4070,29 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
     let r = match res {
         Ok(r) => r,
         Err(e) => {
-            if format == "json" {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "type": "session.error",
-                        "sessionID": session_id.as_deref().unwrap_or_default(),
-                        "error": e.to_string(),
-                    })
-                );
+            emit_json_error(
+                json_mode,
+                session_id.as_deref().unwrap_or_default(),
+                &e.to_string(),
+            );
+            match e {
+                freedas_core::FreedasError::BudgetExceeded => {
+                    eprintln!("freedas: token/cost budget exceeded");
+                    return Ok(4);
+                }
+                freedas_core::FreedasError::SandboxUnavailable(m) => {
+                    eprintln!("sandbox unavailable: {m}");
+                    return Ok(5);
+                }
+                _ => return Err(e.into()),
             }
-            return Err(e.into());
         }
     };
 
     if let Some(out_path) = &output_last_message {
         std::fs::write(out_path, &r.text)?;
     }
-    if format == "json" {
+    if json_mode {
         emit_json_review_completion(&review_db, &r);
     } else {
         println!("{}", r.text);
@@ -5527,7 +5968,8 @@ mod tests {
                 assert!(run_args.skip_git_repo_check);
                 assert!(run_args.ignore_user_config);
                 assert!(run_args.ignore_rules);
-                assert!(run_args.auto);
+                assert!(!run_args.auto);
+                assert!(run_args.dangerously_bypass_approvals_and_sandbox);
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
@@ -5666,7 +6108,9 @@ mod tests {
             include_non_interactive: false,
             model: None,
             variant: None,
+            image: Vec::new(),
             auto: false,
+            dangerously_bypass_approvals_and_sandbox: false,
             manual: false,
             prompt: None,
         };
@@ -5938,7 +6382,8 @@ mod tests {
 
         let summary = d.get_session_any_project(&s1).unwrap().unwrap();
         let mismatch =
-            plan_interactive_resume_or_fork(&d, &p2, &pid2, Some(summary.clone()), true).unwrap();
+            plan_interactive_resume_or_fork(&d, &p2, &pid2, Some(summary.clone()), true, false)
+                .unwrap();
         assert_eq!(
             mismatch.target_root.canonicalize().unwrap(),
             p2.canonicalize().unwrap()
@@ -5953,7 +6398,8 @@ mod tests {
             Some(p1.canonicalize().unwrap())
         );
 
-        let same = plan_interactive_resume_or_fork(&d, &p1, &pid1, Some(summary), false).unwrap();
+        let same =
+            plan_interactive_resume_or_fork(&d, &p1, &pid1, Some(summary), false, false).unwrap();
         assert!(same.resume_cwd_mismatch.is_none());
         assert_eq!(same.target_sid.as_deref(), Some(s1.as_str()));
 
@@ -6081,6 +6527,7 @@ mod tests {
                 model: None,
                 variant: None,
                 auto: false,
+                bypass: false,
                 manual: false,
             }))
             .unwrap_err()
@@ -6275,6 +6722,7 @@ mod tests {
             model: Some("missing_provider/m".into()),
             variant: None,
             auto: true,
+            bypass: false,
             manual: false,
         }));
         assert!(
@@ -6303,6 +6751,7 @@ mod tests {
             model: Some("missing_provider/m".into()),
             variant: None,
             auto: true,
+            bypass: false,
             manual: false,
         }));
         assert_eq!(
@@ -6312,6 +6761,157 @@ mod tests {
             1,
             "non-ephemeral review should persist its session"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bypass_vs_full_auto_add_dir_and_exec_session_ergonomics() {
+        use clap::Parser;
+
+        // 1. --full-auto keeps workspace-write sandbox; --yolo/--dangerously-bypass disables sandbox.
+        let full_auto_cli = Cli::parse_from(["freedas", "--full-auto", "run", "hi"]);
+        assert!(!cli_bypass(&full_auto_cli));
+        let full_ovr = build_base_overrides(&full_auto_cli).unwrap();
+        assert!(full_ovr.contains(&"sandbox.policy=workspace-write".to_string()));
+        assert!(full_ovr.contains(&"sandbox.mode=on".to_string()));
+
+        let auto_cli = Cli::parse_from(["freedas", "run", "--auto", "hi"]);
+        assert!(!cli_bypass(&auto_cli));
+
+        let bypass_cli = Cli::parse_from([
+            "freedas",
+            "run",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "hi",
+        ]);
+        assert!(cli_bypass(&bypass_cli));
+        let bypass_ovr = build_base_overrides(&bypass_cli).unwrap();
+        assert!(bypass_ovr.contains(&"sandbox.policy=full-access".to_string()));
+        assert!(bypass_ovr.contains(&"sandbox.mode=off".to_string()));
+
+        // 2. --add-dir resolves relative to -C / project_root.
+        let dir = temp_dir("add-dir-cd");
+        let sub = dir.join("sub");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let p = test_paths(&dir, &sub);
+        let add_cli = Cli::parse_from([
+            "freedas",
+            "-C",
+            sub.to_str().unwrap(),
+            "--add-dir",
+            "../shared",
+            "doctor",
+        ]);
+        let (cfg, _, _) = load_effective_config(&add_cli, &p, false, false).unwrap();
+        assert!(
+            cfg.sandbox
+                .writable_roots
+                .contains(&shared.canonicalize().unwrap().to_string_lossy().to_string()),
+            "{:?}",
+            cfg.sandbox.writable_roots
+        );
+
+        // 3. Unique title lookup, ambiguity guard, and explicit -C over stored CWD.
+        let d = Db::memory().unwrap();
+        let pid = d.ensure_project(&sub).unwrap();
+        let s_uniq = d
+            .create_session(&pid, "build", "Unique Title", None)
+            .unwrap();
+        let _s_dup1 = d.create_session(&pid, "build", "Dup Title", None).unwrap();
+        let _s_dup2 = d.create_session(&pid, "build", "Dup Title", None).unwrap();
+        assert_eq!(
+            resolve_session_summary(&d, &pid, "Unique Title", false, false)
+                .unwrap()
+                .unwrap()
+                .id,
+            s_uniq
+        );
+        let ambig = resolve_session_summary(&d, &pid, "Dup Title", false, false).unwrap();
+        assert!(ambig.is_err());
+
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let pid_other = d.ensure_project(&other).unwrap();
+        let s_summary = d.get_session_any_project(&s_uniq).unwrap().unwrap();
+        let explicit_plan =
+            plan_interactive_resume_or_fork(&d, &other, &pid_other, Some(s_summary), false, true)
+                .unwrap();
+        assert!(explicit_plan.resume_cwd_mismatch.is_none());
+        assert_eq!(explicit_plan.target_root, other);
+
+        // 4. ResumeForkArgs supports -i/--image and preopen_output_file validates -o up front.
+        let resume_img = Cli::parse_from(["freedas", "resume", "ses_1", "-i", "a.png", "go"]);
+        assert!(matches!(
+            resume_img.command,
+            Some(Commands::Resume(ref a)) if a.image == vec!["a.png"]
+        ));
+        assert!(
+            preopen_output_file(Some(dir.join("missing_parent/out.txt").to_str().unwrap()))
+                .is_err()
+        );
+
+        // 5. Debug works synchronously without writable DB / under read-only paths.
+        let dbg_cli = Cli::parse_from(["freedas", "debug", "layers"]);
+        assert_eq!(
+            try_run_cli_sync(&dbg_cli, sub.clone(), None)
+                .unwrap()
+                .unwrap(),
+            0
+        );
+
+        // 6. Auto/full-auto enforces git repo check unless --skip-git-repo-check or --yolo.
+        let nongit = dir.join("nongit");
+        std::fs::create_dir_all(&nongit).unwrap();
+        let ng_paths = test_paths(&dir, &nongit);
+        ng_paths.ensure_dirs().unwrap();
+        let ng_db = Arc::new(Db::open(&ng_paths.db_path()).unwrap());
+        let mut ng_cfg = config::Config::default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ng_rc = rt
+            .block_on(execute_headless_run(HeadlessRunParams {
+                cli: &auto_cli,
+                p: &ng_paths,
+                d: &ng_db,
+                cfg: &mut ng_cfg,
+                project_root: nongit.clone(),
+                task: Some("ECHO:hi".into()),
+                file: Vec::new(),
+                image: Vec::new(),
+                output_schema: None,
+                output_last_message: None,
+                ephemeral: true,
+                skip_git_repo_check: false,
+                ignore_rules: false,
+                attach: None,
+                title: None,
+                run_worktree: None,
+                continue_: false,
+                session: None,
+                fork: false,
+                explicit_session_id: None,
+                fresh_override: None,
+                agent: None,
+                model: Some("fake/fake-1".into()),
+                variant: None,
+                auto: true,
+                bypass: false,
+                manual: false,
+                format: "json".into(),
+                color: "never".into(),
+            }))
+            .unwrap();
+        assert_eq!(ng_rc, 1);
+
+        // Conflicting RunArgs on exec resume rejected with exit 2.
+        let bad_exec = Cli::parse_from(["freedas", "exec", "--continue", "resume", "--last"]);
+        let bad_rc = rt.block_on(run(bad_exec, sub, None)).unwrap();
+        assert_eq!(bad_rc, 2);
 
         std::fs::remove_dir_all(&dir).ok();
     }

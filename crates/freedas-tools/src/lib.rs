@@ -426,23 +426,64 @@ fn prefixed(text: &str, prefix: char) -> String {
 /// Cap on the output kept from one command.
 pub const MAX_OUTPUT: usize = 1024 * 1024;
 
-/// Read a pipe to the end but keep only the first `cap` bytes. The rest is
-/// drained and dropped: the child must not block on a full pipe, and the
-/// session must not grow without bound.
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: &mut R, cap: usize) -> Vec<u8> {
+async fn read_capped_streaming<R, F>(reader: &mut R, cap: usize, mut on_bytes: F) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(&str),
+{
     use tokio::io::AsyncReadExt;
     let mut kept = Vec::with_capacity(cap.min(64 * 1024));
     let mut chunk = [0u8; 16 * 1024];
+    let mut utf8_tail: Vec<u8> = Vec::new();
     while let Ok(n) = reader.read(&mut chunk).await {
         if n == 0 {
             break;
         }
         if kept.len() < cap {
             let room = cap - kept.len();
-            kept.extend_from_slice(&chunk[..n.min(room)]);
+            let slice = &chunk[..n.min(room)];
+            kept.extend_from_slice(slice);
+            utf8_tail.extend_from_slice(slice);
+            match std::str::from_utf8(&utf8_tail) {
+                Ok(s) => {
+                    if !s.is_empty() {
+                        on_bytes(s);
+                    }
+                    utf8_tail.clear();
+                }
+                Err(e) if e.error_len().is_none() => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        if let Ok(s) = std::str::from_utf8(&utf8_tail[..valid]) {
+                            on_bytes(s);
+                        }
+                        utf8_tail.drain(..valid);
+                    }
+                }
+                Err(_) => {
+                    let text = String::from_utf8_lossy(&utf8_tail).into_owned();
+                    if !text.is_empty() {
+                        on_bytes(&text);
+                    }
+                    utf8_tail.clear();
+                }
+            }
+        }
+    }
+    if !utf8_tail.is_empty() {
+        let text = String::from_utf8_lossy(&utf8_tail).into_owned();
+        if !text.is_empty() {
+            on_bytes(&text);
         }
     }
     kept
+}
+
+/// Read a pipe to the end but keep only the first `cap` bytes. The rest is
+/// drained and dropped: the child must not block on a full pipe, and the
+/// session must not grow without bound.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: &mut R, cap: usize) -> Vec<u8> {
+    read_capped_streaming(reader, cap, |_| {}).await
 }
 
 pub fn truncate_text(text: &str, max_bytes: usize) -> (String, bool) {
@@ -628,18 +669,65 @@ fn canonical_root(ctx: &ToolContext) -> PathBuf {
         .unwrap_or_else(|_| ctx.project_root.clone())
 }
 
+fn resolve_writable_root(ctx: &ToolContext, extra: &str) -> PathBuf {
+    let p = Path::new(extra);
+    let joined = if p.is_relative() {
+        ctx.project_root.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let normalized = normalize_lexical(&joined).unwrap_or(joined);
+    canonicalize_lenient(&normalized)
+}
+
 /// Canonical project root plus any operator-granted `sandbox.writable_roots`
 /// (`--add-dir`). Paths under these roots do not trigger `external_directory`.
 fn allowed_roots(ctx: &ToolContext) -> Vec<PathBuf> {
     let mut roots = vec![canonical_root(ctx)];
     for extra in &ctx.config.sandbox.writable_roots {
-        let p = PathBuf::from(extra);
-        let canon = canonicalize_lenient(&p);
+        let canon = resolve_writable_root(ctx, extra);
         if !roots.contains(&canon) {
             roots.push(canon);
         }
     }
     roots
+}
+
+/// Build the sandbox policy shared by `Bash` and `PatchTool`, preserving
+/// `read-only` restrictions and `sandbox.writable_roots` (`--add-dir`).
+pub(crate) fn build_sandbox_policy(
+    ctx: &ToolContext,
+    cwd: &Path,
+    network: &str,
+    timeout_ms: u64,
+    allow_all_reads: bool,
+    extra_write_roots: &[PathBuf],
+) -> freedas_sandbox::SandboxPolicy {
+    let root = canonical_root(ctx);
+    let mut write_roots = Vec::new();
+    if ctx.config.sandbox.policy != "read-only" {
+        write_roots.push(root.clone());
+        for extra in &ctx.config.sandbox.writable_roots {
+            let canon = resolve_writable_root(ctx, extra);
+            if !write_roots.contains(&canon) {
+                write_roots.push(canon);
+            }
+        }
+    }
+    for extra in extra_write_roots {
+        if !write_roots.contains(extra) {
+            write_roots.push(extra.clone());
+        }
+    }
+    freedas_sandbox::SandboxPolicy {
+        read: vec![root],
+        write: write_roots,
+        network: network.to_string(),
+        env_allowlist: Vec::new(),
+        timeout_ms,
+        cwd: Some(cwd.to_path_buf()),
+        allow_all_reads,
+    }
 }
 
 fn in_allowed_roots(ctx: &ToolContext, canon: &Path) -> bool {
@@ -774,6 +862,45 @@ fn bypassed(ctx: &ToolContext, action: &str) -> bool {
     ctx.bypass && matches!(action, "read" | "edit" | "write")
 }
 
+/// True when `action` resolves to `Deny` for `*` under the active config and
+/// agent rules (i.e. no invocation of a tool using this action is permitted).
+pub fn is_tool_unconditionally_denied(
+    config: &Config,
+    agent_rules: &[freedas_core::config::PermissionRule],
+    action: &str,
+) -> bool {
+    freedas_permission::resolve(config, action, "*", agent_rules) == Effect::Deny
+}
+
+fn apply_execpolicy(
+    ctx: &ToolContext,
+    commands: &[String],
+    effect: &mut Effect,
+    bash_asks: &mut [bool],
+) {
+    let cfg_dir = freedas_core::paths::Paths::resolve(ctx.project_root.clone()).config_dir;
+    if let Ok(ep) = freedas_permission::execpolicy::load_for_project_with(
+        &cfg_dir,
+        &ctx.project_root,
+        ctx.config.ignore_rules,
+    ) && !ep.rules.is_empty()
+    {
+        for (idx, sub) in commands.iter().enumerate() {
+            if let Some(hit) = ep.check_command(sub, ctx.config.trust_project_code) {
+                match hit.decision.to_effect() {
+                    Effect::Deny => *effect = Effect::Deny,
+                    Effect::Ask if *effect == Effect::Allow => *effect = Effect::Ask,
+                    Effect::Allow if idx < bash_asks.len() => {
+                        bash_asks[idx] = false;
+                    }
+                    Effect::Allow => {}
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// All rules that apply to this context: config, then agent rules, then rules
 /// remembered during the session ("allow always").
 fn rules_for(ctx: &ToolContext) -> Vec<freedas_core::config::PermissionRule> {
@@ -808,6 +935,10 @@ fn finish(
     // those asks survive the upgrade.
     let contained = ctx.sandbox
         && ctx.config.sandbox.network == "deny"
+        && !matches!(
+            ctx.config.sandbox.policy.as_str(),
+            "full-access" | "danger-full-access"
+        )
         && !dynamic
         && !nonbash_ask
         && freedas_sandbox::available();
@@ -1033,10 +1164,10 @@ impl Tool for Read {
         "read"
     }
     fn description(&self) -> &str {
-        "Read a file with line ranges"
+        "Read file with line ranges"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"],"additionalProperties":false})
+        json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]})
     }
     fn permission_action(&self) -> &str {
         "read"
@@ -1141,10 +1272,10 @@ impl Tool for Write {
         "write"
     }
     fn description(&self) -> &str {
-        "Create or overwrite a file atomically"
+        "Write file"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"force":{"type":"boolean"}},"required":["path","content"],"additionalProperties":false})
+        json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"force":{"type":"boolean"}},"required":["path","content"]})
     }
     fn permission_action(&self) -> &str {
         "edit"
@@ -1204,10 +1335,10 @@ impl Tool for Edit {
         "edit"
     }
     fn description(&self) -> &str {
-        "Exact string replace in a file"
+        "Exact string replace in file"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old","new"],"additionalProperties":false})
+        json!({"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old","new"]})
     }
     fn permission_action(&self) -> &str {
         "edit"
@@ -1775,14 +1906,39 @@ fn parse_bash_apply_patch(command: &str) -> Result<Option<BashApplyPatch>> {
     Ok(None)
 }
 
+/// Live output chunk emitted by [`Bash::execute_streaming`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BashOutputChunk {
+    Stdout(String),
+    Stderr(String),
+}
+
+/// Callback receiving incremental stdout/stderr text chunks from [`Bash::execute_streaming`].
+pub type BashStreamSink = std::sync::Arc<dyn Fn(BashOutputChunk) + Send + Sync>;
+
 pub struct Bash;
+
+impl Bash {
+    /// Execute a shell command with optional live streaming output and
+    /// cooperative cancellation (for interactive TUI `!cmd` execution).
+    pub async fn execute_streaming(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+        on_chunk: Option<BashStreamSink>,
+    ) -> Result<ToolOutput> {
+        self.execute_inner(input, ctx, cancel, on_chunk).await
+    }
+}
+
 #[async_trait]
 impl Tool for Bash {
     fn name(&self) -> &str {
         "bash"
     }
     fn description(&self) -> &str {
-        "Run a shell command (supports background sessions)"
+        "Run shell command"
     }
     fn schema(&self) -> Value {
         json!({
@@ -1795,14 +1951,25 @@ impl Tool for Bash {
                 "session_id":{"type":"string"},
                 "input":{"type":"string"},
                 "kill":{"type":"boolean"}
-            },
-            "additionalProperties":false
+            }
         })
     }
     fn permission_action(&self) -> &str {
         "bash"
     }
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        self.execute_inner(input, ctx, None, None).await
+    }
+}
+
+impl Bash {
+    async fn execute_inner(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+        on_chunk: Option<BashStreamSink>,
+    ) -> Result<ToolOutput> {
         if let Some(bg_id) = input.get("session_id").and_then(|v| v.as_str()) {
             let stdin_data = input.get("input").and_then(|v| v.as_str());
             let kill = input.get("kill").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1911,27 +2078,7 @@ impl Tool for Bash {
                     freedas_permission::resolve(&ctx.config, "bash", sub, &rules) == Effect::Ask
                 })
                 .collect();
-            let cfg_dir = freedas_core::paths::Paths::resolve(ctx.project_root.clone()).config_dir;
-            if let Ok(ep) =
-                freedas_permission::execpolicy::load_for_project(&cfg_dir, &ctx.project_root)
-                && !ep.rules.is_empty()
-            {
-                for (idx, sub) in bash_cmds.iter().enumerate() {
-                    if let Some(hit) = ep.check_command(sub, ctx.config.trust_project_code) {
-                        match hit.decision.to_effect() {
-                            Effect::Deny => bash_effect = Effect::Deny,
-                            Effect::Ask if bash_effect == Effect::Allow => {
-                                bash_effect = Effect::Ask;
-                            }
-                            Effect::Allow if idx < bash_asks.len() => {
-                                bash_asks[idx] = false;
-                            }
-                            Effect::Allow => {}
-                            _ => {}
-                        }
-                    }
-                }
-            }
+            apply_execpolicy(ctx, &bash_cmds, &mut bash_effect, &mut bash_asks);
             if bash_effect == Effect::Ask && !bash_asks.iter().any(|ask| *ask) {
                 bash_effect = Effect::Allow;
             }
@@ -2148,25 +2295,7 @@ impl Tool for Bash {
         // denies, prompt escalates allow to ask, and operator allow satisfies
         // only the bash ask for the subcommand it actually matched. It never
         // erases an unrelated read/write/external-directory ask.
-        let cfg_dir = freedas_core::paths::Paths::resolve(ctx.project_root.clone()).config_dir;
-        if let Ok(ep) =
-            freedas_permission::execpolicy::load_for_project(&cfg_dir, &ctx.project_root)
-            && !ep.rules.is_empty()
-        {
-            for (idx, sub) in scan.commands.iter().enumerate() {
-                if let Some(hit) = ep.check_command(sub, ctx.config.trust_project_code) {
-                    match hit.decision.to_effect() {
-                        Effect::Deny => effect = Effect::Deny,
-                        Effect::Ask if effect == Effect::Allow => effect = Effect::Ask,
-                        Effect::Allow if idx < bash_asks.len() => {
-                            bash_asks[idx] = false;
-                        }
-                        Effect::Allow => {}
-                        _ => {}
-                    }
-                }
-            }
-        }
+        apply_execpolicy(ctx, &scan.commands, &mut effect, &mut bash_asks);
         if effect == Effect::Ask && !nonbash_ask && !bash_asks.iter().any(|ask| *ask) {
             effect = Effect::Allow;
         }
@@ -2211,31 +2340,21 @@ impl Tool for Bash {
                 std::env::temp_dir().join(format!("freedas-run-{}-{nanos:x}", std::process::id()));
             std::fs::create_dir_all(&dir).ok().map(|()| dir)
         };
-        let mut write_roots = Vec::new();
-        if ctx.config.sandbox.policy != "read-only" {
-            write_roots.push(root.clone());
-            for extra in &ctx.config.sandbox.writable_roots {
-                let p = PathBuf::from(extra);
-                let canon = p.canonicalize().unwrap_or(p);
-                if !write_roots.contains(&canon) {
-                    write_roots.push(canon);
-                }
-            }
-        }
-        if let Some(t) = &private_tmp {
-            write_roots.push(t.clone());
-        }
-        let policy = freedas_sandbox::SandboxPolicy {
-            read: vec![root.clone()],
-            write: write_roots,
-            network: ctx.config.sandbox.network.clone(),
-            env_allowlist: Vec::new(),
+        let extra_tmp: Vec<PathBuf> = private_tmp.iter().cloned().collect();
+        let policy = build_sandbox_policy(
+            ctx,
+            &final_cwd,
+            &ctx.config.sandbox.network,
             timeout_ms,
-            cwd: Some(final_cwd.clone()),
             allow_all_reads,
-        };
+            &extra_tmp,
+        );
         let opted_out = freedas_sandbox::opted_out();
-        let sandbox_off = !ctx.sandbox || opted_out || ctx.config.sandbox.policy == "full-access";
+        let full_access = matches!(
+            ctx.config.sandbox.policy.as_str(),
+            "full-access" | "danger-full-access"
+        );
+        let sandbox_off = !ctx.sandbox || opted_out || full_access;
         let no_backend_err = |ctx: &ToolContext| -> FreedasError {
             if ctx.config.sandbox.mode == "on" {
                 FreedasError::SandboxUnavailable(
@@ -2266,7 +2385,7 @@ impl Tool for Bash {
             if !ctx.sandbox
                 && !opted_out
                 && ctx.config.sandbox.mode != "off"
-                && ctx.config.sandbox.policy != "full-access"
+                && !full_access
                 && ctx.approver.is_none()
             {
                 return Err(no_backend_err(ctx));
@@ -2360,6 +2479,14 @@ impl Tool for Bash {
                 truncated: false,
             });
         }
+        // Foreground commands must not read from an inherited TTY or piped stdin.
+        cmd.stdin(std::process::Stdio::null());
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            if let Some(t) = &private_tmp {
+                let _ = std::fs::remove_dir_all(t);
+            }
+            return Err(FreedasError::Cancelled);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| FreedasError::Tool(format!("spawn: {e}")))?;
@@ -2376,22 +2503,58 @@ impl Tool for Bash {
         // `MAX_OUTPUT` bytes are kept: a command that prints without limit
         // must not exhaust the memory of the session. The rest is drained and
         // dropped so the child never blocks.
-        let stdout_task =
-            tokio::spawn(async move { read_capped(&mut stdout_pipe, MAX_OUTPUT).await });
-        let stderr_task =
-            tokio::spawn(async move { read_capped(&mut stderr_pipe, MAX_OUTPUT).await });
-        let status =
-            match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait())
+        let out_sink = on_chunk.clone();
+        let stdout_task = tokio::spawn(async move {
+            if let Some(sink) = out_sink {
+                read_capped_streaming(&mut stdout_pipe, MAX_OUTPUT, |s| {
+                    sink(BashOutputChunk::Stdout(s.to_string()));
+                })
                 .await
-            {
-                Ok(res) => res?,
+            } else {
+                read_capped(&mut stdout_pipe, MAX_OUTPUT).await
+            }
+        });
+        let err_sink = on_chunk;
+        let stderr_task = tokio::spawn(async move {
+            if let Some(sink) = err_sink {
+                read_capped_streaming(&mut stderr_pipe, MAX_OUTPUT, |s| {
+                    sink(BashOutputChunk::Stderr(s.to_string()));
+                })
+                .await
+            } else {
+                read_capped(&mut stderr_pipe, MAX_OUTPUT).await
+            }
+        });
+        let wait_fut =
+            tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait());
+        let status = tokio::select! {
+            res = wait_fut => match res {
+                Ok(r) => r?,
                 Err(_) => {
                     kill_group(&child).await;
                     stdout_task.abort();
                     stderr_task.abort();
+                    if let Some(t) = &private_tmp {
+                        let _ = std::fs::remove_dir_all(t);
+                    }
                     return Err(FreedasError::Tool("command timed out".into()));
                 }
-            };
+            },
+            _ = async {
+                match &cancel {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                kill_group(&child).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                if let Some(t) = &private_tmp {
+                    let _ = std::fs::remove_dir_all(t);
+                }
+                return Err(FreedasError::Cancelled);
+            }
+        };
         let stdout = String::from_utf8_lossy(&stdout_task.await.unwrap_or_default()).to_string();
         let stderr = String::from_utf8_lossy(&stderr_task.await.unwrap_or_default()).to_string();
         if let Some(t) = &private_tmp {
@@ -2509,7 +2672,7 @@ impl Tool for Glob {
         "Find files by glob"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"],"additionalProperties":false})
+        json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]})
     }
     fn permission_action(&self) -> &str {
         "read"
@@ -2608,7 +2771,7 @@ impl Tool for Grep {
         "Regex search in files"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"],"additionalProperties":false})
+        json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]})
     }
     fn permission_action(&self) -> &str {
         "read"
@@ -2714,10 +2877,10 @@ impl Tool for SkillTool {
         "skill"
     }
     fn description(&self) -> &str {
-        "Load a skill's instructions"
+        "Load a skill"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false})
+        json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})
     }
     fn permission_action(&self) -> &str {
         "skill"
@@ -2759,10 +2922,10 @@ impl Tool for TodoTool {
         "todo"
     }
     fn description(&self) -> &str {
-        "Manage the session todo list"
+        "Manage session todo list"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"action":{"type":"string","enum":["add","update","list","remove"]},"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]},"priority":{"type":"string","enum":["low","medium","high"]}},"required":["action"],"additionalProperties":false})
+        json!({"type":"object","properties":{"action":{"type":"string","enum":["add","update","list","remove"]},"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]},"priority":{"type":"string","enum":["low","medium","high"]}},"required":["action"]})
     }
     fn permission_action(&self) -> &str {
         "read"
@@ -2869,10 +3032,10 @@ impl Tool for MemoryTool {
         "memory"
     }
     fn description(&self) -> &str {
-        "Add a durable memory or search past memories"
+        "Store or search memories"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"action":{"type":"string","enum":["add","search"]},"kind":{"type":"string"},"text":{"type":"string"},"query":{"type":"string"}},"required":["action"],"additionalProperties":false})
+        json!({"type":"object","properties":{"action":{"type":"string","enum":["add","search"]},"kind":{"type":"string"},"text":{"type":"string"},"query":{"type":"string"}},"required":["action"]})
     }
     fn permission_action(&self) -> &str {
         "read"
@@ -3065,10 +3228,10 @@ impl Tool for TaskTool {
         "task"
     }
     fn description(&self) -> &str {
-        "Spawn a subagent for one part of the task"
+        "Spawn subagent"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"agent":{"type":"string"},"prompt":{"type":"string"}},"required":["prompt"],"additionalProperties":false})
+        json!({"type":"object","properties":{"agent":{"type":"string"},"prompt":{"type":"string"}},"required":["prompt"]})
     }
     fn permission_action(&self) -> &str {
         "task"
@@ -3100,10 +3263,10 @@ impl Tool for WebFetch {
         "webfetch"
     }
     fn description(&self) -> &str {
-        "Fetch a URL and convert it to Markdown"
+        "Fetch URL as Markdown"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false})
+        json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]})
     }
     fn permission_action(&self) -> &str {
         "webfetch"
@@ -3176,10 +3339,10 @@ impl Tool for WebSearch {
         "websearch"
     }
     fn description(&self) -> &str {
-        "Search the web (DuckDuckGo)"
+        "Search the web"
     }
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false})
+        json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]})
     }
     fn permission_action(&self) -> &str {
         "websearch"
@@ -3273,7 +3436,7 @@ impl Tool for LspTool {
         "lsp"
     }
     fn description(&self) -> &str {
-        "Query a language server for diagnostics, hover, or definitions"
+        "Query LSP"
     }
     fn schema(&self) -> Value {
         json!({"type":"object","properties":{
@@ -3281,7 +3444,7 @@ impl Tool for LspTool {
             "path":{"type":"string"},
             "line":{"type":"integer","description":"1-based line"},
             "col":{"type":"integer","description":"1-based column"}
-        },"required":["operation","path"],"additionalProperties":false})
+        },"required":["operation","path"]})
     }
     fn permission_action(&self) -> &str {
         "read"
@@ -3697,7 +3860,7 @@ impl Tool for BrowserTool {
         "browser"
     }
     fn description(&self) -> &str {
-        "Drive a headless Chromium: navigate, snapshot, click, type, evaluate"
+        "Drive headless Chromium"
     }
     fn schema(&self) -> Value {
         json!({
@@ -3710,8 +3873,7 @@ impl Tool for BrowserTool {
                 "script": {"type": "string"},
                 "timeout_ms": {"type": "integer"}
             },
-            "required": ["operation"],
-            "additionalProperties": false
+            "required": ["operation"]
         })
     }
     fn permission_action(&self) -> &str {
@@ -5497,5 +5659,100 @@ EOF\n";
             std::fs::read_to_string(root.join("a.txt")).unwrap(),
             "one\n"
         );
+    }
+
+    #[test]
+    fn full_access_policy_never_auto_allows_bash_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        c.sandbox = true;
+        c.auto = false;
+        c.config.sandbox.policy = "full-access".into();
+        c.config.sandbox.network = "deny".into();
+        c.config
+            .permission
+            .rules
+            .push(freedas_core::config::PermissionRule::new(
+                "bash", "echo *", "ask",
+            ));
+        let err = finish(
+            &c,
+            Effect::Ask,
+            ("bash".into(), "echo hi".into()),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionAsked { .. }),
+            "full-access must not upgrade bash Ask to Allow: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_foreground_closes_stdin_and_supports_streaming_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        c.auto = true;
+        c.sandbox = false;
+        c.config.sandbox.mode = "off".into();
+
+        // Foreground `cat` with no arguments exits immediately because stdin is /dev/null.
+        let out = Bash
+            .execute(&json!({ "command": "cat", "timeout_ms": 2000 }), &c)
+            .await
+            .unwrap();
+        assert_eq!(out.metadata["exit"], 0);
+
+        // Streaming captures live chunks.
+        let chunks: Arc<Mutex<Vec<BashOutputChunk>>> = Arc::default();
+        let chunks_cb = chunks.clone();
+        let sink: BashStreamSink = Arc::new(move |chunk| {
+            chunks_cb.lock().unwrap().push(chunk);
+        });
+        let streamed = Bash
+            .execute_streaming(
+                &json!({ "command": "printf 'out1\\n'; printf 'err1\\n' >&2" }),
+                &c,
+                None,
+                Some(sink),
+            )
+            .await
+            .unwrap();
+        assert_eq!(streamed.metadata["exit"], 0);
+        {
+            let collected = chunks.lock().unwrap();
+            assert!(
+                collected
+                    .iter()
+                    .any(|ch| matches!(ch, BashOutputChunk::Stdout(s) if s.contains("out1"))),
+                "{collected:?}"
+            );
+            assert!(
+                collected
+                    .iter()
+                    .any(|ch| matches!(ch, BashOutputChunk::Stderr(s) if s.contains("err1"))),
+                "{collected:?}"
+            );
+        }
+
+        // CancellationToken aborts a running command cleanly.
+        let tok = tokio_util::sync::CancellationToken::new();
+        let tok2 = tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            tok2.cancel();
+        });
+        let err = Bash
+            .execute_streaming(
+                &json!({ "command": "sleep 10", "timeout_ms": 10_000 }),
+                &c,
+                Some(tok),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FreedasError::Cancelled), "{err:?}");
     }
 }

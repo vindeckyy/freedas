@@ -1807,7 +1807,12 @@ fn open_picker(
             );
             picker.variants = models
                 .iter()
-                .map(|m| (m.full_id(), m.variants.clone()))
+                .map(|m| {
+                    (
+                        m.full_id(),
+                        m.variants.iter().map(|v| v.to_string()).collect(),
+                    )
+                })
                 .collect();
             picker.active = active_model.or(cfg.model.as_deref()).map(str::to_string);
             picker
@@ -3936,7 +3941,8 @@ fn event_loop(
     let mut vim_normal = false;
     let mut vim_pending_d = false;
     let mut session_goal: Option<String> = None;
-    let steer_queue: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let steer_queue: Arc<Mutex<VecDeque<freedas_session::SteerMessage>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
     // Whether the completion list was drawn last frame: a list that cannot
     // be drawn must not own the keys.
     let mut completion_visible = false;
@@ -3980,6 +3986,7 @@ fn event_loop(
         context_pct = context_used_pct(&db, Some(sid.as_str()));
         tail_mark = transcript.len();
     }
+    db.shrink_memory();
 
     // One background run at a time. The worker streams text deltas into
     // `live_text` and markers into `live_events`; the UI keeps drawing.
@@ -7171,15 +7178,33 @@ fn event_loop(
                                     }
                                     // Live mid-turn steering: injected at the next step boundary.
                                     let raw = composer.take_trimmed();
-                                    let (steered, _) = finalize_submission(
+                                    let (steered, steered_images) = finalize_submission(
                                         &raw,
                                         &mut large_pastes,
                                         &mut attached_images,
                                     );
-                                    steer_queue.lock().unwrap().push_back(steered.clone());
-                                    transcript.push(format!(
-                                        "· steer queued (applied next step): {steered}"
-                                    ));
+                                    if !steered.is_empty() || !steered_images.is_empty() {
+                                        steer_queue.lock().unwrap().push_back(
+                                            freedas_session::SteerMessage {
+                                                text: steered.clone(),
+                                                images: Vec::new(),
+                                                image_paths: steered_images.clone(),
+                                            },
+                                        );
+                                        let note = if steered.is_empty() {
+                                            format!("[{} image(s)]", steered_images.len())
+                                        } else if steered_images.is_empty() {
+                                            steered
+                                        } else {
+                                            format!(
+                                                "{steered} [+{} image(s)]",
+                                                steered_images.len()
+                                            )
+                                        };
+                                        transcript.push(format!(
+                                            "· steer queued (applied next step): {note}"
+                                        ));
+                                    }
                                     continue;
                                 }
                             }
@@ -12047,7 +12072,7 @@ mod keymap_tests {
 
         // Custom catalog subset: active `max` on a model supporting only `["low", "high"]` clears.
         let mut custom_target = second_with_variant.clone();
-        custom_target.variants = vec!["low".into(), "high".into()];
+        custom_target.variants = std::borrow::Cow::Owned(vec!["low".into(), "high".into()]);
         let custom_catalog = vec![custom_target.clone()];
         let (next_cfg, next_layers) =
             save_setting_with(&paths, &load_opts, "variant", serde_json::json!("max")).unwrap();

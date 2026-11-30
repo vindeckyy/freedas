@@ -76,7 +76,6 @@ const SYSTEM_READ_PATHS: &[&str] = &[
     "/etc",
     "/private/etc",
     "/dev",
-    "/private/var/folders",
     "/tmp",
     "/private/tmp",
 ];
@@ -279,16 +278,89 @@ fn git_user_read_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
     git_user_read_paths_from(home.as_deref())
 }
 
+fn user_darwin_folder() -> Option<PathBuf> {
+    let tmp = std::env::temp_dir();
+    let canon = std::fs::canonicalize(&tmp).unwrap_or(tmp);
+    let prefix = Path::new("/private/var/folders");
+    let rel = canon.strip_prefix(prefix).ok()?;
+    let mut comps = rel.components();
+    let bucket = comps.next()?;
+    let hash = comps.next()?;
+    Some(prefix.join(bucket).join(hash))
+}
+
+fn push_prot_path(out: &mut Vec<PathBuf>, p: PathBuf) {
+    if !out.contains(&p) {
+        out.push(p.clone());
+    }
+    if let Ok(canon) = std::fs::canonicalize(&p)
+        && !out.contains(&canon)
+    {
+        out.push(canon);
+    }
+}
+
+/// Sensitive repository and agent control paths inside writable roots:
+/// `.git` (plus worktree `gitdir:` target and `commondir`) and `.freedas`
+/// (`hooks`, `agents`, `plugins`).
+fn protected_write_subpaths(write_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in write_roots {
+        let git_path = root.join(".git");
+        push_prot_path(&mut out, git_path.clone());
+        if git_path.is_file()
+            && let Ok(text) = std::fs::read_to_string(&git_path)
+            && let Some(raw) = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("gitdir:").map(str::trim))
+                .filter(|s| !s.is_empty())
+        {
+            let target = Path::new(raw);
+            let resolved = if target.is_relative() {
+                root.join(target)
+            } else {
+                target.to_path_buf()
+            };
+            push_prot_path(&mut out, resolved.clone());
+            let commondir = resolved.join("commondir");
+            if commondir.is_file()
+                && let Ok(common_raw) = std::fs::read_to_string(&commondir)
+            {
+                let trimmed = common_raw.trim();
+                if !trimmed.is_empty() {
+                    let common_p = Path::new(trimmed);
+                    let common_resolved = if common_p.is_relative() {
+                        resolved.join(common_p)
+                    } else {
+                        common_p.to_path_buf()
+                    };
+                    push_prot_path(&mut out, common_resolved);
+                }
+            }
+        }
+        let freedas_dir = root.join(".freedas");
+        push_prot_path(&mut out, freedas_dir.clone());
+        for sub in ["hooks", "agents", "plugins"] {
+            let sub_path = freedas_dir.join(sub);
+            if sub_path.exists() {
+                push_prot_path(&mut out, sub_path);
+            }
+        }
+    }
+    out
+}
+
 /// Generate a macOS sandbox profile.
 ///
-/// Note: `/tmp`, `/private/tmp`, and `/private/var/folders` are shared scratch
-/// on macOS. `sandbox-exec` cannot bind-mount a private tmpfs the way bwrap
-/// does on Linux, so per-run tmp isolation (a fresh dir under a policy write
-/// root exported via `TMPDIR`) is caller-side and out of scope here.
+/// Note: `/tmp` and `/private/tmp` are shared scratch on macOS.
+/// `sandbox-exec` cannot bind-mount a private tmpfs the way bwrap does on
+/// Linux, so per-run tmp isolation (a fresh dir under a policy write root
+/// exported via `TMPDIR`) is caller-side and out of scope here.
 pub fn macos_profile(policy: &SandboxPolicy) -> String {
     let mut s = String::from("(version 1)\n(deny default)\n");
     let toolchains = toolchain_paths();
     let (git_literals, git_subpaths) = git_user_read_paths();
+    let darwin_folder = user_darwin_folder();
     // Stock Rust and Homebrew commands live outside /usr: rustup shims in
     // ~/.cargo and ~/.rustup, `cargo install` binaries in ~/.local/bin,
     // Homebrew formulas under /opt/homebrew/{bin,opt,Cellar} and
@@ -319,6 +391,9 @@ pub fn macos_profile(policy: &SandboxPolicy) -> String {
         for p in SYSTEM_READ_PATHS {
             s.push_str(&format!(" (subpath \"{p}\")"));
         }
+        if let Some(df) = &darwin_folder {
+            s.push_str(&format!(" (subpath \"{}\")", esc(df)));
+        }
         for p in toolchains.iter().chain(git_subpaths.iter()) {
             s.push_str(&format!(" (subpath \"{}\")", esc(p)));
         }
@@ -347,6 +422,7 @@ pub fn macos_profile(policy: &SandboxPolicy) -> String {
             .chain(policy.write.iter())
             .chain(toolchains.iter())
             .chain(git_subpaths.iter())
+            .chain(darwin_folder.iter())
         {
             let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
             for anc in canon.ancestors().chain(p.ancestors()) {
@@ -361,25 +437,57 @@ pub fn macos_profile(policy: &SandboxPolicy) -> String {
     }
     // Host-shared /tmp writes are denied: callers export a per-run TMPDIR
     // (added as a write root) so staged data is not visible cross-run.
-    // /private/var/folders stays writable because DARWIN_USER_TEMP_DIR lives
-    // under it and system APIs need confstr() to keep working. Null devices
-    // remain writable so git and shell redirections (`>/dev/null`) succeed.
+    // Only the user's own Darwin temp/cache bucket under /private/var/folders
+    // (not the shared parent) stays writable when present. Null devices remain
+    // writable so git and shell redirections (`>/dev/null`) succeed.
     s.push_str(
-        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (subpath \"/private/var/folders\")",
+        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\")",
     );
+    if let Some(df) = &darwin_folder {
+        s.push_str(&format!(" (subpath \"{}\")", esc(df)));
+    }
     for p in &policy.write {
         s.push_str(&format!(" (subpath \"{}\")", esc(p)));
     }
     s.push_str(")\n");
-    // Protect `.git` inside writable roots from hook forgery and repo tampering.
-    for p in &policy.write {
-        let git_dir = p.join(".git");
+    // Protect `.git` (including worktree gitdir/commondir) and `.freedas` inside
+    // writable roots using both `(subpath ...)` and `(literal ...)` so neither
+    // existing contents nor first-time `mkdir` / symlink replacement succeeds.
+    for prot in protected_write_subpaths(&policy.write) {
+        let escaped = esc(&prot);
         s.push_str(&format!(
-            "(deny file-write* (subpath \"{}\"))\n",
-            esc(&git_dir)
+            "(deny file-write* (subpath \"{escaped}\"))\n(deny file-write* (literal \"{escaped}\"))\n"
         ));
     }
-    s.push_str("(allow sysctl-read)\n(allow mach-lookup)\n");
+    s.push_str(
+        "(allow sysctl-read \
+         (sysctl-name-prefix \"hw.\") \
+         (sysctl-name-prefix \"kern.\") \
+         (sysctl-name-prefix \"machdep.\") \
+         (sysctl-name-prefix \"vm.\") \
+         (sysctl-name-prefix \"sysctl.\") \
+         (sysctl-name-prefix \"net.routetable.\"))\n",
+    );
+    s.push_str(
+        "(allow mach-lookup \
+         (global-name \"com.apple.system.opendirectoryd.libinfo\") \
+         (global-name \"com.apple.system.logger\") \
+         (global-name \"com.apple.system.notification_center\") \
+         (global-name \"com.apple.CoreServices.coreservicesd\") \
+         (global-name \"com.apple.DiskArbitration.diskarbitrationd\") \
+         (global-name \"com.apple.SecurityServer\") \
+         (global-name \"com.apple.TrustEvaluationAgent\") \
+         (global-name \"com.apple.securityd\") \
+         (global-name \"com.apple.PowerManagement.control\") \
+         (global-name \"com.apple.distributed_notifications@Uv3\")",
+    );
+    if network_allowed(&policy.network) {
+        s.push_str(
+            " (global-name \"com.apple.dnssd.service\") \
+             (global-name \"com.apple.SystemConfiguration.configd\")",
+        );
+    }
+    s.push_str(")\n");
     if network_allowed(&policy.network) {
         s.push_str("(allow network*)\n");
     } else {
@@ -506,14 +614,14 @@ fn bwrap_command_with(
         out.push(p.to_string_lossy().to_string());
         out.push(p.to_string_lossy().to_string());
     }
-    // Protect `.git` inside all writable roots after binding them so a later
-    // overlapping writable root cannot re-expose an earlier `.git` directory.
-    for p in &policy.write {
-        let git_dir = p.join(".git");
-        if git_dir.exists() {
+    // Protect `.git` (including worktree gitdir/commondir) and `.freedas`
+    // inside all writable roots after binding them so a later overlapping
+    // writable root cannot re-expose an earlier protected directory.
+    for prot in protected_write_subpaths(&policy.write) {
+        if prot.exists() {
             out.push("--ro-bind".to_string());
-            out.push(git_dir.to_string_lossy().to_string());
-            out.push(git_dir.to_string_lossy().to_string());
+            out.push(prot.to_string_lossy().to_string());
+            out.push(prot.to_string_lossy().to_string());
         }
     }
     if let Some(cwd) = &policy.cwd {
@@ -1516,6 +1624,119 @@ mod tests {
                 "unexpected cargo stdout: {}",
                 String::from_utf8_lossy(&out_cargo.stdout)
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_profile_narrows_var_folders_sysctl_and_mach_lookup() {
+        let p = macos_profile(&policy("deny"));
+        assert!(!p.contains("(subpath \"/private/var/folders\")"), "{p}");
+        assert!(!p.contains("(allow sysctl-read)\n"), "{p}");
+        assert!(!p.contains("(allow mach-lookup)\n"), "{p}");
+        assert!(p.contains("(sysctl-name-prefix \"hw.\")"), "{p}");
+        assert!(
+            p.contains("(global-name \"com.apple.system.opendirectoryd.libinfo\")"),
+            "{p}"
+        );
+        assert!(!p.contains("com.apple.dnssd.service"), "{p}");
+
+        let p_net = macos_profile(&policy("allow"));
+        assert!(p_net.contains("com.apple.dnssd.service"), "{p_net}");
+    }
+
+    #[test]
+    fn sandbox_protects_dot_freedas_and_worktree_gitfile_targets() {
+        let dir = std::env::temp_dir().join(format!("freedas-sbx-prot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let main_git = dir.join("main/.git/worktrees/wt1");
+        std::fs::create_dir_all(&main_git).unwrap();
+        std::fs::write(main_git.join("commondir"), "../..\n").unwrap();
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(wt.join(".freedas/hooks")).unwrap();
+        let main_git_canon = main_git.canonicalize().unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", main_git_canon.display()),
+        )
+        .unwrap();
+
+        let wt_canon = wt.canonicalize().unwrap();
+        let pol = SandboxPolicy::for_mode("workspace-write", &wt_canon, &[], "deny", 5000).unwrap();
+        let sbpl = macos_profile(&pol);
+        for expected in [
+            wt_canon.join(".git"),
+            wt_canon.join(".freedas"),
+            wt_canon.join(".freedas/hooks"),
+            main_git_canon.clone(),
+            dir.canonicalize().unwrap().join("main/.git"),
+        ] {
+            let es = esc(&expected);
+            assert!(
+                sbpl.contains(&format!("(deny file-write* (subpath \"{es}\"))")),
+                "missing subpath deny for {es}:\n{sbpl}"
+            );
+            assert!(
+                sbpl.contains(&format!("(deny file-write* (literal \"{es}\"))")),
+                "missing literal deny for {es}:\n{sbpl}"
+            );
+        }
+
+        let bwrap = bwrap_command_with(&pol, "/bin/bash", &[], None, None, None);
+        let has_ro_bind = |p: &Path| {
+            let s = p.to_string_lossy().to_string();
+            bwrap
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == s && w[2] == s)
+        };
+        assert!(has_ro_bind(&wt_canon.join(".git")), "{bwrap:?}");
+        assert!(has_ro_bind(&wt_canon.join(".freedas")), "{bwrap:?}");
+        assert!(has_ro_bind(&main_git_canon), "{bwrap:?}");
+
+        #[cfg(target_os = "macos")]
+        if which("sandbox-exec").is_some() {
+            // Also verify non-existent `.git` / `.freedas` cannot be created by `mkdir` inside seatbelt.
+            let fresh = dir.join("fresh");
+            std::fs::create_dir_all(&fresh).unwrap();
+            let fresh_canon = fresh.canonicalize().unwrap();
+            let fresh_pol =
+                SandboxPolicy::for_mode("workspace-write", &fresh_canon, &[], "deny", 5000)
+                    .unwrap();
+            for sub in [".git", ".freedas"] {
+                let target = fresh_canon.join(sub);
+                let wrapped = wrap_command(
+                    &fresh_pol,
+                    "/bin/sh",
+                    &["-c", &format!("mkdir '{}'", target.display())],
+                )
+                .unwrap();
+                let st = std::process::Command::new(&wrapped[0])
+                    .args(&wrapped[1..])
+                    .current_dir(&fresh_canon)
+                    .status()
+                    .unwrap();
+                assert!(!st.success(), "mkdir {sub} must be denied by seatbelt");
+                assert!(!target.exists());
+            }
+
+            // And verify `.freedas/hooks/pre.sh` + worktree `gitdir` cannot be written.
+            let hook_file = wt_canon.join(".freedas/hooks/pre.sh");
+            let wt_target_file = main_git_canon.join("pwn");
+            for bad in [&hook_file, &wt_target_file] {
+                let wrapped = wrap_command(
+                    &pol,
+                    "/bin/sh",
+                    &["-c", &format!("echo x > '{}'", bad.display())],
+                )
+                .unwrap();
+                let st = std::process::Command::new(&wrapped[0])
+                    .args(&wrapped[1..])
+                    .current_dir(&wt_canon)
+                    .status()
+                    .unwrap();
+                assert!(!st.success(), "write to {} must be denied", bad.display());
+                assert!(!bad.exists());
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

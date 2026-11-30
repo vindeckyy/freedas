@@ -5,6 +5,7 @@
 //! perform zero network calls so TUI, CLI, server, and session share one source
 //! of truth without affecting startup latency or RSS.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -338,25 +339,25 @@ fn active_auth_status_from_maps(
     }
 
     // Build candidate provider set from core providers, OAuth roster, creds, oauth, and custom cfg.
-    let mut candidates: BTreeSet<String> = known_provider_ids()
+    let mut candidates: BTreeSet<Cow<'static, str>> = known_provider_ids()
         .into_iter()
-        .map(str::to_string)
+        .map(Cow::Borrowed)
         .collect();
     for p in oauth_providers() {
-        candidates.insert(normalize_provider_id(p.id).to_string());
+        candidates.insert(Cow::Borrowed(normalize_provider_id(p.id)));
     }
     for k in creds.keys() {
         let custom_has = config.is_some_and(|c| c.providers.contains_key(k));
         if custom_has || !is_auxiliary_credential_key(k) {
-            candidates.insert(normalize_provider_id(k).to_string());
+            candidates.insert(Cow::Owned(normalize_provider_id(k).to_string()));
         }
     }
     for k in oauth_map.keys() {
-        candidates.insert(normalize_provider_id(k).to_string());
+        candidates.insert(Cow::Owned(normalize_provider_id(k).to_string()));
     }
     if let Some(cfg) = config {
         for k in cfg.providers.keys() {
-            candidates.insert(k.clone());
+            candidates.insert(Cow::Owned(k.clone()));
         }
     }
 
@@ -624,6 +625,31 @@ pub fn provider_login_methods(provider: &str) -> Vec<LoginMethodInfo> {
         }
     }
     out
+}
+
+/// Zero-allocation summary of available login method kinds for `provider`.
+pub fn provider_login_method_summary(provider: &str) -> &'static str {
+    let canonical = normalize_provider_id(provider.trim());
+    match canonical {
+        "openai" => "API key · OAuth browser · device code",
+        "openai-codex" => "OAuth browser · device code · API key",
+        "anthropic" => "API key · OAuth browser",
+        "freedas" => "device code · API key",
+        _ => match crate::oauth::find_provider(canonical).map(|d| &d.login) {
+            Some(crate::oauth::LoginKind::ApiKey(_)) => {
+                if is_local_no_auth_provider(canonical) {
+                    "local endpoint"
+                } else {
+                    "API key"
+                }
+            }
+            Some(crate::oauth::LoginKind::OAuthCode(_) | crate::oauth::LoginKind::Custom(_)) => {
+                "OAuth browser"
+            }
+            Some(crate::oauth::LoginKind::DeviceCode(_)) => "device code",
+            None => "API key",
+        },
+    }
 }
 
 /// Build the configured model catalog synchronously without any network calls.

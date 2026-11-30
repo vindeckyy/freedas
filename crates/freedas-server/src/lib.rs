@@ -61,7 +61,7 @@ fn ensure_idle(s: &AppState, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-type SteerQueue = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+type SteerQueue = Arc<std::sync::Mutex<std::collections::VecDeque<freedas_session::SteerMessage>>>;
 type SteerMap = Arc<std::sync::Mutex<std::collections::HashMap<String, SteerQueue>>>;
 
 #[derive(Clone)]
@@ -1083,7 +1083,7 @@ async fn steer_session(
         if guard.len() >= 32 {
             return Err(conflict("steer queue is full"));
         }
-        guard.push_back(msg.clone());
+        guard.push_back(freedas_session::SteerMessage::new(msg.clone()));
     }
     s.emit(json!({"type": "session.steered", "sessionID": id, "text": msg}));
     Ok(Json(json!({"ok": true, "sessionID": id, "queued": true})))
@@ -3241,7 +3241,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(steered["queued"], true);
         assert_eq!(
-            queue.lock().unwrap().pop_front().as_deref(),
+            queue.lock().unwrap().pop_front().map(|m| m.text).as_deref(),
             Some("focus on tests")
         );
 
@@ -4090,15 +4090,15 @@ async fn list_models(State(s): State<AppState>, Query(q): Query<ModelQuery>) -> 
         Some(&s.paths.home),
         Some(&cfg),
     );
-    let configured_ids: std::collections::HashSet<(String, String)> = configured
+    let configured_ids: std::collections::HashSet<(&str, &str)> = configured
         .iter()
-        .map(|m| (m.provider.clone(), m.id.clone()))
+        .map(|m| (m.provider.as_ref(), m.id.as_ref()))
         .collect();
     let mut out: Vec<Value> = configured.iter().map(|m| model_entry(m, true)).collect();
     if q.configured != Some(true) {
         for m in freedas_catalog::builtin() {
             if cfg.provider_enabled(&m.provider)
-                && !configured_ids.contains(&(m.provider.clone(), m.id.clone()))
+                && !configured_ids.contains(&(m.provider.as_ref(), m.id.as_ref()))
             {
                 out.push(model_entry(m, false));
             }

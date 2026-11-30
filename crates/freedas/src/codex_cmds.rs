@@ -701,13 +701,11 @@ pub fn run_execpolicy_check(
     Ok(0)
 }
 
-/// Inspect or dry-run configured lifecycle hooks (`freedas hooks`).
-pub async fn run_hooks_cmd(
+/// Synchronous `freedas hooks` path for non-`test` actions (list / invalid action).
+pub fn run_hooks_sync(
     paths: &Paths,
     cfg: &Config,
     action: &str,
-    event: Option<&str>,
-    target: Option<&str>,
     json_out: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let reg = freedas_session::hooks::HookRegistry::load(
@@ -746,26 +744,6 @@ pub async fn run_hooks_cmd(
             }
             Ok(0)
         }
-        "test" => {
-            let ev = event.ok_or("freedas hooks test <EVENT> requires an event name")?;
-            let out = reg
-                .run(
-                    ev,
-                    target,
-                    "ses_hook_test",
-                    &paths.project_root,
-                    serde_json::json!({"dry_run": true, "target": target}),
-                )
-                .await;
-            println!(
-                "event={ev} blocked={} stop={} reason={} context={}",
-                out.blocked,
-                out.stop,
-                out.reason.as_deref().unwrap_or("none"),
-                out.additional_context.join(" | ")
-            );
-            Ok(if out.blocked { 3 } else { 0 })
-        }
         other => {
             eprintln!("freedas hooks: unknown action `{other}` (expected list or test)");
             Ok(2)
@@ -773,8 +751,46 @@ pub async fn run_hooks_cmd(
     }
 }
 
-/// Resolve a shell completion script, decompressing pre-built gzip bytes for
-/// the default `freedas` binary name and generating dynamically otherwise.
+/// Inspect or dry-run configured lifecycle hooks (`freedas hooks`).
+pub async fn run_hooks_cmd(
+    paths: &Paths,
+    cfg: &Config,
+    action: &str,
+    event: Option<&str>,
+    target: Option<&str>,
+    json_out: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if action != "test" {
+        return run_hooks_sync(paths, cfg, action, json_out);
+    }
+    let reg = freedas_session::hooks::HookRegistry::load(
+        &paths.config_dir,
+        &paths.project_root,
+        cfg.trust_project_code,
+        cfg.hooks_enabled,
+    );
+    let ev = event.ok_or("freedas hooks test <EVENT> requires an event name")?;
+    let out = reg
+        .run(
+            ev,
+            target,
+            "ses_hook_test",
+            &paths.project_root,
+            serde_json::json!({"dry_run": true, "target": target}),
+        )
+        .await;
+    println!(
+        "event={ev} blocked={} stop={} reason={} context={}",
+        out.blocked,
+        out.stop,
+        out.reason.as_deref().unwrap_or("none"),
+        out.additional_context.join(" | ")
+    );
+    Ok(if out.blocked { 3 } else { 0 })
+}
+
+/// Resolve a shell completion script for tests.
+#[cfg(test)]
 pub(crate) fn resolve_completion_script(
     shell: &str,
     bin_names: &[String],
@@ -799,15 +815,37 @@ pub(crate) fn resolve_completion_script(
     crate::completion::generate(&cmd, shell, &bins)
 }
 
-/// Generate shell completion scripts (using static gzipped scripts for default
-/// `freedas` and dynamic Clap introspection for custom `--bin-name` values).
+/// Generate shell completion scripts (streaming static gzipped bytes directly
+/// for default `freedas` and generating dynamically for custom `--bin-name`).
 pub fn run_completion(
     shell: &str,
     bin_names: &[String],
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    match resolve_completion_script(shell, bin_names) {
+    let custom: Vec<&str> = bin_names
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let bins = if custom.is_empty() {
+        vec!["freedas"]
+    } else {
+        custom
+    };
+    if bins.as_slice() == ["freedas"]
+        && let Some(gz) = crate::static_completion_gz_for(shell)
+    {
+        crate::write_static_completion(gz)?;
+        return Ok(0);
+    }
+    let cmd = crate::Cli::command();
+    match crate::completion::generate(&cmd, shell, &bins) {
         Ok(script) => {
-            print!("{script}");
+            use std::io::Write;
+            let stdout = std::io::stdout();
+            let mut writer = std::io::BufWriter::new(stdout.lock());
+            writer.write_all(script.as_bytes())?;
+            writer.flush()?;
             Ok(0)
         }
         Err(msg) => {

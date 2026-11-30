@@ -269,7 +269,9 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "cache_size", -512)?;
         migrate(&mut conn)?;
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
         #[cfg(unix)]
         {
             // Tighten the db file and WAL sidecars after WAL mode creates
@@ -299,11 +301,18 @@ impl Db {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "cache_size", -512)?;
         migrate(&mut conn)?;
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
         Ok(Self {
             conn: Mutex::new(conn),
             prompt_history_ready: AtomicBool::new(false),
         })
+    }
+
+    /// Release spare SQLite page-cache memory back to the allocator.
+    pub fn shrink_memory(&self) {
+        let _ = self.lock().execute_batch("PRAGMA shrink_memory;");
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -2078,6 +2087,8 @@ pub struct SessionSummary {
     pub status: String,
     pub cwd: String,
     pub project_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
     pub model: Option<String>,
     pub model_provider: Option<String>,
     pub model_id: Option<String>,
@@ -3180,5 +3191,29 @@ mod tests {
         let rows = db2.search_prompt_history("hello", 10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].prompt_text, "hello world");
+    }
+
+    #[test]
+    fn session_git_branch_and_cross_db_fork_work() {
+        let src = Db::memory().unwrap();
+        let pid = src.ensure_project(Path::new("/tmp/proj-a")).unwrap();
+        let sid = src.create_session(&pid, "build", "work", None).unwrap();
+        let um = src
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        src.add_part(&sid, &um, 0, "text", &serde_json::json!({"text": "hello"}))
+            .unwrap();
+        assert!(src.set_session_git_branch(&sid, "feat/wave9").unwrap());
+
+        let summary = src.get_session_any_project(&sid).unwrap().unwrap();
+        assert_eq!(summary.git_branch.as_deref(), Some("feat/wave9"));
+
+        let dst = Db::memory().unwrap();
+        let dst_pid = dst.ensure_project(Path::new("/tmp/proj-b")).unwrap();
+        let forked = src.fork_session_to(&dst, &dst_pid, &sid, None).unwrap();
+        let f_summary = dst.get_session_any_project(&forked).unwrap().unwrap();
+        assert_eq!(f_summary.git_branch.as_deref(), Some("feat/wave9"));
+        assert_eq!(dst.list_messages(&forked).unwrap().len(), 1);
+        dst.shrink_memory();
     }
 }

@@ -27,17 +27,16 @@ impl Tool for PatchTool {
         "patch"
     }
     fn description(&self) -> &str {
-        "Apply a unified diff atomically (dry-run first)"
+        "Apply a unified diff"
     }
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
                 "diff": {"type": "string"},
-                "path": {"type": "string", "description": "target file"}
+                "path": {"type": "string"}
             },
-            "required": ["diff"],
-            "additionalProperties": false
+            "required": ["diff"]
         })
     }
     fn permission_action(&self) -> &str {
@@ -128,16 +127,15 @@ impl Tool for ApplyPatchTool {
         "apply_patch"
     }
     fn description(&self) -> &str {
-        "Apply a Codex-style patch atomically"
+        "Apply a patch"
     }
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "patch": {"type": "string", "description": "*** Begin Patch ... *** End Patch"}
+                "patch": {"type": "string", "description": "*** Begin Patch...End Patch"}
             },
-            "required": ["patch"],
-            "additionalProperties": false
+            "required": ["patch"]
         })
     }
     fn permission_action(&self) -> &str {
@@ -418,12 +416,17 @@ async fn apply_via_patch_bin(
     // fallback below runs only after an explicit approval.
     let wrap = |args: &[String]| -> Result<Vec<String>> {
         let opted_out = freedas_sandbox::opted_out();
-        if !ctx.sandbox || opted_out {
+        let full_access = matches!(
+            ctx.config.sandbox.policy.as_str(),
+            "full-access" | "danger-full-access"
+        );
+        if !ctx.sandbox || opted_out || full_access {
             // `!ctx.sandbox` while sandboxing was configured means no working
             // backend; refuse headless rather than run bare.
             if !ctx.sandbox
                 && !opted_out
                 && ctx.config.sandbox.mode != "off"
+                && !full_access
                 && ctx.approver.is_none()
             {
                 return Err(FreedasError::SandboxUnavailable(
@@ -432,16 +435,8 @@ async fn apply_via_patch_bin(
             }
             return Ok(args.to_vec());
         }
-        let root = ctx.project_root.clone();
-        let policy = freedas_sandbox::SandboxPolicy {
-            read: vec![root.clone()],
-            write: vec![root.clone()],
-            network: "deny".to_string(),
-            env_allowlist: Vec::new(),
-            timeout_ms: 60_000,
-            cwd: Some(root),
-            allow_all_reads: false,
-        };
+        let policy =
+            crate::build_sandbox_policy(ctx, &ctx.project_root, "deny", 60_000, false, &[]);
         let prog = args[0].clone();
         let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
         match freedas_sandbox::wrap_command(&policy, &prog, &rest) {
@@ -1694,6 +1689,36 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("a.txt")).unwrap(),
             "one\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_tool_builds_policy_with_relative_writable_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let proj = root.join("proj");
+        let extra = root.join("extra");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
+        let mut c = ctx(&proj);
+        c.config.sandbox.writable_roots = vec!["../extra".into()];
+        let pol = crate::build_sandbox_policy(&c, &proj, "deny", 60_000, false, &[]);
+        assert!(pol.write.contains(&proj), "{:?}", pol.write);
+        assert!(pol.write.contains(&extra), "{:?}", pol.write);
+
+        // `PatchTool` honors `writable_roots` when targeting `../extra/file.txt` if auto=true.
+        c.auto = true;
+        std::fs::write(extra.join("f.txt"), "old\n").unwrap();
+        let diff = "--- a/../extra/f.txt\n+++ b/../extra/f.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        let out = PatchTool
+            .execute(&json!({ "diff": diff }), &c)
+            .await
+            .unwrap();
+        assert!(out.content.contains("patch") || !out.content.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(extra.join("f.txt")).unwrap(),
+            "new\n"
         );
     }
 }

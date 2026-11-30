@@ -31,8 +31,7 @@ pub(crate) fn resource_tool_schemas(servers: &[&str]) -> Vec<ToolSchema> {
                 "properties": {
                     "server": server_prop,
                     "cursor": {"type": "string", "description": "Pagination cursor from a previous call (requires `server`)"}
-                },
-                "additionalProperties": false
+                }
             }),
         },
         ToolSchema {
@@ -45,8 +44,7 @@ pub(crate) fn resource_tool_schemas(servers: &[&str]) -> Vec<ToolSchema> {
                 "properties": {
                     "server": server_prop,
                     "cursor": {"type": "string", "description": "Pagination cursor from a previous call (requires `server`)"}
-                },
-                "additionalProperties": false
+                }
             }),
         },
         ToolSchema {
@@ -58,8 +56,7 @@ pub(crate) fn resource_tool_schemas(servers: &[&str]) -> Vec<ToolSchema> {
                     "server": server_prop,
                     "uri": {"type": "string", "description": "Resource URI as returned by list_mcp_resources"}
                 },
-                "required": ["server", "uri"],
-                "additionalProperties": false
+                "required": ["server", "uri"]
             }),
         },
     ]

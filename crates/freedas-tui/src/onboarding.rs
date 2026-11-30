@@ -1,5 +1,7 @@
 //! Startup directory trust prompt, resume CWD mismatch chooser, and `/login` picker.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -8,7 +10,7 @@ use freedas_core::config::{Config, is_project_trust_decided, set_project_trusted
 use freedas_core::paths::Paths;
 use freedas_provider::{
     ActiveAuthStatus, LoginMethodInfo, LoginMethodKind, ProviderAuthStatus, active_auth_status,
-    known_provider_ids, provider_login_methods,
+    known_provider_ids, provider_login_method_summary, provider_login_methods,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -656,15 +658,20 @@ pub(crate) fn login_method_kind_label(kind: LoginMethodKind) -> &'static str {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoginProviderEntry {
-    pub id: String,
+    pub id: Cow<'static, str>,
     pub active: bool,
     pub expired: bool,
     pub enabled: bool,
     pub status_detail: Option<String>,
-    pub methods: Vec<LoginMethodInfo>,
+    methods: OnceCell<Vec<LoginMethodInfo>>,
 }
 
 impl LoginProviderEntry {
+    pub(crate) fn methods(&self) -> &[LoginMethodInfo] {
+        self.methods
+            .get_or_init(|| provider_login_methods(&self.id))
+    }
+
     pub(crate) fn status_badge(&self) -> &'static str {
         if !self.enabled {
             "disabled"
@@ -677,15 +684,8 @@ impl LoginProviderEntry {
         }
     }
 
-    pub(crate) fn methods_summary(&self) -> String {
-        let mut kinds = Vec::new();
-        for m in &self.methods {
-            let label = login_method_kind_label(m.kind);
-            if !kinds.contains(&label) {
-                kinds.push(label);
-            }
-        }
-        kinds.join(" · ")
+    pub(crate) fn methods_summary(&self) -> &'static str {
+        provider_login_method_summary(&self.id)
     }
 }
 
@@ -733,39 +733,39 @@ impl LoginPickerState {
         onboarding: bool,
     ) -> Self {
         let mut entries = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeSet<Cow<'static, str>> = BTreeSet::new();
 
-        let build_entry = |id: &str, auth: Option<&ProviderAuthStatus>| -> LoginProviderEntry {
-            let methods = provider_login_methods(id);
-            match auth {
-                Some(a) => LoginProviderEntry {
-                    id: id.to_string(),
-                    active: a.enabled && !a.expired,
-                    expired: a.expired,
-                    enabled: a.enabled,
-                    status_detail: (!a.detail.is_empty()).then(|| a.detail.clone()),
-                    methods,
-                },
-                None => LoginProviderEntry {
-                    id: id.to_string(),
-                    active: false,
-                    expired: false,
-                    enabled: cfg.is_none_or(|c| c.provider_enabled(id)),
-                    status_detail: None,
-                    methods,
-                },
-            }
-        };
+        let build_entry =
+            |id: Cow<'static, str>, auth: Option<&ProviderAuthStatus>| -> LoginProviderEntry {
+                match auth {
+                    Some(a) => LoginProviderEntry {
+                        id,
+                        active: a.enabled && !a.expired,
+                        expired: a.expired,
+                        enabled: a.enabled,
+                        status_detail: (!a.detail.is_empty()).then(|| a.detail.clone()),
+                        methods: OnceCell::new(),
+                    },
+                    None => LoginProviderEntry {
+                        active: false,
+                        expired: false,
+                        enabled: cfg.is_none_or(|c| c.provider_enabled(&id)),
+                        status_detail: None,
+                        methods: OnceCell::new(),
+                        id,
+                    },
+                }
+            };
 
         for id in known_provider_ids() {
-            if seen.insert(id.to_string()) {
+            if seen.insert(Cow::Borrowed(id)) {
                 let auth = status.providers.iter().find(|p| p.provider == id);
-                entries.push(build_entry(id, auth));
+                entries.push(build_entry(Cow::Borrowed(id), auth));
             }
         }
         for p in &status.providers {
-            if p.supports_chat && seen.insert(p.provider.clone()) {
-                entries.push(build_entry(&p.provider, Some(p)));
+            if p.supports_chat && seen.insert(Cow::Owned(p.provider.clone())) {
+                entries.push(build_entry(Cow::Owned(p.provider.clone()), Some(p)));
             }
         }
 
@@ -857,12 +857,13 @@ impl LoginPickerState {
                             picks.get(self.selected.min(picks.len().saturating_sub(1)))
                         {
                             let entry = &self.providers[provider_idx];
-                            if entry.methods.len() == 1 {
+                            let methods = entry.methods();
+                            if methods.len() == 1 {
                                 return Some(LoginPickerAction::Selected {
-                                    provider: entry.id.clone(),
-                                    method: entry.methods[0].clone(),
+                                    provider: entry.id.to_string(),
+                                    method: methods[0].clone(),
                                 });
-                            } else if !entry.methods.is_empty() {
+                            } else if !methods.is_empty() {
                                 self.step = LoginStep::SelectMethod {
                                     provider_idx,
                                     highlighted: 0,
@@ -885,7 +886,8 @@ impl LoginPickerState {
                     self.step = LoginStep::SelectProvider;
                     return None;
                 };
-                let len = entry.methods.len();
+                let methods = entry.methods();
+                let len = methods.len();
                 match key.code {
                     KeyCode::Esc | KeyCode::Left | KeyCode::BackTab => {
                         self.step = LoginStep::SelectProvider;
@@ -906,17 +908,17 @@ impl LoginPickerState {
                     }
                     KeyCode::Char(c @ '1'..='9') if !ctrl && !alt => {
                         let idx = (c as usize) - ('1' as usize);
-                        if let Some(method) = entry.methods.get(idx) {
+                        if let Some(method) = methods.get(idx) {
                             return Some(LoginPickerAction::Selected {
-                                provider: entry.id.clone(),
+                                provider: entry.id.to_string(),
                                 method: method.clone(),
                             });
                         }
                     }
                     KeyCode::Enter => {
-                        if let Some(method) = entry.methods.get(highlighted.min(len - 1)) {
+                        if let Some(method) = methods.get(highlighted.min(len - 1)) {
                             return Some(LoginPickerAction::Selected {
-                                provider: entry.id.clone(),
+                                provider: entry.id.to_string(),
                                 method: method.clone(),
                             });
                         }
@@ -1101,8 +1103,9 @@ impl LoginPickerState {
                 lines.push(Line::styled("Choose login method:", style::bold()));
                 lines.push(Line::raw(""));
 
-                let sel = (*highlighted).min(entry.methods.len().saturating_sub(1));
-                for (i, method) in entry.methods.iter().enumerate() {
+                let methods = entry.methods();
+                let sel = (*highlighted).min(methods.len().saturating_sub(1));
+                for (i, method) in methods.iter().enumerate() {
                     let is_sel = i == sel;
                     let marker = if is_sel { "▸ " } else { "  " };
                     let kind_label = login_method_kind_label(method.kind);
@@ -1350,7 +1353,7 @@ mod tests {
             picker.handle_key(key(KeyCode::Char(c)));
         }
         assert_eq!(
-            picker.selected_provider().map(|p| p.id.as_str()),
+            picker.selected_provider().map(|p| p.id.as_ref()),
             Some("openai")
         );
         assert_eq!(picker.handle_key(key(KeyCode::Enter)), None);

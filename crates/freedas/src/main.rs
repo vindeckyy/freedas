@@ -2,7 +2,6 @@ mod cmd;
 mod codex_cmds;
 mod completion;
 
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -98,21 +97,23 @@ pub(crate) struct Cli {
     )]
     pub image: Vec<String>,
     /// Approve permission asks automatically (excludes explicit deny rules)
+    #[arg(long, conflicts_with = "manual")]
+    pub auto: bool,
+    /// Disable all permission approvals and OS sandbox isolation
     #[arg(
-        long,
+        long = "dangerously-bypass-approvals-and-sandbox",
         visible_alias = "yolo",
-        alias = "dangerously-bypass-approvals-and-sandbox",
         conflicts_with = "manual"
     )]
-    pub auto: bool,
+    pub dangerously_bypass_approvals_and_sandbox: bool,
     /// Prompt before every permissioned action
-    #[arg(long, conflicts_with = "auto")]
+    #[arg(long, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox"])]
     pub manual: bool,
 }
 
 #[derive(clap::Args, Debug, Clone)]
 pub(crate) struct ResumeForkArgs {
-    /// Session ID to open (omit to select interactively or use --last)
+    /// Session ID or unique title to open (omit to select interactively or use --last)
     #[arg(value_name = "SESSION_ID")]
     pub session_id: Option<String>,
     /// Select the most recent session without opening the picker
@@ -130,16 +131,26 @@ pub(crate) struct ResumeForkArgs {
     /// Reasoning variant for the model
     #[arg(long)]
     pub variant: Option<String>,
-    /// Approve permission asks automatically
+    /// Image(s) to attach to the initial prompt (png, jpeg, webp, gif)
     #[arg(
-        long,
+        long = "image",
+        short = 'i',
+        value_delimiter = ',',
+        value_name = "FILE"
+    )]
+    pub image: Vec<String>,
+    /// Approve permission asks automatically
+    #[arg(long, conflicts_with = "manual")]
+    pub auto: bool,
+    /// Disable all permission approvals and OS sandbox isolation
+    #[arg(
+        long = "dangerously-bypass-approvals-and-sandbox",
         visible_alias = "yolo",
-        alias = "dangerously-bypass-approvals-and-sandbox",
         conflicts_with = "manual"
     )]
-    pub auto: bool,
+    pub dangerously_bypass_approvals_and_sandbox: bool,
     /// Prompt before every permissioned action
-    #[arg(long, conflicts_with = "auto")]
+    #[arg(long, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox"])]
     pub manual: bool,
     /// Optional prompt to send after opening (reads stdin when `-`)
     #[arg(value_name = "PROMPT")]
@@ -279,16 +290,18 @@ pub(crate) struct RunArgs {
     #[arg(long, global = true, value_name = "VARIANT")]
     pub variant: Option<String>,
     /// Approve permission asks automatically (excludes explicit deny rules)
+    #[arg(long, global = true, conflicts_with = "manual")]
+    pub auto: bool,
+    /// Disable all permission approvals and OS sandbox isolation
     #[arg(
-        long,
-        global = true,
+        long = "dangerously-bypass-approvals-and-sandbox",
         visible_alias = "yolo",
-        alias = "dangerously-bypass-approvals-and-sandbox",
+        global = true,
         conflicts_with = "manual"
     )]
-    pub auto: bool,
+    pub dangerously_bypass_approvals_and_sandbox: bool,
     /// Prompt before every permissioned action
-    #[arg(long, global = true, conflicts_with = "auto")]
+    #[arg(long, global = true, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox"])]
     pub manual: bool,
 }
 
@@ -323,15 +336,17 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "VARIANT")]
         variant: Option<String>,
         /// Approve permission asks automatically (excludes explicit deny rules)
+        #[arg(long, conflicts_with = "manual")]
+        auto: bool,
+        /// Disable all permission approvals and OS sandbox isolation
         #[arg(
-            long,
+            long = "dangerously-bypass-approvals-and-sandbox",
             visible_alias = "yolo",
-            alias = "dangerously-bypass-approvals-and-sandbox",
             conflicts_with = "manual"
         )]
-        auto: bool,
+        dangerously_bypass_approvals_and_sandbox: bool,
         /// Prompt before every permissioned action
-        #[arg(long, conflicts_with = "auto")]
+        #[arg(long, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox"])]
         manual: bool,
     },
     /// Resume a previous interactive session
@@ -974,28 +989,52 @@ Arguments:
   [PROJECT]  Project directory, initial prompt, or `-` to read prompt from stdin
 
 Options:
-  -C, --cd <DIR>                   Working directory override
-  -p, --profile <PROFILE>          Named configuration profile from freedas.jsonc
-      --config <KEY=VALUE>         Inline config override as `key=value` (repeatable, dot-separated paths) [alias: --set]
-  -s, --sandbox <POLICY>           Sandbox filesystem posture: read-only, workspace-write, or full-access
-      --add-dir <DIR>              Extra writable directory for the sandbox (repeatable)
-      --full-auto                  Convenience alias for `--auto --sandbox workspace-write`
-      --no-alt-screen              Disable alternate screen buffer in the TUI (inline viewport)
-      --oss                        Use a local open-weight model server (Ollama or LM Studio)
-      --local-provider <PROVIDER>  Select local open-weight provider (`ollama` or `lmstudio`) [possible values: ollama, lmstudio, lm-studio]
-      --strict-config              Fail when config files or overrides contain unknown keys
-  -c, --continue                   Continue the most recent session in this project
-  -S, --session <ID>               Resume a specific session ID
-      --fork                       Fork the target session before launching the TUI
-      --worktree [<WORKTREE>]      Run inside a git worktree
-      --agent <AGENT>              Primary agent for the session
-  -m, --model <MODEL>              Pin the model as `provider/model`
-      --variant <VARIANT>          Reasoning variant for the model
-  -i, --image <FILE>               Image(s) to attach to the initial prompt (png, jpeg, webp, gif)
-      --auto                       Approve permission asks automatically (excludes explicit deny rules) [alias: --yolo]
-      --manual                     Prompt before every permissioned action
-  -h, --help                       Print help
-  -V, --version                    Print version
+  -C, --cd <DIR>
+          Working directory override
+  -p, --profile <PROFILE>
+          Named configuration profile from freedas.jsonc
+      --config <KEY=VALUE>
+          Inline config override as `key=value` (repeatable, dot-separated paths) [alias: --set]
+  -s, --sandbox <POLICY>
+          Sandbox filesystem posture: read-only, workspace-write, or full-access
+      --add-dir <DIR>
+          Extra writable directory for the sandbox (repeatable)
+      --full-auto
+          Convenience alias for `--auto --sandbox workspace-write`
+      --no-alt-screen
+          Disable alternate screen buffer in the TUI (inline viewport)
+      --oss
+          Use a local open-weight model server (Ollama or LM Studio)
+      --local-provider <PROVIDER>
+          Select local open-weight provider (`ollama` or `lmstudio`) [possible values: ollama, lmstudio, lm-studio]
+      --strict-config
+          Fail when config files or overrides contain unknown keys
+  -c, --continue
+          Continue the most recent session in this project
+  -S, --session <ID>
+          Resume a specific session ID
+      --fork
+          Fork the target session before launching the TUI
+      --worktree [<WORKTREE>]
+          Run inside a git worktree
+      --agent <AGENT>
+          Primary agent for the session
+  -m, --model <MODEL>
+          Pin the model as `provider/model`
+      --variant <VARIANT>
+          Reasoning variant for the model
+  -i, --image <FILE>
+          Image(s) to attach to the initial prompt (png, jpeg, webp, gif)
+      --auto
+          Approve permission asks automatically (excludes explicit deny rules)
+      --dangerously-bypass-approvals-and-sandbox
+          Disable all permission approvals and OS sandbox isolation [alias: --yolo]
+      --manual
+          Prompt before every permissioned action
+  -h, --help
+          Print help
+  -V, --version
+          Print version
 
 Examples:
   freedas                          Start the interactive terminal UI
@@ -1115,7 +1154,10 @@ Options:
           Image(s) to attach to the initial prompt (png, jpeg, webp, gif)
 
       --auto
-          Approve permission asks automatically (excludes explicit deny rules)\n          \n          [alias: --yolo]
+          Approve permission asks automatically (excludes explicit deny rules)
+
+      --dangerously-bypass-approvals-and-sandbox
+          Disable all permission approvals and OS sandbox isolation\n          \n          [alias: --yolo]
 
       --manual
           Prompt before every permissioned action
@@ -1184,11 +1226,22 @@ const ROOT_SUBCOMMANDS: &[&str] = &[
 ];
 
 enum FastPath {
-    Print(Cow<'static, str>),
+    Print(&'static str),
+    PrintGz(&'static [u8]),
     Cli(Box<Cli>),
     Fallback,
 }
 
+pub(crate) fn write_static_completion(gz: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut writer = std::io::BufWriter::new(stdout.lock());
+    let mut decoder = flate2::read::GzDecoder::new(gz);
+    std::io::copy(&mut decoder, &mut writer)?;
+    writer.flush()
+}
+
+#[cfg(test)]
 fn decompress_static_completion(gz: &[u8]) -> String {
     use std::io::Read;
     let mut decoder = flate2::read::GzDecoder::new(gz);
@@ -1199,7 +1252,7 @@ fn decompress_static_completion(gz: &[u8]) -> String {
     out
 }
 
-fn static_completion_gz_for(shell: &str) -> Option<&'static [u8]> {
+pub(crate) fn static_completion_gz_for(shell: &str) -> Option<&'static [u8]> {
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Some(STATIC_COMPLETION_BASH_GZ),
         "zsh" => Some(STATIC_COMPLETION_ZSH_GZ),
@@ -1210,6 +1263,7 @@ fn static_completion_gz_for(shell: &str) -> Option<&'static [u8]> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn static_completion_for(shell: &str) -> Option<String> {
     static_completion_gz_for(shell).map(decompress_static_completion)
 }
@@ -1224,15 +1278,13 @@ fn try_fast_path(mut args: impl Iterator<Item = std::ffi::OsString>) -> FastPath
     };
     if s == "completion" {
         let Some(arg2) = args.next() else {
-            return FastPath::Print(Cow::Owned(decompress_static_completion(
-                STATIC_COMPLETION_BASH_GZ,
-            )));
+            return FastPath::PrintGz(STATIC_COMPLETION_BASH_GZ);
         };
         if args.next().is_some() {
             return FastPath::Fallback;
         }
-        return match arg2.to_str().and_then(static_completion_for) {
-            Some(script) => FastPath::Print(Cow::Owned(script)),
+        return match arg2.to_str().and_then(static_completion_gz_for) {
+            Some(gz) => FastPath::PrintGz(gz),
             None => FastPath::Fallback,
         };
     }
@@ -1240,9 +1292,9 @@ fn try_fast_path(mut args: impl Iterator<Item = std::ffi::OsString>) -> FastPath
         return FastPath::Fallback;
     }
     match s {
-        "--version" | "-V" => FastPath::Print(Cow::Borrowed(STATIC_VERSION)),
-        "-h" | "help" => FastPath::Print(Cow::Borrowed(STATIC_ROOT_HELP_SHORT)),
-        "--help" => FastPath::Print(Cow::Borrowed(STATIC_ROOT_HELP_LONG)),
+        "--version" | "-V" => FastPath::Print(STATIC_VERSION),
+        "-h" | "help" => FastPath::Print(STATIC_ROOT_HELP_SHORT),
+        "--help" => FastPath::Print(STATIC_ROOT_HELP_LONG),
         "-" => FastPath::Cli(Box::new(Cli {
             project: Some("-".to_string()),
             ..Cli::default()
@@ -1268,6 +1320,13 @@ fn main() {
     let cli = match try_fast_path(std::env::args_os()) {
         FastPath::Print(text) => {
             print!("{text}");
+            return;
+        }
+        FastPath::PrintGz(gz) => {
+            if let Err(e) = write_static_completion(gz) {
+                eprintln!("freedas completion: {e}");
+                std::process::exit(1);
+            }
             return;
         }
         FastPath::Cli(cli) => *cli,
@@ -1305,7 +1364,7 @@ fn main() {
         }
     };
 
-    if let Some(res) = cmd::try_run_tui_sync(&cli, project_root.clone(), root_prompt.clone()) {
+    if let Some(res) = cmd::try_run_cli_sync(&cli, project_root.clone(), root_prompt.clone()) {
         match res {
             Ok(0) => return,
             Ok(code) => std::process::exit(code),
@@ -1399,7 +1458,7 @@ mod tests {
                         .into_iter()
                         .map(std::ffi::OsString::from)
                 ),
-                FastPath::Fallback | FastPath::Print(_)
+                FastPath::Fallback | FastPath::Print(_) | FastPath::PrintGz(_)
             ));
         }
 
@@ -1513,21 +1572,20 @@ mod tests {
                         .into_iter()
                         .map(std::ffi::OsString::from)
                 ),
-                FastPath::Print(text) if text == static_script
+                FastPath::PrintGz(gz) if gz == gz_bytes
             ));
             assert_eq!(
                 codex_cmds::resolve_completion_script(shell, &[]).unwrap(),
                 static_script
             );
         }
-        let bash_static = decompress_static_completion(STATIC_COMPLETION_BASH_GZ);
         assert!(matches!(
             try_fast_path(
                 ["freedas", "completion"]
                     .into_iter()
                     .map(std::ffi::OsString::from)
             ),
-            FastPath::Print(text) if text == bash_static
+            FastPath::PrintGz(gz) if gz == STATIC_COMPLETION_BASH_GZ
         ));
         assert_eq!(
             codex_cmds::resolve_completion_script("zsh", &["freedas".to_string()]).unwrap(),

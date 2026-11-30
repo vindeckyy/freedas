@@ -3,17 +3,24 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "worker")]
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "worker")]
 use sha2::Sha256;
 
+#[cfg(feature = "worker")]
 pub mod github;
 
+#[cfg(feature = "worker")]
 pub use github::{
     GithubApp, create_check_run, installation_token, post_review, request_reviewers,
     should_approve, submit_approval,
 };
 
+const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+
+#[cfg(feature = "worker")]
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +48,7 @@ pub struct ReviewResult {
 /// An empty secret never verifies: HMAC accepts an empty key, which would let a
 /// forged signature pass. Callers must enforce one-time delivery IDs —
 /// GitHub signs no timestamp, so a valid signature alone permits replay.
+#[cfg(feature = "worker")]
 pub fn verify_webhook(body: &[u8], signature_header: &str, secret: &str) -> bool {
     if secret.is_empty() {
         return false;
@@ -58,6 +66,7 @@ pub fn verify_webhook(body: &[u8], signature_header: &str, secret: &str) -> bool
     mac.verify_slice(&expected).is_ok()
 }
 
+#[cfg(feature = "worker")]
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return None;
@@ -795,7 +804,7 @@ fn diff_api_base() -> String {
     std::env::var("FREEDAS_GITHUB_API_BASE")
         .ok()
         .filter(|base| !base.trim().is_empty())
-        .unwrap_or_else(|| github::DEFAULT_API_BASE.to_owned())
+        .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_owned())
 }
 
 /// `head_sha` values land in API paths and `commit_id` fields; only real
@@ -1016,501 +1025,12 @@ fn severity_risk(severity: &str) -> f32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Review worker
-// ---------------------------------------------------------------------------
+const REVIEW_RUBRIC: &str = "You review a git diff and report defects. Check correctness, \
+regressions, security, data loss, and missing tests. Ignore style nits.";
 
-/// `reviews` may already exist from the control plane, so the worker creates it
-/// if missing and adds its own columns idempotently.
-const WORKER_SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, workspace_id TEXT, installation_id BIGINT, repo TEXT, pr_number BIGINT, head_sha TEXT, status TEXT, confidence NUMERIC(4,2), risk NUMERIC(4,2), review_url TEXT, findings JSONB, summary TEXT, customer_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0, upstream_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0, error TEXT, retry_count INTEGER NOT NULL DEFAULT 0, retryable BOOLEAN NOT NULL DEFAULT TRUE, created_at BIGINT, updated_at BIGINT)",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS confidence NUMERIC(4,2)",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS risk NUMERIC(4,2)",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS review_url TEXT",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS findings JSONB",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS summary TEXT",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS customer_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS upstream_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS error TEXT",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS retryable BOOLEAN NOT NULL DEFAULT TRUE",
-    // The installation-scoped key misses manual reviews (`installation_id = 0`),
-    // so the same head SHA could be billed twice. Scope by workspace: manual
-    // and webhook rows dedupe against each other, while two tenants reviewing
-    // the same public PR stay independent. Control's schema agrees.
-    "ALTER TABLE reviews DROP CONSTRAINT IF EXISTS reviews_installation_id_repo_pr_number_head_sha_key",
-    "DROP INDEX IF EXISTS reviews_repo_pr_head",
-    "DROP INDEX IF EXISTS reviews_installation_head",
-    "DROP INDEX IF EXISTS reviews_manual_head",
-    // Legacy rows can repeat a workspace/repo/PR/head under the old key; keep
-    // the most advanced row before the unique index would reject them.
-    "DELETE FROM reviews r WHERE r.workspace_id IS NOT NULL AND r.id <> (SELECT x.id FROM reviews x WHERE x.workspace_id = r.workspace_id AND x.repo = r.repo AND x.pr_number = r.pr_number AND x.head_sha = r.head_sha ORDER BY (x.review_url IS NOT NULL) DESC, (x.status = 'completed') DESC, x.created_at DESC, x.id DESC LIMIT 1)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS reviews_workspace_head ON reviews (workspace_id, repo, pr_number, head_sha)",
-];
-
-/// Run the review worker forever with `concurrency` leasing tasks. The model
-/// endpoint comes from `FREEDAS_GATEWAY_URL`; GitHub App settings come from the
-/// `FREEDAS_GITHUB_*` environment variables. Missing configuration fails
-/// startup instead of producing a worker that can never post.
-pub async fn run_worker(pool: &sqlx::PgPool, concurrency: usize) -> sqlx::Result<()> {
-    let gateway = std::env::var("FREEDAS_GATEWAY_URL")
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-        .ok_or_else(|| sqlx::Error::Configuration("FREEDAS_GATEWAY_URL is required".into()))?;
-    let github = github_from_env().ok_or_else(|| {
-        sqlx::Error::Configuration(
-            "FREEDAS_GITHUB_APP_ID and FREEDAS_GITHUB_PRIVATE_KEY_PATH are required".into(),
-        )
-    })?;
-    run_worker_with(pool, concurrency, Some(gateway), Some(github)).await
-}
-
-/// Same as [`run_worker`] with explicit settings (`None`: no posting). An empty
-/// gateway is rejected rather than turned into a relative request URL.
-pub async fn run_worker_with(
-    pool: &sqlx::PgPool,
-    concurrency: usize,
-    gateway: Option<String>,
-    github: Option<GithubApp>,
-) -> sqlx::Result<()> {
-    if let Some(url) = gateway.as_deref()
-        && url.trim().is_empty()
-    {
-        return Err(sqlx::Error::Configuration(
-            "FREEDAS_GATEWAY_URL is empty".into(),
-        ));
-    }
-    for statement in WORKER_SCHEMA {
-        sqlx::query(statement).execute(pool).await?;
-    }
-    let mut workers = Vec::with_capacity(concurrency.max(1));
-    for _ in 0..concurrency.max(1) {
-        let pool = pool.clone();
-        let gateway = gateway.clone();
-        let github = github.clone();
-        workers.push(tokio::spawn(async move {
-            worker_loop(pool, gateway, github).await
-        }));
-    }
-    for worker in workers {
-        if let Err(error) = worker.await {
-            eprintln!("freedas-review: worker task failed: {error}");
-        }
-    }
-    Ok(())
-}
-
-/// Build the app config from the environment, keeping `--flag` values out of it.
-fn github_from_env() -> Option<GithubApp> {
-    let app_id = std::env::var("FREEDAS_GITHUB_APP_ID").ok()?;
-    let path = std::env::var("FREEDAS_GITHUB_PRIVATE_KEY_PATH").ok()?;
-    let private_key_pem = std::fs::read_to_string(path).ok()?;
-    let api_base = std::env::var("FREEDAS_GITHUB_API_BASE")
-        .ok()
-        .filter(|base| !base.trim().is_empty())
-        .unwrap_or_else(|| github::DEFAULT_API_BASE.to_owned());
-    Some(GithubApp {
-        app_id,
-        private_key_pem,
-        api_base,
-    })
-}
-
-async fn worker_loop(pool: sqlx::PgPool, gateway: Option<String>, github: Option<GithubApp>) {
-    loop {
-        match lease(&pool).await {
-            Ok(Some((id, repo, pr_number, head_sha))) => {
-                process(
-                    &pool,
-                    gateway.as_deref(),
-                    github.as_ref(),
-                    id,
-                    repo,
-                    pr_number,
-                    head_sha,
-                )
-                .await;
-            }
-            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
-            Err(error) => {
-                eprintln!("freedas-review: lease failed: {error}");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
-        }
-    }
-}
-
-/// A `running` row older than this lost its worker and is reclaimed.
-const LEASE_MS: i64 = 15 * 60 * 1000;
-
-/// Lease one review.
-///
-/// - `queued` rows are claimed immediately.
-/// - `failed` rows are reclaimed after a backoff that grows with `retry_count`,
-///   for at most two retries. Rows that failed on configuration
-///   (`retryable = FALSE`) wait the backoff but do not consume a retry.
-/// - `running` rows older than [`LEASE_MS`] are reclaimed from a lost worker.
-pub async fn lease(
-    pool: &sqlx::PgPool,
-) -> Result<Option<(String, Option<String>, Option<i64>, Option<String>)>, sqlx::Error> {
-    sqlx::query_as(
-        "UPDATE reviews
-            SET status = 'running',
-                updated_at = $1,
-                retry_count = retry_count
-                    + CASE WHEN status = 'failed' AND retryable THEN 1 ELSE 0 END
-          WHERE id = (
-                SELECT id FROM reviews
-                 WHERE status = 'queued'
-                    OR (status = 'failed'
-                        AND (retry_count < 2 OR retryable = FALSE)
-                        AND updated_at
-                            + (CASE retry_count
-                                 WHEN 0 THEN 60000
-                                 WHEN 1 THEN 300000
-                                 ELSE 900000
-                               END) <= $1)
-                    OR (status = 'running' AND updated_at < $1 - $2)
-                 ORDER BY created_at
-                 LIMIT 1
-                 FOR UPDATE SKIP LOCKED
-          )
-          RETURNING id, repo, pr_number, head_sha",
-    )
-    .bind(now_ms())
-    .bind(LEASE_MS)
-    .fetch_optional(pool)
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn process(
-    pool: &sqlx::PgPool,
-    gateway: Option<&str>,
-    github: Option<&GithubApp>,
-    id: String,
-    repo: Option<String>,
-    pr_number: Option<i64>,
-    head_sha: Option<String>,
-) {
-    let repo = repo.unwrap_or_default();
-    // A queued head_sha must be a real object id before it reaches API paths;
-    // a malformed row fails closed rather than reviewing unpinned.
-    if let Some(sha) = head_sha.as_deref()
-        && !valid_head_sha(sha)
-    {
-        return record_failure(pool, &id, "malformed head_sha", false).await;
-    }
-    let policy = policy_of(pool, &id).await;
-    // Manual reviews (installation 0) still post through the installation that
-    // owns the repository.
-    let installation_id = match review_target(pool, &id).await.0.filter(|id| *id > 0) {
-        Some(id) => Some(id),
-        None => resolve_installation(pool, &id, &repo).await,
-    };
-    let token = match github {
-        Some(app) => installation_token_for(app, installation_id).await,
-        None => None,
-    };
-    match review(
-        gateway,
-        &repo,
-        pr_number,
-        head_sha.as_deref(),
-        &policy,
-        token.as_deref(),
-    )
-    .await
-    {
-        Ok(mut result) => {
-            apply_strictness(&mut result, &policy.strictness);
-            if let Some(app) = github.filter(|_| is_repo_slug(&repo)) {
-                // Posting is retryable: a failed post must not look like a
-                // completed review.
-                if let Err(error) = post_to_github(
-                    pool,
-                    app,
-                    &id,
-                    &repo,
-                    pr_number,
-                    installation_id,
-                    head_sha.as_deref(),
-                    &result,
-                )
-                .await
-                {
-                    return record_failure(pool, &id, &error, true).await;
-                }
-            }
-            if let Err(error) = complete(pool, &id, &result).await {
-                eprintln!("freedas-review: could not update {id}: {error}");
-            }
-        }
-        Err(error) => {
-            let retryable = !is_config_error(&error);
-            record_failure(pool, &id, &error, retryable).await;
-        }
-    }
-}
-
-async fn record_failure(pool: &sqlx::PgPool, id: &str, error: &str, retryable: bool) {
-    let updated = if retryable {
-        fail(pool, id, error).await
-    } else {
-        fail_config(pool, id, error).await
-    };
-    if let Err(error) = updated {
-        eprintln!("freedas-review: could not update {id}: {error}");
-    }
-}
-
-/// Errors that a retry cannot fix; they must not consume the retry budget.
-fn is_config_error(error: &str) -> bool {
-    error.starts_with("no local checkout for")
-        || error.starts_with("review model is not configured")
-}
-
-/// Post the review, check run, reviewer request, and approval. `Err` means the
-/// review itself was not posted and the row should be retried; ancillary
-/// failures are recorded without blocking completion.
-#[allow(clippy::too_many_arguments)]
-async fn post_to_github(
-    pool: &sqlx::PgPool,
-    app: &GithubApp,
-    id: &str,
-    repo: &str,
-    pr_number: Option<i64>,
-    installation_id: Option<i64>,
-    head_sha: Option<&str>,
-    result: &ReviewResult,
-) -> Result<(), String> {
-    let Some(pr) = pr_number else {
-        return Ok(());
-    };
-    let Some(head_sha) = head_sha else {
-        return Err(format!("review has no head_sha; cannot post {repo}#{pr}"));
-    };
-    let Some(installation_id) = installation_id else {
-        return Err(format!(
-            "no GitHub App installation owns {repo}; cannot post review"
-        ));
-    };
-    let client = reqwest::Client::new();
-    let token = installation_token(
-        &client,
-        &app.api_base,
-        &app.app_id,
-        &app.private_key_pem,
-        installation_id,
-    )
-    .await?;
-
-    let review_url = post_review(
-        &client,
-        &app.api_base,
-        &token,
-        repo,
-        pr,
-        head_sha,
-        &freedas_core::redact::redact(&result.summary),
-        &result.findings,
-    )
-    .await?;
-    let mut errors = Vec::new();
-    if let Err(error) =
-        sqlx::query("UPDATE reviews SET review_url = $1, updated_at = $2 WHERE id = $3")
-            .bind(&review_url)
-            .bind(now_ms())
-            .bind(id)
-            .execute(pool)
-            .await
-    {
-        errors.push(format!("review url: {error}"));
-    }
-    let conclusion = if result
-        .findings
-        .iter()
-        .any(|f| matches!(f.severity.as_str(), "blocker" | "high"))
-    {
-        "failure"
-    } else {
-        "success"
-    };
-    if let Err(error) = create_check_run(
-        &client,
-        &app.api_base,
-        &token,
-        repo,
-        head_sha,
-        conclusion,
-        &freedas_core::redact::redact(&result.summary),
-    )
-    .await
-    {
-        errors.push(error);
-    }
-    match app_bot_login(&client, &app.api_base, &app.app_id, &app.private_key_pem).await {
-        Ok(login) => {
-            if let Err(error) =
-                request_reviewers(&client, &app.api_base, &token, repo, pr, &login).await
-            {
-                errors.push(error);
-            }
-        }
-        Err(error) => errors.push(error),
-    }
-    let policy = policy_of(pool, id).await;
-    let clean = !result
-        .findings
-        .iter()
-        .any(|f| matches!(f.severity.as_str(), "blocker" | "high"));
-    if clean
-        && should_approve(&policy, result.confidence, result.risk)
-        && let Err(error) = submit_approval(
-            &client,
-            &app.api_base,
-            &token,
-            repo,
-            pr,
-            head_sha,
-            result.confidence,
-            result.risk,
-            &policy,
-        )
-        .await
-    {
-        errors.push(error);
-    }
-    if !errors.is_empty() {
-        record_error(pool, id, &errors.join("; ")).await;
-    }
-    Ok(())
-}
-
-/// The GitHub App's own bot login (`<slug>[bot]`), the only reviewer a bot can
-/// request.
-async fn app_bot_login(
-    client: &reqwest::Client,
-    api_base: &str,
-    app_id: &str,
-    key_pem: &str,
-) -> Result<String, String> {
-    let slug = github::app_slug(client, api_base, app_id, key_pem).await?;
-    Ok(format!("{slug}[bot]"))
-}
-
-/// `installation_id` and `head_sha` for the post step.
-async fn review_target(pool: &sqlx::PgPool, id: &str) -> (Option<i64>, Option<String>) {
-    sqlx::query_as::<_, (Option<i64>, Option<String>)>(
-        "SELECT installation_id, head_sha FROM reviews WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or((None, None))
-}
-
-/// The workspace's installation that owns `repo`; manual review rows carry 0.
-/// Scoped to the row's workspace so one tenant can never post with another
-/// tenant's installation token.
-async fn resolve_installation(pool: &sqlx::PgPool, id: &str, repo: &str) -> Option<i64> {
-    sqlx::query_scalar(
-        "SELECT r.installation_id FROM github_repositories r
-           JOIN github_installations i ON i.id = r.installation_id
-          WHERE r.repo = $1 AND r.enabled
-            AND i.workspace_id = (SELECT workspace_id FROM reviews WHERE id = $2)
-          ORDER BY r.installation_id DESC
-          LIMIT 1",
-    )
-    .bind(repo)
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-}
-
-/// The workspace policy, or defaults when the row is missing. Unparseable
-/// columns keep their default.
-async fn policy_of(pool: &sqlx::PgPool, id: &str) -> ReviewPolicy {
-    type Row = (
-        Option<String>,
-        Option<bool>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let row = sqlx::query_as::<_, Row>(
-        "SELECT strictness, include_drafts, custom_rules::text, context_files::text,
-                linked_repositories::text, summary::text, auto_approve::text
-           FROM review_policies
-          WHERE workspace_id = (SELECT workspace_id FROM reviews WHERE id = $1)",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-    let mut policy = policy_default();
-    let Some((strictness, include_drafts, rules, context, linked, summary, auto_approve)) = row
-    else {
-        return policy;
-    };
-    if let Some(strictness) = strictness {
-        policy.strictness = strictness;
-    }
-    if let Some(include_drafts) = include_drafts {
-        policy.include_drafts = include_drafts;
-    }
-    if let Some(rules) = decode::<Vec<serde_json::Value>>(rules) {
-        policy.custom_rules = rules;
-    }
-    if let Some(context) = decode::<Vec<String>>(context) {
-        policy.context_files = context;
-    }
-    if let Some(linked) = decode::<Vec<String>>(linked) {
-        policy.linked_repositories = linked;
-    }
-    if let Some(summary) = decode::<serde_json::Value>(summary) {
-        policy.summary = summary;
-    }
-    policy.auto_approve = decode::<AutoApprove>(auto_approve);
-    policy
-}
-
-fn decode<T: serde::de::DeserializeOwned>(text: Option<String>) -> Option<T> {
-    text.and_then(|text| serde_json::from_str(&text).ok())
-}
-
-/// Installation token for linked-repository clones and pinned diffs; absent
-/// without a GitHub App or installation.
-async fn installation_token_for(app: &GithubApp, installation_id: Option<i64>) -> Option<String> {
-    installation_token(
-        &reqwest::Client::new(),
-        &app.api_base,
-        &app.app_id,
-        &app.private_key_pem,
-        installation_id?,
-    )
-    .await
-    .ok()
-}
-
-async fn record_error(pool: &sqlx::PgPool, id: &str, error: &str) {
-    if let Err(error) = sqlx::query("UPDATE reviews SET error = $1, updated_at = $2 WHERE id = $3")
-        .bind(bound_error(error))
-        .bind(now_ms())
-        .bind(id)
-        .execute(pool)
-        .await
-    {
-        eprintln!("freedas-review: could not record posting error: {error}");
-    }
-}
+const REVIEW_FORMAT: &str = "Respond with only a JSON array of findings: [{\"file\":\"path\",\
+\"line\":1,\"severity\":\"blocker|high|medium|low|nit\",\"confidence\":1,\"title\":\"short problem\",\
+\"body\":\"fix\"}]. Line numbers are new-file lines. Return [] when nothing is wrong.";
 
 /// `owner/name` only; local checkout paths are not postable. Each segment is
 /// restricted to `[A-Za-z0-9_.-]+` so `..`, absolute paths, and shell/URL
@@ -1532,6 +1052,7 @@ fn is_slug_segment(segment: &str) -> bool {
 
 /// Drop findings the review policy excludes, then recompute confidence/risk so
 /// the stored scores (and any auto-approval decision) describe what remains.
+#[cfg(any(test, feature = "worker"))]
 fn apply_strictness(result: &mut ReviewResult, strictness: &str) {
     let before = result.findings.len();
     result
@@ -1552,206 +1073,711 @@ fn apply_strictness(result: &mut ReviewResult, strictness: &str) {
     result.summary = summary;
 }
 
-async fn complete(pool: &sqlx::PgPool, id: &str, result: &ReviewResult) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE reviews
+// ---------------------------------------------------------------------------
+// Review worker
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "worker")]
+mod worker_impl {
+    use super::*;
+
+    /// `reviews` may already exist from the control plane, so the worker creates it
+    /// if missing and adds its own columns idempotently.
+    const WORKER_SCHEMA: &[&str] = &[
+        "CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, workspace_id TEXT, installation_id BIGINT, repo TEXT, pr_number BIGINT, head_sha TEXT, status TEXT, confidence NUMERIC(4,2), risk NUMERIC(4,2), review_url TEXT, findings JSONB, summary TEXT, customer_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0, upstream_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0, error TEXT, retry_count INTEGER NOT NULL DEFAULT 0, retryable BOOLEAN NOT NULL DEFAULT TRUE, created_at BIGINT, updated_at BIGINT)",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS confidence NUMERIC(4,2)",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS risk NUMERIC(4,2)",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS review_url TEXT",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS findings JSONB",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS summary TEXT",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS customer_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS upstream_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS error TEXT",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS retryable BOOLEAN NOT NULL DEFAULT TRUE",
+        // The installation-scoped key misses manual reviews (`installation_id = 0`),
+        // so the same head SHA could be billed twice. Scope by workspace: manual
+        // and webhook rows dedupe against each other, while two tenants reviewing
+        // the same public PR stay independent. Control's schema agrees.
+        "ALTER TABLE reviews DROP CONSTRAINT IF EXISTS reviews_installation_id_repo_pr_number_head_sha_key",
+        "DROP INDEX IF EXISTS reviews_repo_pr_head",
+        "DROP INDEX IF EXISTS reviews_installation_head",
+        "DROP INDEX IF EXISTS reviews_manual_head",
+        // Legacy rows can repeat a workspace/repo/PR/head under the old key; keep
+        // the most advanced row before the unique index would reject them.
+        "DELETE FROM reviews r WHERE r.workspace_id IS NOT NULL AND r.id <> (SELECT x.id FROM reviews x WHERE x.workspace_id = r.workspace_id AND x.repo = r.repo AND x.pr_number = r.pr_number AND x.head_sha = r.head_sha ORDER BY (x.review_url IS NOT NULL) DESC, (x.status = 'completed') DESC, x.created_at DESC, x.id DESC LIMIT 1)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS reviews_workspace_head ON reviews (workspace_id, repo, pr_number, head_sha)",
+    ];
+
+    /// Run the review worker forever with `concurrency` leasing tasks. The model
+    /// endpoint comes from `FREEDAS_GATEWAY_URL`; GitHub App settings come from the
+    /// `FREEDAS_GITHUB_*` environment variables. Missing configuration fails
+    /// startup instead of producing a worker that can never post.
+    pub async fn run_worker(pool: &sqlx::PgPool, concurrency: usize) -> sqlx::Result<()> {
+        let gateway = std::env::var("FREEDAS_GATEWAY_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .ok_or_else(|| sqlx::Error::Configuration("FREEDAS_GATEWAY_URL is required".into()))?;
+        let github = github_from_env().ok_or_else(|| {
+            sqlx::Error::Configuration(
+                "FREEDAS_GITHUB_APP_ID and FREEDAS_GITHUB_PRIVATE_KEY_PATH are required".into(),
+            )
+        })?;
+        run_worker_with(pool, concurrency, Some(gateway), Some(github)).await
+    }
+
+    /// Same as [`run_worker`] with explicit settings (`None`: no posting). An empty
+    /// gateway is rejected rather than turned into a relative request URL.
+    pub async fn run_worker_with(
+        pool: &sqlx::PgPool,
+        concurrency: usize,
+        gateway: Option<String>,
+        github: Option<GithubApp>,
+    ) -> sqlx::Result<()> {
+        if let Some(url) = gateway.as_deref()
+            && url.trim().is_empty()
+        {
+            return Err(sqlx::Error::Configuration(
+                "FREEDAS_GATEWAY_URL is empty".into(),
+            ));
+        }
+        for statement in WORKER_SCHEMA {
+            sqlx::query(statement).execute(pool).await?;
+        }
+        let mut workers = Vec::with_capacity(concurrency.max(1));
+        for _ in 0..concurrency.max(1) {
+            let pool = pool.clone();
+            let gateway = gateway.clone();
+            let github = github.clone();
+            workers.push(tokio::spawn(async move {
+                worker_loop(pool, gateway, github).await
+            }));
+        }
+        for worker in workers {
+            if let Err(error) = worker.await {
+                eprintln!("freedas-review: worker task failed: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the app config from the environment, keeping `--flag` values out of it.
+    fn github_from_env() -> Option<GithubApp> {
+        let app_id = std::env::var("FREEDAS_GITHUB_APP_ID").ok()?;
+        let path = std::env::var("FREEDAS_GITHUB_PRIVATE_KEY_PATH").ok()?;
+        let private_key_pem = std::fs::read_to_string(path).ok()?;
+        let api_base = std::env::var("FREEDAS_GITHUB_API_BASE")
+            .ok()
+            .filter(|base| !base.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_owned());
+        Some(GithubApp {
+            app_id,
+            private_key_pem,
+            api_base,
+        })
+    }
+
+    async fn worker_loop(pool: sqlx::PgPool, gateway: Option<String>, github: Option<GithubApp>) {
+        loop {
+            match lease(&pool).await {
+                Ok(Some((id, repo, pr_number, head_sha))) => {
+                    process(
+                        &pool,
+                        gateway.as_deref(),
+                        github.as_ref(),
+                        id,
+                        repo,
+                        pr_number,
+                        head_sha,
+                    )
+                    .await;
+                }
+                Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+                Err(error) => {
+                    eprintln!("freedas-review: lease failed: {error}");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+
+    /// A `running` row older than this lost its worker and is reclaimed.
+    const LEASE_MS: i64 = 15 * 60 * 1000;
+
+    /// Lease one review.
+    ///
+    /// - `queued` rows are claimed immediately.
+    /// - `failed` rows are reclaimed after a backoff that grows with `retry_count`,
+    ///   for at most two retries. Rows that failed on configuration
+    ///   (`retryable = FALSE`) wait the backoff but do not consume a retry.
+    /// - `running` rows older than [`LEASE_MS`] are reclaimed from a lost worker.
+    pub async fn lease(
+        pool: &sqlx::PgPool,
+    ) -> Result<Option<(String, Option<String>, Option<i64>, Option<String>)>, sqlx::Error> {
+        sqlx::query_as(
+            "UPDATE reviews
+            SET status = 'running',
+                updated_at = $1,
+                retry_count = retry_count
+                    + CASE WHEN status = 'failed' AND retryable THEN 1 ELSE 0 END
+          WHERE id = (
+                SELECT id FROM reviews
+                 WHERE status = 'queued'
+                    OR (status = 'failed'
+                        AND (retry_count < 2 OR retryable = FALSE)
+                        AND updated_at
+                            + (CASE retry_count
+                                 WHEN 0 THEN 60000
+                                 WHEN 1 THEN 300000
+                                 ELSE 900000
+                               END) <= $1)
+                    OR (status = 'running' AND updated_at < $1 - $2)
+                 ORDER BY created_at
+                 LIMIT 1
+                 FOR UPDATE SKIP LOCKED
+          )
+          RETURNING id, repo, pr_number, head_sha",
+        )
+        .bind(now_ms())
+        .bind(LEASE_MS)
+        .fetch_optional(pool)
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process(
+        pool: &sqlx::PgPool,
+        gateway: Option<&str>,
+        github: Option<&GithubApp>,
+        id: String,
+        repo: Option<String>,
+        pr_number: Option<i64>,
+        head_sha: Option<String>,
+    ) {
+        let repo = repo.unwrap_or_default();
+        // A queued head_sha must be a real object id before it reaches API paths;
+        // a malformed row fails closed rather than reviewing unpinned.
+        if let Some(sha) = head_sha.as_deref()
+            && !valid_head_sha(sha)
+        {
+            return record_failure(pool, &id, "malformed head_sha", false).await;
+        }
+        let policy = policy_of(pool, &id).await;
+        // Manual reviews (installation 0) still post through the installation that
+        // owns the repository.
+        let installation_id = match review_target(pool, &id).await.0.filter(|id| *id > 0) {
+            Some(id) => Some(id),
+            None => resolve_installation(pool, &id, &repo).await,
+        };
+        let token = match github {
+            Some(app) => installation_token_for(app, installation_id).await,
+            None => None,
+        };
+        match review(
+            gateway,
+            &repo,
+            pr_number,
+            head_sha.as_deref(),
+            &policy,
+            token.as_deref(),
+        )
+        .await
+        {
+            Ok(mut result) => {
+                apply_strictness(&mut result, &policy.strictness);
+                if let Some(app) = github.filter(|_| is_repo_slug(&repo)) {
+                    // Posting is retryable: a failed post must not look like a
+                    // completed review.
+                    if let Err(error) = post_to_github(
+                        pool,
+                        app,
+                        &id,
+                        &repo,
+                        pr_number,
+                        installation_id,
+                        head_sha.as_deref(),
+                        &result,
+                    )
+                    .await
+                    {
+                        return record_failure(pool, &id, &error, true).await;
+                    }
+                }
+                if let Err(error) = complete(pool, &id, &result).await {
+                    eprintln!("freedas-review: could not update {id}: {error}");
+                }
+            }
+            Err(error) => {
+                let retryable = !is_config_error(&error);
+                record_failure(pool, &id, &error, retryable).await;
+            }
+        }
+    }
+
+    async fn record_failure(pool: &sqlx::PgPool, id: &str, error: &str, retryable: bool) {
+        let updated = if retryable {
+            fail(pool, id, error).await
+        } else {
+            fail_config(pool, id, error).await
+        };
+        if let Err(error) = updated {
+            eprintln!("freedas-review: could not update {id}: {error}");
+        }
+    }
+
+    /// Errors that a retry cannot fix; they must not consume the retry budget.
+    pub(super) fn is_config_error(error: &str) -> bool {
+        error.starts_with("no local checkout for")
+            || error.starts_with("review model is not configured")
+    }
+
+    /// Post the review, check run, reviewer request, and approval. `Err` means the
+    /// review itself was not posted and the row should be retried; ancillary
+    /// failures are recorded without blocking completion.
+    #[allow(clippy::too_many_arguments)]
+    async fn post_to_github(
+        pool: &sqlx::PgPool,
+        app: &GithubApp,
+        id: &str,
+        repo: &str,
+        pr_number: Option<i64>,
+        installation_id: Option<i64>,
+        head_sha: Option<&str>,
+        result: &ReviewResult,
+    ) -> Result<(), String> {
+        let Some(pr) = pr_number else {
+            return Ok(());
+        };
+        let Some(head_sha) = head_sha else {
+            return Err(format!("review has no head_sha; cannot post {repo}#{pr}"));
+        };
+        let Some(installation_id) = installation_id else {
+            return Err(format!(
+                "no GitHub App installation owns {repo}; cannot post review"
+            ));
+        };
+        let client = reqwest::Client::new();
+        let token = installation_token(
+            &client,
+            &app.api_base,
+            &app.app_id,
+            &app.private_key_pem,
+            installation_id,
+        )
+        .await?;
+
+        let review_url = post_review(
+            &client,
+            &app.api_base,
+            &token,
+            repo,
+            pr,
+            head_sha,
+            &freedas_core::redact::redact(&result.summary),
+            &result.findings,
+        )
+        .await?;
+        let mut errors = Vec::new();
+        if let Err(error) =
+            sqlx::query("UPDATE reviews SET review_url = $1, updated_at = $2 WHERE id = $3")
+                .bind(&review_url)
+                .bind(now_ms())
+                .bind(id)
+                .execute(pool)
+                .await
+        {
+            errors.push(format!("review url: {error}"));
+        }
+        let conclusion = if result
+            .findings
+            .iter()
+            .any(|f| matches!(f.severity.as_str(), "blocker" | "high"))
+        {
+            "failure"
+        } else {
+            "success"
+        };
+        if let Err(error) = create_check_run(
+            &client,
+            &app.api_base,
+            &token,
+            repo,
+            head_sha,
+            conclusion,
+            &freedas_core::redact::redact(&result.summary),
+        )
+        .await
+        {
+            errors.push(error);
+        }
+        match app_bot_login(&client, &app.api_base, &app.app_id, &app.private_key_pem).await {
+            Ok(login) => {
+                if let Err(error) =
+                    request_reviewers(&client, &app.api_base, &token, repo, pr, &login).await
+                {
+                    errors.push(error);
+                }
+            }
+            Err(error) => errors.push(error),
+        }
+        let policy = policy_of(pool, id).await;
+        let clean = !result
+            .findings
+            .iter()
+            .any(|f| matches!(f.severity.as_str(), "blocker" | "high"));
+        if clean
+            && should_approve(&policy, result.confidence, result.risk)
+            && let Err(error) = submit_approval(
+                &client,
+                &app.api_base,
+                &token,
+                repo,
+                pr,
+                head_sha,
+                result.confidence,
+                result.risk,
+                &policy,
+            )
+            .await
+        {
+            errors.push(error);
+        }
+        if !errors.is_empty() {
+            record_error(pool, id, &errors.join("; ")).await;
+        }
+        Ok(())
+    }
+
+    /// The GitHub App's own bot login (`<slug>[bot]`), the only reviewer a bot can
+    /// request.
+    async fn app_bot_login(
+        client: &reqwest::Client,
+        api_base: &str,
+        app_id: &str,
+        key_pem: &str,
+    ) -> Result<String, String> {
+        let slug = github::app_slug(client, api_base, app_id, key_pem).await?;
+        Ok(format!("{slug}[bot]"))
+    }
+
+    /// `installation_id` and `head_sha` for the post step.
+    async fn review_target(pool: &sqlx::PgPool, id: &str) -> (Option<i64>, Option<String>) {
+        sqlx::query_as::<_, (Option<i64>, Option<String>)>(
+            "SELECT installation_id, head_sha FROM reviews WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or((None, None))
+    }
+
+    /// The workspace's installation that owns `repo`; manual review rows carry 0.
+    /// Scoped to the row's workspace so one tenant can never post with another
+    /// tenant's installation token.
+    async fn resolve_installation(pool: &sqlx::PgPool, id: &str, repo: &str) -> Option<i64> {
+        sqlx::query_scalar(
+            "SELECT r.installation_id FROM github_repositories r
+           JOIN github_installations i ON i.id = r.installation_id
+          WHERE r.repo = $1 AND r.enabled
+            AND i.workspace_id = (SELECT workspace_id FROM reviews WHERE id = $2)
+          ORDER BY r.installation_id DESC
+          LIMIT 1",
+        )
+        .bind(repo)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// The workspace policy, or defaults when the row is missing. Unparseable
+    /// columns keep their default.
+    async fn policy_of(pool: &sqlx::PgPool, id: &str) -> ReviewPolicy {
+        type Row = (
+            Option<String>,
+            Option<bool>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row = sqlx::query_as::<_, Row>(
+            "SELECT strictness, include_drafts, custom_rules::text, context_files::text,
+                linked_repositories::text, summary::text, auto_approve::text
+           FROM review_policies
+          WHERE workspace_id = (SELECT workspace_id FROM reviews WHERE id = $1)",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        let mut policy = policy_default();
+        let Some((strictness, include_drafts, rules, context, linked, summary, auto_approve)) = row
+        else {
+            return policy;
+        };
+        if let Some(strictness) = strictness {
+            policy.strictness = strictness;
+        }
+        if let Some(include_drafts) = include_drafts {
+            policy.include_drafts = include_drafts;
+        }
+        if let Some(rules) = decode::<Vec<serde_json::Value>>(rules) {
+            policy.custom_rules = rules;
+        }
+        if let Some(context) = decode::<Vec<String>>(context) {
+            policy.context_files = context;
+        }
+        if let Some(linked) = decode::<Vec<String>>(linked) {
+            policy.linked_repositories = linked;
+        }
+        if let Some(summary) = decode::<serde_json::Value>(summary) {
+            policy.summary = summary;
+        }
+        policy.auto_approve = decode::<AutoApprove>(auto_approve);
+        policy
+    }
+
+    fn decode<T: serde::de::DeserializeOwned>(text: Option<String>) -> Option<T> {
+        text.and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    /// Installation token for linked-repository clones and pinned diffs; absent
+    /// without a GitHub App or installation.
+    async fn installation_token_for(
+        app: &GithubApp,
+        installation_id: Option<i64>,
+    ) -> Option<String> {
+        installation_token(
+            &reqwest::Client::new(),
+            &app.api_base,
+            &app.app_id,
+            &app.private_key_pem,
+            installation_id?,
+        )
+        .await
+        .ok()
+    }
+
+    async fn record_error(pool: &sqlx::PgPool, id: &str, error: &str) {
+        if let Err(error) =
+            sqlx::query("UPDATE reviews SET error = $1, updated_at = $2 WHERE id = $3")
+                .bind(bound_error(error))
+                .bind(now_ms())
+                .bind(id)
+                .execute(pool)
+                .await
+        {
+            eprintln!("freedas-review: could not record posting error: {error}");
+        }
+    }
+
+    async fn complete(
+        pool: &sqlx::PgPool,
+        id: &str,
+        result: &ReviewResult,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE reviews
             SET status = 'completed', confidence = $1::numeric, risk = $2::numeric,
                 findings = $3, summary = $4, error = NULL, updated_at = $5
           WHERE id = $6",
-    )
-    .bind(result.confidence.to_string())
-    .bind(result.risk.to_string())
-    .bind(serde_json::to_value(&result.findings).unwrap_or(serde_json::Value::Null))
-    .bind(&result.summary)
-    .bind(now_ms())
-    .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
+        )
+        .bind(result.confidence.to_string())
+        .bind(result.risk.to_string())
+        .bind(serde_json::to_value(&result.findings).unwrap_or(serde_json::Value::Null))
+        .bind(&result.summary)
+        .bind(now_ms())
+        .bind(id)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
 
-async fn fail(pool: &sqlx::PgPool, id: &str, error: &str) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE reviews
+    async fn fail(pool: &sqlx::PgPool, id: &str, error: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE reviews
             SET status = 'failed', error = $1, retryable = TRUE, updated_at = $2
           WHERE id = $3",
-    )
-    .bind(bound_error(error))
-    .bind(now_ms())
-    .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
+        )
+        .bind(bound_error(error))
+        .bind(now_ms())
+        .bind(id)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
 
-/// A failure a retry cannot fix (missing checkout or model config): retried
-/// forever on the backoff schedule, but it does not spend the retry budget.
-async fn fail_config(pool: &sqlx::PgPool, id: &str, error: &str) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE reviews
+    /// A failure a retry cannot fix (missing checkout or model config): retried
+    /// forever on the backoff schedule, but it does not spend the retry budget.
+    async fn fail_config(pool: &sqlx::PgPool, id: &str, error: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE reviews
             SET status = 'failed', error = $1, retryable = FALSE, updated_at = $2
           WHERE id = $3",
-    )
-    .bind(bound_error(error))
-    .bind(now_ms())
-    .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-fn bound_error(message: &str) -> String {
-    freedas_core::redact::redact(message)
-        .chars()
-        .take(500)
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn review(
-    gateway: Option<&str>,
-    repo: &str,
-    pr_number: Option<i64>,
-    head_sha: Option<&str>,
-    policy: &ReviewPolicy,
-    token: Option<&str>,
-) -> Result<ReviewResult, String> {
-    let Some(root) = checkout_for(repo) else {
-        return Err(format!(
-            "no local checkout for {repo}; set FREEDAS_REVIEW_CHECKOUT_DIR"
-        ));
-    };
-    let Some(gateway) = gateway.filter(|url| !url.trim().is_empty()) else {
-        return Err("review model is not configured (FREEDAS_GATEWAY_URL)".into());
-    };
-    let model = ReviewModel::new(gateway.to_owned());
-    let errors = model.error.clone();
-    let target = pr_number.map(|number| number.to_string());
-    let result = run_worker_review_target(
-        &root,
-        target.as_deref(),
-        policy,
-        repo,
-        token,
-        head_sha,
-        move |prompt| model.message(prompt),
-    )
-    .await;
-    if let Some(error) = errors.lock().expect("review error lock").take() {
-        return Err(error);
+        )
+        .bind(bound_error(error))
+        .bind(now_ms())
+        .bind(id)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
-    result
-}
 
-/// Resolve `repo` (`owner/name`) under `FREEDAS_REVIEW_CHECKOUT_DIR`. The slug
-/// is untrusted row data, so an absolute path or `..` must never select a
-/// directory outside the checkout root.
-fn checkout_for(repo: &str) -> Option<PathBuf> {
-    let root = std::env::var("FREEDAS_REVIEW_CHECKOUT_DIR").ok()?;
-    checkout_in(Path::new(&root), repo)
-}
-
-fn checkout_in(root: &Path, repo: &str) -> Option<PathBuf> {
-    if !is_repo_slug(repo) {
-        return None;
+    pub(super) fn bound_error(message: &str) -> String {
+        freedas_core::redact::redact(message)
+            .chars()
+            .take(500)
+            .collect()
     }
-    let root = root.canonicalize().ok()?;
-    let candidate = root.join(repo).canonicalize().ok()?;
-    (candidate.starts_with(&root) && candidate.is_dir()).then_some(candidate)
-}
 
-const REVIEW_RUBRIC: &str = "You review a git diff and report defects. Check correctness, \
-regressions, security, data loss, and missing tests. Ignore style nits.";
-
-const REVIEW_FORMAT: &str = "Respond with only a JSON array of findings: [{\"file\":\"path\",\
-\"line\":1,\"severity\":\"blocker|high|medium|low|nit\",\"confidence\":1,\"title\":\"short problem\",\
-\"body\":\"fix\"}]. Line numbers are new-file lines. Return [] when nothing is wrong.";
-
-const REVIEW_SYSTEM: &str = "You review code changes and return JSON findings.";
-
-struct ReviewModel {
-    // Blocking reqwest is fine: callers reach `message` via `spawn_blocking`.
-    client: reqwest::blocking::Client,
-    url: String,
-    token: Option<String>,
-    model: String,
-    error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-}
-
-impl ReviewModel {
-    fn new(gateway: String) -> Self {
-        let token = std::env::var("FREEDAS_GATEWAY_TOKEN")
-            .or_else(|_| std::env::var("FREEDAS_TOKEN"))
-            .ok()
-            .filter(|token| !token.trim().is_empty());
-        let model =
-            std::env::var("FREEDAS_REVIEW_MODEL").unwrap_or_else(|_| "freedas/auto".to_owned());
-        Self {
-            client: reqwest::blocking::Client::new(),
-            url: chat_url(&gateway),
+    #[allow(clippy::too_many_arguments)]
+    async fn review(
+        gateway: Option<&str>,
+        repo: &str,
+        pr_number: Option<i64>,
+        head_sha: Option<&str>,
+        policy: &ReviewPolicy,
+        token: Option<&str>,
+    ) -> Result<ReviewResult, String> {
+        let Some(root) = checkout_for(repo) else {
+            return Err(format!(
+                "no local checkout for {repo}; set FREEDAS_REVIEW_CHECKOUT_DIR"
+            ));
+        };
+        let Some(gateway) = gateway.filter(|url| !url.trim().is_empty()) else {
+            return Err("review model is not configured (FREEDAS_GATEWAY_URL)".into());
+        };
+        let model = ReviewModel::new(gateway.to_owned());
+        let errors = model.error.clone();
+        let target = pr_number.map(|number| number.to_string());
+        let result = run_worker_review_target(
+            &root,
+            target.as_deref(),
+            policy,
+            repo,
             token,
-            model,
-            error: Default::default(),
+            head_sha,
+            move |prompt| model.message(prompt),
+        )
+        .await;
+        if let Some(error) = errors.lock().expect("review error lock").take() {
+            return Err(error);
+        }
+        result
+    }
+
+    /// Resolve `repo` (`owner/name`) under `FREEDAS_REVIEW_CHECKOUT_DIR`. The slug
+    /// is untrusted row data, so an absolute path or `..` must never select a
+    /// directory outside the checkout root.
+    fn checkout_for(repo: &str) -> Option<PathBuf> {
+        let root = std::env::var("FREEDAS_REVIEW_CHECKOUT_DIR").ok()?;
+        checkout_in(Path::new(&root), repo)
+    }
+
+    pub(super) fn checkout_in(root: &Path, repo: &str) -> Option<PathBuf> {
+        if !is_repo_slug(repo) {
+            return None;
+        }
+        let root = root.canonicalize().ok()?;
+        let candidate = root.join(repo).canonicalize().ok()?;
+        (candidate.starts_with(&root) && candidate.is_dir()).then_some(candidate)
+    }
+
+    const REVIEW_SYSTEM: &str = "You review code changes and return JSON findings.";
+
+    struct ReviewModel {
+        // Blocking reqwest is fine: callers reach `message` via `spawn_blocking`.
+        client: reqwest::blocking::Client,
+        url: String,
+        token: Option<String>,
+        model: String,
+        error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl ReviewModel {
+        fn new(gateway: String) -> Self {
+            let token = std::env::var("FREEDAS_GATEWAY_TOKEN")
+                .or_else(|_| std::env::var("FREEDAS_TOKEN"))
+                .ok()
+                .filter(|token| !token.trim().is_empty());
+            let model =
+                std::env::var("FREEDAS_REVIEW_MODEL").unwrap_or_else(|_| "freedas/auto".to_owned());
+            Self {
+                client: reqwest::blocking::Client::new(),
+                url: chat_url(&gateway),
+                token,
+                model,
+                error: Default::default(),
+            }
+        }
+
+        fn message(&self, prompt: &str) -> String {
+            let body = serde_json::json!({
+                "model": self.model,
+                "temperature": 0,
+                "messages": [
+                    {"role": "system", "content": REVIEW_SYSTEM},
+                    {"role": "user", "content": prompt},
+                ],
+            });
+            let mut request = self.client.post(&self.url).json(&body);
+            if let Some(token) = &self.token {
+                request = request.bearer_auth(token);
+            }
+            match request.send() {
+                Ok(response) if response.status().is_success() => {
+                    let value: serde_json::Value = response.json().unwrap_or_default();
+                    value
+                        .pointer("/choices/0/message/content")
+                        .and_then(|content| content.as_str())
+                        .unwrap_or_default()
+                        .to_owned()
+                }
+                Ok(response) => {
+                    self.record_error(format!("gateway: HTTP {}", response.status()));
+                    String::new()
+                }
+                Err(error) => {
+                    self.record_error(format!("gateway: {error}"));
+                    String::new()
+                }
+            }
+        }
+
+        fn record_error(&self, message: String) {
+            *self.error.lock().expect("review error lock") = Some(message);
         }
     }
 
-    fn message(&self, prompt: &str) -> String {
-        let body = serde_json::json!({
-            "model": self.model,
-            "temperature": 0,
-            "messages": [
-                {"role": "system", "content": REVIEW_SYSTEM},
-                {"role": "user", "content": prompt},
-            ],
-        });
-        let mut request = self.client.post(&self.url).json(&body);
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
-        match request.send() {
-            Ok(response) if response.status().is_success() => {
-                let value: serde_json::Value = response.json().unwrap_or_default();
-                value
-                    .pointer("/choices/0/message/content")
-                    .and_then(|content| content.as_str())
-                    .unwrap_or_default()
-                    .to_owned()
-            }
-            Ok(response) => {
-                self.record_error(format!("gateway: HTTP {}", response.status()));
-                String::new()
-            }
-            Err(error) => {
-                self.record_error(format!("gateway: {error}"));
-                String::new()
-            }
+    pub(super) fn chat_url(base: &str) -> String {
+        let base = base.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{base}/chat/completions")
+        } else {
+            format!("{base}/v1/chat/completions")
         }
     }
 
-    fn record_error(&self, message: String) {
-        *self.error.lock().expect("review error lock") = Some(message);
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or_default()
     }
 }
 
-fn chat_url(base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if base.ends_with("/v1") {
-        format!("{base}/chat/completions")
-    } else {
-        format!("{base}/v1/chat/completions")
-    }
-}
+#[cfg(feature = "worker")]
+pub use worker_impl::{lease, run_worker, run_worker_with};
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or_default()
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "worker"))]
 mod worker_tests {
-    use super::*;
+    use super::worker_impl::{bound_error, chat_url, checkout_in, is_config_error};
 
     #[test]
     fn error_is_bounded_to_500_chars() {
@@ -1814,17 +1840,22 @@ mod worker_tests {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "worker")]
     const SECRET: &str = "Jefe";
     // RFC 4231 test case 2.
+    #[cfg(feature = "worker")]
     const BODY: &[u8] = b"what do ya want for nothing?";
+    #[cfg(feature = "worker")]
     const SIGNATURE: &str =
         "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
 
+    #[cfg(feature = "worker")]
     #[test]
     fn webhook_accepts_valid_signature() {
         assert!(verify_webhook(BODY, SIGNATURE, SECRET));
     }
 
+    #[cfg(feature = "worker")]
     #[test]
     fn webhook_rejects_bad_input() {
         assert!(!verify_webhook(BODY, SIGNATURE, "other-secret"));
@@ -1842,6 +1873,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "worker")]
     #[test]
     fn webhook_rejects_empty_secret() {
         // An empty key makes HMAC verifiable by anyone; it must never pass.

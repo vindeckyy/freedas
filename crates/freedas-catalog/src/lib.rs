@@ -1,14 +1,29 @@
 //! Model catalog with pricing, capabilities, and quality priors.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
+
+const REASONING_VARIANTS: &[Cow<'static, str>] = &[
+    Cow::Borrowed("low"),
+    Cow::Borrowed("medium"),
+    Cow::Borrowed("high"),
+    Cow::Borrowed("max"),
+];
+const LOCAL_REASONING_VARIANTS: &[Cow<'static, str>] = &[
+    Cow::Borrowed("low"),
+    Cow::Borrowed("medium"),
+    Cow::Borrowed("high"),
+];
+const NO_VARIANTS: &[Cow<'static, str>] = &[];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
-    pub provider: String,
+    pub provider: Cow<'static, str>,
     /// Bare model id; never contains '/' (provider/id joins happen in
     /// [`full_id`]), so `full_id` always splits unambiguously on the first '/'.
-    pub id: String,
-    pub name: String,
+    pub id: Cow<'static, str>,
+    pub name: Cow<'static, str>,
     pub context: u64,
     pub max_output: u64,
     pub cost_input: f64,  // per 1M tokens
@@ -19,9 +34,9 @@ pub struct ModelInfo {
     pub tools: bool,
     pub reasoning: bool,
     pub vision: bool,
-    pub quality: f32, // 0..1 prior
-    pub tier: String, // free|cheap|mid|frontier
-    pub variants: Vec<String>,
+    pub quality: f32,            // 0..1 prior
+    pub tier: Cow<'static, str>, // free|cheap|mid|frontier
+    pub variants: Cow<'static, [Cow<'static, str>]>,
 }
 
 impl ModelInfo {
@@ -87,7 +102,7 @@ impl ModelInfo {
         if self.context == 0 || self.max_output == 0 {
             return Err("context and max_output must be non-zero".into());
         }
-        if !["free", "cheap", "mid", "frontier"].contains(&self.tier.as_str()) {
+        if !["free", "cheap", "mid", "frontier"].contains(&self.tier.as_ref()) {
             return Err(format!("bad tier {:?}", self.tier));
         }
         Ok(())
@@ -113,9 +128,9 @@ pub fn builtin_catalog() -> Vec<ModelInfo> {
 
 #[allow(clippy::too_many_arguments)]
 fn mk_cached(
-    provider: &str,
-    id: &str,
-    name: &str,
+    provider: &'static str,
+    id: &'static str,
+    name: &'static str,
     context: u64,
     max_output: u64,
     cost_input: f64,
@@ -132,16 +147,16 @@ fn mk_cached(
         cost_input,
         cost_output,
         quality,
+        true,
     );
     m.cost_cache_read = cost_cache_read;
     m.cost_cache_write = 0.0;
-    m.reasoning = true;
-    m.variants = vec!["low".into(), "medium".into(), "high".into(), "max".into()];
     m
 }
 
 fn build_builtin() -> Vec<ModelInfo> {
-    vec![
+    let mut out = Vec::with_capacity(19 + OPENCODE_MODELS.len() * 2);
+    out.extend([
         // Cheap tier
         mk(
             "deepseek",
@@ -152,6 +167,7 @@ fn build_builtin() -> Vec<ModelInfo> {
             0.27,
             1.1,
             0.85,
+            false,
         ),
         mk(
             "openrouter",
@@ -164,6 +180,7 @@ fn build_builtin() -> Vec<ModelInfo> {
             0.27,
             1.1,
             0.85,
+            false,
         ),
         mk(
             "openai",
@@ -174,6 +191,7 @@ fn build_builtin() -> Vec<ModelInfo> {
             0.15,
             0.6,
             0.80,
+            false,
         ),
         mk(
             "google",
@@ -184,6 +202,7 @@ fn build_builtin() -> Vec<ModelInfo> {
             0.10,
             0.40,
             0.82,
+            false,
         ),
         // Mid tier
         mk(
@@ -195,9 +214,10 @@ fn build_builtin() -> Vec<ModelInfo> {
             3.0,
             15.0,
             0.90,
+            true,
         ),
         mk(
-            "openai", "gpt-4o", "GPT-4o", 128_000, 16_000, 2.5, 10.0, 0.88,
+            "openai", "gpt-4o", "GPT-4o", 128_000, 16_000, 2.5, 10.0, 0.88, false,
         ),
         mk_cached(
             "openai",
@@ -300,6 +320,7 @@ fn build_builtin() -> Vec<ModelInfo> {
             1.25,
             5.0,
             0.89,
+            false,
         ),
         // Frontier tier
         mk(
@@ -311,6 +332,7 @@ fn build_builtin() -> Vec<ModelInfo> {
             15.0,
             75.0,
             0.95,
+            true,
         ),
         mk(
             "openai",
@@ -321,13 +343,14 @@ fn build_builtin() -> Vec<ModelInfo> {
             15.0,
             60.0,
             0.94,
+            true,
         ),
         // Meta Model API (api.meta.ai/v1). Costs from models.dev; quality is
         // a placeholder prior (no public benchmark data yet).
         ModelInfo {
-            provider: "meta".into(),
-            id: "muse-spark-1.3-contributor".into(),
-            name: "Muse Spark 1.3".into(),
+            provider: Cow::Borrowed("meta"),
+            id: Cow::Borrowed("muse-spark-1.3-contributor"),
+            name: Cow::Borrowed("Muse Spark 1.3"),
             context: 1_048_576,
             max_output: 131_072,
             cost_input: 0.10,
@@ -338,27 +361,29 @@ fn build_builtin() -> Vec<ModelInfo> {
             reasoning: true,
             vision: true,
             quality: 0.85,
-            tier: "cheap".into(),
-            variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            tier: Cow::Borrowed("cheap"),
+            variants: Cow::Borrowed(REASONING_VARIANTS),
         },
-    ]
-    .into_iter()
-    .chain(opencode_catalog_for("opencode-go"))
-    .chain(opencode_catalog_for("opencode-zen"))
-    .inspect(|m| debug_assert!(m.validate().is_ok(), "{}", m.full_id()))
-    .collect()
+    ]);
+    out.extend(opencode_catalog_for("opencode-go"));
+    out.extend(opencode_catalog_for("opencode-zen"));
+    for m in &out {
+        debug_assert!(m.validate().is_ok(), "{}", m.full_id());
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn mk(
-    provider: &str,
-    id: &str,
-    name: &str,
+    provider: &'static str,
+    id: &'static str,
+    name: &'static str,
     context: u64,
     max_output: u64,
     cost_input: f64,
     cost_output: f64,
     quality: f32,
+    reasoning: bool,
 ) -> ModelInfo {
     let tier = if cost_output <= 1.0 {
         "cheap"
@@ -367,11 +392,10 @@ fn mk(
     } else {
         "frontier"
     };
-    let reasoning = tier != "cheap";
     ModelInfo {
-        provider: provider.into(),
-        id: id.into(),
-        name: name.into(),
+        provider: Cow::Borrowed(provider),
+        id: Cow::Borrowed(id),
+        name: Cow::Borrowed(name),
         context,
         max_output,
         cost_input,
@@ -384,13 +408,12 @@ fn mk(
         reasoning,
         vision: true,
         quality,
-        tier: tier.into(),
-        // Cheap non-reasoning models take no variant; mirrors opencode_catalog.
-        variants: if reasoning {
-            vec!["low".into(), "medium".into(), "high".into(), "max".into()]
+        tier: Cow::Borrowed(tier),
+        variants: Cow::Borrowed(if reasoning {
+            REASONING_VARIANTS
         } else {
-            Vec::new()
-        },
+            NO_VARIANTS
+        }),
     }
 }
 
@@ -669,9 +692,9 @@ fn opencode_catalog_for(provider: &'static str) -> impl Iterator<Item = ModelInf
                 "frontier"
             };
             ModelInfo {
-                provider: provider.into(),
-                id: (*id).into(),
-                name: (*name).into(),
+                provider: Cow::Borrowed(provider),
+                id: Cow::Borrowed(*id),
+                name: Cow::Borrowed(*name),
                 context,
                 max_output,
                 cost_input: *cost_input,
@@ -682,12 +705,12 @@ fn opencode_catalog_for(provider: &'static str) -> impl Iterator<Item = ModelInf
                 reasoning,
                 vision,
                 quality,
-                tier: tier.into(),
-                variants: if reasoning {
-                    vec!["low".into(), "medium".into(), "high".into(), "max".into()]
+                tier: Cow::Borrowed(tier),
+                variants: Cow::Borrowed(if reasoning {
+                    REASONING_VARIANTS
                 } else {
-                    Vec::new()
-                },
+                    NO_VARIANTS
+                }),
             }
         },
     )
@@ -722,9 +745,9 @@ pub fn model_info_for_discovered(provider: &str, id: &str) -> ModelInfo {
         || lower.contains("llava")
         || lower.contains("pixtral");
     ModelInfo {
-        provider: provider.into(),
-        id: id.into(),
-        name: id.into(),
+        provider: Cow::Owned(provider.to_string()),
+        id: Cow::Owned(id.to_string()),
+        name: Cow::Owned(id.to_string()),
         context: 128_000,
         max_output: 8_192,
         cost_input: 0.0,
@@ -735,12 +758,12 @@ pub fn model_info_for_discovered(provider: &str, id: &str) -> ModelInfo {
         reasoning,
         vision,
         quality: 0.72,
-        tier: "cheap".into(),
-        variants: if reasoning {
-            vec!["low".into(), "medium".into(), "high".into()]
+        tier: Cow::Borrowed("cheap"),
+        variants: Cow::Borrowed(if reasoning {
+            LOCAL_REASONING_VARIANTS
         } else {
-            Vec::new()
-        },
+            NO_VARIANTS
+        }),
     }
 }
 
@@ -993,5 +1016,44 @@ mod tests {
         assert!(get_model(&configured, "openai-codex/gpt-5.3-codex").is_some());
         assert!(get_model(&configured, "anthropic/claude-sonnet-4-5").is_none());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn non_reasoning_chat_models_do_not_expose_reasoning_variants() {
+        let catalog = builtin();
+        for id in [
+            "openai/gpt-4o",
+            "openai/gpt-4o-mini",
+            "google/gemini-2.0-flash",
+            "google/gemini-2.0-pro",
+            "deepseek/deepseek-chat",
+            "openrouter/deepseek-chat",
+        ] {
+            let m = get_model(catalog, id).unwrap_or_else(|| panic!("missing {id}"));
+            assert!(!m.reasoning, "{id} should have reasoning = false");
+            assert!(
+                m.variants.is_empty(),
+                "{id} should have empty variants, got {:?}",
+                m.variants
+            );
+            assert!(matches!(m.provider, Cow::Borrowed(_)));
+            assert!(matches!(m.id, Cow::Borrowed(_)));
+            assert!(matches!(m.name, Cow::Borrowed(_)));
+            assert!(matches!(m.tier, Cow::Borrowed(_)));
+            assert!(matches!(m.variants, Cow::Borrowed(_)));
+        }
+        for id in [
+            "openai/o1",
+            "openai/gpt-5.4",
+            "anthropic/claude-sonnet-4-5",
+            "anthropic/claude-opus-4-1",
+        ] {
+            let m = get_model(catalog, id).unwrap_or_else(|| panic!("missing {id}"));
+            assert!(m.reasoning, "{id} should have reasoning = true");
+            assert!(
+                !m.variants.is_empty(),
+                "{id} should keep reasoning variants"
+            );
+        }
     }
 }

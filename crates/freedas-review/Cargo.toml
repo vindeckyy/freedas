@@ -8,6 +8,11 @@ repository.workspace = true
 [[bin]]
 name = "freedas-review"
 path = "src/main.rs"
+required-features = ["worker"]
+
+[features]
+default = ["worker"]
+worker = ["dep:clap", "dep:anyhow", "dep:sqlx", "dep:hmac", "dep:sha2", "dep:jsonwebtoken", "reqwest/blocking"]
 
 [dependencies]
 freedas-core = { path = "../freedas-core" }
@@ -15,14 +20,14 @@ freedas-provider = { path = "../freedas-provider" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-clap = { workspace = true, features = ["env"] }
-anyhow.workspace = true
-sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "tls-rustls-ring"] }
-reqwest = { workspace = true, features = ["blocking"] }
-hmac = "0.13"
-sha2 = "0.11"
-jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+reqwest.workspace = true
 tempfile.workspace = true
+clap = { workspace = true, features = ["env"], optional = true }
+anyhow = { workspace = true, optional = true }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "tls-rustls-ring"], optional = true }
+hmac = { version = "0.13", optional = true }
+sha2 = { version = "0.11", optional = true }
+jsonwebtoken = { version = "12", features = ["rust_crypto"], optional = true }
 
 [dev-dependencies]
 wiremock = "0.6"

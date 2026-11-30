@@ -545,8 +545,20 @@ pub fn split_shell_words(input: &str) -> Vec<String> {
 /// Load all `.rules` files from user config (`<config_dir>/rules/*.rules`) and
 /// project config (`<project_root>/.freedas/rules/*.rules`).
 pub fn load_for_project(config_dir: &Path, project_root: &Path) -> Result<ExecPolicy, String> {
+    load_for_project_with(config_dir, project_root, false)
+}
+
+/// Load `.rules` files from user config (unless `ignore_user_rules` is set)
+/// and project `.freedas/rules`.
+pub fn load_for_project_with(
+    config_dir: &Path,
+    project_root: &Path,
+    ignore_user_rules: bool,
+) -> Result<ExecPolicy, String> {
     let mut policy = ExecPolicy::default();
-    load_rules_dir(&config_dir.join("rules"), false, &mut policy)?;
+    if !ignore_user_rules {
+        load_rules_dir(&config_dir.join("rules"), false, &mut policy)?;
+    }
     load_rules_dir(
         &project_root.join(".freedas").join("rules"),
         true,

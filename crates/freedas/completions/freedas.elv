@@ -143,6 +143,8 @@ var _freedas_val_flags = [
     &'11:--model'=$true
     &'11:-m'=$true
     &'11:--variant'=$true
+    &'11:--image'=$true
+    &'11:-i'=$true
     &'11:--cd'=$true
     &'11:-C'=$true
     &'11:--profile'=$true
@@ -156,6 +158,8 @@ var _freedas_val_flags = [
     &'12:--model'=$true
     &'12:-m'=$true
     &'12:--variant'=$true
+    &'12:--image'=$true
+    &'12:-i'=$true
     &'12:--cd'=$true
     &'12:-C'=$true
     &'12:--profile'=$true
@@ -1598,8 +1602,12 @@ fn _freedas_node_0 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--auto' &display='--auto (Approve permission asks automatically (excludes explicit deny rules))'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--dangerously-bypass-approvals-and-sandbox' $cur) {
+        edit:complex-candidate '--dangerously-bypass-approvals-and-sandbox' &display='--dangerously-bypass-approvals-and-sandbox (Disable all permission approvals and OS sandbox isolation)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--yolo' $cur) {
-        edit:complex-candidate '--yolo' &display='--yolo (Approve permission asks automatically (excludes explicit deny rules))'
+        edit:complex-candidate '--yolo' &display='--yolo (Disable all permission approvals and OS sandbox isolation)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--manual' $cur) {
@@ -1836,8 +1844,12 @@ fn _freedas_node_1 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--auto' &display='--auto (Approve permission asks automatically (excludes explicit deny rules))'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--dangerously-bypass-approvals-and-sandbox' $cur) {
+        edit:complex-candidate '--dangerously-bypass-approvals-and-sandbox' &display='--dangerously-bypass-approvals-and-sandbox (Disable all permission approvals and OS sandbox isolation)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--yolo' $cur) {
-        edit:complex-candidate '--yolo' &display='--yolo (Approve permission asks automatically (excludes explicit deny rules))'
+        edit:complex-candidate '--yolo' &display='--yolo (Disable all permission approvals and OS sandbox isolation)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--manual' $cur) {
@@ -2086,8 +2098,12 @@ fn _freedas_node_2 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--auto' &display='--auto (Approve permission asks automatically (excludes explicit deny rules))'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--dangerously-bypass-approvals-and-sandbox' $cur) {
+        edit:complex-candidate '--dangerously-bypass-approvals-and-sandbox' &display='--dangerously-bypass-approvals-and-sandbox (Disable all permission approvals and OS sandbox isolation)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--yolo' $cur) {
-        edit:complex-candidate '--yolo' &display='--yolo (Approve permission asks automatically (excludes explicit deny rules))'
+        edit:complex-candidate '--yolo' &display='--yolo (Disable all permission approvals and OS sandbox isolation)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--manual' $cur) {
@@ -2336,8 +2352,12 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--auto' &display='--auto (Approve permission asks automatically (excludes explicit deny rules))'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--dangerously-bypass-approvals-and-sandbox' $cur) {
+        edit:complex-candidate '--dangerously-bypass-approvals-and-sandbox' &display='--dangerously-bypass-approvals-and-sandbox (Disable all permission approvals and OS sandbox isolation)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--yolo' $cur) {
-        edit:complex-candidate '--yolo' &display='--yolo (Approve permission asks automatically (excludes explicit deny rules))'
+        edit:complex-candidate '--yolo' &display='--yolo (Disable all permission approvals and OS sandbox isolation)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--manual' $cur) {
@@ -2586,8 +2606,12 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--auto' &display='--auto (Approve permission asks automatically (excludes explicit deny rules))'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--dangerously-bypass-approvals-and-sandbox' $cur) {
+        edit:complex-candidate '--dangerously-bypass-approvals-and-sandbox' &display='--dangerously-bypass-approvals-and-sandbox (Disable all permission approvals and OS sandbox isolation)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--yolo' $cur) {
-        edit:complex-candidate '--yolo' &display='--yolo (Approve permission asks automatically (excludes explicit deny rules))'
+        edit:complex-candidate '--yolo' &display='--yolo (Disable all permission approvals and OS sandbox isolation)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--manual' $cur) {
@@ -2900,8 +2924,12 @@ fn _freedas_node_10 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--auto' &display='--auto (Approve permission asks automatically (excludes explicit deny rules))'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--dangerously-bypass-approvals-and-sandbox' $cur) {
+        edit:complex-candidate '--dangerously-bypass-approvals-and-sandbox' &display='--dangerously-bypass-approvals-and-sandbox (Disable all permission approvals and OS sandbox isolation)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--yolo' $cur) {
-        edit:complex-candidate '--yolo' &display='--yolo (Approve permission asks automatically (excludes explicit deny rules))'
+        edit:complex-candidate '--yolo' &display='--yolo (Disable all permission approvals and OS sandbox isolation)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--manual' $cur) {
@@ -3039,12 +3067,24 @@ fn _freedas_node_11 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--variant' &display='--variant (Reasoning variant for the model)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--image' $cur) {
+        edit:complex-candidate '--image' &display='--image (Image(s) to attach to the initial prompt (png, jpeg, webp, gif))'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '-i' $cur) {
+        edit:complex-candidate '-i' &display='-i (Image(s) to attach to the initial prompt (png, jpeg, webp, gif))'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--auto' $cur) {
         edit:complex-candidate '--auto' &display='--auto (Approve permission asks automatically)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--dangerously-bypass-approvals-and-sandbox' $cur) {
+        edit:complex-candidate '--dangerously-bypass-approvals-and-sandbox' &display='--dangerously-bypass-approvals-and-sandbox (Disable all permission approvals and OS sandbox isolation)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--yolo' $cur) {
-        edit:complex-candidate '--yolo' &display='--yolo (Approve permission asks automatically)'
+        edit:complex-candidate '--yolo' &display='--yolo (Disable all permission approvals and OS sandbox isolation)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--manual' $cur) {
@@ -3182,12 +3222,24 @@ fn _freedas_node_12 {|cur prev_flag eq_flag eq_val|
         edit:complex-candidate '--variant' &display='--variant (Reasoning variant for the model)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--image' $cur) {
+        edit:complex-candidate '--image' &display='--image (Image(s) to attach to the initial prompt (png, jpeg, webp, gif))'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '-i' $cur) {
+        edit:complex-candidate '-i' &display='-i (Image(s) to attach to the initial prompt (png, jpeg, webp, gif))'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--auto' $cur) {
         edit:complex-candidate '--auto' &display='--auto (Approve permission asks automatically)'
         set matched = (+ $matched 1)
     }
+    if (str:has-prefix '--dangerously-bypass-approvals-and-sandbox' $cur) {
+        edit:complex-candidate '--dangerously-bypass-approvals-and-sandbox' &display='--dangerously-bypass-approvals-and-sandbox (Disable all permission approvals and OS sandbox isolation)'
+        set matched = (+ $matched 1)
+    }
     if (str:has-prefix '--yolo' $cur) {
-        edit:complex-candidate '--yolo' &display='--yolo (Approve permission asks automatically)'
+        edit:complex-candidate '--yolo' &display='--yolo (Disable all permission approvals and OS sandbox isolation)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--manual' $cur) {

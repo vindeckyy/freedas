@@ -2509,7 +2509,7 @@ pub use auth_status::{
     ActiveAuthStatus, AuthSnapshot, AuthSource, LoginMethodInfo, LoginMethodKind,
     ProviderAuthStatus, active_auth_status, configured_catalog, configured_catalog_with_home,
     configured_providers, discover_local_models, is_provider_configured, known_provider_ids,
-    provider_login_methods,
+    provider_login_method_summary, provider_login_methods,
 };
 pub use credentials::{
     SaveKeyOutcome, masked_key_preview, normalize_provider_id, save_api_key,
@@ -3372,7 +3372,7 @@ mod tests {
     fn every_builtin_catalog_and_core_provider_dispatches_without_missing_provider() {
         let mut providers_seen = std::collections::BTreeSet::new();
         for m in freedas_catalog::builtin() {
-            providers_seen.insert(m.provider.as_str());
+            providers_seen.insert(m.provider.as_ref());
         }
         for p in providers_seen {
             assert!(

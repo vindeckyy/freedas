@@ -90,6 +90,7 @@ pub struct Config {
     pub profiles: BTreeMap<String, serde_json::Value>,
     pub profile: Option<String>,
     pub hooks_enabled: bool,
+    pub ignore_rules: bool,
     /// Optional command run after a turn completes (e.g. desktop notifier).
     pub notify: Option<Vec<String>>,
     pub vim_mode: bool,
@@ -144,6 +145,7 @@ impl Default for Config {
             profiles: BTreeMap::new(),
             profile: None,
             hooks_enabled: true,
+            ignore_rules: false,
             notify: None,
             vim_mode: false,
             telemetry: false,
@@ -729,6 +731,7 @@ fn sanitize_project_layer(json: &mut serde_json::Value, cand: &Path, trusted: bo
             // off the operator's lifecycle-policy hooks.
             "profile",
             "hooks_enabled",
+            "ignore_rules",
             "notify",
         ] {
             strip_key(json, cand, key);

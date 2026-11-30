@@ -4290,8 +4290,11 @@ _freedas_cmd_12() {
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
         '--variant=[Reasoning variant for the model]:VARIANT:_files' \
-        '(--auto --yolo)--auto[Approve permission asks automatically]' \
-        '(--auto --yolo)--yolo[Approve permission asks automatically]' \
+        '*--image=[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
+        '*-i[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
+        '--auto[Approve permission asks automatically]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
@@ -4324,8 +4327,11 @@ _freedas_cmd_11() {
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
         '--variant=[Reasoning variant for the model]:VARIANT:_files' \
-        '(--auto --yolo)--auto[Approve permission asks automatically]' \
-        '(--auto --yolo)--yolo[Approve permission asks automatically]' \
+        '*--image=[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
+        '*-i[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
+        '--auto[Approve permission asks automatically]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
@@ -4365,8 +4371,9 @@ _freedas_cmd_10() {
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
         '--variant=[Reasoning variant for the model]:VARIANT:_files' \
-        '(--auto --yolo)--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
-        '(--auto --yolo)--yolo[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
@@ -4473,8 +4480,9 @@ _freedas_cmd_4() {
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
         '--variant=[Reasoning variant for the model]:VARIANT:_files' \
-        '(--auto --yolo)--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
-        '(--auto --yolo)--yolo[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
@@ -4521,8 +4529,9 @@ _freedas_cmd_3() {
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
         '--variant=[Reasoning variant for the model]:VARIANT:_files' \
-        '(--auto --yolo)--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
-        '(--auto --yolo)--yolo[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
@@ -4570,8 +4579,9 @@ _freedas_cmd_2() {
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
         '--variant=[Reasoning variant for the model]:VARIANT:_files' \
-        '(--auto --yolo)--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
-        '(--auto --yolo)--yolo[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
@@ -4626,8 +4636,9 @@ _freedas_cmd_1() {
         '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
         '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
         '--variant=[Reasoning variant for the model]:VARIANT:_files' \
-        '(--auto --yolo)--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
-        '(--auto --yolo)--yolo[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
         '--manual[Prompt before every permissioned action]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
@@ -4703,8 +4714,9 @@ _freedas() {
         '--variant=[Reasoning variant for the model]:VARIANT:_files' \
         '*--image=[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
         '*-i[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
-        '(--auto --yolo)--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
-        '(--auto --yolo)--yolo[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
+        '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
         '--manual[Prompt before every permissioned action]' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
