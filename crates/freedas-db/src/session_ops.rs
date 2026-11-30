@@ -496,6 +496,7 @@ impl Db {
         let pid = project_id.map(str::trim).filter(|s| !s.is_empty());
         let now = freedas_core::paths::now_ms();
         let conn = self.lock();
+        self.ensure_prompt_history_schema(&conn)?;
         let latest: Option<(i64, String, String)> = conn
             .query_row(
                 "SELECT id, cwd, prompt_text FROM prompt_history ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -532,6 +533,7 @@ impl Db {
         let lim = super::limit_i64(limit);
         let filter = project_filter.map(str::trim).filter(|s| !s.is_empty());
         let conn = self.lock();
+        self.ensure_prompt_history_schema(&conn)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PromptHistoryRow> {
             Ok(PromptHistoryRow {
                 id: r.get(0)?,
@@ -592,6 +594,7 @@ impl Db {
         let lim = super::limit_i64(limit);
         let filter = project_filter.map(str::trim).filter(|s| !s.is_empty());
         let conn = self.lock();
+        self.ensure_prompt_history_schema(&conn)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PromptHistoryRow> {
             Ok(PromptHistoryRow {
                 id: r.get(0)?,

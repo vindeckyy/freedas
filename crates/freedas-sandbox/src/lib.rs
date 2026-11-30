@@ -67,6 +67,10 @@ const SYSTEM_READ_PATHS: &[&str] = &[
     "/sbin",
     "/System",
     "/Library",
+    "/Library/Developer",
+    "/Applications/Xcode.app",
+    "/var/select",
+    "/private/var/select",
     "/opt/homebrew",
     "/usr/local",
     "/etc",
@@ -197,6 +201,71 @@ fn network_allowed(network: &str) -> bool {
     network == "allow"
 }
 
+fn toolchain_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        let canon = std::fs::canonicalize(&p).ok();
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+        if let Some(canon) = canon
+            && !paths.contains(&canon)
+        {
+            paths.push(canon);
+        }
+    };
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let home_path = PathBuf::from(&home);
+        let canon_home = std::fs::canonicalize(&home_path).unwrap_or_else(|_| home_path.clone());
+        for sub in [".cargo", ".rustup", ".local/bin"] {
+            push_unique(home_path.join(sub));
+            if canon_home != home_path {
+                push_unique(canon_home.join(sub));
+            }
+        }
+    }
+    for var in ["CARGO_HOME", "RUSTUP_HOME"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.is_empty()
+        {
+            push_unique(PathBuf::from(val));
+        }
+    }
+    paths
+}
+
+fn git_user_read_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut literals = Vec::new();
+    let mut subpaths = Vec::new();
+    let Ok(home) = std::env::var("HOME") else {
+        return (literals, subpaths);
+    };
+    if home.is_empty() {
+        return (literals, subpaths);
+    }
+    let home_path = PathBuf::from(&home);
+    let canon_home = std::fs::canonicalize(&home_path).unwrap_or_else(|_| home_path.clone());
+    let mut homes = vec![home_path];
+    if !homes.contains(&canon_home) {
+        homes.push(canon_home);
+    }
+    for h in homes {
+        for file in [".gitconfig", ".gitignore"] {
+            let p = h.join(file);
+            if !literals.contains(&p) {
+                literals.push(p);
+            }
+        }
+        let cfg_git = h.join(".config/git");
+        if !subpaths.contains(&cfg_git) {
+            subpaths.push(cfg_git);
+        }
+    }
+    (literals, subpaths)
+}
+
 /// Generate a macOS sandbox profile.
 ///
 /// Note: `/tmp`, `/private/tmp`, and `/private/var/folders` are shared scratch
@@ -205,19 +274,23 @@ fn network_allowed(network: &str) -> bool {
 /// root exported via `TMPDIR`) is caller-side and out of scope here.
 pub fn macos_profile(policy: &SandboxPolicy) -> String {
     let mut s = String::from("(version 1)\n(deny default)\n");
-    // Stock Rust gate commands live outside /usr: rustup shims in
-    // ~/.cargo/bin, `cargo install` binaries in ~/.local/bin, and toolchains
-    // under /opt. Allow exec there; everything else stays deny-by-default.
+    let toolchains = toolchain_paths();
+    let (git_literals, git_subpaths) = git_user_read_paths();
+    // Stock Rust and Homebrew commands live outside /usr: rustup shims in
+    // ~/.cargo and ~/.rustup, `cargo install` binaries in ~/.local/bin,
+    // Homebrew formulas under /opt/homebrew/{bin,opt,Cellar} and
+    // /usr/local/{bin,opt,Cellar}, and Xcode/CLT tools for /usr/bin/git.
+    // Allow read+exec only (never write) there; everything else stays
+    // deny-by-default.
     let mut exec_rule = String::from(
-        "(allow process-exec (subpath \"/bin\") (subpath \"/usr/bin\") (subpath \"/usr/sbin\") (subpath \"/usr/local/bin\") (subpath \"/opt/homebrew/bin\") (subpath \"/opt/local/bin\") (subpath \"/opt/bin\")",
+        "(allow process-exec (subpath \"/bin\") (subpath \"/usr/bin\") (subpath \"/usr/sbin\") \
+         (subpath \"/usr/local/bin\") (subpath \"/usr/local/opt\") (subpath \"/usr/local/Cellar\") \
+         (subpath \"/opt/homebrew/bin\") (subpath \"/opt/homebrew/opt\") (subpath \"/opt/homebrew/Cellar\") \
+         (subpath \"/opt/local/bin\") (subpath \"/opt/bin\") \
+         (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\")",
     );
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        let home = PathBuf::from(home);
-        for sub in [".cargo/bin", ".local/bin"] {
-            exec_rule.push_str(&format!(" (subpath \"{}\")", esc(&home.join(sub))));
-        }
+    for p in &toolchains {
+        exec_rule.push_str(&format!(" (subpath \"{}\")", esc(p)));
     }
     exec_rule.push_str(")\n");
     s.push_str(&exec_rule);
@@ -226,21 +299,44 @@ pub fn macos_profile(policy: &SandboxPolicy) -> String {
         eprintln!("freedas: sandbox: allowing all file reads because allow_all_reads is set");
         s.push_str("(allow file-read*)\n");
     } else {
+        // Metadata-only stat/lstat lets realpath/getcwd and missing-dotfile
+        // probes receive ENOENT instead of EPERM without exposing contents.
+        s.push_str("(allow file-read-metadata)\n");
         s.push_str("(allow file-read*");
         for p in SYSTEM_READ_PATHS {
             s.push_str(&format!(" (subpath \"{p}\")"));
         }
+        for p in toolchains.iter().chain(git_subpaths.iter()) {
+            s.push_str(&format!(" (subpath \"{}\")", esc(p)));
+        }
         for p in policy.read.iter().chain(policy.write.iter()) {
             s.push_str(&format!(" (subpath \"{}\")", esc(p)));
+        }
+        // Resolve /var -> private/var symlink for /var/select/developer_dir and
+        // allow read-only access to non-secret user git configuration.
+        s.push_str(" (literal \"/var\")");
+        for p in &git_literals {
+            s.push_str(&format!(" (literal \"{}\")", esc(p)));
         }
         s.push_str(")\n");
         // Seatbelt denies lookup at every unlisted ancestor, so startup/getcwd
         // fails without traversal rights. Literal file-read-data on a directory
         // exposes only names for traversal, not contents outside policy roots.
-        let mut literals = vec!["/".to_string(), "/private".to_string(), "/var".to_string()];
-        for p in policy.read.iter().chain(policy.write.iter()) {
+        let mut literals = vec![
+            "/".to_string(),
+            "/private".to_string(),
+            "/private/var".to_string(),
+            "/var".to_string(),
+        ];
+        for p in policy
+            .read
+            .iter()
+            .chain(policy.write.iter())
+            .chain(toolchains.iter())
+            .chain(git_subpaths.iter())
+        {
             let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            for anc in canon.ancestors() {
+            for anc in canon.ancestors().chain(p.ancestors()) {
                 literals.push(esc(anc));
             }
         }
@@ -253,8 +349,11 @@ pub fn macos_profile(policy: &SandboxPolicy) -> String {
     // Host-shared /tmp writes are denied: callers export a per-run TMPDIR
     // (added as a write root) so staged data is not visible cross-run.
     // /private/var/folders stays writable because DARWIN_USER_TEMP_DIR lives
-    // under it and system APIs need confstr() to keep working.
-    s.push_str("(allow file-write* (subpath \"/private/var/folders\")");
+    // under it and system APIs need confstr() to keep working. Null devices
+    // remain writable so git and shell redirections (`>/dev/null`) succeed.
+    s.push_str(
+        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (subpath \"/private/var/folders\")",
+    );
     for p in &policy.write {
         s.push_str(&format!(" (subpath \"{}\")", esc(p)));
     }
@@ -439,6 +538,9 @@ pub fn diagnose_sandbox_denial(stderr: &str, exit_code: impl Into<Option<i32>>) 
         return None;
     }
 
+    let kind = classify_denial(&low, &paths);
+    let target = select_denied_path(&paths, kind);
+
     let mut hints = Vec::new();
     if touches_git {
         hints.push(
@@ -446,34 +548,189 @@ pub fn diagnose_sandbox_denial(stderr: &str, exit_code: impl Into<Option<i32>>) 
         );
     }
 
-    if let Some(dir) = paths
-        .iter()
-        .find(|p| !is_dot_git_path(p))
-        .map(|p| suggest_add_dir(p))
-    {
-        hints.push(format!(
-            "pass `--add-dir {}` if this path needs write access, check permissions, or pass `--sandbox off`",
-            dir.display()
-        ));
-    } else if has_net_err {
-        hints.push(
-            "network access is blocked by the sandbox; pass `--network allow` (or set `sandbox.network = \"allow\"`) or `--sandbox off`".to_string(),
-        );
-    } else if has_seatbelt {
-        hints.push(
-            "blocked by macOS Seatbelt (`sandbox-exec`); pass `--add-dir <path>` for extra write roots, `--network allow` for network, or `--sandbox off`".to_string(),
-        );
-    } else if has_bwrap {
-        hints.push(
-            "blocked by bubblewrap (`bwrap`); pass `--add-dir <path>` for extra write roots, `--network allow` for network, or `--sandbox off`".to_string(),
-        );
-    } else {
-        hints.push(
-            "operation blocked by sandbox or file permissions; pass `--add-dir <path>` if extra write access is needed, check permissions, or pass `--sandbox off`".to_string(),
-        );
+    match kind {
+        DenialKind::Exec => {
+            if let Some(p) = target {
+                hints.push(format!(
+                    "executing `{}` is blocked by the sandbox; use an allowed system/toolchain binary or pass `--sandbox off`",
+                    p.display()
+                ));
+            } else {
+                hints.push(
+                    "binary or script execution is blocked by the sandbox; pass `--sandbox off` if running external binaries is intended".to_string(),
+                );
+            }
+        }
+        DenialKind::Read => {
+            if let Some(p) = target {
+                hints.push(format!(
+                    "reading `{}` is blocked by the sandbox (reads outside the workspace and system paths are restricted); move needed files into the workspace or pass `--sandbox off`",
+                    p.display()
+                ));
+            } else {
+                hints.push(
+                    "read access outside the workspace and system paths is blocked by the sandbox; pass `--sandbox off` if broader reads are intended".to_string(),
+                );
+            }
+        }
+        DenialKind::Write => {
+            if let Some(p) = target {
+                let dir = suggest_add_dir(p);
+                hints.push(format!(
+                    "pass `--add-dir {}` if this path needs write access, check permissions, or pass `--sandbox off`",
+                    dir.display()
+                ));
+            } else if !touches_git {
+                hints.push(
+                    "write access is blocked by the sandbox; pass `--add-dir <path>` for extra write roots or pass `--sandbox off`".to_string(),
+                );
+            }
+        }
+        DenialKind::Unknown => {
+            if has_net_err {
+                hints.push(
+                    "network access is blocked by the sandbox; pass `--network allow` (or set `sandbox.network = \"allow\"`) or `--sandbox off`".to_string(),
+                );
+            } else if let Some(p) = target {
+                let dir = suggest_add_dir(p);
+                hints.push(format!(
+                    "access to `{}` was blocked by the sandbox; pass `--add-dir {}` only if it needs write access, or `--sandbox off` for unrestricted read/exec",
+                    p.display(),
+                    dir.display()
+                ));
+            } else if has_seatbelt {
+                hints.push(
+                    "blocked by macOS Seatbelt (`sandbox-exec`); pass `--add-dir <path>` only for extra write roots, `--network allow` for network, or `--sandbox off` for unrestricted read/exec".to_string(),
+                );
+            } else if has_bwrap {
+                hints.push(
+                    "blocked by bubblewrap (`bwrap`); pass `--add-dir <path>` only for extra write roots, `--network allow` for network, or `--sandbox off` for unrestricted read/exec".to_string(),
+                );
+            } else if !touches_git {
+                hints.push(
+                    "operation blocked by sandbox or file permissions; pass `--add-dir <path>` only if extra write access is needed, or pass `--sandbox off` for unrestricted read/exec".to_string(),
+                );
+            }
+        }
     }
 
     Some(format!("sandbox hint: {}", hints.join("; ")))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenialKind {
+    Read,
+    Exec,
+    Write,
+    Unknown,
+}
+
+fn classify_denial(low: &str, paths: &[PathBuf]) -> DenialKind {
+    if low.contains("process-exec")
+        || low.contains("bad interpreter")
+        || low.contains("can't exec")
+        || low.contains("cannot execute")
+        || low.contains("unable to execute")
+        || low.contains("exec format")
+        || low.contains("posix_spawn")
+        || low.contains("execvp")
+    {
+        return DenialKind::Exec;
+    }
+    if low.contains("file-write")
+        || low.contains("read-only file system")
+        || low.contains("erofs")
+        || low.contains("cannot create")
+        || low.contains("for writing")
+        || low.contains("for reading and writing")
+        || low.contains("unable to write")
+        || low.contains("cannot write")
+        || low.contains("write error")
+        || [
+            "touch:",
+            "mkdir:",
+            "rmdir:",
+            "rm:",
+            "mv:",
+            "cp:",
+            "tee:",
+            "mktemp:",
+            "install:",
+            "ln:",
+            "chmod:",
+            "chown:",
+            "truncate:",
+            "dd:",
+        ]
+        .iter()
+        .any(|cmd| low.contains(cmd))
+    {
+        return DenialKind::Write;
+    }
+    if low.contains("file-read")
+        || low.contains("unable to read")
+        || low.contains("cannot read")
+        || low.contains("failed to read")
+        || low.contains("for reading")
+        || low.contains("no read access")
+        || low.contains("unable to access")
+        || low.contains("xcode-select:")
+        || [
+            "cat:",
+            "ls:",
+            "head:",
+            "tail:",
+            "less:",
+            "more:",
+            "grep:",
+            "rg:",
+            "find:",
+            "sed:",
+            "awk:",
+            "stat:",
+            "readlink:",
+            "wc:",
+            "sort:",
+        ]
+        .iter()
+        .any(|cmd| low.contains(cmd))
+        || paths.iter().any(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                matches!(
+                    name,
+                    ".bash_profile"
+                        | ".bashrc"
+                        | ".bash_login"
+                        | ".profile"
+                        | ".zshrc"
+                        | ".zprofile"
+                        | ".gitconfig"
+                        | ".gitignore"
+                )
+            })
+        })
+    {
+        return DenialKind::Read;
+    }
+    DenialKind::Unknown
+}
+
+fn select_denied_path(paths: &[PathBuf], kind: DenialKind) -> Option<&PathBuf> {
+    let candidates: Vec<&PathBuf> = paths.iter().filter(|p| !is_dot_git_path(p)).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if kind != DenialKind::Exec
+        && let Some(non_shell) = candidates.iter().find(|p| {
+            !matches!(
+                p.to_str(),
+                Some("/bin/bash" | "/bin/sh" | "/bin/zsh" | "/usr/bin/env")
+            )
+        })
+    {
+        return Some(*non_shell);
+    }
+    candidates.first().copied()
 }
 
 fn is_dot_git_path(path: &Path) -> bool {
@@ -819,6 +1076,133 @@ mod tests {
             diagnose_sandbox_denial("bwrap: setting up uid map: Permission denied", 1).unwrap();
         assert!(bwrap_hint.contains("namespace"), "{bwrap_hint}");
         assert!(bwrap_hint.contains("--sandbox off"), "{bwrap_hint}");
+
+        let read_hint = diagnose_sandbox_denial(
+            "cat: /Users/alice/.ssh/id_ed25519: Operation not permitted",
+            1,
+        )
+        .unwrap();
+        assert!(read_hint.contains("reading"), "{read_hint}");
+        assert!(!read_hint.contains("--add-dir"), "{read_hint}");
+        assert!(read_hint.contains("--sandbox off"), "{read_hint}");
+
+        let xsel_hint = diagnose_sandbox_denial(
+            "xcode-select: error: unable to read data link at '/var/select/developer_dir', expected symbolic link (Operation not permitted)",
+            1,
+        )
+        .unwrap();
+        assert!(xsel_hint.contains("reading"), "{xsel_hint}");
+        assert!(!xsel_hint.contains("--add-dir"), "{xsel_hint}");
+
+        let exec_hint = diagnose_sandbox_denial(
+            "/opt/homebrew/opt/rustup/bin/cargo: /bin/bash: bad interpreter: Operation not permitted",
+            126,
+        )
+        .unwrap();
+        assert!(exec_hint.contains("executing"), "{exec_hint}");
+        assert!(!exec_hint.contains("--add-dir"), "{exec_hint}");
+        assert!(exec_hint.contains("--sandbox off"), "{exec_hint}");
+
+        let generic_seatbelt =
+            diagnose_sandbox_denial("sandbox-exec: Operation not permitted", 1).unwrap();
+        assert!(
+            generic_seatbelt.contains("only for extra write roots"),
+            "{generic_seatbelt}"
+        );
+        assert!(
+            generic_seatbelt.contains("unrestricted read/exec"),
+            "{generic_seatbelt}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_allows_git_and_toolchains_read_exec_only() {
+        if which("sandbox-exec").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("freedas-sbx-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let root = dir.canonicalize().unwrap();
+        let pol = SandboxPolicy::for_mode("workspace-write", &root, &[], "deny", 5000).unwrap();
+
+        let wrapped_git = wrap_command(
+            &pol,
+            "/bin/bash",
+            &[
+                "--noprofile",
+                "--norc",
+                "-c",
+                "echo ok && git status --short",
+            ],
+        )
+        .unwrap();
+        let out_git = std::process::Command::new(&wrapped_git[0])
+            .args(&wrapped_git[1..])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            out_git.status.success(),
+            "git status failed: stderr={}",
+            String::from_utf8_lossy(&out_git.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out_git.stdout).trim(), "ok");
+        assert!(
+            out_git.stderr.is_empty(),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&out_git.stderr)
+        );
+
+        // Verify toolchain paths are read+exec only (not writable) when present under $HOME.
+        let profile = macos_profile(&pol);
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            assert!(profile.contains(&format!("{home}/.rustup")));
+            assert!(profile.contains(&format!("{home}/.cargo")));
+            let write_section = profile
+                .lines()
+                .find(|l| l.starts_with("(allow file-write*"))
+                .unwrap();
+            assert!(!write_section.contains(".rustup"), "{write_section}");
+            assert!(!write_section.contains(".cargo"), "{write_section}");
+        }
+        let has_rustup = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))
+            .is_some_and(|p| p.exists());
+        if which("cargo").is_some() && has_rustup {
+            let wrapped_cargo = wrap_command(
+                &pol,
+                "/bin/bash",
+                &["--noprofile", "--norc", "-c", "cargo --version"],
+            )
+            .unwrap();
+            let out_cargo = std::process::Command::new(&wrapped_cargo[0])
+                .args(&wrapped_cargo[1..])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                out_cargo.status.success(),
+                "cargo --version failed: stderr={}",
+                String::from_utf8_lossy(&out_cargo.stderr)
+            );
+            assert!(
+                out_cargo.stderr.is_empty(),
+                "unexpected cargo stderr: {}",
+                String::from_utf8_lossy(&out_cargo.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

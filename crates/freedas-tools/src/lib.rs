@@ -101,6 +101,7 @@ impl QuestionPrompt {
         }
         let allow_freeform = input
             .get("allow_freeform")
+            .or_else(|| input.get("allow_custom"))
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         Ok(Self {
@@ -1778,7 +1779,9 @@ impl Tool for Bash {
         let direct = || {
             vec![
                 "/bin/bash".to_string(),
-                "-lc".to_string(),
+                "--noprofile".to_string(),
+                "--norc".to_string(),
+                "-c".to_string(),
                 command.to_string(),
             ]
         };
@@ -1800,7 +1803,11 @@ impl Tool for Bash {
             // Single-check containment: the wrap result below is what actually
             // runs, so a backend that vanishes between the permission check
             // and spawn fails closed instead of silently running unsandboxed.
-            match freedas_sandbox::wrap_command(&policy, "/bin/bash", &["-lc", command]) {
+            match freedas_sandbox::wrap_command(
+                &policy,
+                "/bin/bash",
+                &["--noprofile", "--norc", "-c", command],
+            ) {
                 Some(wrapped) => {
                     sandboxed = true;
                     wrapped
@@ -1968,20 +1975,35 @@ fn sandbox_failure_hint(
     stdout: &str,
     stderr: &str,
 ) -> Option<String> {
-    if !sandboxed || exit_code == Some(0) || !is_sandbox_permission_error(stdout, stderr) {
+    if !sandboxed || exit_code == Some(0) {
+        return None;
+    }
+    let diag_text = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let diag = freedas_sandbox::diagnose_sandbox_denial(diag_text, exit_code);
+    if !is_sandbox_permission_error(stdout, stderr) && diag.is_none() {
         return None;
     }
     if policy == "read-only" {
-        Some(
+        if let Some(hint) = &diag
+            && !hint.contains("--add-dir")
+        {
+            return Some(hint.clone());
+        }
+        return Some(
             "hint: sandbox blocked this operation (read-only policy); retry with `--sandbox workspace-write`, `--add-dir <path>`, or `--sandbox off`"
                 .to_string(),
-        )
-    } else {
+        );
+    }
+    diag.or_else(|| {
         Some(
             "hint: OS sandbox blocked this operation; grant extra write access with `--add-dir <path>` or bypass with `--sandbox off`"
                 .to_string(),
         )
-    }
+    })
 }
 
 /// Kill the whole process group; killing only the shell leaves its children running.
@@ -2463,33 +2485,26 @@ impl Tool for QuestionTool {
         "question"
     }
     fn description(&self) -> &str {
-        "Ask the user a structured question"
+        "Ask the user a question"
     }
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "question": {
-                    "type": "string",
-                    "description": "Question to ask the user"
-                },
+                "question": {"type": "string"},
                 "options": {
                     "type": "array",
-                    "description": "Optional selectable choices for the user",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "label": { "type": "string" },
-                            "description": { "type": "string" }
+                            "label": {"type": "string"},
+                            "description": {"type": "string"}
                         },
                         "required": ["label"],
                         "additionalProperties": false
                     }
                 },
-                "allow_freeform": {
-                    "type": "boolean",
-                    "description": "Whether the user can supply a custom text answer (default: true)"
-                }
+                "allow_freeform": {"type": "boolean"}
             },
             "required": ["question"],
             "additionalProperties": false
@@ -4639,5 +4654,89 @@ mod parity_tests {
             "expected sandbox hint in output: {}",
             out.content
         );
+    }
+
+    #[tokio::test]
+    async fn bash_sandboxed_runs_echo_git_and_cargo_without_profile_noise() {
+        if !freedas_sandbox::available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fake_home = root.join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::write(fake_home.join(".bash_profile"), "echo SHOULD_NOT_RUN >&2\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut c = ctx(&root);
+        c.auto = true;
+        c.sandbox = true;
+        c.config.sandbox.mode = "on".into();
+        c.config.sandbox.policy = "workspace-write".into();
+
+        // Even with a .bash_profile in HOME, bash runs cleanly without profile noise.
+        let mut c_home = c.clone();
+        c_home.config.extra.insert(
+            "environment".into(),
+            json!({"HOME": fake_home.to_string_lossy()}),
+        );
+        let echo_out = Bash
+            .execute(&json!({"command": "echo ok", "timeout_ms": 5000}), &c_home)
+            .await
+            .unwrap();
+        assert!(echo_out.content.contains("ok"), "{}", echo_out.content);
+        assert!(echo_out.content.contains("exit=0"), "{}", echo_out.content);
+        assert!(
+            !echo_out.content.contains(".bash_profile")
+                && !echo_out.content.contains("SHOULD_NOT_RUN")
+                && !echo_out.content.contains("Operation not permitted"),
+            "{}",
+            echo_out.content
+        );
+
+        let git_out = Bash
+            .execute(
+                &json!({"command": "git status --short", "timeout_ms": 5000}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(git_out.content.contains("exit=0"), "{}", git_out.content);
+        assert!(
+            !git_out.content.contains("Operation not permitted"),
+            "{}",
+            git_out.content
+        );
+
+        let has_rustup = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))
+            .is_some_and(|p| p.exists());
+        if has_rustup {
+            let cargo_out = Bash
+                .execute(
+                    &json!({"command": "cargo --version", "timeout_ms": 5000}),
+                    &c,
+                )
+                .await
+                .unwrap();
+            assert!(
+                cargo_out.content.contains("exit=0") && cargo_out.content.contains("cargo "),
+                "{}",
+                cargo_out.content
+            );
+            assert!(
+                !cargo_out.content.contains("Operation not permitted"),
+                "{}",
+                cargo_out.content
+            );
+        }
     }
 }

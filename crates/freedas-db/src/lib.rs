@@ -5,11 +5,13 @@ mod session_ops;
 use rusqlite::{Connection, Error as SqlError, OptionalExtension, params};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use freedas_core::Result;
 
 pub struct Db {
     conn: Mutex<Connection>,
+    prompt_history_ready: AtomicBool,
 }
 
 /// (scope, kind, text, confidence, project_id) columns of one memory row.
@@ -20,6 +22,37 @@ impl std::fmt::Debug for Db {
         f.debug_struct("Db").finish_non_exhaustive()
     }
 }
+
+/// Full v4 base schema for brand-new databases (excluding `prompt_history`,
+/// which is initialized lazily on first prompt-history access).
+const BASE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, root TEXT NOT NULL, canonical TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, parent_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, title TEXT NOT NULL, agent TEXT NOT NULL, model_provider TEXT, model_id TEXT, model_variant TEXT, workspace_id TEXT, status TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, cwd TEXT, interactive INTEGER NOT NULL DEFAULT 1, metadata TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS sessions_project_updated ON sessions(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
+CREATE INDEX IF NOT EXISTS sessions_cwd_updated ON sessions(cwd, updated_at DESC);
+CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL, model TEXT, usage TEXT, error TEXT, metadata TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS messages_session_created ON messages(session_id, created_at);
+CREATE TABLE IF NOT EXISTS parts (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, idx INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(message_id, idx));
+CREATE INDEX IF NOT EXISTS parts_session_kind ON parts(session_id, kind);
+CREATE TABLE IF NOT EXISTS permissions (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE, action TEXT NOT NULL, resource TEXT NOT NULL, effect TEXT NOT NULL, scope TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS todos (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL, PRIMARY KEY(session_id, id));
+CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message_id TEXT NOT NULL, commit_sha TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS snapshots_session_message ON snapshots(session_id, message_id);
+CREATE TABLE IF NOT EXISTS usage (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, workspace_id TEXT, provider TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS usage_session ON usage(session_id);
+CREATE TABLE IF NOT EXISTS tool_usage (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, tool TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 1, duration_ms INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS tool_usage_session_created ON tool_usage(session_id, created_at);
+CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, scope TEXT NOT NULL, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, text TEXT NOT NULL, source_session TEXT, confidence REAL NOT NULL DEFAULT 0.8, embedding BLOB, created_at INTEGER NOT NULL, last_used_at INTEGER);
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, content='memories', content_rowid='rowid');
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text); END;
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.rowid, old.text); END;
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.rowid, old.text); INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text); END;
+CREATE TABLE IF NOT EXISTS router_stats (task_class TEXT NOT NULL, model TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, total_cost_usd REAL NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(task_class, model));
+CREATE TABLE IF NOT EXISTS redo_stack (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, message_id TEXT NOT NULL, commit_sha TEXT NOT NULL, messages_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS redo_stack_session ON redo_stack(session_id);
+CREATE TABLE IF NOT EXISTS memory_tombstones (text_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+";
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, root TEXT NOT NULL, canonical TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
@@ -64,9 +97,8 @@ const SCHEMA_V3: &str = "
 CREATE TABLE IF NOT EXISTS memory_tombstones (text_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
 ";
 
-/// Cross-session prompt history and session metadata columns (`cwd`,
-/// `interactive`) for rich `resume_picker` queries and cross-project resume.
-const SCHEMA_V4: &str = "
+/// Lazy cross-session prompt history DDL, created on first prompt-history use.
+const PROMPT_HISTORY_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS prompt_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id TEXT,
@@ -77,6 +109,11 @@ CREATE TABLE IF NOT EXISTS prompt_history (
 CREATE INDEX IF NOT EXISTS prompt_history_created ON prompt_history(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS prompt_history_project_created ON prompt_history(project_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS prompt_history_cwd_created ON prompt_history(cwd, created_at DESC, id DESC);
+";
+
+/// Legacy v3 -> v4 session index backfill; columns `cwd` and `interactive`
+/// are checked and added via `ALTER TABLE` during migration.
+const SCHEMA_V4_SESSIONS: &str = "
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
 ";
 
@@ -94,6 +131,24 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         return Err(freedas_core::FreedasError::Other(format!(
             "database schema version {version} is newer than this build (4)"
         )));
+    }
+    if version == 4 {
+        return Ok(());
+    }
+    if version == 0 {
+        let has_tables = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_tables {
+            conn.execute_batch(BASE_SCHEMA)?;
+            conn.pragma_update(None, "user_version", 4)?;
+            return Ok(());
+        }
     }
     if version < 1 {
         let had_fts = conn
@@ -138,7 +193,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", 3)?;
     }
     if version < 4 {
-        conn.execute_batch(SCHEMA_V4)?;
+        conn.execute_batch(SCHEMA_V4_SESSIONS)?;
         if !table_has_column(conn, "sessions", "cwd")? {
             conn.execute("ALTER TABLE sessions ADD COLUMN cwd TEXT", [])?;
         }
@@ -236,6 +291,7 @@ impl Db {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            prompt_history_ready: AtomicBool::new(false),
         })
     }
 
@@ -246,11 +302,21 @@ impl Db {
         migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            prompt_history_ready: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("db mutex")
+    }
+
+    /// Lazily create `prompt_history` and its indexes once per `Db` handle.
+    pub(crate) fn ensure_prompt_history_schema(&self, conn: &Connection) -> Result<()> {
+        if !self.prompt_history_ready.load(Ordering::Acquire) {
+            conn.execute_batch(PROMPT_HISTORY_SCHEMA)?;
+            self.prompt_history_ready.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn ensure_project(&self, root: &Path) -> Result<String> {
@@ -3062,5 +3128,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(redo_left, 0);
+    }
+
+    #[test]
+    fn fresh_db_creates_v4_sessions_and_defers_prompt_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db");
+        let db = Db::open(&path).unwrap();
+        let ver: i64 = db
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 4);
+
+        {
+            let conn = db.lock();
+            assert!(table_has_column(&conn, "sessions", "archived").unwrap());
+            assert!(table_has_column(&conn, "sessions", "cwd").unwrap());
+            assert!(table_has_column(&conn, "sessions", "interactive").unwrap());
+            let has_prompt_history: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'prompt_history'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .unwrap()
+                .unwrap_or(false);
+            assert!(
+                !has_prompt_history,
+                "prompt_history must be deferred lazily off Db::open"
+            );
+        }
+
+        // First prompt-history read initializes the table cleanly and returns empty.
+        assert!(db.list_prompt_history(10, None).unwrap().is_empty());
+        assert!(db.search_prompt_history("hello", 10).unwrap().is_empty());
+        assert!(
+            db.search_prompt_history_in("hello", 10, Some("/tmp"))
+                .unwrap()
+                .is_empty()
+        );
+        let id = db
+            .record_prompt_history(None, "/tmp", "hello world")
+            .unwrap();
+        assert!(id > 0);
+        drop(db);
+
+        // Re-opening works with both fast-path open and lazy prompt-history access.
+        let db2 = Db::open(&path).unwrap();
+        let rows = db2.search_prompt_history("hello", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].prompt_text, "hello world");
     }
 }
