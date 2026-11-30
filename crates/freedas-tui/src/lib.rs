@@ -2358,6 +2358,20 @@ fn session_visible_start(msgs: &[freedas_db::MessageRow]) -> (usize, Option<usiz
 struct BacktrackEntry {
     prompt: String,
     message_id: Option<String>,
+    /// Image attachments stored with the turn (not re-attached on recall).
+    images: usize,
+}
+
+impl BacktrackEntry {
+    /// One-line label for the backtrack modal: the prompt, or an image count
+    /// for image-only turns.
+    fn preview(&self) -> String {
+        match (self.prompt.is_empty(), self.images) {
+            (true, n) => format!("[{n} image(s)]"),
+            (false, 0) => self.prompt.clone(),
+            (false, n) => format!("{} [+{n} image(s)]", self.prompt),
+        }
+    }
 }
 
 struct BacktrackState {
@@ -2404,15 +2418,7 @@ impl BacktrackState {
     fn handle_key(&mut self, code: KeyCode) -> BtChoice {
         let can_undo = self.current_can_undo();
         match code {
-            KeyCode::Esc => {
-                if self.turn_idx > 0 {
-                    self.set_turn(self.turn_idx - 1);
-                    BtChoice::None
-                } else {
-                    BtChoice::Cancel
-                }
-            }
-            KeyCode::Char('q') => BtChoice::Cancel,
+            KeyCode::Esc | KeyCode::Char('q') => BtChoice::Cancel,
             KeyCode::Left | KeyCode::Char('h') => {
                 self.set_turn(self.turn_idx.saturating_sub(1));
                 BtChoice::None
@@ -2459,23 +2465,31 @@ fn collect_backtrack_entries(
                 continue;
             }
             let mut texts = Vec::new();
+            let mut images = 0usize;
             for part in parts_by_msg
                 .get(&message.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[])
             {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&part.data) else {
+                    continue;
+                };
                 if part.kind == "text"
-                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&part.data)
                     && let Some(t) = v["text"].as_str()
                     && !t.is_empty()
                 {
                     texts.push(t.to_string());
+                } else if part.kind == "images"
+                    && let Some(arr) = v["images"].as_array()
+                {
+                    images += arr.len();
                 }
             }
-            if !texts.is_empty() {
+            if !texts.is_empty() || images > 0 {
                 entries.push(BacktrackEntry {
                     prompt: texts.join("\n"),
                     message_id: Some(message.id),
+                    images,
                 });
             }
         }
@@ -2486,6 +2500,7 @@ fn collect_backtrack_entries(
         entries.push(BacktrackEntry {
             prompt: prompt.to_string(),
             message_id: None,
+            images: 0,
         });
     }
     entries
@@ -4928,7 +4943,14 @@ fn slash_arg_rows_for_model_with_extras(
             .list_sessions(project_id, 40)
             .unwrap_or_default()
             .into_iter()
-            .map(|s| popup::detailed_row(s.id.clone(), s.id.clone(), s.title.clone(), s.id))
+            .map(|s| {
+                popup::detailed_row(
+                    format!("{} {}", s.title, s.id),
+                    s.id.clone(),
+                    s.title.clone(),
+                    s.id,
+                )
+            })
             .collect(),
         "unarchive" => db
             .list_sessions_filtered(project_id, 40, true, true)
@@ -5995,10 +6017,37 @@ fn ensure_slash_rows<'a>(
     slot.get_or_insert_with(|| slash_rows(commands))
 }
 
+/// Queue a progress marker for the UI. A steer marker first commits the
+/// streamed assistant text of the step that just ended (as a `\u{4}` marker
+/// ahead of it, atomically with taking `live_text`), so that text is kept in
+/// the transcript before the steered user cell instead of vanishing.
+fn push_live_marker(
+    live_text: &std::sync::Mutex<String>,
+    events: &std::sync::Mutex<Vec<String>>,
+    marker: String,
+) {
+    let committed = if marker.starts_with("steered: ") {
+        let mut live = live_text.lock().unwrap();
+        (!live.trim().is_empty()).then(|| std::mem::take(&mut *live))
+    } else {
+        None
+    };
+    let mut events = events.lock().unwrap();
+    if let Some(text) = committed {
+        events.push(format!("\u{4}{text}"));
+    }
+    events.push(marker);
+}
+
 fn ensure_skill_rows<'a>(
     slot: &'a mut Option<Vec<popup::Row>>,
     commands: &[SlashCommand],
 ) -> &'a [popup::Row] {
+    // Never cache rows built from the not-yet-loaded (empty) command list;
+    // that would poison `$` completion for the rest of the session.
+    if commands.is_empty() && slot.is_none() {
+        return &[];
+    }
     slot.get_or_insert_with(|| skill_rows(commands))
 }
 
@@ -7037,7 +7086,7 @@ fn event_loop(
                         let sdirty = stream_dirty.clone();
                         Arc::new(move |chunk: String| {
                             if let Some(marker) = chunk.strip_prefix('\u{1}') {
-                                events.lock().unwrap().push(sanitize_terminal(marker));
+                                push_live_marker(&text, &events, sanitize_terminal(marker));
                                 sdirty.store(true, Ordering::Release);
                             } else if let Some(json) = chunk.strip_prefix('\u{2}') {
                                 // Sanitize the JSON payload text fields, not the framing.
@@ -7825,7 +7874,7 @@ fn event_loop(
                         f,
                         area,
                         bt.current_can_undo(),
-                        &bt.current().prompt,
+                        &bt.current().preview(),
                         bt.selected,
                         bt.turn_idx,
                         bt.entries.len(),
@@ -8150,6 +8199,9 @@ fn event_loop(
                         file_index_started = false;
                         slash_arg_cache.invalidate();
                     }
+                } else if let Some(committed) = marker.strip_prefix('\u{4}') {
+                    // Streamed assistant text from a step that ended in a steer.
+                    transcript.push_assistant(committed.to_string());
                 } else if let Some(steered_preview) = marker.strip_prefix("steered: ") {
                     transcript.push_user(steered_preview.to_string());
                 } else {
@@ -9339,8 +9391,14 @@ fn event_loop(
                                 let entry = bt.current().clone();
                                 backtrack = None;
                                 history_pos = None;
-                                composer.set(entry.prompt);
+                                composer.set(entry.prompt.clone());
                                 shell_mode = composer.text().starts_with('!');
+                                if entry.images > 0 {
+                                    transcript.push(format!(
+                                        "note: {} image attachment(s) from that turn are not re-attached",
+                                        entry.images
+                                    ));
+                                }
                                 if matches!(choice, BtChoice::UndoAndRecall)
                                     && let (Some(sid), Some(mid)) = (
                                         &current_session,
@@ -11030,8 +11088,12 @@ fn event_loop(
                                                 transcript.push("renaming…".into());
                                             } else {
                                                 match db.rename_session(sid, args) {
-                                                    Ok(()) => transcript
-                                                        .push(format!("renamed {sid} -> {args}")),
+                                                    Ok(()) => {
+                                                        slash_arg_cache.invalidate();
+                                                        transcript.push(format!(
+                                                            "renamed {sid} -> {args}"
+                                                        ))
+                                                    }
                                                     Err(e) => transcript
                                                         .push(format!("rename failed: {e}")),
                                                 }
@@ -14080,6 +14142,34 @@ mod keymap_tests {
     }
 
     #[test]
+    fn session_arg_rows_match_title_and_id_for_resume_family() {
+        let paths = temp_paths("session-arg-title");
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let sid = db
+            .create_session(&pid, "build", "Quokka migration", None)
+            .unwrap();
+        let cfg = Config::default();
+        let rows = slash_arg_rows(
+            "sessions",
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &db,
+            &pid,
+            None,
+        );
+        let row = rows.iter().find(|r| r.value == sid).expect("session row");
+        assert!(row.key.contains("Quokka migration"), "{}", row.key);
+        assert!(row.key.contains(&sid), "{}", row.key);
+        let ranked = popup::rank("quokka", &rows, rows.len());
+        assert_eq!(ranked.len(), 1, "title query must find the session");
+        let by_id = popup::rank(&sid, &rows, rows.len());
+        assert_eq!(by_id.len(), 1);
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
     fn tui_extra_options_defaults_and_startup_images_behave_cleanly() {
         let extra = TuiExtraOptions::default();
         assert!(extra.initial_prompt.is_none());
@@ -15236,6 +15326,50 @@ mod keymap_tests {
         assert!(!ensure_help_lines(&mut help_cache, &[]).is_empty());
         assert!(!ensure_slash_rows(&mut slash_cache, &[]).is_empty());
         assert!(help_cache.is_some());
+        // Steer markers commit the pre-steer streamed text ahead of the steered cell.
+        let live = std::sync::Mutex::new("Working1... Done1".to_string());
+        let events = std::sync::Mutex::new(Vec::new());
+        push_live_marker(&live, &events, "steered: next".into());
+        assert!(live.lock().unwrap().is_empty());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "\u{4}Working1... Done1".to_string(),
+                "steered: next".to_string()
+            ]
+        );
+        // Tool markers and empty live text leave the stream untouched.
+        let live = std::sync::Mutex::new("keep".to_string());
+        let events = std::sync::Mutex::new(Vec::new());
+        push_live_marker(&live, &events, "bash".into());
+        push_live_marker(
+            &std::sync::Mutex::new("  ".into()),
+            &events,
+            "steered: x".into(),
+        );
+        assert_eq!(*live.lock().unwrap(), "keep");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["bash".to_string(), "steered: x".to_string()]
+        );
+        // Skill rows must not be cached from the unloaded (empty) command list.
+        let mut skill_cache: Option<Vec<popup::Row>> = None;
+        assert!(ensure_skill_rows(&mut skill_cache, &[]).is_empty());
+        assert!(
+            skill_cache.is_none(),
+            "empty unloaded state must not be cached"
+        );
+        let loaded = vec![SlashCommand {
+            name: "cold-skill".into(),
+            description: "d".into(),
+            body: Some("b".into()),
+            agent: None,
+            model: None,
+            subtask: false,
+            is_skill: true,
+        }];
+        assert_eq!(ensure_skill_rows(&mut skill_cache, &loaded).len(), 1);
+        assert!(skill_cache.is_some());
         assert!(slash_cache.is_some());
     }
 
@@ -18657,20 +18791,40 @@ mod keymap_tests {
         )
         .unwrap();
 
+        // An image-only turn is a backtrack target too.
+        let u_img = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(&sid, &u_img, 0, "text", &serde_json::json!({ "text": "" }))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &u_img,
+            1,
+            "images",
+            &serde_json::json!({ "images": [{"media_type": "image/png", "data_base64": "AA=="}] }),
+        )
+        .unwrap();
+        let entries = collect_backtrack_entries(&db, Some(&sid), None);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[3].images, 1);
+        assert_eq!(entries[3].preview(), "[1 image(s)]");
+        let _ = db.delete_messages_from(&sid, &u_img, "deadbeef").unwrap();
         let entries = collect_backtrack_entries(&db, Some(&sid), None);
         assert_eq!(entries.len(), 3);
         let mut bt = BacktrackState::open(entries, true).unwrap();
         assert_eq!(bt.turn_idx, 2);
         assert_eq!(bt.current().prompt, "turn three");
 
-        // Repeated Esc walks backwards through earlier turns and closes past turn 0.
-        assert!(matches!(bt.handle_key(KeyCode::Esc), BtChoice::None));
+        // Left/Right walk turns; Esc cancels from any turn in one press.
+        assert!(matches!(bt.handle_key(KeyCode::Left), BtChoice::None));
         assert_eq!(bt.turn_idx, 1);
         assert_eq!(bt.current().prompt, "turn two");
         assert!(matches!(bt.handle_key(KeyCode::Right), BtChoice::None));
         assert_eq!(bt.turn_idx, 2);
-        assert!(matches!(bt.handle_key(KeyCode::Esc), BtChoice::None));
-        assert!(matches!(bt.handle_key(KeyCode::Esc), BtChoice::None));
+        assert!(matches!(bt.handle_key(KeyCode::Esc), BtChoice::Cancel));
+        assert!(matches!(bt.handle_key(KeyCode::Left), BtChoice::None));
+        assert!(matches!(bt.handle_key(KeyCode::Left), BtChoice::None));
         assert_eq!(bt.turn_idx, 0);
         assert_eq!(bt.current().prompt, "turn one");
         assert!(matches!(

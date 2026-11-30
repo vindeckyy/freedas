@@ -142,8 +142,9 @@ impl PasteBurst {
 
     /// Process an `Enter` key at timestamp `now`.
     ///
-    /// Returns `true` when the `Enter` belongs to an active burst and was
-    /// appended to the burst buffer as `'\n'` (suppressing submit). When
+    /// Returns `true` when the `Enter` belongs to an active multi-line paste
+    /// (buffer already holds a newline, or the key arrives at paste speed) and
+    /// was appended to the burst buffer as `'\n'` (suppressing submit). When
     /// `true` is returned, the caller must neither submit nor insert an extra
     /// newline directly into the composer.
     pub(crate) fn on_enter(&mut self, now: Instant) -> bool {
@@ -153,7 +154,14 @@ impl PasteBurst {
         let within_window = self
             .last_burst_at
             .is_some_and(|last| now.saturating_duration_since(last) <= self.flush_timeout);
-        if within_window {
+        // A real Enter right after a short single-line burst must submit.
+        // Treat Enter as a pasted newline only when the burst already holds a
+        // newline (a multi-line paste in progress) or the Enter arrives at
+        // paste speed, inside the per-character burst interval.
+        let at_paste_speed = self
+            .last_char_at
+            .is_some_and(|last| now.saturating_duration_since(last) <= self.char_interval);
+        if within_window && (self.buffer.contains('\n') || at_paste_speed) {
             self.buffer.push('\n');
             self.last_burst_at = Some(now);
             self.last_char_at = Some(now);
@@ -776,6 +784,37 @@ mod tests {
         );
         assert!(!burst.is_active());
         assert!(!burst.on_enter(t0 + Duration::from_millis(225)));
+    }
+
+    #[test]
+    fn slow_enter_after_short_single_line_burst_is_not_swallowed() {
+        let mut burst = PasteBurst::new();
+        let t0 = Instant::now();
+        burst.on_char('a', t0);
+        burst.on_char('b', t0 + Duration::from_millis(2));
+        burst.on_char('c', t0 + Duration::from_millis(4));
+        assert!(burst.is_active());
+        // A human Enter 60ms later (inside the 120ms flush window) must submit.
+        assert!(!burst.on_enter(t0 + Duration::from_millis(64)));
+        // The burst text still flushes intact, without an injected newline.
+        assert_eq!(
+            burst.tick(t0 + Duration::from_millis(200)),
+            Some("abc".to_string())
+        );
+
+        // A pasted newline at paste speed, then more text, stays one paste;
+        // later Enters inside the window continue the multi-line paste.
+        let mut burst = PasteBurst::new();
+        burst.on_char('a', t0);
+        burst.on_char('b', t0 + Duration::from_millis(2));
+        burst.on_char('c', t0 + Duration::from_millis(4));
+        assert!(burst.on_enter(t0 + Duration::from_millis(6)));
+        burst.on_char('d', t0 + Duration::from_millis(8));
+        assert!(burst.on_enter(t0 + Duration::from_millis(70)));
+        assert_eq!(
+            burst.tick(t0 + Duration::from_millis(300)),
+            Some("abc\nd\n".to_string())
+        );
     }
 
     #[test]

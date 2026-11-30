@@ -2363,7 +2363,7 @@ pub(crate) fn draw_backtrack(
     }
     lines.push(Line::raw(""));
     let hint = if total_turns > 1 {
-        "Enter confirm · Esc/Left/Right turn · r recall · u undo"
+        "Enter ok · Left/Right turn · r recall · u undo · Esc cancel"
     } else if can_undo {
         "Enter confirm · r recall · u undo+recall · Esc cancel"
     } else {
