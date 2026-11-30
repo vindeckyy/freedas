@@ -1292,6 +1292,29 @@ function runSpa() {
     "expected live-discovered model synced into #model-select"
   );
 
+  // 26. #/settings and #/mcp notes accurately explain JSONC comment preservation.
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u === "/config") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ model: "openai/gpt-4o", sandbox: { mode: "auto", network: "deny" } }) };
+    }
+    if (u === "/mcp") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => [] };
+    }
+    return origFetch(url, options);
+  };
+  globalThis.location.hash = "#/settings";
+  await mdSpa.route();
+  const settingsText = collectAllText(element("page"));
+  assert(settingsText.includes("preserves existing JSONC comments"), "expected #/settings to note JSONC comment preservation");
+  assert(!settingsText.includes("comments in the original JSONC file are lost"), "stale JSONC loss note must not appear in #/settings");
+
+  globalThis.location.hash = "#/mcp";
+  await mdSpa.route();
+  const mcpText = collectAllText(element("page"));
+  assert(mcpText.includes("preserving existing JSONC comments"), "expected #/mcp to note JSONC comment preservation");
+  assert(!mcpText.includes("comments in the original JSONC file are lost"), "stale JSONC loss warning must not appear in #/mcp");
+
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
   else delete globalThis.navigator;
   globalThis.fetch = origFetch;

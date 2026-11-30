@@ -87,7 +87,8 @@ Every top-level key, with its type and default:
 | `tui.notification_method` | `auto\|osc9\|bel\|off` | `auto` | Terminal notification transport (`auto` chooses `osc9` when supported, else `bel`; trimmed and lowercased, invalid values fail config load) |
 | `mcp` | object | `{}` | MCP server map (see [MCP](./mcp.md)) |
 | `mcp_defer_threshold` | number | `8` | Defer MCP schemas behind `tool_search` above this count; `0` disables deferral |
-| `providers` | object | `{}` | Custom OpenAI-compatible providers: `base_url`, `wire_api` (`chat`/`responses`), optional `env_key`, `headers`, `models` |
+| `model_context_window` | number | none | Positive integer context-window override in tokens (`context_limit` alias) |
+| `providers` | object | `{}` | Custom providers: `base_url`, `wire_api` (`chat`/`responses`/`anthropic`), optional `env_key`, `headers`, `models`, `model_context_window` (`context_limit` alias) |
 | `profiles` | object | `{}` | Named config objects applied by `--profile`, `FREEDAS_PROFILE`, or trusted config |
 | `profile` | string | none | Default profile name (project layers cannot select it unless trusted) |
 | `hooks_enabled` | bool | `true` | Enable lifecycle hooks |
@@ -147,6 +148,7 @@ session history, or discovered from `/v1/models`:
 
 ```jsonc
 {
+  "model_context_window": 250000, // alias: "context_limit"
   "providers": {
     "local": {
       "base_url": "http://127.0.0.1:11434/v1",
@@ -159,17 +161,32 @@ session history, or discovered from `/v1/models`:
       "wire_api": "responses",
       "headers": { "x-team": "platform" },
       "models": ["corp-coder-large"]
+    },
+    "anthproxy": {
+      "base_url": "https://anthropic-proxy.example.com/v1",
+      "wire_api": "anthropic",
+      "env_key": "ANTHPROXY_API_KEY",
+      "model_context_window": 200000,
+      "models": ["claude-sonnet-proxy"]
     }
   }
 }
 ```
 
 Remote plain-HTTP endpoints are rejected; HTTPS and loopback HTTP are allowed.
-The built-in `ollama` and `lmstudio` providers default to their loopback
-endpoints and honor `OLLAMA_HOST`/`LMSTUDIO_BASE_URL`. OpenAI Codex models use
-the Responses API automatically; `openai-responses`, `openai-codex` (which
-honors `OPENAI_CODEX_BASE_URL`), or `FREEDAS_OPENAI_WIRE_API=responses` also use
-that wire protocol.
+`wire_api` accepts `"chat"` (default), `"responses"`, or `"anthropic"` (Anthropic
+Messages API with `x-api-key` and `anthropic-version` headers on `/v1/models`
+and `/v1/messages`). `model_context_window` (aliased as `context_limit`) sets a
+positive integer context window in tokens for custom/discovered models instead
+of the default `128000`; a per-provider value overrides the top-level setting.
+The built-in `anthropic` provider honors `ANTHROPIC_BASE_URL`, `openai` and
+`openai-responses` honor `OPENAI_BASE_URL`, `openai-codex` honors
+`OPENAI_CODEX_BASE_URL`, and `ollama`/`lmstudio` default to loopback endpoints
+and honor `OLLAMA_HOST`/`LMSTUDIO_BASE_URL` (all `ANTHROPIC_BASE_URL`,
+`OPENAI_BASE_URL`, and `OPENAI_CODEX_BASE_URL` overrides enforce HTTPS or
+loopback HTTP and normalize `/v1`). OpenAI Codex models use the Responses API
+automatically; `openai-responses`, `openai-codex`, or
+`FREEDAS_OPENAI_WIRE_API=responses` also use that wire protocol.
 
 ## Instructions
 
@@ -224,8 +241,12 @@ skips the project layer. Path variables relocate directories; see
 
 The `/config` TUI panel edits values inline and writes back to the loaded
 file. `freedas workspace use <slug>` writes `workspace` to the global config,
-and `freedas mcp remove <name>` updates config without stripping JSONC comments.
-Answering "allow always" on a permission ask appends a rule. A broken JSONC
-file or `--strict-config` error fails `run`, TUI, `debug config`, `debug layers`,
-and `debug prompt` (exit 1) with `config: <error>`; read-only `doctor`, `debug`,
-`debug paths`, and `debug db` still run so you can inspect the file.
+`freedas mcp add|remove <name>` updates config without stripping JSONC
+comments, `PATCH /config` (`#/settings`) patches changed keys into the global
+config while keeping JSONC comments intact, and `POST /mcp` (`#/mcp`) validates
+entries against `McpServerConfig` and patches the project config with JSONC
+comment preservation and `0600` permissions. Answering "allow always" on a
+permission ask appends a rule. A broken JSONC file or `--strict-config` error
+fails `run`, TUI, `debug config`, `debug layers`, and `debug prompt` (exit 1)
+with `config: <error>`; read-only `doctor`, `debug`, `debug paths`, and
+`debug db` still run so you can inspect the file.

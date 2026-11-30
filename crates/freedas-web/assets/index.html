@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-MO2gR+H1gJUvtwy8uwp0r/V6VdYS5pwltOpcB6buaqA='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-WVcuMXDpvQy61/Igrz4znGxi+LWvCdt4R05pTyCIe00='; script-src 'self' 'sha256-UgSDfX2RJ4Zv7L4VWxol8bZx3DgXLCZSgOGI/TYrmbo='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -5196,7 +5196,7 @@ PAGES["/new"] = async (root) => {
 };
 
 PAGES["/settings"] = async (root) => {
-  const box = page(root, "Settings", "Effective configuration from GET /config. It arrives as JSON, so JSONC comments are already gone; the editor does not reformat beyond 2-space indentation.");
+  const box = page(root, "Settings", "Effective configuration from GET /config (rendered as plain JSON without comments; Save patches only changed keys into your global config and preserves existing JSONC comments).");
   let cfg;
   try {
     cfg = await api("/config");
@@ -5244,7 +5244,7 @@ PAGES["/settings"] = async (root) => {
   const sandbox = cfg.sandbox || {};
   box.append(el("div", { class: "note-box" },
     el("p", { text: "Sandbox: mode=" + (sandbox.mode ?? "unset") + ", network=" + (sandbox.network ?? "unset") + ". The sandbox is chosen when freedas serve starts; this server exposes no runtime sandbox toggle." }),
-    el("p", { text: "Save writes only the keys you changed into the global config (~/.config/freedas/freedas.jsonc), atomically. Project files stay untouched; restart the server to apply keys it reads at startup." })));
+    el("p", { text: "Save patches only the keys you changed into the active global config (~/.config/freedas/freedas.jsonc or freedas.json), atomically with 0600 permissions while preserving existing JSONC comments. Project files stay untouched; restart the server to apply keys it reads at startup." })));
 };
 
 PAGES["/models"] = async (root) => {
@@ -5482,7 +5482,7 @@ PAGES["/mcp"] = async (root) => {
     el("div", { class: "actions" }, el("button", { type: "submit", class: "primary", text: "Add server" }), result)));
   toggle();
   box.append(el("div", { class: "note-box" },
-    el("p", { text: "Adding a server rewrites the project config as plain JSON, so comments in the original JSONC file are lost (the same tradeoff the server applies to permissions)." })));
+    el("p", { text: "Adding a server patches .freedas/freedas.jsonc (or the active project config file) atomically with 0600 permissions while preserving existing JSONC comments and formatting." })));
 };
 
 PAGES["/plugins"] = (root) => notePage(root, "Plugins", [

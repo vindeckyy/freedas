@@ -3181,6 +3181,84 @@ impl RelayStateCache {
     }
 }
 
+fn statusline_shows_relay(statusline: Option<&[String]>) -> bool {
+    match statusline {
+        None => true,
+        Some(items) => items
+            .iter()
+            .any(|raw| raw.trim().eq_ignore_ascii_case("relay")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visible_usage_or_relay_changed(
+    statusline: Option<&[String]>,
+    project: &str,
+    branch: &str,
+    agent: &str,
+    model_shown: &str,
+    session: Option<&str>,
+    collab_plan: bool,
+    auto: bool,
+    manual: bool,
+    sandbox: bool,
+    context_pct: Option<u8>,
+    width: u16,
+    prev_usage: (i64, i64, f64),
+    next_usage: (i64, i64, f64),
+    prev_relay: bool,
+    next_relay: bool,
+) -> bool {
+    if next_usage != prev_usage
+        && view::header_line(project, branch, agent, model_shown, prev_usage, width)
+            != view::header_line(project, branch, agent, model_shown, next_usage, width)
+    {
+        return true;
+    }
+    let status_has_usage = statusline.is_some_and(|items| {
+        items.iter().any(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().replace('_', "-").as_str(),
+                "usage" | "tokens" | "used-tokens" | "cost"
+            )
+        })
+    });
+    let check_status = next_relay != prev_relay || (status_has_usage && next_usage != prev_usage);
+    if !check_status {
+        return false;
+    }
+    let prev_data = view::StatuslineData {
+        project,
+        branch,
+        agent,
+        model: model_shown,
+        usage: prev_usage,
+        session,
+        collab_plan,
+        auto,
+        manual,
+        sandbox,
+        relay: prev_relay,
+        context_pct,
+    };
+    let next_data = view::StatuslineData {
+        project,
+        branch,
+        agent,
+        model: model_shown,
+        usage: next_usage,
+        session,
+        collab_plan,
+        auto,
+        manual,
+        sandbox,
+        relay: next_relay,
+        context_pct,
+    };
+    view::status_right_with_config(statusline, &prev_data, width)
+        != view::status_right_with_config(statusline, &next_data, width)
+}
+
 /// Write one dotted key to the global config and reload it with the active
 /// profile/CLI overrides; a value the config layer rejects is rolled back so a
 /// typo cannot brick the next start.
@@ -5484,7 +5562,7 @@ fn event_loop(
     // model pickers, and lazy Runner initialization.
     let mut auth_snapshot = freedas_provider::AuthSnapshot::load(&paths.data_dir);
     let mut auth_status = auth_snapshot.active_status(Some(&cfg));
-    let mut startup_auth_status = Some(auth_status.clone());
+    let mut startup_auth_status = (!auth_status.signed_in).then(|| auth_status.clone());
     if timing {
         eprintln!("auth_snapshot: {:?}", t0.elapsed());
     }
@@ -5721,7 +5799,6 @@ fn event_loop(
         );
         tail_mark = transcript.len();
     }
-    db.shrink_memory();
 
     // One background run at a time. The worker streams text deltas into
     // `live_text` and markers into `live_events`; the UI keeps drawing.
@@ -6232,6 +6309,7 @@ fn event_loop(
     }
 
     let mut last_frame_width: usize = 80;
+    let mut last_draw_width: u16 = 80;
     let mut last_pane_height: usize = 20;
     let mut config_max_scroll: u16 = 0;
 
@@ -6265,11 +6343,35 @@ fn event_loop(
             panel.notice = None;
             redraw.mark_dirty();
         }
-        if post_frame1_done && relay_checked.is_some_and(|t| t.elapsed() >= RELAY_POLL_INTERVAL) {
+        if post_frame1_done
+            && statusline_shows_relay(cfg.tui.statusline.as_deref())
+            && relay_checked.is_some_and(|t| t.elapsed() >= RELAY_POLL_INTERVAL)
+        {
             let next_relay = relay_cache.is_running(&paths);
             if next_relay != relay_on {
+                let model_shown = view::model_label(model.as_deref(), variant.as_deref());
+                let project_shown = project_name(&project_root);
+                if visible_usage_or_relay_changed(
+                    cfg.tui.statusline.as_deref(),
+                    &project_shown,
+                    &branch,
+                    &agent,
+                    &model_shown,
+                    current_session.as_deref(),
+                    collab_mode.is_plan(),
+                    auto,
+                    manual,
+                    tui_sandbox_enabled(&cfg),
+                    context_pct,
+                    last_draw_width,
+                    usage,
+                    usage,
+                    relay_on,
+                    next_relay,
+                ) {
+                    redraw.mark_dirty();
+                }
                 relay_on = next_relay;
-                redraw.mark_dirty();
             }
             relay_checked = Some(now);
         }
@@ -6369,6 +6471,7 @@ fn event_loop(
             };
             terminal.draw(|f| {
                 let area = f.area();
+                last_draw_width = area.width;
                 let content_width = area.width.max(1) as usize;
                 last_frame_width = content_width;
                 // Mask secret login input (API keys, tokens) both for structured
@@ -6804,18 +6907,43 @@ fn event_loop(
             })?;
             if !post_frame1_done {
                 post_frame1_done = true;
-                // Defer non-Frame-1 DB/filesystem probes until after the initial draw.
+                // Defer non-Frame-1 DB/filesystem probes and SQLite memory shrink past Frame 1.
+                let prev_usage = usage;
+                let prev_relay = relay_on;
                 let next_usage = usage_of(&db, &project_id);
-                if next_usage != usage {
-                    usage = next_usage;
-                    redraw.mark_dirty();
+                let next_relay = if statusline_shows_relay(cfg.tui.statusline.as_deref()) {
+                    relay_checked = Some(Instant::now());
+                    relay_cache.is_running(&paths)
+                } else {
+                    relay_on
+                };
+                usage = next_usage;
+                relay_on = next_relay;
+                if next_usage != prev_usage || next_relay != prev_relay {
+                    let model_shown = view::model_label(model.as_deref(), variant.as_deref());
+                    let project_shown = project_name(&project_root);
+                    if visible_usage_or_relay_changed(
+                        cfg.tui.statusline.as_deref(),
+                        &project_shown,
+                        &branch,
+                        &agent,
+                        &model_shown,
+                        current_session.as_deref(),
+                        collab_mode.is_plan(),
+                        auto,
+                        manual,
+                        tui_sandbox_enabled(&cfg),
+                        context_pct,
+                        last_draw_width,
+                        prev_usage,
+                        next_usage,
+                        prev_relay,
+                        next_relay,
+                    ) {
+                        redraw.mark_dirty();
+                    }
                 }
-                let next_relay = relay_cache.is_running(&paths);
-                relay_checked = Some(Instant::now());
-                if next_relay != relay_on {
-                    relay_on = next_relay;
-                    redraw.mark_dirty();
-                }
+                db.shrink_memory();
             }
         }
 
@@ -13550,6 +13678,133 @@ mod keymap_tests {
         assert!(!cache.is_running(&paths));
         assert_eq!(cache.reads, 2);
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn post_frame1_probes_only_mark_dirty_when_visible_output_changes() {
+        // Sub-cent usage that renders identically ($0.00) must not force Frame 2.
+        assert!(!visible_usage_or_relay_changed(
+            None,
+            "proj",
+            "main",
+            "build",
+            "freedas/auto",
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            120,
+            (0, 0, 0.0),
+            (0, 0, 0.001),
+            false,
+            false,
+        ));
+        // Narrow terminal truncating before usage in header must not force Frame 2.
+        assert!(!visible_usage_or_relay_changed(
+            None,
+            "very-long-project-name",
+            "main",
+            "build",
+            "freedas/auto",
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            30,
+            (0, 0, 0.0),
+            (1200, 300, 0.05),
+            false,
+            false,
+        ));
+        // Real visible usage on normal width must trigger redraw.
+        assert!(visible_usage_or_relay_changed(
+            None,
+            "proj",
+            "main",
+            "build",
+            "freedas/auto",
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            120,
+            (0, 0, 0.0),
+            (1200, 300, 0.05),
+            false,
+            false,
+        ));
+        // Custom statusline hiding relay skips relay polling and ignores relay transitions.
+        let hidden: Vec<String> = Vec::new();
+        let no_relay = vec!["session".to_string(), "model".to_string()];
+        assert!(!statusline_shows_relay(Some(&hidden)));
+        assert!(!statusline_shows_relay(Some(&no_relay)));
+        assert!(statusline_shows_relay(None));
+        assert!(statusline_shows_relay(Some(&[
+            "session".to_string(),
+            "relay".to_string()
+        ])));
+        assert!(!visible_usage_or_relay_changed(
+            Some(&no_relay),
+            "proj",
+            "main",
+            "build",
+            "freedas/auto",
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            120,
+            (0, 0, 0.0),
+            (0, 0, 0.0),
+            false,
+            true,
+        ));
+        // Narrow width truncating default statusline before relay must not mark dirty.
+        assert!(!visible_usage_or_relay_changed(
+            None,
+            "proj",
+            "main",
+            "build",
+            "freedas/auto",
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            20,
+            (0, 0, 0.0),
+            (0, 0, 0.0),
+            false,
+            true,
+        ));
+        // Default statusline on normal width marks dirty when relay flips.
+        assert!(visible_usage_or_relay_changed(
+            None,
+            "proj",
+            "main",
+            "build",
+            "freedas/auto",
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            120,
+            (0, 0, 0.0),
+            (0, 0, 0.0),
+            false,
+            true,
+        ));
     }
 
     #[test]

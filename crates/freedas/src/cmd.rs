@@ -1495,6 +1495,21 @@ fn command_config_flags(cli: &Cli) -> (bool, bool) {
     (strict, ignore_user)
 }
 
+fn use_memory_db_upfront(cli: &Cli) -> bool {
+    match &cli.command {
+        Some(Commands::Run(run_args)) => {
+            run_args.ephemeral
+                && matches!(run_args.command, None | Some(ExecCommands::Review(_)))
+                && !run_args.continue_
+                && run_args.session.is_none()
+        }
+        Some(Commands::Review {
+            ephemeral: true, ..
+        }) => true,
+        _ => false,
+    }
+}
+
 /// Dispatch the parsed CLI. Exit codes: 0 ok, 1 error, 2 usage, 3
 /// permission-blocked, 4 budget, 5 sandbox-unavailable.
 pub async fn run(
@@ -1533,16 +1548,7 @@ pub async fn run(
         _ => {}
     }
 
-    let ephemeral_run = match &cli.command {
-        Some(Commands::Run(run_args)) => {
-            run_args.ephemeral && matches!(run_args.command, None | Some(ExecCommands::Review(_)))
-        }
-        Some(Commands::Review {
-            ephemeral: true, ..
-        }) => true,
-        _ => false,
-    };
-    let d = Arc::new(if ephemeral_run {
+    let d = Arc::new(if use_memory_db_upfront(&cli) {
         Db::memory()?
     } else {
         db(&p)?
@@ -3733,24 +3739,57 @@ async fn execute_headless_run(
         eprintln!("{msg}");
         return Ok(2);
     }
-    let pid = d.ensure_project(&project_root)?;
-    let mut session_id: Option<String> = explicit_session_id;
-    if session_id.is_none() && continue_ {
-        session_id = d.latest_root_session(&pid)?.map(|s| s.id);
-    }
-    if let Some(sid) = session {
-        // Sessions are project-scoped: an id from another project would
-        // resume with this project's root and corrupt both histories.
-        if let Some(msg) = check_session(d, &sid, Some(&pid))? {
-            emit_json_error(json_mode, err_sid, &msg);
-            eprintln!("{msg}");
-            return Ok(2);
+    let (run_db, pid, mut session_id) = if ephemeral {
+        if explicit_session_id.is_some() {
+            let pid = d.ensure_project(&project_root)?;
+            (d.clone(), pid, explicit_session_id)
+        } else {
+            let mut source_sid = None;
+            if continue_ || session.is_some() {
+                let src_pid = d.ensure_project(&project_root)?;
+                if continue_ {
+                    source_sid = d.latest_root_session(&src_pid)?.map(|s| s.id);
+                }
+                if let Some(sid) = session {
+                    // Sessions are project-scoped: an id from another project would
+                    // resume with this project's root and corrupt both histories.
+                    if let Some(msg) = check_session(d, &sid, Some(&src_pid))? {
+                        emit_json_error(json_mode, err_sid, &msg);
+                        eprintln!("{msg}");
+                        return Ok(2);
+                    }
+                    source_sid = Some(sid);
+                }
+            }
+            let mem = Arc::new(Db::memory()?);
+            let mem_pid = mem.ensure_project(&project_root)?;
+            let cloned_sid = match source_sid {
+                Some(sid) => Some(d.fork_session_to(&mem, &mem_pid, &sid, None)?),
+                None => None,
+            };
+            (mem, mem_pid, cloned_sid)
         }
-        session_id = Some(sid);
-    }
-    if fork && let Some(sid) = &session_id {
-        session_id = Some(d.fork_session(&pid, sid, None)?);
-    }
+    } else {
+        let pid = d.ensure_project(&project_root)?;
+        let mut session_id: Option<String> = explicit_session_id;
+        if session_id.is_none() && continue_ {
+            session_id = d.latest_root_session(&pid)?.map(|s| s.id);
+        }
+        if let Some(sid) = session {
+            // Sessions are project-scoped: an id from another project would
+            // resume with this project's root and corrupt both histories.
+            if let Some(msg) = check_session(d, &sid, Some(&pid))? {
+                emit_json_error(json_mode, err_sid, &msg);
+                eprintln!("{msg}");
+                return Ok(2);
+            }
+            session_id = Some(sid);
+        }
+        if fork && let Some(sid) = &session_id {
+            session_id = Some(d.fork_session(&pid, sid, None)?);
+        }
+        (d.clone(), pid, session_id)
+    };
     let fresh_session = fresh_override.unwrap_or(session_id.is_none());
     let want_title = title.is_none();
 
@@ -3784,7 +3823,7 @@ async fn execute_headless_run(
     let project_display = project_root.display().to_string();
     if session_id.is_none() {
         let fallback = prompt.chars().take(80).collect::<String>();
-        let created = d.create_session_with(
+        let created = run_db.create_session_with(
             &pid,
             &agent_name,
             title.as_deref().unwrap_or(&fallback),
@@ -3813,7 +3852,7 @@ async fn execute_headless_run(
         cfg.ignore_rules = true;
     }
 
-    let runner_inst = runner(p, d.clone(), cfg.clone())?;
+    let runner_inst = runner(p, run_db.clone(), cfg.clone())?;
     let run = runner_inst
         .run_task_opts(
             freedas_session::RunOpts {
@@ -3886,14 +3925,14 @@ async fn execute_headless_run(
         }
     };
 
-    if fresh_session && want_title {
+    if !ephemeral && fresh_session && want_title {
         let _ = runner_inst.generate_title(&r.session_id).await;
     }
     if let Some(out_path) = &output_last_message {
         std::fs::write(out_path, &r.text)?;
     }
     if json_mode {
-        emit_json_run_completion(d, &r);
+        emit_json_run_completion(&run_db, &r);
     } else {
         if r.text.is_empty() {
             println!("(done)");
@@ -3908,7 +3947,15 @@ async fn execute_headless_run(
         }
     }
     if !ephemeral {
-        report_session_metadata(p, d, &r, &project_display, &prompt_excerpt, started_at).await;
+        report_session_metadata(
+            p,
+            &run_db,
+            &r,
+            &project_display,
+            &prompt_excerpt,
+            started_at,
+        )
+        .await;
     }
     Ok(blocked_exit_code(&r.blocked))
 }
@@ -4835,10 +4882,6 @@ async fn handle_mcp(
             command,
         } => {
             safe_id(&name)?;
-            if name.contains('.') {
-                eprintln!("freedas mcp add: server name `{name}` cannot contain `.`");
-                return Ok(2);
-            }
             let mut env_map = serde_json::Map::new();
             for item in &env {
                 let (k, v) =
@@ -4896,12 +4939,11 @@ async fn handle_mcp(
                 return Ok(2);
             };
             let _ = &mut entry;
-            let key = format!("mcp.{name}");
             if global {
-                config::save_config_key(p, &key, &entry)?;
+                config::save_config_segments(p, &["mcp", &name], &entry)?;
             } else {
                 let target = project_mcp_config_path(project_root);
-                config::save_config_key_to_file(&target, &key, &entry)?;
+                config::save_config_segments_to_file(&target, &["mcp", &name], &entry)?;
             }
             println!("added mcp {name}");
             Ok(0)
@@ -7866,5 +7908,359 @@ mod tests {
             resolve_attach_target(&sessions, None, false, None, false),
             None
         );
+    }
+
+    #[test]
+    fn ephemeral_run_clones_session_for_s_and_c_and_skips_title_generation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(use_memory_db_upfront(&Cli::parse_from([
+            "freedas",
+            "run",
+            "--ephemeral",
+            "hi"
+        ])));
+        assert!(!use_memory_db_upfront(&Cli::parse_from([
+            "freedas",
+            "run",
+            "--ephemeral",
+            "-S",
+            "ses_1",
+            "hi"
+        ])));
+        assert!(!use_memory_db_upfront(&Cli::parse_from([
+            "freedas",
+            "run",
+            "--ephemeral",
+            "-c",
+            "hi"
+        ])));
+
+        let dir = temp_dir("ephemeral-clone-sc");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let d = Arc::new(Db::open(&p.db_path()).unwrap());
+        let pid = d.ensure_project(&root).unwrap();
+        let seeded_sid = d
+            .create_session(&pid, "build", "Original Session Title", None)
+            .unwrap();
+        let msg_id = d
+            .add_message(&seeded_sid, "user", &serde_json::json!({}))
+            .unwrap();
+        d.add_part(
+            &seeded_sid,
+            &msg_id,
+            0,
+            "text",
+            &serde_json::json!({"text": "seed-secret-context"}),
+        )
+        .unwrap();
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reqs_srv = requests.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mock_url = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    reqs_srv
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ephemeral-ok\"},\"finish_reason\":null}]}\n\n\
+                                data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\n\
+                                data: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}/v1")
+        });
+
+        let mut cfg = config::Config::default();
+        cfg.router.mode = "static".into();
+        cfg.model = Some("custommock/m1".into());
+        cfg.small_model = Some("custommock/m1".into());
+        cfg.providers.insert(
+            "custommock".into(),
+            CustomProviderConfig {
+                base_url: mock_url,
+                wire_api: "chat".into(),
+                env_key: None,
+                headers: Default::default(),
+                models: vec!["m1".into()],
+                model_context_window: None,
+            },
+        );
+
+        let cli_s = Cli::parse_from([
+            "freedas",
+            "run",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--auto",
+            "-S",
+            &seeded_sid,
+            "follow up S",
+        ]);
+        let rc_s = rt
+            .block_on(execute_headless_run(HeadlessRunParams {
+                cli: &cli_s,
+                p: &p,
+                d: &d,
+                cfg: &mut cfg,
+                project_root: root.clone(),
+                task: Some("follow up S".into()),
+                file: Vec::new(),
+                image: Vec::new(),
+                output_schema: None,
+                output_last_message: None,
+                ephemeral: true,
+                skip_git_repo_check: true,
+                ignore_rules: false,
+                attach: None,
+                title: None,
+                run_worktree: None,
+                continue_: false,
+                session: Some(seeded_sid.clone()),
+                fork: false,
+                explicit_session_id: None,
+                fresh_override: None,
+                agent: None,
+                model: Some("custommock/m1".into()),
+                variant: None,
+                auto: true,
+                bypass: false,
+                manual: false,
+                format: "text".into(),
+                color: "never".into(),
+            }))
+            .unwrap();
+        assert_eq!(rc_s, 0);
+
+        let cli_c = Cli::parse_from([
+            "freedas",
+            "run",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--auto",
+            "-c",
+            "follow up C",
+        ]);
+        let rc_c = rt
+            .block_on(execute_headless_run(HeadlessRunParams {
+                cli: &cli_c,
+                p: &p,
+                d: &d,
+                cfg: &mut cfg,
+                project_root: root.clone(),
+                task: Some("follow up C".into()),
+                file: Vec::new(),
+                image: Vec::new(),
+                output_schema: None,
+                output_last_message: None,
+                ephemeral: true,
+                skip_git_repo_check: true,
+                ignore_rules: false,
+                attach: None,
+                title: None,
+                run_worktree: None,
+                continue_: true,
+                session: None,
+                fork: false,
+                explicit_session_id: None,
+                fresh_override: None,
+                agent: None,
+                model: Some("custommock/m1".into()),
+                variant: None,
+                auto: true,
+                bypass: false,
+                manual: false,
+                format: "text".into(),
+                color: "never".into(),
+            }))
+            .unwrap();
+        assert_eq!(rc_c, 0);
+
+        // Fresh ephemeral run skips generate_title (only 1 LLM request).
+        let cli_fresh = Cli::parse_from([
+            "freedas",
+            "run",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--auto",
+            "fresh ephemeral",
+        ]);
+        let rc_fresh = rt
+            .block_on(execute_headless_run(HeadlessRunParams {
+                cli: &cli_fresh,
+                p: &p,
+                d: &d,
+                cfg: &mut cfg,
+                project_root: root.clone(),
+                task: Some("fresh ephemeral".into()),
+                file: Vec::new(),
+                image: Vec::new(),
+                output_schema: None,
+                output_last_message: None,
+                ephemeral: true,
+                skip_git_repo_check: true,
+                ignore_rules: false,
+                attach: None,
+                title: None,
+                run_worktree: None,
+                continue_: false,
+                session: None,
+                fork: false,
+                explicit_session_id: None,
+                fresh_override: None,
+                agent: None,
+                model: Some("custommock/m1".into()),
+                variant: None,
+                auto: true,
+                bypass: false,
+                manual: false,
+                format: "text".into(),
+                color: "never".into(),
+            }))
+            .unwrap();
+        assert_eq!(rc_fresh, 0);
+
+        // Unknown -S still fails cleanly with exit 2.
+        let rc_missing = rt
+            .block_on(execute_headless_run(HeadlessRunParams {
+                cli: &cli_s,
+                p: &p,
+                d: &d,
+                cfg: &mut cfg,
+                project_root: root.clone(),
+                task: Some("fail".into()),
+                file: Vec::new(),
+                image: Vec::new(),
+                output_schema: None,
+                output_last_message: None,
+                ephemeral: true,
+                skip_git_repo_check: true,
+                ignore_rules: false,
+                attach: None,
+                title: None,
+                run_worktree: None,
+                continue_: false,
+                session: Some("ses_missing".into()),
+                fork: false,
+                explicit_session_id: None,
+                fresh_override: None,
+                agent: None,
+                model: Some("custommock/m1".into()),
+                variant: None,
+                auto: true,
+                bypass: false,
+                manual: false,
+                format: "text".into(),
+                color: "never".into(),
+            }))
+            .unwrap();
+        assert_eq!(rc_missing, 2);
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            3,
+            "expected exactly 1 LLM request per ephemeral run (no generate_title): {}",
+            recorded.len()
+        );
+        assert!(
+            recorded[0].contains("seed-secret-context") && recorded[0].contains("follow up S"),
+            "expected cloned history in -S run: {}",
+            recorded[0]
+        );
+        assert!(
+            recorded[1].contains("seed-secret-context") && recorded[1].contains("follow up C"),
+            "expected cloned history in -c run: {}",
+            recorded[1]
+        );
+        // Persistent Db remains completely untouched.
+        let sessions = d.list_sessions_filtered(&pid, 50, true, false).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, seeded_sid);
+        assert_eq!(d.list_messages(&seeded_sid).unwrap().len(), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mcp_add_allows_dotted_names_and_preserves_jsonc_comments() {
+        let dir = temp_dir("mcp-add-dotted");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+
+        let cfg_file = root.join(".freedas").join("freedas.jsonc");
+        std::fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_file,
+            "{\n  // Project MCP servers\n  \"mcp\": {\n    // existing server\n    \"old\": {\"type\": \"local\", \"command\": [\"echo\", \"old\"]}\n  }\n}\n",
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let code = rt
+            .block_on(handle_mcp(
+                &p,
+                &config::Config::default(),
+                &root,
+                crate::McpCommands::Add {
+                    name: "acme.docs".into(),
+                    url: None,
+                    env: vec!["API_KEY=secret".into()],
+                    bearer_token_env_var: None,
+                    global: false,
+                    command: vec!["echo".into(), "docs".into()],
+                },
+            ))
+            .unwrap();
+        assert_eq!(code, 0);
+
+        let saved = std::fs::read_to_string(&cfg_file).unwrap();
+        assert!(saved.contains("// Project MCP servers"), "{saved}");
+        assert!(saved.contains("// existing server"), "{saved}");
+        let parsed: serde_json::Value = jsonc_parser::parse_to_serde_value::<serde_json::Value>(
+            &saved,
+            &jsonc_parser::ParseOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed["mcp"]["acme.docs"]["command"],
+            serde_json::json!(["echo", "docs"])
+        );
+        assert_eq!(
+            parsed["mcp"]["acme.docs"]["environment"]["API_KEY"],
+            serde_json::json!("secret")
+        );
+        assert!(
+            parsed["mcp"].get("acme").is_none(),
+            "dotted server name must not split into nested objects: {saved}"
+        );
+
+        let loaded = config::load(&p, false).unwrap();
+        assert!(loaded.mcp.contains_key("acme.docs"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

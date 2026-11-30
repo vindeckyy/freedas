@@ -2539,11 +2539,11 @@ fn ensure_private_parent(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Comment-preserving atomic `0600` update of one dotted key in `target`.
-/// Returns the previous file bytes (`None` if the file did not exist).
-pub fn save_config_key_to_file(
+/// Comment-preserving atomic `0600` update of one literal segment path in
+/// `target`. Returns the previous file bytes (`None` if the file did not exist).
+pub fn save_config_segments_to_file(
     target: &Path,
-    dotted_path: &str,
+    segments: &[&str],
     value: &serde_json::Value,
 ) -> std::io::Result<Option<Vec<u8>>> {
     ensure_private_parent(target)?;
@@ -2557,7 +2557,7 @@ pub fn save_config_key_to_file(
             )
         })?,
     };
-    let updated = patch_jsonc_path(&source, dotted_path, value).map_err(|e| {
+    let updated = patch_jsonc_segments(&source, segments, value).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{}: {e}", target.display()),
@@ -2568,6 +2568,35 @@ pub fn save_config_key_to_file(
     }
     write_atomic(target, updated.as_bytes())?;
     Ok(previous)
+}
+
+/// Comment-preserving atomic `0600` update of one literal segment path in the
+/// active global config file (`freedas.jsonc` if present, otherwise `freedas.json`).
+pub fn save_config_segments(
+    paths: &crate::paths::Paths,
+    segments: &[&str],
+    value: &serde_json::Value,
+) -> std::io::Result<(PathBuf, Option<Vec<u8>>)> {
+    let target = loaded_global_config(paths);
+    let prev = save_config_segments_to_file(&target, segments, value)?;
+    Ok((target, prev))
+}
+
+/// Comment-preserving atomic `0600` update of one dotted key in `target`.
+/// Returns the previous file bytes (`None` if the file did not exist).
+pub fn save_config_key_to_file(
+    target: &Path,
+    dotted_path: &str,
+    value: &serde_json::Value,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let segments: Vec<&str> = dotted_path.split('.').collect();
+    if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: invalid config path `{dotted_path}`", target.display()),
+        ));
+    }
+    save_config_segments_to_file(target, &segments, value)
 }
 
 /// Comment-preserving atomic `0600` update of one dotted key in the active

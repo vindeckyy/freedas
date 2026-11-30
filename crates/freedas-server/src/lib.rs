@@ -2585,7 +2585,7 @@ async fn post_command(
 
 async fn list_mcp(State(s): State<AppState>) -> Json<Value> {
     let cfg = s.effective_config();
-    let servers = freedas_mcp::status_from_config(&cfg);
+    let servers = freedas_mcp::status_from_config_with_paths(&s.paths, &cfg);
     Json(json!(
         servers
             .iter()
@@ -4603,6 +4603,108 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn post_mcp_rejects_unknown_fields_and_wrong_types_without_writing_config() {
+        let (_dir, db, paths) = setup();
+        let jsonc_path = paths.project_root.join(".freedas").join("freedas.jsonc");
+        let server = app_with_auth(db, paths, Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        for payload in [
+            r#"{"name":"bad-unknown","config":{"type":"local","command":["echo"],"extra_flag":true}}"#,
+            r#"{"name":"bad-cmd","config":{"type":"local","command":"echo"}}"#,
+            r#"{"name":"bad-timeout","config":{"type":"local","command":["echo"],"timeout_ms":"fast"}}"#,
+            r#"{"name":"bad-url","config":{"type":"remote","url":12345}}"#,
+            r#"{"name":"bad-env","config":{"type":"local","command":["echo"],"environment":["A=1"]}}"#,
+        ] {
+            let (st, resp) = send(&server, "POST", "/mcp", Some(payload), &hdr).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "payload={payload} resp={resp}");
+            assert!(
+                !jsonc_path.exists(),
+                "invalid payload must not write config: {payload}"
+            );
+        }
+
+        let (st, resp) = send(
+            &server,
+            "POST",
+            "/mcp",
+            Some(
+                r#"{"name":"valid.srv","config":{"type":"local","command":["echo","ok"],"environment":{"FOO":"bar"},"timeout_ms":5000}}"#,
+            ),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert!(jsonc_path.exists());
+    }
+
+    #[tokio::test]
+    async fn get_mcp_scopes_status_to_workspace_paths() {
+        let (_dir_a, db_a, paths_a) = setup();
+        let (_dir_b, db_b, paths_b) = setup();
+        let cfg_json = json!({
+            "mcp": {
+                "shared-broken": {
+                    "type": "local",
+                    "command": ["/nonexistent-freedas-mcp-bin"]
+                }
+            }
+        });
+        for paths in [&paths_a, &paths_b] {
+            std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+            std::fs::create_dir_all(&paths.data_dir).expect("data dir");
+            std::fs::write(
+                paths.config_dir.join("freedas.json"),
+                serde_json::to_string_pretty(&cfg_json).unwrap(),
+            )
+            .expect("write global config");
+        }
+
+        let bad_cfg = freedas_core::config::McpServerConfig {
+            server_type: Some("local".into()),
+            command: Some(vec!["/nonexistent-freedas-mcp-bin".into()]),
+            ..Default::default()
+        };
+        let err = freedas_mcp::connect_configured_with_options(
+            &paths_a,
+            "shared-broken",
+            &bad_cfg,
+            None,
+            true,
+            None,
+        )
+        .await
+        .err()
+        .expect("broken command must fail");
+        assert!(!err.is_empty());
+
+        let server_a = app_with_auth(db_a, paths_a, Auth::default());
+        let server_b = app_with_auth(db_b, paths_b, Auth::default());
+
+        let (st_a, body_a) = send(&server_a, "GET", "/mcp", None, &[]).await;
+        assert_eq!(st_a, StatusCode::OK, "{body_a}");
+        let row_a = body_a
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "shared-broken")
+            .unwrap();
+        assert_eq!(row_a["state"], "error", "{body_a}");
+        assert!(row_a["error"].as_str().is_some(), "{body_a}");
+
+        let (st_b, body_b) = send(&server_b, "GET", "/mcp", None, &[]).await;
+        assert_eq!(st_b, StatusCode::OK, "{body_b}");
+        let row_b = body_b
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "shared-broken")
+            .unwrap();
+        assert_eq!(row_b["state"], "unknown", "{body_b}");
+        assert!(row_b["error"].is_null(), "{body_b}");
+    }
+
+    #[tokio::test]
     async fn list_models_reflects_anthropic_wire_api_refresh_and_context_overrides() {
         let (_dir, db, paths) = setup();
         std::fs::create_dir_all(&paths.data_dir).expect("data dir");
@@ -5651,9 +5753,19 @@ async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResu
     } else {
         return Err(bad_request("config must be a JSON object"));
     };
+    let unknown = freedas_core::config::check_unknown_fields(&json!({ "mcp": { name: &entry } }));
+    if !unknown.is_empty() {
+        return Err(bad_request(format!(
+            "unknown mcp config field(s): {}",
+            unknown.join(", ")
+        )));
+    }
+    let parsed_cfg: freedas_core::config::McpServerConfig =
+        serde_json::from_value(entry.clone())
+            .map_err(|error| bad_request(format!("invalid mcp config: {error}")))?;
     // A registered URL makes the server dial it; refuse endpoints that point
     // at internal infrastructure before the config is written.
-    if let Some(url) = entry.get("url").and_then(Value::as_str) {
+    if let Some(url) = parsed_cfg.url.as_deref() {
         mcp_url_allowed(url).await.map_err(bad_request)?;
     }
     let _guard = s.config_lock.lock().await;
