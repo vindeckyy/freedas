@@ -4436,8 +4436,27 @@ pub async fn resolve_access_token(
     data_dir: &std::path::Path,
     provider: &str,
 ) -> Result<Option<String>, String> {
+    resolve_access_token_inner(data_dir, provider, false).await
+}
+
+/// Force a refresh of a stored OAuth grant (e.g. after a mid-session `401`),
+/// even when the local `expires` timestamp has not yet elapsed. Returns
+/// `Ok(None)` when the provider uses a static API key or has no OAuth refresh
+/// path, and `Err(...)` when refreshing fails.
+pub async fn force_refresh_access_token(
+    data_dir: &std::path::Path,
+    provider: &str,
+) -> Result<Option<String>, String> {
+    resolve_access_token_inner(data_dir, provider, true).await
+}
+
+async fn resolve_access_token_inner(
+    data_dir: &std::path::Path,
+    provider: &str,
+    force_refresh: bool,
+) -> Result<Option<String>, String> {
     if let Some(key) = crate::credentials::api_key_for(data_dir, provider) {
-        return Ok(Some(key));
+        return Ok(if force_refresh { None } else { Some(key) });
     }
     let map = match load_oauth(data_dir) {
         Ok(m) => m,
@@ -4451,10 +4470,13 @@ pub async fn resolve_access_token(
     }
     let canonical = credential_provider(stored_key);
     let valid_for = credentials.expires.saturating_sub(now_ms());
-    if valid_for > 300_000 {
+    if !force_refresh && valid_for > 300_000 {
         return Ok(Some(credentials.access.clone()));
     }
-    if credentials.refresh.is_empty() {
+    if credentials.refresh.trim().is_empty() {
+        if force_refresh {
+            return Ok(None);
+        }
         if valid_for > 0 {
             return Ok(Some(credentials.access.clone()));
         }
@@ -4462,8 +4484,18 @@ pub async fn resolve_access_token(
             "{canonical} OAuth token expired and has no refresh token; run `freedas login {canonical}`"
         ));
     }
+    if force_refresh
+        && find_provider(stored_key)
+            .or_else(|| providers().iter().find(|p| p.store_as == Some(stored_key)))
+            .is_some_and(|p| matches!(p.refresh, Refresh::None))
+    {
+        return Ok(None);
+    }
     match refresh_credential(stored_key, credentials, data_dir).await {
         Ok(refreshed) if !refreshed.access.is_empty() => {
+            if force_refresh && refreshed.access == credentials.access {
+                return Ok(None);
+            }
             let _ = store_oauth(data_dir, stored_key, &refreshed);
             Ok(Some(refreshed.access))
         }
@@ -7347,8 +7379,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    static KIMI_HOST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     #[tokio::test]
     async fn device_code_login_completes_against_local_mock() {
+        let _guard = KIMI_HOST_LOCK.lock().await;
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
             matchers::{body_string_contains, method, path},
@@ -7464,6 +7500,53 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("freedas login openai-codex"), "{err}");
         assert!(!err.contains('—'), "em dash in error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn force_refresh_access_token_refreshes_unexpired_grant_against_mock() {
+        let _guard = KIMI_HOST_LOCK.lock().await;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_string_contains, method, path},
+        };
+        let server = MockServer::start().await;
+        unsafe { std::env::set_var("KIMI_CODE_OAUTH_HOST", server.uri()) };
+        Mock::given(method("POST"))
+            .and(path("/api/oauth/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("refresh_token=rt-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "access-refreshed",
+                "refresh_token": "rt-2",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = temp_data_dir("force-refresh");
+        let grant = OAuthCredentials {
+            access: "access-old".into(),
+            refresh: "rt-1".into(),
+            expires: now_ms() + 3_600_000,
+            ..Default::default()
+        };
+        store_oauth(&dir, "kimi-code", &grant).unwrap();
+        assert_eq!(
+            resolve_access_token(&dir, "kimi-code")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("access-old")
+        );
+        let refreshed = force_refresh_access_token(&dir, "kimi-code").await.unwrap();
+        unsafe { std::env::remove_var("KIMI_CODE_OAUTH_HOST") };
+        assert_eq!(refreshed.as_deref(), Some("access-refreshed"));
+        assert_eq!(
+            credential_key_for(&dir, "kimi-code").as_deref(),
+            Some("access-refreshed")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

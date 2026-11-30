@@ -1,6 +1,7 @@
 //! Built-in file/shell tools.
 
 pub mod bg;
+mod cdp;
 mod html_md;
 mod patch;
 
@@ -3687,18 +3688,13 @@ async fn launch_browser_in(
 /// `navigate` followed by `click`/`snapshot` sees the same DOM. Serialized by
 /// the async mutex; the mutex is never held by the UI.
 struct LiveBrowser {
-    /// Owns the CDP command channel; dropping it ends the handler stream.
-    #[allow(dead_code)]
-    browser: chromiumoxide::Browser,
     child: tokio::process::Child,
-    driver: tokio::task::JoinHandle<()>,
-    page: chromiumoxide::Page,
+    page: cdp::CdpPage,
     _profile: tempfile::TempDir,
 }
 
 impl Drop for LiveBrowser {
     fn drop(&mut self) {
-        self.driver.abort();
         let _ = self.child.start_kill();
     }
 }
@@ -3708,32 +3704,18 @@ async fn connect_live(
     child: tokio::process::Child,
     profile: tempfile::TempDir,
 ) -> Result<LiveBrowser> {
-    let (browser, mut handler) = chromiumoxide::Browser::connect(ws.to_string())
+    let page = cdp::CdpPage::connect_new(ws)
         .await
-        .map_err(|e| FreedasError::Tool(format!("browser connect: {e}")))?;
-    let driver = tokio::spawn(async move {
-        use futures::StreamExt;
-        while let Some(step) = handler.next().await {
-            if step.is_err() {
-                break;
-            }
-        }
-    });
-    let page = browser
-        .new_page("about:blank")
-        .await
-        .map_err(|e| FreedasError::Tool(format!("open page: {e}")))?;
+        .map_err(FreedasError::Tool)?;
     Ok(LiveBrowser {
-        browser,
         child,
-        driver,
         page,
         _profile: profile,
     })
 }
 
 async fn browser_operation(
-    page: &chromiumoxide::Page,
+    page: &cdp::CdpPage,
     input: &Value,
     operation: &str,
 ) -> Result<ToolOutput> {
@@ -3741,23 +3723,18 @@ async fn browser_operation(
         "navigate" => {
             let url = input["url"].as_str().unwrap_or_default();
             check_ssrf(url).await?;
-            page.goto(url)
+            page.navigate(url)
                 .await
                 .map_err(|e| FreedasError::Tool(format!("navigate {url}: {e}")))?;
-            let title = page.get_title().await.ok().flatten().unwrap_or_default();
-            let final_url = page
-                .url()
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| url.to_string());
+            let (title, actual_url) = page.title_and_url().await;
+            let final_url = actual_url.unwrap_or_else(|| url.to_string());
             // A navigation may redirect; the final hop is checked too. The
             // page has already loaded by then, so a blocked target closes the
             // page instead of leaving attacker content in the shared browser.
             // CDP request interception is the upgrade path for a pre-connect
             // block.
             if let Err(e) = check_ssrf(&final_url).await {
-                let _ = page.clone().close().await;
+                let _ = page.close().await;
                 return Err(e);
             }
             (
@@ -3767,14 +3744,13 @@ async fn browser_operation(
             )
         }
         "snapshot" => {
-            let text: String = page
-                .evaluate("(document.body ?? document.documentElement).innerText ?? ''")
+            let value = page
+                .evaluate("(document.body ?? document.documentElement)?.innerText ?? ''")
                 .await
-                .map_err(|e| FreedasError::Tool(format!("snapshot: {e}")))?
-                .into_value()
                 .map_err(|e| FreedasError::Tool(format!("snapshot: {e}")))?;
+            let text = value.as_str().unwrap_or_default().to_string();
             let (content, truncated) = truncate_text(&text, 64 * 1024);
-            let url = page.url().await.ok().flatten();
+            let url = page.url().await;
             (content, json!({"url": url}), truncated)
         }
         // Network-unsafe: click/type/evaluate can trigger arbitrary JS fetch
@@ -3782,10 +3758,7 @@ async fn browser_operation(
         // Callers must treat these as network egress.
         "click" => {
             let selector = input["selector"].as_str().unwrap_or_default();
-            page.find_element(selector)
-                .await
-                .map_err(|e| FreedasError::Tool(format!("element {selector}: {e}")))?
-                .click()
+            page.click_selector(selector)
                 .await
                 .map_err(|e| FreedasError::Tool(format!("click {selector}: {e}")))?;
             (
@@ -3797,13 +3770,7 @@ async fn browser_operation(
         "type" => {
             let selector = input["selector"].as_str().unwrap_or_default();
             let text = input["text"].as_str().unwrap_or_default();
-            page.find_element(selector)
-                .await
-                .map_err(|e| FreedasError::Tool(format!("element {selector}: {e}")))?
-                .click()
-                .await
-                .map_err(|e| FreedasError::Tool(format!("focus {selector}: {e}")))?
-                .type_str(text)
+            page.type_selector(selector, text)
                 .await
                 .map_err(|e| FreedasError::Tool(format!("type {selector}: {e}")))?;
             (
@@ -3817,10 +3784,7 @@ async fn browser_operation(
             let value = page
                 .evaluate(script)
                 .await
-                .map_err(|e| FreedasError::Tool(format!("evaluate: {e}")))?
-                .value()
-                .cloned()
-                .unwrap_or(Value::Null);
+                .map_err(|e| FreedasError::Tool(format!("evaluate: {e}")))?;
             let text = serde_json::to_string(&value).unwrap_or_else(|_| value.to_string());
             let (content, truncated) = truncate_text(&text, 64 * 1024);
             (content, json!({}), truncated)
@@ -4842,6 +4806,59 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "tool error: unknown browser operation: scroll"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_navigate_redirect_to_private_ip_closes_target_and_blocks() {
+        let (ws_url, log) = crate::cdp::tests::start_mock_cdp(|method, req, events| match method {
+            "Target.createTarget" => Ok(json!({"targetId": "tgt_redirect"})),
+            "Target.attachToTarget" => Ok(json!({"sessionId": "ses_redirect"})),
+            "Page.enable" | "Target.closeTarget" => Ok(json!({})),
+            "Page.navigate" => {
+                events.push(json!({
+                    "method": "Page.loadEventFired",
+                    "sessionId": "ses_redirect",
+                    "params": {"timestamp": 1.0}
+                }));
+                Ok(json!({"frameId": "frm_1", "loaderId": "ldr_1"}))
+            }
+            "Runtime.evaluate" => {
+                let expr = req["params"]["expression"].as_str().unwrap_or("");
+                if expr.contains("document.title") {
+                    Ok(json!({
+                        "result": {
+                            "type": "object",
+                            "value": {"title": "Internal", "url": "http://127.0.0.1:9000/admin"}
+                        }
+                    }))
+                } else {
+                    Ok(json!({"result": {"type": "null"}}))
+                }
+            }
+            _ => Ok(json!({})),
+        })
+        .await;
+
+        let page = crate::cdp::CdpPage::connect_new(&ws_url).await.unwrap();
+        let err = browser_operation(
+            &page,
+            &json!({"operation": "navigate", "url": "https://8.8.8.8/start"}),
+            "navigate",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, FreedasError::PermissionDenied { .. }),
+            "expected PermissionDenied on SSRF redirect, got {err:?}"
+        );
+        let recorded = log.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|v| v["method"].as_str() == Some("Target.closeTarget")
+                    && v["params"]["targetId"].as_str() == Some("tgt_redirect")),
+            "expected Target.closeTarget after SSRF redirect, log={recorded:?}"
         );
     }
 }

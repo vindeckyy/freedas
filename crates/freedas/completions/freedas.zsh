@@ -1092,8 +1092,8 @@ _freedas_cmd_165() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1115,8 +1115,8 @@ _freedas_cmd_164() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1139,8 +1139,8 @@ _freedas_cmd_163() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1149,7 +1149,7 @@ _freedas_cmd_163() {
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
         '(--help -h)--help[Print help]' \
         '(--help -h)-h[Print help]' \
-        '1:WHAT:_files' \
+        '1:WHAT:(paths config prompt layers db)' \
         '2:PROMPT:_files' \
         && ret=0
     return ret
@@ -1203,7 +1203,7 @@ _freedas_cmd_159() {
         '--suite=:SUITE:_files' \
         '--repeat=:REPEAT:_files' \
         '--router=:ROUTER:(static learned off)' \
-        '--model=:MODEL:_files' \
+        '--model=:MODEL: ' \
         '--json' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
@@ -1211,8 +1211,8 @@ _freedas_cmd_159() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1236,8 +1236,8 @@ _freedas_cmd_158() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1278,8 +1278,8 @@ _freedas_cmd_157() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1370,8 +1370,8 @@ _freedas_cmd_150() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1394,8 +1394,8 @@ _freedas_cmd_149() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1419,8 +1419,8 @@ _freedas_cmd_148() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1444,8 +1444,8 @@ _freedas_cmd_147() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1469,8 +1469,8 @@ _freedas_cmd_146() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1568,8 +1568,8 @@ _freedas_cmd_141() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1592,8 +1592,8 @@ _freedas_cmd_140() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1617,8 +1617,8 @@ _freedas_cmd_139() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1739,8 +1739,8 @@ _freedas_cmd_131() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1762,8 +1762,8 @@ _freedas_cmd_130() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1786,8 +1786,8 @@ _freedas_cmd_129() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1810,8 +1810,8 @@ _freedas_cmd_128() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1834,8 +1834,8 @@ _freedas_cmd_127() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1859,8 +1859,8 @@ _freedas_cmd_126() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1909,8 +1909,8 @@ _freedas_cmd_125() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1936,8 +1936,8 @@ _freedas_cmd_124() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -1960,8 +1960,8 @@ _freedas_cmd_123() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2034,8 +2034,8 @@ _freedas_cmd_118() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2058,8 +2058,8 @@ _freedas_cmd_117() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2083,8 +2083,8 @@ _freedas_cmd_116() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2187,8 +2187,8 @@ _freedas_cmd_110() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2212,8 +2212,8 @@ _freedas_cmd_109() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2237,8 +2237,8 @@ _freedas_cmd_108() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2263,8 +2263,8 @@ _freedas_cmd_107() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2310,8 +2310,8 @@ _freedas_cmd_106() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2393,8 +2393,8 @@ _freedas_cmd_100() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2417,8 +2417,8 @@ _freedas_cmd_99() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2441,8 +2441,8 @@ _freedas_cmd_98() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2467,8 +2467,8 @@ _freedas_cmd_97() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2609,8 +2609,8 @@ _freedas_cmd_87() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2633,8 +2633,8 @@ _freedas_cmd_86() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2662,8 +2662,8 @@ _freedas_cmd_85() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2687,8 +2687,8 @@ _freedas_cmd_84() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2715,8 +2715,8 @@ _freedas_cmd_83() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2741,8 +2741,8 @@ _freedas_cmd_82() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2766,8 +2766,8 @@ _freedas_cmd_81() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2791,8 +2791,8 @@ _freedas_cmd_80() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2915,8 +2915,8 @@ _freedas_cmd_73() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2941,8 +2941,8 @@ _freedas_cmd_72() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2966,8 +2966,8 @@ _freedas_cmd_71() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -2992,8 +2992,8 @@ _freedas_cmd_70() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3017,8 +3017,8 @@ _freedas_cmd_69() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3116,8 +3116,8 @@ _freedas_cmd_64() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3137,7 +3137,7 @@ _freedas_cmd_63() {
         '--id=:ID:_files' \
         '--description=:DESCRIPTION:_files' \
         '--mode=:MODE:_files' \
-        '--model=:MODEL:_files' \
+        '--model=:MODEL: ' \
         '*--permission=[Extra rule as `action:resource=effect` (repeatable)]:PERMISSION:_files' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
@@ -3145,8 +3145,8 @@ _freedas_cmd_63() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3170,8 +3170,8 @@ _freedas_cmd_62() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3218,8 +3218,8 @@ _freedas_cmd_61() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3246,8 +3246,8 @@ _freedas_cmd_60() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3269,8 +3269,8 @@ _freedas_cmd_59() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3295,8 +3295,8 @@ _freedas_cmd_58() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3406,8 +3406,8 @@ _freedas_cmd_49() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3432,8 +3432,8 @@ _freedas_cmd_48() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3456,8 +3456,8 @@ _freedas_cmd_47() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3480,8 +3480,8 @@ _freedas_cmd_46() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3504,8 +3504,8 @@ _freedas_cmd_45() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3531,8 +3531,8 @@ _freedas_cmd_44() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3556,8 +3556,8 @@ _freedas_cmd_43() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3608,8 +3608,8 @@ _freedas_cmd_42() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3632,8 +3632,8 @@ _freedas_cmd_41() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3701,8 +3701,8 @@ _freedas_cmd_37() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3727,8 +3727,8 @@ _freedas_cmd_36() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3771,8 +3771,8 @@ _freedas_cmd_35() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3797,8 +3797,8 @@ _freedas_cmd_34() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3824,8 +3824,8 @@ _freedas_cmd_33() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3850,8 +3850,8 @@ _freedas_cmd_32() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3875,8 +3875,8 @@ _freedas_cmd_31() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3899,8 +3899,8 @@ _freedas_cmd_30() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -3923,8 +3923,8 @@ _freedas_cmd_29() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4008,8 +4008,8 @@ _freedas_cmd_23() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4033,8 +4033,8 @@ _freedas_cmd_22() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4058,8 +4058,8 @@ _freedas_cmd_21() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4083,8 +4083,8 @@ _freedas_cmd_20() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4129,8 +4129,8 @@ _freedas_cmd_19() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4195,8 +4195,8 @@ _freedas_cmd_15() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4222,8 +4222,8 @@ _freedas_cmd_14() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4266,8 +4266,8 @@ _freedas_cmd_13() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4287,9 +4287,9 @@ _freedas_cmd_12() {
         '--last[Select the most recent session without opening the picker]' \
         '--all[Include sessions across all projects]' \
         '--include-non-interactive[Include non-interactive and subagent sessions]' \
-        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
-        '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
-        '--variant=[Reasoning variant for the model]:VARIANT:_files' \
+        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
+        '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
+        '--variant=[Reasoning variant for the model]:VARIANT: ' \
         '*--image=[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
         '*-i[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
         '--auto[Approve permission asks automatically]' \
@@ -4302,8 +4302,8 @@ _freedas_cmd_12() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4324,9 +4324,9 @@ _freedas_cmd_11() {
         '--last[Select the most recent session without opening the picker]' \
         '--all[Include sessions across all projects]' \
         '--include-non-interactive[Include non-interactive and subagent sessions]' \
-        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
-        '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
-        '--variant=[Reasoning variant for the model]:VARIANT:_files' \
+        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
+        '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
+        '--variant=[Reasoning variant for the model]:VARIANT: ' \
         '*--image=[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
         '*-i[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
         '--auto[Approve permission asks automatically]' \
@@ -4339,8 +4339,8 @@ _freedas_cmd_11() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4361,16 +4361,16 @@ _freedas_cmd_10() {
         '--uncommitted[Review staged, unstaged, and untracked changes]' \
         '--base=[Review changes against the given base branch]:BRANCH:_files' \
         '--commit=[Review the changes introduced by a commit SHA]:SHA:_files' \
-        '--title=[Optional commit title for context]:TITLE:_files' \
+        '--title=[Optional commit title for context]:TITLE: ' \
         '--format=[Output format (`text` or `json`)]:FORMAT:(json text)' \
         '--json[Emit JSON Lines events to stdout (shorthand for `--format json`)]' \
         '--color=[Colorize terminal output (`auto`, `always`, `never`)]:COLOR:(auto always never)' \
         '(--output-last-message -o)--output-last-message=[Write the final review output to a file]:FILE:_files' \
         '(--output-last-message -o)-o[Write the final review output to a file]:FILE:_files' \
         '--ephemeral[Run in memory without persisting session files to SQLite]' \
-        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
-        '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
-        '--variant=[Reasoning variant for the model]:VARIANT:_files' \
+        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
+        '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
+        '--variant=[Reasoning variant for the model]:VARIANT: ' \
         '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
@@ -4381,8 +4381,8 @@ _freedas_cmd_10() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4462,7 +4462,7 @@ _freedas_cmd_4() {
         '--uncommitted[Review staged, unstaged, and untracked changes]' \
         '--base=[Review changes against the given base branch]:BRANCH:_files' \
         '--commit=[Review the changes introduced by a commit SHA]:SHA:_files' \
-        '--title=[Optional commit title for context]:TITLE:_files' \
+        '--title=[Optional commit title for context]:TITLE: ' \
         '--format=[Output format (`text` or `json`)]:FORMAT:(json text)' \
         '--json[Emit JSON Lines events to stdout (shorthand for `--format json`)]' \
         '--color=[Colorize terminal output (`auto`, `always`, `never`)]:COLOR:(auto always never)' \
@@ -4475,11 +4475,11 @@ _freedas_cmd_4() {
         '--skip-git-repo-check[Allow running outside a git repository or trusted directory]' \
         '--ignore-user-config[Ignore user global config files (auth and DB remain available)]' \
         '--ignore-rules[Ignore user execpolicy `.rules` files]' \
-        '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME:_files' \
-        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT:_files' \
-        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
-        '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
-        '--variant=[Reasoning variant for the model]:VARIANT:_files' \
+        '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME: ' \
+        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT: ' \
+        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
+        '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
+        '--variant=[Reasoning variant for the model]:VARIANT: ' \
         '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
@@ -4490,8 +4490,8 @@ _freedas_cmd_4() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4523,12 +4523,12 @@ _freedas_cmd_3() {
         '--skip-git-repo-check[Allow running outside a git repository or trusted directory]' \
         '--ignore-user-config[Ignore user global config files (auth and DB remain available)]' \
         '--ignore-rules[Ignore user execpolicy `.rules` files]' \
-        '--title=[Custom title for the session]:TITLE:_files' \
-        '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME:_files' \
-        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT:_files' \
-        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
-        '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
-        '--variant=[Reasoning variant for the model]:VARIANT:_files' \
+        '--title=[Custom title for the session]:TITLE: ' \
+        '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME: ' \
+        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT: ' \
+        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
+        '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
+        '--variant=[Reasoning variant for the model]:VARIANT: ' \
         '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
@@ -4539,8 +4539,8 @@ _freedas_cmd_3() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4573,12 +4573,12 @@ _freedas_cmd_2() {
         '--skip-git-repo-check[Allow running outside a git repository or trusted directory]' \
         '--ignore-user-config[Ignore user global config files (auth and DB remain available)]' \
         '--ignore-rules[Ignore user execpolicy `.rules` files]' \
-        '--title=[Custom title for the session]:TITLE:_files' \
-        '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME:_files' \
-        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT:_files' \
-        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
-        '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
-        '--variant=[Reasoning variant for the model]:VARIANT:_files' \
+        '--title=[Custom title for the session]:TITLE: ' \
+        '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME: ' \
+        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT: ' \
+        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
+        '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
+        '--variant=[Reasoning variant for the model]:VARIANT: ' \
         '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
@@ -4589,8 +4589,8 @@ _freedas_cmd_2() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4624,18 +4624,18 @@ _freedas_cmd_1() {
         '--skip-git-repo-check[Allow running outside a git repository or trusted directory]' \
         '--ignore-user-config[Ignore user global config files (auth and DB remain available)]' \
         '--ignore-rules[Ignore user execpolicy `.rules` files]' \
-        '--attach=[Attach to a running Freedas server URL instead of running locally]:URL:_files' \
-        '--title=[Custom title for the session]:TITLE:_files' \
-        '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME:_files' \
+        '--attach=[Attach to a running Freedas server URL instead of running locally]:URL: ' \
+        '--title=[Custom title for the session]:TITLE: ' \
+        '--worktree=[Run inside a git worktree (optional branch/worktree name)]::NAME: ' \
         '(--continue -c)--continue[Continue the most recent session in this project]' \
         '(--continue -c)-c[Continue the most recent session in this project]' \
-        '(--session -S)--session=[Resume a specific session ID]:ID:_files' \
-        '(--session -S)-S[Resume a specific session ID]:ID:_files' \
+        '(--session -S)--session=[Resume a specific session ID]:ID: ' \
+        '(--session -S)-S[Resume a specific session ID]:ID: ' \
         '--fork[Fork the target session before running]' \
-        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT:_files' \
-        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
-        '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
-        '--variant=[Reasoning variant for the model]:VARIANT:_files' \
+        '--agent=[Agent profile for the run (e.g. build, plan, explore)]:AGENT: ' \
+        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
+        '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
+        '--variant=[Reasoning variant for the model]:VARIANT: ' \
         '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--dangerously-bypass-approvals-and-sandbox[Disable all permission approvals and OS sandbox isolation]' \
         '(--dangerously-bypass-approvals-and-sandbox --yolo)--yolo[Disable all permission approvals and OS sandbox isolation]' \
@@ -4646,8 +4646,8 @@ _freedas_cmd_1() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4694,8 +4694,8 @@ _freedas() {
         '(--profile -p)-p[Named configuration profile from freedas.jsonc]:PROFILE:_files' \
         '*--config=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
         '*--set=[Inline config override as `key=value` (repeatable, dot-separated paths)]:KEY=VALUE:_files' \
-        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
-        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:_files' \
+        '(--sandbox -s)--sandbox=[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
+        '(--sandbox -s)-s[Sandbox filesystem posture: read-only, workspace-write, or full-access]:POLICY:(read-only workspace-write full-access)' \
         '*--add-dir=[Extra writable directory for the sandbox (repeatable)]:DIR:_files -/' \
         '--full-auto[Convenience alias for `--auto --sandbox workspace-write`]' \
         '--no-alt-screen[Disable alternate screen buffer in the TUI (inline viewport)]' \
@@ -4704,14 +4704,14 @@ _freedas() {
         '--strict-config[Fail when config files or overrides contain unknown keys]' \
         '(--continue -c)--continue[Continue the most recent session in this project]' \
         '(--continue -c)-c[Continue the most recent session in this project]' \
-        '(--session -S)--session=[Resume a specific session ID]:ID:_files' \
-        '(--session -S)-S[Resume a specific session ID]:ID:_files' \
+        '(--session -S)--session=[Resume a specific session ID]:ID: ' \
+        '(--session -S)-S[Resume a specific session ID]:ID: ' \
         '--fork[Fork the target session before launching the TUI]' \
-        '--worktree=[Run inside a git worktree]::WORKTREE:_files' \
-        '--agent=[Primary agent for the session]:AGENT:_files' \
-        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL:_files' \
-        '(--model -m)-m[Pin the model as `provider/model`]:MODEL:_files' \
-        '--variant=[Reasoning variant for the model]:VARIANT:_files' \
+        '--worktree=[Run inside a git worktree]::WORKTREE: ' \
+        '--agent=[Primary agent for the session]:AGENT: ' \
+        '(--model -m)--model=[Pin the model as `provider/model`]:MODEL: ' \
+        '(--model -m)-m[Pin the model as `provider/model`]:MODEL: ' \
+        '--variant=[Reasoning variant for the model]:VARIANT: ' \
         '*--image=[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
         '*-i[Image(s) to attach to the initial prompt (png, jpeg, webp, gif)]:FILE:_files' \
         '--auto[Approve permission asks automatically (excludes explicit deny rules)]' \

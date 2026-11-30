@@ -71,7 +71,7 @@ utoipa = { version = "6", features = ["axum_extras"] }
 ratatui = "0.30"
 crossterm = "0.29"
 pulldown-cmark = "0.13"
-chromiumoxide = "0.9"
+tokio-tungstenite = "0.28"
 tempfile = "3"
 insta = "1"
 

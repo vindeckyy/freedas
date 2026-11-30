@@ -1278,7 +1278,19 @@ var _freedas_sub_next = [
 
 fn _freedas_node_0 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -1290,11 +1302,41 @@ fn _freedas_node_0 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (or (eq $prev_flag '--session') (eq $prev_flag '-S')) {
+            return
+        }
+        elif (eq $prev_flag '--worktree') {
+            return
+        }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
+        elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
+            return
+        }
+        elif (eq $prev_flag '--variant') {
+            return
+        }
         edit:complete-filename $cur
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -1307,6 +1349,21 @@ fn _freedas_node_0 {|cur prev_flag eq_flag eq_val|
                 var full = $eq_flag'=''lm-studio'
                 edit:complex-candidate $full &display='lm-studio'
             }
+            return
+        }
+        elif (eq $eq_flag '--session') {
+            return
+        }
+        elif (eq $eq_flag '--worktree') {
+            return
+        }
+        elif (eq $eq_flag '--agent') {
+            return
+        }
+        elif (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--variant') {
             return
         }
         return
@@ -1658,6 +1715,39 @@ fn _freedas_node_1 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--attach') {
+            return
+        }
+        elif (eq $prev_flag '--title') {
+            return
+        }
+        elif (eq $prev_flag '--worktree') {
+            return
+        }
+        elif (or (eq $prev_flag '--session') (eq $prev_flag '-S')) {
+            return
+        }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
+        elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
+            return
+        }
+        elif (eq $prev_flag '--variant') {
+            return
+        }
+        elif (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
         elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
@@ -1697,6 +1787,42 @@ fn _freedas_node_1 {|cur prev_flag eq_flag eq_val|
             if (str:has-prefix 'never' $eq_val) {
                 var full = $eq_flag'=''never'
                 edit:complex-candidate $full &display='never'
+            }
+            return
+        }
+        elif (eq $eq_flag '--attach') {
+            return
+        }
+        elif (eq $eq_flag '--title') {
+            return
+        }
+        elif (eq $eq_flag '--worktree') {
+            return
+        }
+        elif (eq $eq_flag '--session') {
+            return
+        }
+        elif (eq $eq_flag '--agent') {
+            return
+        }
+        elif (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--variant') {
+            return
+        }
+        elif (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
             }
             return
         }
@@ -1948,6 +2074,33 @@ fn _freedas_node_2 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--title') {
+            return
+        }
+        elif (eq $prev_flag '--worktree') {
+            return
+        }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
+        elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
+            return
+        }
+        elif (eq $prev_flag '--variant') {
+            return
+        }
+        elif (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
         elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
@@ -1987,6 +2140,36 @@ fn _freedas_node_2 {|cur prev_flag eq_flag eq_val|
             if (str:has-prefix 'never' $eq_val) {
                 var full = $eq_flag'=''never'
                 edit:complex-candidate $full &display='never'
+            }
+            return
+        }
+        elif (eq $eq_flag '--title') {
+            return
+        }
+        elif (eq $eq_flag '--worktree') {
+            return
+        }
+        elif (eq $eq_flag '--agent') {
+            return
+        }
+        elif (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--variant') {
+            return
+        }
+        elif (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
             }
             return
         }
@@ -2202,6 +2385,33 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--title') {
+            return
+        }
+        elif (eq $prev_flag '--worktree') {
+            return
+        }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
+        elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
+            return
+        }
+        elif (eq $prev_flag '--variant') {
+            return
+        }
+        elif (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
         elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
@@ -2241,6 +2451,36 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
             if (str:has-prefix 'never' $eq_val) {
                 var full = $eq_flag'=''never'
                 edit:complex-candidate $full &display='never'
+            }
+            return
+        }
+        elif (eq $eq_flag '--title') {
+            return
+        }
+        elif (eq $eq_flag '--worktree') {
+            return
+        }
+        elif (eq $eq_flag '--agent') {
+            return
+        }
+        elif (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--variant') {
+            return
+        }
+        elif (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
             }
             return
         }
@@ -2435,7 +2675,10 @@ fn _freedas_node_3 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--format') {
+        if (eq $prev_flag '--title') {
+            return
+        }
+        elif (eq $prev_flag '--format') {
             if (str:has-prefix 'json' $cur) {
                 edit:complex-candidate 'json'
             }
@@ -2456,6 +2699,30 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--worktree') {
+            return
+        }
+        elif (eq $prev_flag '--agent') {
+            return
+        }
+        elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
+            return
+        }
+        elif (eq $prev_flag '--variant') {
+            return
+        }
+        elif (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
         elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
@@ -2472,7 +2739,10 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--format') {
+        if (eq $eq_flag '--title') {
+            return
+        }
+        elif (eq $eq_flag '--format') {
             if (str:has-prefix 'json' $eq_val) {
                 var full = $eq_flag'=''json'
                 edit:complex-candidate $full &display='json'
@@ -2495,6 +2765,33 @@ fn _freedas_node_4 {|cur prev_flag eq_flag eq_val|
             if (str:has-prefix 'never' $eq_val) {
                 var full = $eq_flag'=''never'
                 edit:complex-candidate $full &display='never'
+            }
+            return
+        }
+        elif (eq $eq_flag '--worktree') {
+            return
+        }
+        elif (eq $eq_flag '--agent') {
+            return
+        }
+        elif (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--variant') {
+            return
+        }
+        elif (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
             }
             return
         }
@@ -2785,7 +3082,10 @@ fn _freedas_node_9 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_10 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--format') {
+        if (eq $prev_flag '--title') {
+            return
+        }
+        elif (eq $prev_flag '--format') {
             if (str:has-prefix 'json' $cur) {
                 edit:complex-candidate 'json'
             }
@@ -2806,6 +3106,24 @@ fn _freedas_node_10 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
+            return
+        }
+        elif (eq $prev_flag '--variant') {
+            return
+        }
+        elif (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
         elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
@@ -2822,7 +3140,10 @@ fn _freedas_node_10 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--format') {
+        if (eq $eq_flag '--title') {
+            return
+        }
+        elif (eq $eq_flag '--format') {
             if (str:has-prefix 'json' $eq_val) {
                 var full = $eq_flag'=''json'
                 edit:complex-candidate $full &display='json'
@@ -2845,6 +3166,27 @@ fn _freedas_node_10 {|cur prev_flag eq_flag eq_val|
             if (str:has-prefix 'never' $eq_val) {
                 var full = $eq_flag'=''never'
                 edit:complex-candidate $full &display='never'
+            }
+            return
+        }
+        elif (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--variant') {
+            return
+        }
+        elif (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
             }
             return
         }
@@ -3007,7 +3349,25 @@ fn _freedas_node_10 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_11 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
+            return
+        }
+        elif (eq $prev_flag '--variant') {
+            return
+        }
+        elif (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -3023,7 +3383,28 @@ fn _freedas_node_11 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--variant') {
+            return
+        }
+        elif (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -3162,7 +3543,25 @@ fn _freedas_node_11 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_12 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--model') (eq $prev_flag '-m')) {
+            return
+        }
+        elif (eq $prev_flag '--variant') {
+            return
+        }
+        elif (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -3178,7 +3577,28 @@ fn _freedas_node_12 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--variant') {
+            return
+        }
+        elif (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -3317,7 +3737,19 @@ fn _freedas_node_12 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_13 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -3333,7 +3765,22 @@ fn _freedas_node_13 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -3432,7 +3879,19 @@ fn _freedas_node_13 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_14 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -3448,7 +3907,22 @@ fn _freedas_node_14 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -3555,7 +4029,19 @@ fn _freedas_node_14 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_15 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -3571,7 +4057,22 @@ fn _freedas_node_15 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -3718,7 +4219,19 @@ fn _freedas_node_18 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_19 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -3734,7 +4247,22 @@ fn _freedas_node_19 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -3825,7 +4353,19 @@ fn _freedas_node_19 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_20 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -3841,7 +4381,22 @@ fn _freedas_node_20 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -3948,7 +4503,19 @@ fn _freedas_node_20 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_21 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -3964,7 +4531,22 @@ fn _freedas_node_21 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -4059,7 +4641,19 @@ fn _freedas_node_21 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_22 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -4075,7 +4669,22 @@ fn _freedas_node_22 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -4170,7 +4779,19 @@ fn _freedas_node_22 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_23 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -4186,7 +4807,22 @@ fn _freedas_node_23 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -4377,7 +5013,19 @@ fn _freedas_node_28 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_29 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -4393,7 +5041,22 @@ fn _freedas_node_29 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -4484,7 +5147,19 @@ fn _freedas_node_29 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_30 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -4500,7 +5175,22 @@ fn _freedas_node_30 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -4591,7 +5281,19 @@ fn _freedas_node_30 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_31 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -4607,7 +5309,22 @@ fn _freedas_node_31 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -4706,7 +5423,19 @@ fn _freedas_node_31 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_32 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -4722,7 +5451,22 @@ fn _freedas_node_32 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -4821,7 +5565,19 @@ fn _freedas_node_32 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_33 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -4837,7 +5593,22 @@ fn _freedas_node_33 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -4940,7 +5711,19 @@ fn _freedas_node_33 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_34 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -4956,7 +5739,22 @@ fn _freedas_node_34 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -5051,7 +5849,19 @@ fn _freedas_node_34 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_35 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -5067,7 +5877,22 @@ fn _freedas_node_35 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -5166,7 +5991,19 @@ fn _freedas_node_35 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_36 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -5182,7 +6019,22 @@ fn _freedas_node_36 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -5281,7 +6133,19 @@ fn _freedas_node_36 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_37 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -5297,7 +6161,22 @@ fn _freedas_node_37 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -5456,7 +6335,19 @@ fn _freedas_node_40 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_41 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -5472,7 +6363,22 @@ fn _freedas_node_41 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -5563,7 +6469,19 @@ fn _freedas_node_41 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_42 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -5579,7 +6497,22 @@ fn _freedas_node_42 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -5670,7 +6603,19 @@ fn _freedas_node_42 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_43 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -5686,7 +6631,22 @@ fn _freedas_node_43 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -5805,7 +6765,19 @@ fn _freedas_node_43 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_44 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -5821,7 +6793,22 @@ fn _freedas_node_44 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -5924,7 +6911,19 @@ fn _freedas_node_44 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_45 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -5940,7 +6939,22 @@ fn _freedas_node_45 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -6031,7 +7045,19 @@ fn _freedas_node_45 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_46 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -6047,7 +7073,22 @@ fn _freedas_node_46 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -6138,7 +7179,19 @@ fn _freedas_node_46 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_47 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -6154,7 +7207,22 @@ fn _freedas_node_47 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -6245,7 +7313,19 @@ fn _freedas_node_47 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_48 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -6261,7 +7341,22 @@ fn _freedas_node_48 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -6356,7 +7451,19 @@ fn _freedas_node_48 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_49 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -6372,7 +7479,22 @@ fn _freedas_node_49 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -6619,7 +7741,19 @@ fn _freedas_node_57 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_58 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -6635,7 +7769,22 @@ fn _freedas_node_58 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -6734,7 +7883,19 @@ fn _freedas_node_58 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_59 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -6750,7 +7911,22 @@ fn _freedas_node_59 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -6841,7 +8017,19 @@ fn _freedas_node_59 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_60 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -6857,7 +8045,22 @@ fn _freedas_node_60 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -6964,7 +8167,19 @@ fn _freedas_node_60 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_61 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -6980,7 +8195,22 @@ fn _freedas_node_61 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -7087,7 +8317,19 @@ fn _freedas_node_61 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_62 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -7103,7 +8345,22 @@ fn _freedas_node_62 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -7206,7 +8463,22 @@ fn _freedas_node_62 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_63 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (eq $prev_flag '--model') {
+            return
+        }
+        elif (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -7222,7 +8494,25 @@ fn _freedas_node_63 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -7337,7 +8627,19 @@ fn _freedas_node_63 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_64 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -7353,7 +8655,22 @@ fn _freedas_node_64 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -7520,7 +8837,19 @@ fn _freedas_node_68 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_69 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -7536,7 +8865,22 @@ fn _freedas_node_69 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -7647,7 +8991,19 @@ fn _freedas_node_69 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_70 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -7663,7 +9019,22 @@ fn _freedas_node_70 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -7762,7 +9133,19 @@ fn _freedas_node_70 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_71 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -7778,7 +9161,22 @@ fn _freedas_node_71 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -7873,7 +9271,19 @@ fn _freedas_node_71 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_72 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -7889,7 +9299,22 @@ fn _freedas_node_72 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -7988,7 +9413,19 @@ fn _freedas_node_72 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_73 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -8004,7 +9441,22 @@ fn _freedas_node_73 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -8211,7 +9663,19 @@ fn _freedas_node_79 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_80 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -8227,7 +9691,22 @@ fn _freedas_node_80 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -8354,7 +9833,19 @@ fn _freedas_node_80 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_81 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -8370,7 +9861,22 @@ fn _freedas_node_81 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -8465,7 +9971,19 @@ fn _freedas_node_81 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_82 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -8481,7 +9999,22 @@ fn _freedas_node_82 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -8576,7 +10109,19 @@ fn _freedas_node_82 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_83 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -8592,7 +10137,22 @@ fn _freedas_node_83 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -8699,7 +10259,19 @@ fn _freedas_node_83 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_84 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -8715,7 +10287,22 @@ fn _freedas_node_84 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -8810,7 +10397,19 @@ fn _freedas_node_84 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_85 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -8826,7 +10425,22 @@ fn _freedas_node_85 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -8937,7 +10551,19 @@ fn _freedas_node_85 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_86 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -8953,7 +10579,22 @@ fn _freedas_node_86 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -9044,7 +10685,19 @@ fn _freedas_node_86 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_87 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -9060,7 +10713,22 @@ fn _freedas_node_87 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -9327,7 +10995,19 @@ fn _freedas_node_96 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_97 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -9343,7 +11023,22 @@ fn _freedas_node_97 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -9454,7 +11149,19 @@ fn _freedas_node_97 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_98 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -9470,7 +11177,22 @@ fn _freedas_node_98 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -9561,7 +11283,19 @@ fn _freedas_node_98 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_99 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -9577,7 +11311,22 @@ fn _freedas_node_99 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -9668,7 +11417,19 @@ fn _freedas_node_99 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_100 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -9684,7 +11445,22 @@ fn _freedas_node_100 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -9871,7 +11647,19 @@ fn _freedas_node_105 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_106 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -9887,7 +11675,22 @@ fn _freedas_node_106 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -9982,7 +11785,19 @@ fn _freedas_node_106 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_107 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -9998,7 +11813,22 @@ fn _freedas_node_107 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -10105,7 +11935,19 @@ fn _freedas_node_107 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_108 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -10121,7 +11963,22 @@ fn _freedas_node_108 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -10220,7 +12077,19 @@ fn _freedas_node_108 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_109 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -10236,7 +12105,22 @@ fn _freedas_node_109 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -10331,7 +12215,19 @@ fn _freedas_node_109 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_110 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -10347,7 +12243,22 @@ fn _freedas_node_110 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -10534,7 +12445,19 @@ fn _freedas_node_115 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_116 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -10550,7 +12473,22 @@ fn _freedas_node_116 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -10653,7 +12591,19 @@ fn _freedas_node_116 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_117 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -10669,7 +12619,22 @@ fn _freedas_node_117 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -10760,7 +12725,19 @@ fn _freedas_node_117 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_118 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -10776,7 +12753,22 @@ fn _freedas_node_118 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -10943,7 +12935,19 @@ fn _freedas_node_122 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_123 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -10959,7 +12963,22 @@ fn _freedas_node_123 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -11054,7 +13073,19 @@ fn _freedas_node_123 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_124 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -11070,7 +13101,22 @@ fn _freedas_node_124 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -11177,7 +13223,19 @@ fn _freedas_node_124 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_125 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -11193,7 +13251,22 @@ fn _freedas_node_125 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -11284,7 +13357,19 @@ fn _freedas_node_125 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_126 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -11300,7 +13385,22 @@ fn _freedas_node_126 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -11415,7 +13515,19 @@ fn _freedas_node_126 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_127 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -11431,7 +13543,22 @@ fn _freedas_node_127 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -11526,7 +13653,19 @@ fn _freedas_node_127 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_128 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -11542,7 +13681,22 @@ fn _freedas_node_128 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -11633,7 +13787,19 @@ fn _freedas_node_128 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_129 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -11649,7 +13815,22 @@ fn _freedas_node_129 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -11740,7 +13921,19 @@ fn _freedas_node_129 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_130 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -11756,7 +13949,22 @@ fn _freedas_node_130 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -11847,7 +14055,19 @@ fn _freedas_node_130 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_131 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -11863,7 +14083,22 @@ fn _freedas_node_131 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -12090,7 +14325,19 @@ fn _freedas_node_138 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_139 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -12106,7 +14353,22 @@ fn _freedas_node_139 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -12209,7 +14471,19 @@ fn _freedas_node_139 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_140 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -12225,7 +14499,22 @@ fn _freedas_node_140 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -12320,7 +14609,19 @@ fn _freedas_node_140 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_141 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -12336,7 +14637,22 @@ fn _freedas_node_141 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -12503,7 +14819,19 @@ fn _freedas_node_145 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_146 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -12519,7 +14847,22 @@ fn _freedas_node_146 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -12630,7 +14973,19 @@ fn _freedas_node_146 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_147 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -12646,7 +15001,22 @@ fn _freedas_node_147 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -12741,7 +15111,19 @@ fn _freedas_node_147 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_148 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -12757,7 +15139,22 @@ fn _freedas_node_148 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -12852,7 +15249,19 @@ fn _freedas_node_148 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_149 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -12868,7 +15277,22 @@ fn _freedas_node_149 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -12963,7 +15387,19 @@ fn _freedas_node_149 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_150 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -12979,7 +15415,22 @@ fn _freedas_node_150 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -13186,7 +15637,19 @@ fn _freedas_node_156 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_157 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -13202,7 +15665,22 @@ fn _freedas_node_157 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -13293,7 +15771,19 @@ fn _freedas_node_157 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_158 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -13309,7 +15799,22 @@ fn _freedas_node_158 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -13420,6 +15925,21 @@ fn _freedas_node_159 {|cur prev_flag eq_flag eq_val|
             }
             return
         }
+        elif (eq $prev_flag '--model') {
+            return
+        }
+        elif (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
         elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
@@ -13448,6 +15968,24 @@ fn _freedas_node_159 {|cur prev_flag eq_flag eq_val|
             if (str:has-prefix 'off' $eq_val) {
                 var full = $eq_flag'=''off'
                 edit:complex-candidate $full &display='off'
+            }
+            return
+        }
+        elif (eq $eq_flag '--model') {
+            return
+        }
+        elif (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
             }
             return
         }
@@ -13618,7 +16156,19 @@ fn _freedas_node_162 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_163 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -13634,7 +16184,22 @@ fn _freedas_node_163 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -13653,6 +16218,26 @@ fn _freedas_node_163 {|cur prev_flag eq_flag eq_val|
     }
     var matched = 0
     if (not (str:has-prefix $cur '-')) {
+        if (str:has-prefix 'paths' $cur) {
+            edit:complex-candidate 'paths'
+            set matched = (+ $matched 1)
+        }
+        if (str:has-prefix 'config' $cur) {
+            edit:complex-candidate 'config'
+            set matched = (+ $matched 1)
+        }
+        if (str:has-prefix 'prompt' $cur) {
+            edit:complex-candidate 'prompt'
+            set matched = (+ $matched 1)
+        }
+        if (str:has-prefix 'layers' $cur) {
+            edit:complex-candidate 'layers'
+            set matched = (+ $matched 1)
+        }
+        if (str:has-prefix 'db' $cur) {
+            edit:complex-candidate 'db'
+            set matched = (+ $matched 1)
+        }
     }
     if (str:has-prefix '--cd' $cur) {
         edit:complex-candidate '--cd' &display='--cd (Working directory override)'
@@ -13725,7 +16310,19 @@ fn _freedas_node_163 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_164 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -13741,7 +16338,22 @@ fn _freedas_node_164 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'
@@ -13832,7 +16444,19 @@ fn _freedas_node_164 {|cur prev_flag eq_flag eq_val|
 
 fn _freedas_node_165 {|cur prev_flag eq_flag eq_val|
     if (not (eq $prev_flag '')) {
-        if (eq $prev_flag '--local-provider') {
+        if (or (eq $prev_flag '--sandbox') (eq $prev_flag '-s')) {
+            if (str:has-prefix 'read-only' $cur) {
+                edit:complex-candidate 'read-only'
+            }
+            if (str:has-prefix 'workspace-write' $cur) {
+                edit:complex-candidate 'workspace-write'
+            }
+            if (str:has-prefix 'full-access' $cur) {
+                edit:complex-candidate 'full-access'
+            }
+            return
+        }
+        elif (eq $prev_flag '--local-provider') {
             if (str:has-prefix 'ollama' $cur) {
                 edit:complex-candidate 'ollama'
             }
@@ -13848,7 +16472,22 @@ fn _freedas_node_165 {|cur prev_flag eq_flag eq_val|
         return
     }
     if (not (eq $eq_flag '')) {
-        if (eq $eq_flag '--local-provider') {
+        if (eq $eq_flag '--sandbox') {
+            if (str:has-prefix 'read-only' $eq_val) {
+                var full = $eq_flag'=''read-only'
+                edit:complex-candidate $full &display='read-only'
+            }
+            if (str:has-prefix 'workspace-write' $eq_val) {
+                var full = $eq_flag'=''workspace-write'
+                edit:complex-candidate $full &display='workspace-write'
+            }
+            if (str:has-prefix 'full-access' $eq_val) {
+                var full = $eq_flag'=''full-access'
+                edit:complex-candidate $full &display='full-access'
+            }
+            return
+        }
+        elif (eq $eq_flag '--local-provider') {
             if (str:has-prefix 'ollama' $eq_val) {
                 var full = $eq_flag'=''ollama'
                 edit:complex-candidate $full &display='ollama'

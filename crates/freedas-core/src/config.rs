@@ -355,6 +355,7 @@ pub struct RouterConfig {
     pub quality_floor: f32,
     pub max_escalations: u8,
     pub learn: bool,
+    pub budget_usd: Option<f64>,
 }
 
 impl Default for RouterConfig {
@@ -364,6 +365,7 @@ impl Default for RouterConfig {
             quality_floor: 0.80,
             max_escalations: 2,
             learn: true,
+            budget_usd: None,
         }
     }
 }

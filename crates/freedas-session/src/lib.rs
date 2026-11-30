@@ -332,45 +332,88 @@ impl Runner {
     }
 
     /// Refresh an expiring OAuth grant before a provider is constructed.
-    /// Failures are ignored here: the provider call will surface the auth
-    /// error and the user can re-login.
-    async fn ensure_provider_credential(&self, provider_id: &str) {
-        let _ = freedas_provider::oauth::access_token_for(&self.paths.data_dir, provider_id).await;
+    /// Surfaces refresh/revocation errors instead of falling through to a
+    /// misleading missing-credential error.
+    async fn ensure_provider_credential(&self, provider_id: &str) -> Result<()> {
+        #[cfg(debug_assertions)]
+        if std::env::var("FREEDAS_TEST_PROVIDER").as_deref() == Ok("fake") {
+            return Ok(());
+        }
+        if let Some(custom) = self.config.providers.get(provider_id)
+            && custom
+                .env_key
+                .as_deref()
+                .and_then(|var| std::env::var(var).ok())
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Ok(());
+        }
+        freedas_provider::oauth::resolve_access_token(&self.paths.data_dir, provider_id)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                FreedasError::Provider(actionable_provider_error(
+                    provider_id,
+                    &ProviderError {
+                        kind: "auth".into(),
+                        status: None,
+                        message: e,
+                        retryable: false,
+                    },
+                ))
+            })
     }
+
     fn provider_for_model(&self, provider_id: &str, model_id: &str) -> Arc<dyn Provider> {
         #[cfg(debug_assertions)]
         if std::env::var("FREEDAS_TEST_PROVIDER").as_deref() == Ok("fake") {
             return Arc::new(FakeProvider);
         }
-        let stored = freedas_provider::oauth::credential_key_for(&self.paths.data_dir, provider_id);
-        if let Some(custom) = self.config.providers.get(provider_id) {
-            if let Some(p) = freedas_provider::provider_for_config(
-                provider_id,
-                stored.clone(),
-                &gateway_base(),
-                Some(custom),
-            ) {
-                return p;
+        let custom = self.config.providers.get(provider_id);
+        freedas_provider::AuthSnapshot::load(&self.paths.data_dir)
+            .provider_for_auth(provider_id, Some(model_id), &gateway_base(), custom)
+            .unwrap_or_else(|| {
+                let msg = if custom.is_some() {
+                    format!("{provider_id} (invalid custom provider base_url)")
+                } else {
+                    provider_id.to_string()
+                };
+                Arc::new(MissingProvider(msg))
+            })
+    }
+
+    async fn stream_with_oauth_retry(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        request: ChatRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<freedas_provider::BoxStream, ProviderError> {
+        let provider = self.provider_for_model(provider_id, model_id);
+        match provider.stream(request.clone(), cancel.clone()).await {
+            Ok(s) => Ok(s),
+            Err(e) if e.status == Some(401) => {
+                match freedas_provider::oauth::force_refresh_access_token(
+                    &self.paths.data_dir,
+                    provider_id,
+                )
+                .await
+                {
+                    Ok(Some(_)) => {
+                        let refreshed = self.provider_for_model(provider_id, model_id);
+                        refreshed.stream(request, cancel).await
+                    }
+                    Ok(None) => Err(e),
+                    Err(refresh_err) => Err(ProviderError {
+                        kind: "auth".into(),
+                        status: Some(401),
+                        message: refresh_err,
+                        retryable: false,
+                    }),
+                }
             }
-            return Arc::new(MissingProvider(format!(
-                "{provider_id} (invalid custom provider base_url)"
-            )));
+            Err(e) => Err(e),
         }
-        // Codex models on OpenAI require the Responses API.
-        if provider_id == "openai" && model_id.to_ascii_lowercase().contains("codex") {
-            return Arc::new(freedas_provider::responses::OpenAiResponses::new(
-                "https://api.openai.com/v1",
-                stored,
-            ));
-        }
-        if provider_id == "meta" {
-            return Arc::new(freedas_provider::openai_compatible::OpenAiCompatible::new(
-                "https://api.meta.ai/v1",
-                stored,
-            ));
-        }
-        freedas_provider::provider_for_config(provider_id, stored, &gateway_base(), None)
-            .unwrap_or_else(|| Arc::new(MissingProvider(provider_id.to_string())))
     }
 
     async fn connect_mcp_servers(
@@ -493,15 +536,18 @@ impl Runner {
     /// (including orphan rows from denied/pre-permission captures).
     /// Best-effort and time-boxed; a slow repo must not stall the run.
     async fn prune_snapshot_history(&self, session_id: &str, repo_git: &std::path::Path) {
-        let _ = self
-            .db
-            .prune_snapshots(session_id, MAX_SNAPSHOTS_PER_SESSION);
         let count = self
             .db
             .list_snapshot_rows(session_id)
             .map(|r| r.len())
             .unwrap_or(0);
         if count <= MAX_SNAPSHOTS_PER_SESSION {
+            return;
+        }
+        let _ = self
+            .db
+            .prune_snapshots(session_id, MAX_SNAPSHOTS_PER_SESSION);
+        if !repo_git.exists() {
             return;
         }
         for args in [
@@ -515,6 +561,51 @@ impl Runner {
             cmd.env_remove("GIT_INDEX_FILE");
             let _ = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output()).await;
         }
+    }
+
+    fn turn_has_mutating_tool(&self, session_id: &str, message_id: &str) -> Result<bool> {
+        let msgs = self.db.list_messages(session_id)?;
+        let Some(start) = msgs.iter().position(|m| m.id == message_id) else {
+            return Ok(false);
+        };
+        let mut denied_call_ids: HashSet<String> = HashSet::new();
+        let mut requested_mutating: Vec<(String, String)> = Vec::new();
+        for msg in &msgs[start..] {
+            for part in self.db.list_parts(session_id, &msg.id)? {
+                let Ok(data) = serde_json::from_str::<serde_json::Value>(&part.data) else {
+                    continue;
+                };
+                match part.kind.as_str() {
+                    "tool" => {
+                        if let Some(calls) = data["calls"].as_array() {
+                            for call in calls {
+                                let name = call["name"].as_str().unwrap_or("");
+                                if matches!(
+                                    name,
+                                    "write" | "edit" | "patch" | "apply_patch" | "bash"
+                                ) {
+                                    let cid = call["id"].as_str().unwrap_or("").to_string();
+                                    requested_mutating.push((cid, name.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    "tool_result" => {
+                        let out = data["output"].as_str().unwrap_or("");
+                        if (out.starts_with("permission denied:")
+                            || out.starts_with("permission error:"))
+                            && let Some(cid) = data["call_id"].as_str()
+                        {
+                            denied_call_ids.insert(cid.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(requested_mutating
+            .iter()
+            .any(|(cid, _)| cid.is_empty() || !denied_call_ids.contains(cid)))
     }
 
     /// Append a part with the next free index. The index comes from the current
@@ -556,11 +647,19 @@ impl Runner {
         let lock_arc = project_lock_for(project_root);
         let _guard = lock_arc.lock().await;
         let project_id = self.db.ensure_project(project_root)?;
-        let sha = self
+        let Some(sha) = self
             .db
             .last_snapshot(session_id, message_id)?
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| FreedasError::Other("no snapshot for message".into()))?;
+        else {
+            if self.turn_has_mutating_tool(session_id, message_id)? {
+                return Err(FreedasError::Other("no snapshot for message".into()));
+            }
+            // Read-only turn with no mutating tools: pop the turn cleanly
+            // without touching files on disk.
+            self.db.undo_messages(session_id, message_id, "")?;
+            return Ok(String::new());
+        };
         let store = freedas_git::SnapshotStore::open(&self.paths.data_dir, &project_id)
             .await
             .map_err(|e| FreedasError::Other(format!("snapshot: {e}")))?;
@@ -592,7 +691,8 @@ impl Runner {
             return Err(FreedasError::Other("nothing to redo".into()));
         };
         if row.commit_sha.is_empty() {
-            return Err(FreedasError::Other("redo entry has no snapshot".into()));
+            self.db.apply_redo(session_id, row.id, &row.removed)?;
+            return Ok(String::new());
         }
         let project_id = self.db.ensure_project(project_root)?;
         let store = freedas_git::SnapshotStore::open(&self.paths.data_dir, &project_id)
@@ -1027,7 +1127,7 @@ impl Runner {
         hook_extra_context.extend(prompt_hook.additional_context);
         let prompt = prompt_owned.as_str();
 
-        let user_msg = self
+        let mut user_msg = self
             .db
             .add_message(&session_id, "user", &serde_json::json!({}))?;
         // Persist the canonical prompt (after any plugin rewrite) so the
@@ -1398,7 +1498,12 @@ impl Runner {
                 }
                 None => system.clone(),
             };
-            let ctx = step_context(
+            let spent_usd = self
+                .db
+                .session_usage(&session_id)
+                .map(|(_, _, cost)| cost)
+                .unwrap_or(0.0);
+            let ctx = step_context_with_budget(
                 agent,
                 step,
                 prompt,
@@ -1412,6 +1517,7 @@ impl Runner {
                 review_mode,
                 pinned.clone(),
                 &self.config.router,
+                spent_usd,
             );
             // Learning is keyed by (task class, model): reuse the key format
             // the router looks up so Debug outcomes never move Edit priors.
@@ -1436,6 +1542,9 @@ impl Runner {
                     .collect()
             };
             let router_off = self.config.router.mode == "off";
+            if ctx.workspace_remaining_usd.is_some_and(|rem| rem <= 0.0) {
+                return Err(FreedasError::BudgetExceeded);
+            }
             let decision = if router_off {
                 freedas_router::Decision {
                     model: pinned
@@ -1459,7 +1568,12 @@ impl Runner {
                     &session_id,
                     self.config.router.learn,
                 )
-                .map_err(|e| FreedasError::Other(format!("router: {e}")))?
+                .map_err(|e| match e {
+                    freedas_router::RouterError::BudgetExceeded { .. } => {
+                        FreedasError::BudgetExceeded
+                    }
+                    other => FreedasError::Other(format!("router: {other}")),
+                })?
             };
             // Gateway mode: signed into the self-hosted gateway, the request
             // carries the full `freedas/...` id and the gateway routes it. A
@@ -1568,8 +1682,18 @@ impl Runner {
             } else {
                 split_id
             };
-            self.ensure_provider_credential(&provider_id).await;
-            let provider = self.provider_for_model(&provider_id, &_model_id);
+            if let Err(e) = self.ensure_provider_credential(&provider_id).await {
+                if self.config.router.learn && !gateway_mode && pinned.is_none() {
+                    let _ = self.db.record_router_outcome(
+                        &format!("{:?}", decision.task_class),
+                        &chosen,
+                        false,
+                        0.0,
+                    );
+                }
+                run_error = Some(e);
+                break;
+            }
             let request = ChatRequest {
                 model: ModelRef {
                     provider: provider_id.clone(),
@@ -1603,7 +1727,10 @@ impl Runner {
             )?;
             // Stream errors are recorded against the step, not raised before
             // the partial text is persisted.
-            let mut stream = match provider.stream(request, cancel.clone()).await {
+            let mut stream = match self
+                .stream_with_oauth_retry(&provider_id, &_model_id, request, cancel.clone())
+                .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     if self.config.router.learn && !gateway_mode && pinned.is_none() {
@@ -1916,14 +2043,17 @@ impl Runner {
                 // Live mid-turn steering: if the user steered the run while
                 // the model finished this step, inject their message and continue.
                 if let Some(steered) = drain_steer(&steer_queue) {
-                    self.append_steered_messages(
+                    if let Some(steered_um) = self.append_steered_messages(
                         &session_id,
                         &project_root,
                         steered,
                         &mut messages,
                         &progress,
                         &warn,
-                    );
+                    ) {
+                        user_msg = steered_um;
+                        snapshot_done = false;
+                    }
                     continue 'run;
                 }
                 completed = true;
@@ -2901,15 +3031,18 @@ impl Runner {
                         .with_images(std::mem::take(&mut pending_images)),
                 );
             }
-            if let Some(steered) = drain_steer(&steer_queue) {
-                self.append_steered_messages(
+            if let Some(steered) = drain_steer(&steer_queue)
+                && let Some(steered_um) = self.append_steered_messages(
                     &session_id,
                     &project_root,
                     steered,
                     &mut messages,
                     &progress,
                     &warn,
-                );
+                )
+            {
+                user_msg = steered_um;
+                snapshot_done = false;
             }
         }
         // Step budget exhausted mid-tool-loop: one final call with tools
@@ -2942,77 +3075,83 @@ impl Runner {
             } else {
                 split_id
             };
-            self.ensure_provider_credential(&provider_id).await;
-            let provider = self.provider_for_model(&provider_id, &fallback_id);
-            let request = ChatRequest {
-                model: ModelRef {
-                    provider: provider_id.clone(),
-                    id: fallback_id.clone(),
-                    variant: variant.clone(),
-                },
-                system: system.clone(),
-                messages: summary_messages,
-                tools: Vec::new(),
-                temperature: None,
-                max_tokens: config_max_tokens(&self.config, &self.catalog, &fallback),
-                metadata: std::collections::BTreeMap::from([("agent".into(), agent.to_string())]),
-                output_schema: None,
-            };
-            if let Ok(mut stream) = provider.stream(request, cancel.clone()).await {
-                let mut text = String::new();
-                let mut usage = UsageTotals::default();
-                while let Some(event) = stream.next().await {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    match event {
-                        Ok(ChatEvent::TextDelta(t)) => text.push_str(&t),
-                        Ok(ChatEvent::Usage {
-                            input,
-                            output,
-                            cache_read,
-                            cache_write,
-                            cost,
-                            ..
-                        }) => {
-                            usage = UsageTotals {
+            if self.ensure_provider_credential(&provider_id).await.is_ok() {
+                let request = ChatRequest {
+                    model: ModelRef {
+                        provider: provider_id.clone(),
+                        id: fallback_id.clone(),
+                        variant: variant.clone(),
+                    },
+                    system: system.clone(),
+                    messages: summary_messages,
+                    tools: Vec::new(),
+                    temperature: None,
+                    max_tokens: config_max_tokens(&self.config, &self.catalog, &fallback),
+                    metadata: std::collections::BTreeMap::from([(
+                        "agent".into(),
+                        agent.to_string(),
+                    )]),
+                    output_schema: None,
+                };
+                if let Ok(mut stream) = self
+                    .stream_with_oauth_retry(&provider_id, &fallback_id, request, cancel.clone())
+                    .await
+                {
+                    let mut text = String::new();
+                    let mut usage = UsageTotals::default();
+                    while let Some(event) = stream.next().await {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        match event {
+                            Ok(ChatEvent::TextDelta(t)) => text.push_str(&t),
+                            Ok(ChatEvent::Usage {
                                 input,
                                 output,
                                 cache_read,
                                 cache_write,
                                 cost,
+                                ..
+                            }) => {
+                                usage = UsageTotals {
+                                    input,
+                                    output,
+                                    cache_read,
+                                    cache_write,
+                                    cost,
+                                }
                             }
+                            Ok(_) => {}
+                            Err(_) => break,
                         }
-                        Ok(_) => {}
-                        Err(_) => break,
                     }
-                }
-                if usage.input > 0 || usage.output > 0 {
-                    let _ = self.db.record_usage(
-                        Some(&session_id),
-                        &provider_id,
-                        &fallback_id,
-                        usage.input,
-                        usage.output,
-                        usage.cache_read,
-                        usage.cache_write,
-                        usage.cost,
-                        "primary",
-                    );
-                }
-                if !text.trim().is_empty() {
-                    final_text = text.clone();
-                    if let Ok(mid) = self.db.add_message(
-                        &session_id,
-                        "assistant",
-                        &serde_json::json!({"maxSteps": true}),
-                    ) {
-                        self.persist_part(
-                            &session_id,
-                            &mid,
-                            "text",
-                            &serde_json::json!({"text": text}),
+                    if usage.input > 0 || usage.output > 0 {
+                        let _ = self.db.record_usage(
+                            Some(&session_id),
+                            &provider_id,
+                            &fallback_id,
+                            usage.input,
+                            usage.output,
+                            usage.cache_read,
+                            usage.cache_write,
+                            usage.cost,
+                            "primary",
                         );
+                    }
+                    if !text.trim().is_empty() {
+                        final_text = text.clone();
+                        if let Ok(mid) = self.db.add_message(
+                            &session_id,
+                            "assistant",
+                            &serde_json::json!({"maxSteps": true}),
+                        ) {
+                            self.persist_part(
+                                &session_id,
+                                &mid,
+                                "text",
+                                &serde_json::json!({"text": text}),
+                            );
+                        }
                     }
                 }
             }
@@ -3214,8 +3353,7 @@ impl Runner {
         } else {
             model_id
         };
-        self.ensure_provider_credential(&provider_id).await;
-        let provider = self.provider_for_model(&provider_id, &model_id);
+        self.ensure_provider_credential(&provider_id).await?;
         let req = ChatRequest {
             model: ModelRef {
                 provider: provider_id.clone(),
@@ -3233,7 +3371,10 @@ impl Runner {
             metadata: Default::default(),
             output_schema: None,
         };
-        let mut stream = provider.stream(req, cancel.clone()).await?;
+        let mut stream = self
+            .stream_with_oauth_retry(&provider_id, &model_id, req, cancel.clone())
+            .await
+            .map_err(|e| FreedasError::Provider(actionable_provider_error(&provider_id, &e)))?;
         let mut out = String::new();
         while let Some(ev) = stream.next().await {
             if cancel.is_cancelled() {
@@ -3279,12 +3420,11 @@ impl Runner {
         } else {
             model_id
         };
-        self.ensure_provider_credential(&provider_id).await;
-        let provider = self.provider_for_model(&provider_id, &model_id);
+        self.ensure_provider_credential(&provider_id).await?;
         let req = ChatRequest {
             model: ModelRef {
-                provider: provider_id,
-                id: model_id,
+                provider: provider_id.clone(),
+                id: model_id.clone(),
                 variant: None,
             },
             system: vec![
@@ -3301,7 +3441,10 @@ impl Runner {
             metadata: Default::default(),
             output_schema: None,
         };
-        let mut stream = provider.stream(req, cancel.clone()).await?;
+        let mut stream = self
+            .stream_with_oauth_retry(&provider_id, &model_id, req, cancel.clone())
+            .await
+            .map_err(|e| FreedasError::Provider(actionable_provider_error(&provider_id, &e)))?;
         let mut out = String::new();
         while let Some(ev) = stream.next().await {
             if cancel.is_cancelled() {
@@ -3433,8 +3576,7 @@ impl Runner {
         } else {
             model_id
         };
-        self.ensure_provider_credential(&provider_id).await;
-        let provider = self.provider_for_model(&provider_id, &model_id);
+        self.ensure_provider_credential(&provider_id).await?;
         let request = ChatRequest {
             model: ModelRef {
                 provider: provider_id.clone(),
@@ -3452,9 +3594,15 @@ impl Runner {
             metadata: Default::default(),
             output_schema: None,
         };
-        let mut stream = provider
-            .stream(request, tokio_util::sync::CancellationToken::new())
-            .await?;
+        let mut stream = self
+            .stream_with_oauth_retry(
+                &provider_id,
+                &model_id,
+                request,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .map_err(|e| FreedasError::Provider(actionable_provider_error(&provider_id, &e)))?;
         let mut out = String::new();
         let mut usage = UsageTotals::default();
         while let Some(event) = stream.next().await {
@@ -3747,6 +3895,17 @@ fn estimate_tokens(system: &[String], tools: &[ToolSchema], messages: &[ChatMess
     ((system_chars + tool_chars + message_chars) / 4) as u64
 }
 
+fn remaining_budget_usd(
+    router: &freedas_core::config::RouterConfig,
+    spent_usd: f64,
+) -> Option<f64> {
+    router
+        .budget_usd
+        .filter(|b| b.is_finite())
+        .map(|b| (b - spent_usd).max(0.0))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn step_context(
     agent: &str,
@@ -3763,6 +3922,41 @@ fn step_context(
     pinned_model: Option<String>,
     router: &freedas_core::config::RouterConfig,
 ) -> RouterCtx {
+    step_context_with_budget(
+        agent,
+        step,
+        prompt,
+        system,
+        tools,
+        messages,
+        tool_calls_so_far,
+        failures_so_far,
+        files_touched,
+        last_error,
+        review_mode,
+        pinned_model,
+        router,
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_context_with_budget(
+    agent: &str,
+    step: u32,
+    prompt: &str,
+    system: &[String],
+    tools: &[ToolSchema],
+    messages: &[ChatMessage],
+    tool_calls_so_far: u32,
+    failures_so_far: u32,
+    files_touched: u32,
+    last_error: Option<String>,
+    review_mode: bool,
+    pinned_model: Option<String>,
+    router: &freedas_core::config::RouterConfig,
+    spent_usd: f64,
+) -> RouterCtx {
     RouterCtx {
         agent: agent.to_string(),
         // First turn when the history is just the admitted prompt; later
@@ -3778,8 +3972,7 @@ fn step_context(
         plan_mode: agent == "plan" || agent == "plan-quick",
         review_mode,
         pinned_model,
-        // The runner does not track wallet balance; selection is unbounded.
-        workspace_remaining_usd: None,
+        workspace_remaining_usd: remaining_budget_usd(router, spent_usd),
         quality_floor: Some(router.quality_floor),
         max_escalations: Some(u32::from(router.max_escalations)),
         // The runner does not predict cache hits; reservations price all
@@ -4426,22 +4619,17 @@ async fn summarize_with_provider(
         return None;
     }
     let key = freedas_provider::oauth::access_token_for(data_dir, &provider_id).await;
-    let provider: Arc<dyn freedas_provider::Provider> =
-        if let Some(custom) = config.providers.get(&provider_id) {
-            freedas_provider::provider_for_config(&provider_id, key, &gateway_base(), Some(custom))?
-        } else if provider_id == "openai" && model_id.to_ascii_lowercase().contains("codex") {
-            let key = key?;
-            Arc::new(freedas_provider::responses::OpenAiResponses::new(
-                "https://api.openai.com/v1",
-                Some(key),
-            ))
-        } else {
-            let requires_key = !matches!(provider_id.as_str(), "ollama" | "lmstudio");
-            if requires_key && key.is_none() {
-                return None;
-            }
-            freedas_provider::provider_for_config(&provider_id, key, &gateway_base(), None)?
-        };
+    let requires_key = !matches!(provider_id.as_str(), "ollama" | "lmstudio");
+    if !is_custom && requires_key && key.is_none() {
+        return None;
+    }
+    let custom = config.providers.get(&provider_id);
+    let provider = freedas_provider::AuthSnapshot::load(data_dir).provider_for_auth(
+        &provider_id,
+        Some(&model_id),
+        &gateway_base(),
+        custom,
+    )?;
     // The gateway routes the full `freedas/...` id.
     let model_id = if provider_id == "freedas" {
         model.to_string()
@@ -5105,7 +5293,8 @@ impl Runner {
         messages: &mut Vec<ChatMessage>,
         progress: &Option<ProgressSink>,
         warn: &dyn Fn(String, &str),
-    ) {
+    ) -> Option<String> {
+        let mut last_um: Option<String> = None;
         for mut msg in steered {
             let mut kept_images = Vec::with_capacity(msg.images.len());
             let mut used_bytes = 0usize;
@@ -5156,6 +5345,7 @@ impl Runner {
                         &serde_json::json!({"images": images_json}),
                     );
                 }
+                last_um = Some(um);
             }
             if let Some(p) = progress {
                 let preview = if msg.text.trim().is_empty() {
@@ -5173,6 +5363,7 @@ impl Runner {
             }
             messages.push(ChatMessage::new("user", msg.text).with_images(msg.images));
         }
+        last_um
     }
 }
 
@@ -5959,6 +6150,186 @@ mod tests {
             "a run with no mutating tool must not pay for a snapshot"
         );
         unsafe { std::env::remove_var("FREEDAS_DATA") };
+    }
+
+    fn test_isolated_runner(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+    ) -> (Arc<Db>, Paths, Runner) {
+        let mut paths = Paths::resolve(root.to_path_buf());
+        paths.home = dir.join("home");
+        paths.config_dir = dir.join("config");
+        paths.cache_dir = dir.join("cache");
+        paths.data_dir = dir.join("data");
+        paths.state_dir = dir.join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(
+            db.clone(),
+            paths.clone(),
+            Config::default(),
+            freedas_catalog::builtin_catalog(),
+        );
+        (db, paths, runner)
+    }
+
+    #[tokio::test]
+    async fn undo_succeeds_after_steered_edit_and_trailing_read_only_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "v0").unwrap();
+        let (db, _paths, runner) = test_isolated_runner(dir.path(), &root);
+
+        let steer = Arc::new(Mutex::new(VecDeque::from([SteerMessage::from(
+            "WRITE:a.txt:v2",
+        )])));
+        let r1 = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("fake/fake-1".into()),
+                    prompt: "WRITE:a.txt:v1".into(),
+                    auto: true,
+                    steer_queue: Some(steer),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v2");
+
+        // Follow up with a trailing read-only turn on the same session.
+        let r2 = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("fake/fake-1".into()),
+                    prompt: "ECHO:just-reading".into(),
+                    auto: true,
+                    session_id: Some(r1.session_id.clone()),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let user_msgs: Vec<String> = db
+            .list_messages(&r1.session_id)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(user_msgs.len(), 3, "expected initial + steered + read-only");
+        assert_eq!(r2.message_id, user_msgs[2]);
+
+        // Undo trailing read-only turn: succeeds cleanly without touching a.txt.
+        let sha_ro = runner
+            .undo(&root, &r1.session_id, &user_msgs[2])
+            .await
+            .unwrap();
+        assert!(sha_ro.is_empty());
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v2");
+
+        // Redo trailing read-only turn works, then undo back through steered and initial edits.
+        let redo_ro = runner.redo(&root, &r1.session_id).await.unwrap();
+        assert!(redo_ro.is_empty());
+        runner
+            .undo(&root, &r1.session_id, &user_msgs[2])
+            .await
+            .unwrap();
+        runner
+            .undo(&root, &r1.session_id, &user_msgs[1])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v1");
+        runner
+            .undo(&root, &r1.session_id, &user_msgs[0])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v0");
+    }
+
+    #[tokio::test]
+    async fn prune_snapshot_history_runs_git_gc_after_cap_and_preserves_shared_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "init").unwrap();
+        let (db, paths, runner) = test_isolated_runner(dir.path(), &root);
+        let pid = db.ensure_project(&root).unwrap();
+        let sid_a = db.create_session(&pid, "build", "sess-a", None).unwrap();
+        let sid_b = db.create_session(&pid, "build", "sess-b", None).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        // Session B captures a snapshot in the shared project store first.
+        std::fs::write(root.join("a.txt"), "b0").unwrap();
+        let msg_b = db
+            .add_message(&sid_b, "user", &serde_json::json!({}))
+            .unwrap();
+        let sha_b = runner
+            .snapshot_for_message(&root, &sid_b, &msg_b, &cancel)
+            .await
+            .unwrap()
+            .expect("session b snapshot");
+
+        // Session A captures 22 snapshots (> MAX_SNAPSHOTS_PER_SESSION = 20).
+        for i in 0..22 {
+            std::fs::write(root.join("a.txt"), format!("a{i}")).unwrap();
+            let msg_a = db
+                .add_message(&sid_a, "user", &serde_json::json!({}))
+                .unwrap();
+            runner
+                .snapshot_for_message(&root, &sid_a, &msg_a, &cancel)
+                .await
+                .unwrap()
+                .expect("session a snapshot");
+        }
+
+        let rows_a = db.list_snapshot_rows(&sid_a).unwrap();
+        assert_eq!(rows_a.len(), MAX_SNAPSHOTS_PER_SESSION);
+        let rows_b = db.list_snapshot_rows(&sid_b).unwrap();
+        assert_eq!(rows_b.len(), 1);
+
+        let repo_git = paths.data_dir.join("snapshots").join(&pid).join("repo.git");
+        let pack_dir = repo_git.join("objects").join("pack");
+        let has_pack = std::fs::read_dir(&pack_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("pack"))
+            })
+            .unwrap_or(false);
+        assert!(has_pack, "expected git gc to pack shadow repo objects");
+
+        // Verify shared refs and surviving commits in both sessions remain valid and restorable.
+        let ref_check = std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                repo_git.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                "refs/freedas/last",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ref_check.status.success(),
+            "refs/freedas/last missing after gc"
+        );
+        let store = freedas_git::SnapshotStore::open(&paths.data_dir, &pid)
+            .await
+            .unwrap();
+        store.restore(&root, &sha_b).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "b0");
+        store.restore(&root, &rows_a[0].commit_sha).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a2");
     }
 
     #[test]
@@ -7146,5 +7517,453 @@ mod tests {
             );
         }
         let _ = dir;
+    }
+
+    static TEST_ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    struct ScopedEnv {
+        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl ScopedEnv {
+        fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+            let mut prev = Vec::with_capacity(pairs.len());
+            for &(k, v) in pairs {
+                prev.push((k, std::env::var_os(k)));
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            for (k, old) in self.prev.drain(..) {
+                unsafe {
+                    match old {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockHttpReq {
+        path: String,
+        headers: HashMap<String, String>,
+    }
+
+    async fn start_mock_http<F>(handler: F) -> (String, Arc<Mutex<Vec<MockHttpReq>>>)
+    where
+        F: Fn(&MockHttpReq) -> (u16, &'static str, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log: Arc<Mutex<Vec<MockHttpReq>>> = Arc::default();
+        let log_clone = log.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let log = log_clone.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let mut lines = head.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let mut headers = HashMap::new();
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vt = v.trim().to_string();
+                            if kl == "content-length" {
+                                content_len = vt.parse().unwrap_or(0);
+                            }
+                            headers.insert(kl, vt);
+                        }
+                    }
+                    let body_start = header_end + 4;
+                    while buf.len() < body_start + content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req = MockHttpReq { path, headers };
+                    log.lock().unwrap().push(req.clone());
+                    let (status, ctype, body) = handler(&req);
+                    let status_text = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        401 => "Unauthorized",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), log)
+    }
+
+    #[tokio::test]
+    async fn ensure_provider_credential_surfaces_oauth_refresh_failure() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let (base, _log) = start_mock_http(|req| {
+            if req.path == "/api/oauth/token" {
+                (
+                    400,
+                    "application/json",
+                    r#"{"error":"invalid_grant","error_description":"token revoked"}"#.to_string(),
+                )
+            } else {
+                (404, "text/plain", "unexpected".to_string())
+            }
+        })
+        .await;
+        let _env = ScopedEnv::set(&[("KIMI_CODE_OAUTH_HOST", Some(&base))]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let (_db, paths, runner) = test_isolated_runner(dir.path(), &root);
+        freedas_provider::oauth::store_oauth(
+            &paths.data_dir,
+            "kimi-code",
+            &freedas_provider::oauth::OAuthCredentials {
+                access: "expired-tok".into(),
+                refresh: "revoked-rt".into(),
+                expires: freedas_core::paths::now_ms() - 60_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let Err(err) = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("kimi-code/kimi-for-coding".into()),
+                    prompt: "hello".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("expected oauth refresh failure");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("token refresh failed (400)"), "{msg}");
+        assert!(msg.contains("invalid_grant"), "{msg}");
+        assert!(msg.contains("freedas login kimi-code"), "{msg}");
+        assert!(!msg.contains("is not set"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn provider_for_model_preserves_oauth_account_id() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let (base, log) = start_mock_http(|req| {
+            if req.path == "/responses" {
+                (
+                    200,
+                    "text/event-stream",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"acct-ok\"}\n\n\
+                     data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n"
+                        .to_string(),
+                )
+            } else {
+                (404, "text/plain", "unexpected".to_string())
+            }
+        })
+        .await;
+        let _env = ScopedEnv::set(&[("OPENAI_CODEX_BASE_URL", Some(&base))]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let (_db, paths, runner) = test_isolated_runner(dir.path(), &root);
+        freedas_provider::oauth::store_oauth(
+            &paths.data_dir,
+            "openai-codex",
+            &freedas_provider::oauth::OAuthCredentials {
+                access: "opaque-codex-token".into(),
+                refresh: "rt-codex".into(),
+                expires: freedas_core::paths::now_ms() + 3_600_000,
+                account_id: Some("acct_preserved_42".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("openai-codex/gpt-5.3-codex".into()),
+                    prompt: "hello".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "acct-ok");
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("chatgpt-account-id")
+                .map(String::as_str),
+            Some("acct_preserved_42")
+        );
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer opaque-codex-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_session_401_triggers_single_retry_forced_oauth_refresh() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let refresh_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_count_srv = refresh_count.clone();
+        let (base, log) = start_mock_http(move |req| {
+            if req.path == "/api/oauth/token" {
+                let n = refresh_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    200,
+                    "application/json",
+                    format!(
+                        r#"{{"access_token":"fresh-tok-{}","refresh_token":"rt-next","expires_in":3600}}"#,
+                        n + 2
+                    ),
+                )
+            } else if req.path == "/v1/chat/completions" {
+                match req.headers.get("authorization").map(String::as_str) {
+                    Some("Bearer fresh-tok-2") => (
+                        200,
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"retry-ok\"}}]}\n\ndata: [DONE]\n\n"
+                            .to_string(),
+                    ),
+                    _ => (401, "application/json", r#"{"error":"expired"}"#.to_string()),
+                }
+            } else {
+                (404, "text/plain", "unexpected".to_string())
+            }
+        })
+        .await;
+        let _env = ScopedEnv::set(&[("KIMI_CODE_OAUTH_HOST", Some(&base))]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "kimi-code".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::oauth::store_oauth(
+            &paths.data_dir,
+            "kimi-code",
+            &freedas_provider::oauth::OAuthCredentials {
+                access: "stale-unexpired-tok".into(),
+                refresh: "rt-initial".into(),
+                expires: freedas_core::paths::now_ms() + 3_600_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(db, paths.clone(), cfg, freedas_catalog::builtin_catalog());
+
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("kimi-code/kimi-for-coding".into()),
+                    prompt: "hello".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "retry-ok");
+        assert_eq!(refresh_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            freedas_provider::oauth::credential_key_for(&paths.data_dir, "kimi-code").as_deref(),
+            Some("fresh-tok-2")
+        );
+        let reqs = log.lock().unwrap();
+        let chat_auths: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .filter_map(|r| r.headers.get("authorization").cloned())
+            .collect();
+        assert_eq!(
+            chat_auths,
+            vec![
+                "Bearer stale-unexpired-tok".to_string(),
+                "Bearer fresh-tok-2".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn router_budget_exceeded_maps_to_budget_exceeded_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config::default();
+        cfg.router.budget_usd = Some(0.000_001);
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "openai", "sk-test-budget").unwrap();
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(
+            db.clone(),
+            paths,
+            cfg.clone(),
+            freedas_catalog::builtin_catalog(),
+        );
+
+        // Pinned model whose estimated step cost exceeds tiny positive budget.
+        let Err(err) = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("openai/gpt-4o".into()),
+                    prompt: "hello".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("expected BudgetExceeded error");
+        };
+        assert!(
+            matches!(err, FreedasError::BudgetExceeded),
+            "expected FreedasError::BudgetExceeded, got {err:?}"
+        );
+
+        // Unpinned auto router also fails with BudgetExceeded when cheapest capable model exceeds budget.
+        let Err(err_auto) = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: None,
+                    prompt: "hello".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("expected BudgetExceeded error on auto router");
+        };
+        assert!(
+            matches!(err_auto, FreedasError::BudgetExceeded),
+            "expected FreedasError::BudgetExceeded on auto, got {err_auto:?}"
+        );
+
+        // Existing session spend exceeding configured budget also triggers BudgetExceeded.
+        let pid = db.ensure_project(&root).unwrap();
+        let sid = db.create_session(&pid, "build", "spent", None).unwrap();
+        db.record_usage(
+            Some(&sid),
+            "openai",
+            "gpt-4o",
+            1000,
+            500,
+            0,
+            0,
+            0.05,
+            "primary",
+        )
+        .unwrap();
+        let mut cfg2 = cfg;
+        cfg2.router.budget_usd = Some(0.02);
+        let runner2 = Runner::new(
+            db,
+            runner.paths.clone(),
+            cfg2,
+            freedas_catalog::builtin_catalog(),
+        );
+        let Err(err2) = runner2
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("openai/gpt-4o".into()),
+                    prompt: "hello".into(),
+                    auto: true,
+                    session_id: Some(sid),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("expected BudgetExceeded after session spend");
+        };
+        assert!(
+            matches!(err2, FreedasError::BudgetExceeded),
+            "expected FreedasError::BudgetExceeded, got {err2:?}"
+        );
     }
 }

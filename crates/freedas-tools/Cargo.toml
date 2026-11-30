@@ -24,5 +24,5 @@ reqwest.workspace = true
 freedas-skill = { path = "../freedas-skill" }
 freedas-db = { path = "../freedas-db" }
 freedas-lsp = { path = "../freedas-lsp" }
-chromiumoxide.workspace = true
+tokio-tungstenite.workspace = true
 futures.workspace = true

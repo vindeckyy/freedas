@@ -42,7 +42,13 @@ pub(crate) struct Cli {
     )]
     pub config_overrides: Vec<String>,
     /// Sandbox filesystem posture: read-only, workspace-write, or full-access
-    #[arg(long, short = 's', global = true, value_name = "POLICY")]
+    #[arg(
+        long,
+        short = 's',
+        global = true,
+        value_name = "POLICY",
+        value_parser = ["read-only", "workspace-write", "full-access"]
+    )]
     pub sandbox: Option<String>,
     /// Extra writable directory for the sandbox (repeatable)
     #[arg(long = "add-dir", global = true, value_name = "DIR")]
@@ -71,22 +77,22 @@ pub(crate) struct Cli {
     #[arg(long, short = 'c')]
     pub continue_: bool,
     /// Resume a specific session ID
-    #[arg(long, short = 'S', value_name = "ID")]
+    #[arg(long, short = 'S', value_name = "ID", value_hint = clap::ValueHint::Other)]
     pub session: Option<String>,
     /// Fork the target session before launching the TUI
     #[arg(long)]
     pub fork: bool,
     /// Run inside a git worktree
-    #[arg(long)]
+    #[arg(long, value_hint = clap::ValueHint::Other)]
     pub worktree: Option<Option<String>>,
     /// Primary agent for the session
-    #[arg(long)]
+    #[arg(long, value_hint = clap::ValueHint::Other)]
     pub agent: Option<String>,
     /// Pin the model as `provider/model`
-    #[arg(long, short = 'm')]
+    #[arg(long, short = 'm', value_hint = clap::ValueHint::Other)]
     pub model: Option<String>,
     /// Reasoning variant for the model
-    #[arg(long)]
+    #[arg(long, value_hint = clap::ValueHint::Other)]
     pub variant: Option<String>,
     /// Image(s) to attach to the initial prompt (png, jpeg, webp, gif)
     #[arg(
@@ -126,10 +132,10 @@ pub(crate) struct ResumeForkArgs {
     #[arg(long = "include-non-interactive")]
     pub include_non_interactive: bool,
     /// Pin the model as `provider/model`
-    #[arg(long, short = 'm')]
+    #[arg(long, short = 'm', value_hint = clap::ValueHint::Other)]
     pub model: Option<String>,
     /// Reasoning variant for the model
-    #[arg(long)]
+    #[arg(long, value_hint = clap::ValueHint::Other)]
     pub variant: Option<String>,
     /// Image(s) to attach to the initial prompt (png, jpeg, webp, gif)
     #[arg(
@@ -169,7 +175,7 @@ pub(crate) struct ReviewTargetArgs {
     #[arg(long, value_name = "SHA", conflicts_with_all = ["uncommitted", "base"])]
     pub commit: Option<String>,
     /// Optional commit title for context
-    #[arg(long, value_name = "TITLE", requires = "commit")]
+    #[arg(long, value_name = "TITLE", requires = "commit", value_hint = clap::ValueHint::Other)]
     pub title: Option<String>,
     /// Optional custom review focus instructions (reads stdin when `-`)
     #[arg(value_name = "PROMPT")]
@@ -263,31 +269,31 @@ pub(crate) struct RunArgs {
     #[arg(long = "ignore-rules", global = true)]
     pub ignore_rules: bool,
     /// Attach to a running Freedas server URL instead of running locally
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", value_hint = clap::ValueHint::Other)]
     pub attach: Option<String>,
     /// Custom title for the session
-    #[arg(long, global = true, value_name = "TITLE")]
+    #[arg(long, global = true, value_name = "TITLE", value_hint = clap::ValueHint::Other)]
     pub title: Option<String>,
     /// Run inside a git worktree (optional branch/worktree name)
-    #[arg(long, global = true, value_name = "NAME")]
+    #[arg(long, global = true, value_name = "NAME", value_hint = clap::ValueHint::Other)]
     pub worktree: Option<Option<String>>,
     /// Continue the most recent session in this project
     #[arg(long, short = 'c')]
     pub continue_: bool,
     /// Resume a specific session ID
-    #[arg(long, short = 'S', value_name = "ID")]
+    #[arg(long, short = 'S', value_name = "ID", value_hint = clap::ValueHint::Other)]
     pub session: Option<String>,
     /// Fork the target session before running
     #[arg(long)]
     pub fork: bool,
     /// Agent profile for the run (e.g. build, plan, explore)
-    #[arg(long, global = true, value_name = "AGENT")]
+    #[arg(long, global = true, value_name = "AGENT", value_hint = clap::ValueHint::Other)]
     pub agent: Option<String>,
     /// Pin the model as `provider/model`
-    #[arg(long, short = 'm', global = true, value_name = "MODEL")]
+    #[arg(long, short = 'm', global = true, value_name = "MODEL", value_hint = clap::ValueHint::Other)]
     pub model: Option<String>,
     /// Reasoning variant for the model
-    #[arg(long, global = true, value_name = "VARIANT")]
+    #[arg(long, global = true, value_name = "VARIANT", value_hint = clap::ValueHint::Other)]
     pub variant: Option<String>,
     /// Approve permission asks automatically (excludes explicit deny rules)
     #[arg(long, global = true, conflicts_with = "manual")]
@@ -330,10 +336,10 @@ pub(crate) enum Commands {
         #[arg(long)]
         ephemeral: bool,
         /// Pin the model as `provider/model`
-        #[arg(long, short = 'm', value_name = "MODEL")]
+        #[arg(long, short = 'm', value_name = "MODEL", value_hint = clap::ValueHint::Other)]
         model: Option<String>,
         /// Reasoning variant for the model
-        #[arg(long, value_name = "VARIANT")]
+        #[arg(long, value_name = "VARIANT", value_hint = clap::ValueHint::Other)]
         variant: Option<String>,
         /// Approve permission asks automatically (excludes explicit deny rules)
         #[arg(long, conflicts_with = "manual")]
@@ -571,8 +577,8 @@ pub(crate) enum Commands {
     },
     /// Print data/config/state paths, config layers, or prompt preview
     Debug {
-        #[arg(default_value = "")]
-        what: String,
+        #[arg(value_name = "WHAT", value_parser = ["paths", "config", "prompt", "layers", "db"])]
+        what: Option<String>,
         /// Optional prompt text for `debug prompt`
         prompt: Option<String>,
     },
@@ -690,7 +696,7 @@ pub(crate) enum AgentCommands {
         description: Option<String>,
         #[arg(long)]
         mode: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_hint = clap::ValueHint::Other)]
         model: Option<String>,
         /// Extra rule as `action:resource=effect` (repeatable).
         #[arg(long)]
@@ -870,7 +876,7 @@ pub(crate) enum BenchCommands {
         repeat: Option<u32>,
         #[arg(long, value_parser = ["static", "learned", "off"])]
         router: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_hint = clap::ValueHint::Other)]
         model: Option<String>,
         #[arg(long)]
         json: bool,
@@ -996,7 +1002,7 @@ Options:
       --config <KEY=VALUE>
           Inline config override as `key=value` (repeatable, dot-separated paths) [alias: --set]
   -s, --sandbox <POLICY>
-          Sandbox filesystem posture: read-only, workspace-write, or full-access
+          Sandbox filesystem posture: read-only, workspace-write, or full-access [possible values: read-only, workspace-write, full-access]
       --add-dir <DIR>
           Extra writable directory for the sandbox (repeatable)
       --full-auto
@@ -1109,7 +1115,7 @@ Options:
           Inline config override as `key=value` (repeatable, dot-separated paths)\n          \n          [alias: --set]
 
   -s, --sandbox <POLICY>
-          Sandbox filesystem posture: read-only, workspace-write, or full-access
+          Sandbox filesystem posture: read-only, workspace-write, or full-access\n          \n          [possible values: read-only, workspace-write, full-access]
 
       --add-dir <DIR>
           Extra writable directory for the sandbox (repeatable)

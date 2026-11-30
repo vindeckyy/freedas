@@ -2013,9 +2013,13 @@ fn sync_after_undo(
     *last_message = last_user_message_id(db, session_id);
     *context_pct = context_used_pct(db, session_id);
     *tail_mark = transcript.len();
-    transcript.push(format!(
-        "undone: restored {sha} (files created after the snapshot were removed; redo restores them until the next message)"
-    ));
+    if sha.is_empty() {
+        transcript.push("undone: removed last turn (no file changes to restore)".into());
+    } else {
+        transcript.push(format!(
+            "undone: restored {sha} (files created after the snapshot were removed; redo restores them until the next message)"
+        ));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2034,7 +2038,11 @@ fn sync_after_redo(
         *context_pct = context_used_pct(db, Some(sid));
         *tail_mark = transcript.len();
     }
-    transcript.push(format!("redo: restored {sha}"));
+    if sha.is_empty() {
+        transcript.push("redo: restored last turn".into());
+    } else {
+        transcript.push(format!("redo: restored {sha}"));
+    }
 }
 
 /// Replace the transcript with a stored session's messages and parts; returns
@@ -5982,6 +5990,8 @@ fn event_loop(
                         kind,
                         files,
                     );
+                } else if let Some(steered_preview) = marker.strip_prefix("steered: ") {
+                    transcript.push_user(steered_preview.to_string());
                 } else {
                     activity = marker.clone();
                     transcript.push_tool(cell::Tool::running(marker));
@@ -6008,9 +6018,11 @@ fn event_loop(
             live_reasoning.lock().unwrap().clear();
             steer_queue.lock().unwrap().clear();
             let mut completed = false;
+            let mut outcome_done = false;
             let mut completed_plan_text: Option<String> = None;
             match outcome {
                 Some(Outcome::Done(result)) => {
+                    outcome_done = true;
                     completed = !interrupted;
                     let text = if result.text.is_empty() {
                         "(no text output)".to_string()
@@ -6037,7 +6049,8 @@ fn event_loop(
                         }
                     }
                     current_session = Some(result.session_id);
-                    last_message = Some(result.message_id);
+                    last_message = last_user_message_id(&db, current_session.as_deref())
+                        .or(Some(result.message_id));
                     slash_arg_cache.invalidate();
                     let marker = project_root.join(".freedas").join(".sync-offered");
                     if !marker.exists() {
@@ -6071,6 +6084,10 @@ fn event_loop(
             }
             if interrupted {
                 transcript.push("· interrupted".to_string());
+            }
+            if !outcome_done {
+                last_message =
+                    last_user_message_id(&db, current_session.as_deref()).or(last_message);
             }
             usage = usage_of(&db, &project_id);
             context_pct = context_used_pct(&db, current_session.as_deref());

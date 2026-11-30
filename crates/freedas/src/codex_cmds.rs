@@ -2760,8 +2760,31 @@ mod tests {
                 "yolo",
                 "lmstudio",
                 "json",
+                "read-only",
+                "workspace-write",
+                "full-access",
+                "paths",
+                "config",
+                "prompt",
             ] {
                 assert!(script.contains(expected), "{sh} missing {expected}");
+            }
+        }
+        let zsh = crate::completion::generate(&cmd, "zsh", &["freedas"]).unwrap();
+        for no_file_hint in [
+            "--model",
+            "--variant",
+            "--agent",
+            "--session",
+            "--title",
+            "--worktree",
+            "--attach",
+        ] {
+            for line in zsh.lines().filter(|l| l.contains(no_file_hint)) {
+                assert!(
+                    !line.contains(":_files"),
+                    "zsh completion for {no_file_hint} still suggests _files: {line}"
+                );
             }
         }
     }

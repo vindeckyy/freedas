@@ -790,7 +790,7 @@ fn dispatch_sync_subcommand(
                 project_root,
                 &cfg,
                 &layers,
-                what,
+                what.as_deref().unwrap_or(""),
                 prompt.as_deref(),
             ),
             _ => unreachable!("guarded by subcommand match"),
@@ -2029,6 +2029,7 @@ pub async fn run(
             Ok(0)
         }
         Some(Commands::Web { port }) => {
+            std::env::set_current_dir(&project_root)?;
             let port = port.unwrap_or(4096);
             let url = format!("http://127.0.0.1:{port}/");
             println!("Freedas web UI: {url}");
@@ -2053,6 +2054,7 @@ pub async fn run(
             cors,
             allow_remote,
         }) => {
+            std::env::set_current_dir(&project_root)?;
             let hostname = hostname.unwrap_or("127.0.0.1".into());
             // A non-loopback bind exposes every session to the network. Fail
             // closed unless the operator both opts in and configures the token
@@ -6912,6 +6914,46 @@ mod tests {
         let bad_exec = Cli::parse_from(["freedas", "exec", "--continue", "resume", "--last"]);
         let bad_rc = rt.block_on(run(bad_exec, sub, None)).unwrap();
         assert_eq!(bad_rc, 2);
+
+        // Router budget exceeded exits with code 4.
+        freedas_provider::credentials::store(&ng_paths.data_dir, "openai", "sk-test-budget")
+            .unwrap();
+        let mut budget_cfg = config::Config::default();
+        budget_cfg.router.budget_usd = Some(0.000_001);
+        let budget_rc = rt
+            .block_on(execute_headless_run(HeadlessRunParams {
+                cli: &auto_cli,
+                p: &ng_paths,
+                d: &ng_db,
+                cfg: &mut budget_cfg,
+                project_root: nongit,
+                task: Some("hello".into()),
+                file: Vec::new(),
+                image: Vec::new(),
+                output_schema: None,
+                output_last_message: None,
+                ephemeral: true,
+                skip_git_repo_check: true,
+                ignore_rules: false,
+                attach: None,
+                title: None,
+                run_worktree: None,
+                continue_: false,
+                session: None,
+                fork: false,
+                explicit_session_id: None,
+                fresh_override: None,
+                agent: None,
+                model: Some("openai/gpt-4o".into()),
+                variant: None,
+                auto: true,
+                bypass: false,
+                manual: false,
+                format: "json".into(),
+                color: "never".into(),
+            }))
+            .unwrap();
+        assert_eq!(budget_rc, 4);
 
         std::fs::remove_dir_all(&dir).ok();
     }

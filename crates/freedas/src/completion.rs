@@ -350,7 +350,8 @@ fn emit_bash_pv_cases(
 ) {
     for node in nodes {
         for opt in &node.options {
-            if !opt.takes_values || opt.possible_values.is_empty() {
+            let no_file_fallback = opt.value_hint == clap::ValueHint::Other;
+            if !opt.takes_values || (opt.possible_values.is_empty() && !no_file_fallback) {
                 continue;
             }
             let flags = if longs_only {
@@ -369,6 +370,10 @@ fn emit_bash_pv_cases(
                 let _ = write!(out, "{}:", node.id);
                 push_sq(out, f, "'\\''", false);
             }
+            if opt.possible_values.is_empty() {
+                out.push_str(") return 0 ;;\n");
+                continue;
+            }
             if longs_only {
                 let _ = write!(out, ") {ns}_match_eq \"$eq_flag\" \"$eq_val\" ");
             } else {
@@ -380,7 +385,7 @@ fn emit_bash_pv_cases(
                 }
                 push_sq(out, &pv.name, "'\\''", false);
             }
-            out.push_str(" ;;\n");
+            out.push_str("; return 0 ;;\n");
         }
     }
 }
@@ -1483,14 +1488,16 @@ fn render_elvish(root: &CmdNode, bins: &[String]) -> String {
             node.id
         );
         let _ = writeln!(out, "    if (not (eq $prev_flag '')) {{");
-        let has_flag_pvs = node
-            .options
-            .iter()
-            .any(|o| o.takes_values && !o.possible_values.is_empty());
+        let has_flag_pvs = node.options.iter().any(|o| {
+            o.takes_values
+                && (!o.possible_values.is_empty() || o.value_hint == clap::ValueHint::Other)
+        });
         if has_flag_pvs {
             let mut first = true;
             for opt in &node.options {
-                if !opt.takes_values || opt.possible_values.is_empty() {
+                if !opt.takes_values
+                    || (opt.possible_values.is_empty() && opt.value_hint != clap::ValueHint::Other)
+                {
                     continue;
                 }
                 let cond_parts: Vec<String> = opt
@@ -1525,14 +1532,18 @@ fn render_elvish(root: &CmdNode, bins: &[String]) -> String {
         let _ = writeln!(out, "    }}");
 
         let _ = writeln!(out, "    if (not (eq $eq_flag '')) {{");
-        let has_long_pvs = node
-            .options
-            .iter()
-            .any(|o| o.takes_values && !o.possible_values.is_empty() && !o.longs.is_empty());
+        let has_long_pvs = node.options.iter().any(|o| {
+            o.takes_values
+                && !o.longs.is_empty()
+                && (!o.possible_values.is_empty() || o.value_hint == clap::ValueHint::Other)
+        });
         if has_long_pvs {
             let mut first = true;
             for opt in &node.options {
-                if !opt.takes_values || opt.possible_values.is_empty() || opt.longs.is_empty() {
+                if !opt.takes_values
+                    || opt.longs.is_empty()
+                    || (opt.possible_values.is_empty() && opt.value_hint != clap::ValueHint::Other)
+                {
                     continue;
                 }
                 let cond_parts: Vec<String> = opt
@@ -2110,5 +2121,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn value_hint_other_avoids_file_completion_in_zsh_and_bash() {
+        let cli = Command::new("freedas")
+            .arg(
+                Arg::new("model")
+                    .long("model")
+                    .short('m')
+                    .value_name("MODEL")
+                    .value_hint(clap::ValueHint::Other),
+            )
+            .arg(
+                Arg::new("sandbox")
+                    .long("sandbox")
+                    .short('s')
+                    .value_name("POLICY")
+                    .value_parser(["read-only", "workspace-write", "full-access"]),
+            );
+
+        let zsh = generate(&cli, "zsh", &["freedas"]).unwrap();
+        assert!(zsh.contains(":MODEL: "), "{zsh}");
+        assert!(!zsh.contains(":MODEL:_files"), "{zsh}");
+        assert!(
+            zsh.contains(":POLICY:(read-only workspace-write full-access)"),
+            "{zsh}"
+        );
+        if command_exists("zsh") {
+            run_syntax_check("zsh", &["-n"], &zsh);
+        }
+
+        let bash = generate(&cli, "bash", &["freedas"]).unwrap();
+        run_syntax_check("bash", &["-n"], &bash);
+        assert!(
+            bash.contains("0:'--model'|0:'-m') return 0 ;;"),
+            "expected bash --model to suppress default file fallback: {bash}"
+        );
+        assert!(
+            bash.contains("0:'--model') return 0 ;;"),
+            "expected bash --model= to suppress default file fallback: {bash}"
+        );
+        let probe = format!(
+            "{bash}\n\
+            COMP_WORDS=(freedas --model '')\n\
+            COMP_CWORD=2\n\
+            __freedas_complete\n\
+            printf 'MODEL:%s\\n' \"${{COMPREPLY[*]}}\"\n\
+            COMP_WORDS=(freedas --sandbox '')\n\
+            COMP_CWORD=2\n\
+            __freedas_complete\n\
+            printf 'SANDBOX:%s\\n' \"${{COMPREPLY[*]}}\"\n"
+        );
+        let output = ProcCommand::new("bash")
+            .arg("-c")
+            .arg(probe)
+            .output()
+            .expect("run bash value_hint probe");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let model_line = stdout.lines().find(|l| l.starts_with("MODEL:")).unwrap();
+        assert_eq!(model_line, "MODEL:");
+        let sb_line = stdout.lines().find(|l| l.starts_with("SANDBOX:")).unwrap();
+        assert!(
+            sb_line.contains("read-only")
+                && sb_line.contains("workspace-write")
+                && sb_line.contains("full-access"),
+            "{sb_line}"
+        );
     }
 }

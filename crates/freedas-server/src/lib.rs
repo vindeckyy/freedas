@@ -1655,6 +1655,11 @@ async fn revert_session(State(s): State<AppState>, AxumPath(id): AxumPath<String
     {
         Ok(sha) => {
             let can_redo = s.db.has_redo(&id).unwrap_or(true);
+            let note = if sha.is_empty() {
+                "removed turn messages (no file changes to restore)"
+            } else {
+                "files created after the snapshot were removed; redo restores them until the next message"
+            };
             s.emit(json!({
                 "type": "session.reverted",
                 "sessionID": id,
@@ -1666,7 +1671,7 @@ async fn revert_session(State(s): State<AppState>, AxumPath(id): AxumPath<String
                 "restored": sha,
                 "removedMessages": removed,
                 "can_redo": can_redo,
-                "note": "files created after the snapshot were removed; redo restores them until the next message",
+                "note": note,
             })))
         }
         Err(e) => Err(internal(e)),

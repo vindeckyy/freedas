@@ -1322,6 +1322,18 @@ $scriptBlock = {
 
     if ($null -ne $activeFlag) {
         switch -CaseSensitive -Exact ("$($node):$activeFlag") {
+            '0:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '0:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '0:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
@@ -1337,6 +1349,18 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('auto', 'auto', 'ParameterValue', 'auto')
                 $completions += [System.Management.Automation.CompletionResult]::new('always', 'always', 'ParameterValue', 'always')
                 $completions += [System.Management.Automation.CompletionResult]::new('never', 'never', 'ParameterValue', 'never')
+                break
+            }
+            '1:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '1:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '1:--local-provider' {
@@ -1356,6 +1380,18 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('never', 'never', 'ParameterValue', 'never')
                 break
             }
+            '2:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '2:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '2:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
@@ -1371,6 +1407,18 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('auto', 'auto', 'ParameterValue', 'auto')
                 $completions += [System.Management.Automation.CompletionResult]::new('always', 'always', 'ParameterValue', 'always')
                 $completions += [System.Management.Automation.CompletionResult]::new('never', 'never', 'ParameterValue', 'never')
+                break
+            }
+            '3:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '3:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '3:--local-provider' {
@@ -1390,6 +1438,18 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('never', 'never', 'ParameterValue', 'never')
                 break
             }
+            '4:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '4:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '4:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
@@ -1407,10 +1467,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('never', 'never', 'ParameterValue', 'never')
                 break
             }
+            '10:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '10:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '10:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '11:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '11:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '11:--local-provider' {
@@ -1419,10 +1503,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '12:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '12:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '12:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '13:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '13:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '13:--local-provider' {
@@ -1431,10 +1539,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '14:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '14:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '14:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '15:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '15:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '15:--local-provider' {
@@ -1443,10 +1575,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '19:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '19:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '19:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '20:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '20:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '20:--local-provider' {
@@ -1455,10 +1611,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '21:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '21:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '21:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '22:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '22:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '22:--local-provider' {
@@ -1467,10 +1647,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '23:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '23:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '23:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '29:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '29:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '29:--local-provider' {
@@ -1479,10 +1683,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '30:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '30:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '30:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '31:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '31:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '31:--local-provider' {
@@ -1491,10 +1719,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '32:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '32:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '32:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '33:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '33:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '33:--local-provider' {
@@ -1503,10 +1755,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '34:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '34:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '34:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '35:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '35:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '35:--local-provider' {
@@ -1515,10 +1791,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '36:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '36:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '36:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '37:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '37:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '37:--local-provider' {
@@ -1527,10 +1827,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '41:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '41:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '41:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '42:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '42:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '42:--local-provider' {
@@ -1539,10 +1863,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '43:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '43:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '43:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '44:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '44:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '44:--local-provider' {
@@ -1551,10 +1899,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '45:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '45:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '45:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '46:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '46:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '46:--local-provider' {
@@ -1563,10 +1935,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '47:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '47:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '47:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '48:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '48:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '48:--local-provider' {
@@ -1575,10 +1971,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '49:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '49:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '49:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '58:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '58:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '58:--local-provider' {
@@ -1587,10 +2007,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '59:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '59:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '59:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '60:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '60:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '60:--local-provider' {
@@ -1599,10 +2043,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '61:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '61:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '61:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '62:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '62:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '62:--local-provider' {
@@ -1611,10 +2079,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '63:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '63:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '63:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '64:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '64:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '64:--local-provider' {
@@ -1623,10 +2115,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '69:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '69:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '69:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '70:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '70:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '70:--local-provider' {
@@ -1635,10 +2151,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '71:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '71:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '71:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '72:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '72:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '72:--local-provider' {
@@ -1647,10 +2187,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '73:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '73:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '73:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '80:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '80:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '80:--local-provider' {
@@ -1659,10 +2223,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '81:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '81:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '81:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '82:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '82:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '82:--local-provider' {
@@ -1671,10 +2259,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '83:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '83:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '83:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '84:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '84:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '84:--local-provider' {
@@ -1683,10 +2295,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '85:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '85:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '85:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '86:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '86:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '86:--local-provider' {
@@ -1695,10 +2331,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '87:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '87:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '87:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '97:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '97:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '97:--local-provider' {
@@ -1707,10 +2367,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '98:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '98:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '98:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '99:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '99:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '99:--local-provider' {
@@ -1719,10 +2403,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '100:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '100:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '100:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '106:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '106:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '106:--local-provider' {
@@ -1731,10 +2439,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '107:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '107:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '107:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '108:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '108:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '108:--local-provider' {
@@ -1743,10 +2475,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '109:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '109:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '109:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '110:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '110:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '110:--local-provider' {
@@ -1755,10 +2511,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '116:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '116:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '116:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '117:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '117:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '117:--local-provider' {
@@ -1767,10 +2547,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '118:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '118:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '118:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '123:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '123:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '123:--local-provider' {
@@ -1779,10 +2583,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '124:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '124:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '124:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '125:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '125:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '125:--local-provider' {
@@ -1791,10 +2619,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '126:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '126:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '126:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '127:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '127:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '127:--local-provider' {
@@ -1803,10 +2655,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '128:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '128:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '128:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '129:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '129:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '129:--local-provider' {
@@ -1815,10 +2691,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '130:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '130:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '130:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '131:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '131:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '131:--local-provider' {
@@ -1827,10 +2727,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '139:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '139:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '139:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '140:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '140:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '140:--local-provider' {
@@ -1839,10 +2763,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '141:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '141:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '141:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '146:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '146:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '146:--local-provider' {
@@ -1851,10 +2799,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '147:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '147:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '147:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '148:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '148:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '148:--local-provider' {
@@ -1863,10 +2835,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '149:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '149:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '149:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '150:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '150:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '150:--local-provider' {
@@ -1875,10 +2871,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '157:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '157:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '157:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '158:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '158:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '158:--local-provider' {
@@ -1893,10 +2913,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('off', 'off', 'ParameterValue', 'off')
                 break
             }
+            '159:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '159:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '159:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '163:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '163:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '163:--local-provider' {
@@ -1905,10 +2949,34 @@ $scriptBlock = {
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
                 break
             }
+            '164:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '164:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
             '164:--local-provider' {
                 $completions += [System.Management.Automation.CompletionResult]::new('ollama', 'ollama', 'ParameterValue', 'ollama')
                 $completions += [System.Management.Automation.CompletionResult]::new('lmstudio', 'lmstudio', 'ParameterValue', 'lmstudio')
                 $completions += [System.Management.Automation.CompletionResult]::new('lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                break
+            }
+            '165:--sandbox' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
+                break
+            }
+            '165:-s' {
+                $completions += [System.Management.Automation.CompletionResult]::new('read-only', 'read-only', 'ParameterValue', 'read-only')
+                $completions += [System.Management.Automation.CompletionResult]::new('workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                $completions += [System.Management.Automation.CompletionResult]::new('full-access', 'full-access', 'ParameterValue', 'full-access')
                 break
             }
             '165:--local-provider' {
@@ -1927,6 +2995,18 @@ $scriptBlock = {
         $eqFlag = $wordToComplete.Substring(0, $eqIdx)
         $eqVal = $wordToComplete.Substring($eqIdx + 1)
         switch -CaseSensitive -Exact ("$($node):$eqFlag") {
+            '0:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '0:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -1957,6 +3037,18 @@ $scriptBlock = {
                 }
                 if ('never'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'never', 'never', 'ParameterValue', 'never')
+                }
+                break
+            }
+            '1:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -1993,6 +3085,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '2:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '2:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2023,6 +3127,18 @@ $scriptBlock = {
                 }
                 if ('never'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'never', 'never', 'ParameterValue', 'never')
+                }
+                break
+            }
+            '3:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2059,6 +3175,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '4:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '4:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2092,6 +3220,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '10:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '10:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2101,6 +3241,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '11:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2116,6 +3268,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '12:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '12:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2125,6 +3289,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '13:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2140,6 +3316,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '14:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '14:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2149,6 +3337,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '15:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2164,6 +3364,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '19:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '19:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2173,6 +3385,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '20:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2188,6 +3412,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '21:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '21:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2197,6 +3433,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '22:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2212,6 +3460,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '23:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '23:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2221,6 +3481,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '29:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2236,6 +3508,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '30:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '30:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2245,6 +3529,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '31:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2260,6 +3556,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '32:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '32:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2269,6 +3577,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '33:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2284,6 +3604,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '34:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '34:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2293,6 +3625,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '35:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2308,6 +3652,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '36:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '36:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2317,6 +3673,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '37:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2332,6 +3700,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '41:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '41:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2341,6 +3721,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '42:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2356,6 +3748,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '43:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '43:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2365,6 +3769,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '44:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2380,6 +3796,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '45:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '45:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2389,6 +3817,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '46:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2404,6 +3844,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '47:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '47:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2413,6 +3865,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '48:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2428,6 +3892,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '49:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '49:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2437,6 +3913,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '58:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2452,6 +3940,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '59:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '59:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2461,6 +3961,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '60:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2476,6 +3988,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '61:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '61:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2485,6 +4009,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '62:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2500,6 +4036,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '63:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '63:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2509,6 +4057,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '64:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2524,6 +4084,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '69:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '69:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2533,6 +4105,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '70:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2548,6 +4132,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '71:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '71:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2557,6 +4153,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '72:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2572,6 +4180,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '73:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '73:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2581,6 +4201,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '80:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2596,6 +4228,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '81:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '81:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2605,6 +4249,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '82:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2620,6 +4276,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '83:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '83:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2629,6 +4297,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '84:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2644,6 +4324,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '85:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '85:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2653,6 +4345,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '86:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2668,6 +4372,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '87:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '87:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2677,6 +4393,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '97:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2692,6 +4420,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '98:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '98:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2701,6 +4441,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '99:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2716,6 +4468,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '100:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '100:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2725,6 +4489,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '106:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2740,6 +4516,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '107:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '107:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2749,6 +4537,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '108:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2764,6 +4564,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '109:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '109:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2773,6 +4585,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '110:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2788,6 +4612,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '116:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '116:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2797,6 +4633,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '117:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2812,6 +4660,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '118:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '118:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2821,6 +4681,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '123:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2836,6 +4708,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '124:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '124:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2845,6 +4729,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '125:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2860,6 +4756,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '126:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '126:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2869,6 +4777,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '127:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2884,6 +4804,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '128:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '128:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2893,6 +4825,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '129:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2908,6 +4852,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '130:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '130:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2917,6 +4873,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '131:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2932,6 +4900,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '139:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '139:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2941,6 +4921,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '140:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2956,6 +4948,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '141:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '141:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2965,6 +4969,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '146:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -2980,6 +4996,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '147:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '147:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -2989,6 +5017,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '148:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -3004,6 +5044,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '149:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '149:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -3013,6 +5065,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '150:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -3028,6 +5092,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '157:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '157:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -3037,6 +5113,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '158:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -3064,6 +5152,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '159:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '159:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -3073,6 +5173,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '163:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -3088,6 +5200,18 @@ $scriptBlock = {
                 }
                 break
             }
+            '164:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
+                }
+                break
+            }
             '164:--local-provider' {
                 if ('ollama'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'ollama', 'ollama', 'ParameterValue', 'ollama')
@@ -3097,6 +5221,18 @@ $scriptBlock = {
                 }
                 if ('lm-studio'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
                     $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'lm-studio', 'lm-studio', 'ParameterValue', 'lm-studio')
+                }
+                break
+            }
+            '165:--sandbox' {
+                if ('read-only'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'read-only', 'read-only', 'ParameterValue', 'read-only')
+                }
+                if ('workspace-write'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'workspace-write', 'workspace-write', 'ParameterValue', 'workspace-write')
+                }
+                if ('full-access'.StartsWith($eqVal, [System.StringComparison]::Ordinal)) {
+                    $completions += [System.Management.Automation.CompletionResult]::new("$eqFlag=" + 'full-access', 'full-access', 'ParameterValue', 'full-access')
                 }
                 break
             }
@@ -5395,6 +7531,11 @@ $scriptBlock = {
             break
         }
         163 {
+            $completions += [System.Management.Automation.CompletionResult]::new('paths', 'paths', 'ParameterValue', 'paths')
+            $completions += [System.Management.Automation.CompletionResult]::new('config', 'config', 'ParameterValue', 'config')
+            $completions += [System.Management.Automation.CompletionResult]::new('prompt', 'prompt', 'ParameterValue', 'prompt')
+            $completions += [System.Management.Automation.CompletionResult]::new('layers', 'layers', 'ParameterValue', 'layers')
+            $completions += [System.Management.Automation.CompletionResult]::new('db', 'db', 'ParameterValue', 'db')
             $completions += [System.Management.Automation.CompletionResult]::new('--cd', '--cd', 'ParameterName', 'Working directory override')
             $completions += [System.Management.Automation.CompletionResult]::new('-C', '-C', 'ParameterName', 'Working directory override')
             $completions += [System.Management.Automation.CompletionResult]::new('--profile', '--profile', 'ParameterName', 'Named configuration profile from freedas.jsonc')
