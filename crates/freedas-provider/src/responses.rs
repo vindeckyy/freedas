@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     BoxStream, ChatEvent, ChatRequest, ModelRef, Provider, ProviderError, SseHandler,
     estimate_input_tokens, has_header_ignore_ascii_case, http_client, is_context_overflow_message,
-    is_loopback_url, missing_auth_message, normalize_openai_compat_base, send_with_retry_for,
+    is_loopback_url, missing_auth_message_for, normalize_openai_compat_base, send_with_retry_for,
     sse_stream, truncate_body, usage_cost,
 };
 
@@ -18,6 +18,7 @@ pub struct OpenAiResponses {
     pub headers: Vec<(String, String)>,
     chatgpt_codex: bool,
     auth_provider: Option<String>,
+    env_key_hint: Option<String>,
 }
 
 impl OpenAiResponses {
@@ -29,6 +30,7 @@ impl OpenAiResponses {
             headers: Vec::new(),
             chatgpt_codex: false,
             auth_provider: None,
+            env_key_hint: None,
         }
     }
 
@@ -66,12 +68,26 @@ impl OpenAiResponses {
             headers,
             chatgpt_codex: true,
             auth_provider,
+            env_key_hint: None,
         }
     }
 
     /// Require a non-empty key/token and attach provider-specific 401 guidance.
     pub fn with_required_auth(mut self, provider: impl Into<String>) -> Self {
         self.auth_provider = Some(provider.into());
+        self
+    }
+
+    pub(crate) fn with_required_auth_env(
+        mut self,
+        provider: impl Into<String>,
+        env_key: Option<&str>,
+    ) -> Self {
+        self.auth_provider = Some(provider.into());
+        self.env_key_hint = env_key
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
         self
     }
 
@@ -92,7 +108,7 @@ impl OpenAiResponses {
             return Err(ProviderError {
                 kind: "auth".into(),
                 status: None,
-                message: missing_auth_message(provider),
+                message: missing_auth_message_for(provider, self.env_key_hint.as_deref()),
                 retryable: false,
             });
         }

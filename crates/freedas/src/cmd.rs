@@ -66,11 +66,17 @@ fn scrub_url(msg: &str, base: &str) -> String {
 
 /// CLI `--auto`/`--manual` override the configured mode; both become the
 /// session's `(auto, manual)` tool-context flags.
+/// Callers must reject conflicting CLI flags via `merge_permission_modes`
+/// before reaching this helper; fail closed to `Ask` if both are ever set.
 fn permission_flags(cli_auto: bool, cli_manual: bool, configured: PermissionMode) -> (bool, bool) {
-    if cli_auto {
-        PermissionMode::Bypass
-    } else if cli_manual {
+    debug_assert!(
+        !(cli_auto && cli_manual),
+        "CLI permission mode conflicts must be rejected before permission_flags"
+    );
+    if cli_manual {
         PermissionMode::Ask
+    } else if cli_auto {
+        PermissionMode::Bypass
     } else {
         configured
     }
@@ -261,6 +267,13 @@ fn build_base_overrides(cli: &Cli) -> Result<Vec<String>, Box<dyn std::error::Er
         effective_overrides.push("sandbox.mode=off".into());
     } else if let Some(sbx) = &cli.sandbox {
         let normalized = config::normalize_sandbox_policy(sbx)?;
+        // Explicit `--sandbox` takes precedence over `--full-auto`'s `workspace-write`
+        // default (matching Codex scripts) while keeping `--full-auto` auto-approval active.
+        if cli.full_auto && normalized != "workspace-write" {
+            eprintln!(
+                "freedas: --sandbox {normalized} overrides --full-auto default (workspace-write); auto-approval remains active"
+            );
+        }
         effective_overrides.push(format!("sandbox.policy={normalized}"));
         if normalized == "full-access" {
             effective_overrides.push("sandbox.mode=off".into());
@@ -1437,6 +1450,13 @@ pub fn try_run_cli_sync(
         return None;
     }
     Some((|| -> Result<i32, Box<dyn std::error::Error>> {
+        let (cli_auto, _, cli_manual) = match merge_permission_modes(cli, false, false, false) {
+            Ok(v) => v,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return Ok(2);
+            }
+        };
         let (initial_prompt, used_dash) = match resolve_tui_initial_prompt(root_prompt) {
             Ok(v) => v,
             Err((code, msg)) => {
@@ -1456,8 +1476,7 @@ pub fn try_run_cli_sync(
             load_effective_config(cli, &p, cli.strict_config, false)?;
         let d = Arc::new(db(&p)?);
         let pid = d.ensure_project(&project_root)?;
-        let cli_auto = cli.auto || cli.full_auto || cli.dangerously_bypass_approvals_and_sandbox;
-        let (auto, manual) = permission_flags(cli_auto, cli.manual, cfg.permission_mode);
+        let (auto, manual) = permission_flags(cli_auto, cli_manual, cfg.permission_mode);
         let no_alt = cli.no_alt_screen || cfg.tui.no_alt_screen;
         let opts = freedas_tui::TuiOptions {
             project_root,
@@ -1673,11 +1692,18 @@ pub async fn run(
     });
     let cli_worktree = cli.worktree.clone();
     let cli_bypass_mode = cli_bypass(&cli);
-    let cli_auto = cli.auto || cli.full_auto || cli.dangerously_bypass_approvals_and_sandbox;
 
     match cli.command.clone() {
         None => {
             // Interactive TUI (with --worktree, -c, -S, --fork, or --oss).
+            let (cli_auto, _, cli_manual) = match merge_permission_modes(&cli, false, false, false)
+            {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return Ok(2);
+                }
+            };
             if cli.continue_ && cli.session.is_some() {
                 eprintln!("freedas: cannot combine -c/--continue with -S/--session");
                 return Ok(2);
@@ -1727,7 +1753,7 @@ pub async fn run(
                 {
                     session_id = Some(d.fork_session(&pid, sid, None)?);
                 }
-                let (auto, manual) = permission_flags(cli_auto, cli.manual, cfg.permission_mode);
+                let (auto, manual) = permission_flags(cli_auto, cli_manual, cfg.permission_mode);
                 let no_alt = cli.no_alt_screen || cfg.tui.no_alt_screen;
                 let opts = freedas_tui::TuiOptions {
                     project_root,
@@ -3121,6 +3147,39 @@ fn plan_interactive_resume_or_fork(
     })
 }
 
+fn resolve_resume_or_fork_args(
+    cli: &Cli,
+    mut args: ResumeForkArgs,
+    verb: &str,
+) -> Result<ResumeForkArgs, String> {
+    if cli.continue_ || cli.session.is_some() || cli.fork || cli.worktree.is_some() {
+        return Err(format!(
+            "freedas {verb}: cannot combine -c/--continue, -S/--session, --fork, or --worktree"
+        ));
+    }
+    args.model = merge_cli_opt("--model", cli.model.clone(), args.model)?;
+    args.variant = merge_cli_opt("--variant", cli.variant.clone(), args.variant)?;
+    if !cli.image.is_empty() && cli.image != args.image {
+        if args.image.is_empty() {
+            args.image = cli.image.clone();
+        } else {
+            let mut merged_images = cli.image.clone();
+            merged_images.extend(args.image);
+            args.image = merged_images;
+        }
+    }
+    let (auto, bypass, manual) = merge_permission_modes(
+        cli,
+        args.auto,
+        args.dangerously_bypass_approvals_and_sandbox,
+        args.manual,
+    )?;
+    args.auto = auto;
+    args.dangerously_bypass_approvals_and_sandbox = bypass;
+    args.manual = manual;
+    Ok(args)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_resume_or_fork(
     cli: &Cli,
@@ -3134,12 +3193,19 @@ async fn handle_resume_or_fork(
     fork_mode: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let verb = if fork_mode { "fork" } else { "resume" };
+    let args = match resolve_resume_or_fork_args(cli, raw_args, verb) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return Ok(2);
+        }
+    };
     let (session_id, raw_prompt) = match resolve_exec_session_args(
         d,
         &format!("freedas {verb}"),
-        raw_args.session_id.clone(),
-        raw_args.last,
-        raw_args.prompt.clone(),
+        args.session_id.clone(),
+        args.last,
+        args.prompt.clone(),
     ) {
         Ok(pair) => pair,
         Err((code, msg)) => {
@@ -3147,7 +3213,6 @@ async fn handle_resume_or_fork(
             return Ok(code);
         }
     };
-    let args = raw_args;
     let (initial_prompt, used_dash) = match raw_prompt.as_deref() {
         Some("-") => match read_stdin_prompt(StdinPromptMode::Required) {
             Ok(t) => (t.map(|s| cap_prompt_source(s.trim())), true),
@@ -3202,13 +3267,6 @@ async fn handle_resume_or_fork(
         None
     };
 
-    let mut combined_images = cli.image.clone();
-    combined_images.extend(args.image.clone());
-    let bypass = cli.dangerously_bypass_approvals_and_sandbox
-        || args.dangerously_bypass_approvals_and_sandbox;
-    let cli_auto = cli.auto || cli.full_auto || cli.dangerously_bypass_approvals_and_sandbox;
-    let args_auto = args.auto || args.dangerously_bypass_approvals_and_sandbox;
-
     if tty {
         if used_dash {
             reopen_tty_stdin()?;
@@ -3221,15 +3279,9 @@ async fn handle_resume_or_fork(
             fork_mode,
             cli.cd.is_some(),
         )?;
-        let (auto_in, manual_in) = if args_auto || args.manual {
-            (args_auto, args.manual)
-        } else {
-            (cli_auto, cli.manual)
-        };
-        let (auto, manual) = permission_flags(auto_in, manual_in, cfg.permission_mode);
-        let req_model = args.model.or_else(|| cli.model.clone());
-        let (oss_model, _is_oss) = apply_oss_provider(cli, p, cfg, req_model).await?;
-        let variant = args.variant.or_else(|| cli.variant.clone());
+        let (auto, manual) = permission_flags(args.auto, args.manual, cfg.permission_mode);
+        let (oss_model, _is_oss) = apply_oss_provider(cli, p, cfg, args.model).await?;
+        let variant = args.variant;
         let no_alt = cli.no_alt_screen || cfg.tui.no_alt_screen;
         let tui_paths = if plan.target_root != project_root {
             Paths::resolve(plan.target_root.clone())
@@ -3251,7 +3303,7 @@ async fn handle_resume_or_fork(
             config_overrides: effective_overrides,
         };
         let image_paths =
-            resolve_and_validate_cli_image_paths(&combined_images, Some(&opts.project_root))?;
+            resolve_and_validate_cli_image_paths(&args.image, Some(&opts.project_root))?;
         let extra = TuiLaunchExtra {
             initial_prompt,
             open_resume_picker: plan.open_picker,
@@ -3283,7 +3335,7 @@ async fn handle_resume_or_fork(
         } else {
             summary.project_id.clone()
         };
-        if initial_prompt.is_some() || !combined_images.is_empty() {
+        if initial_prompt.is_some() || !args.image.is_empty() {
             let target_sid = if fork_mode {
                 d.fork_session(&target_pid, &summary.id, None)?
             } else {
@@ -3295,9 +3347,9 @@ async fn handle_resume_or_fork(
                 d,
                 cfg,
                 project_root: target_root,
-                task: initial_prompt.or_else(|| (!combined_images.is_empty()).then(String::new)),
+                task: initial_prompt.or_else(|| (!args.image.is_empty()).then(String::new)),
                 file: Vec::new(),
-                image: combined_images,
+                image: args.image,
                 output_schema: None,
                 output_last_message: None,
                 ephemeral: false,
@@ -3314,8 +3366,8 @@ async fn handle_resume_or_fork(
                 agent: cli.agent.clone(),
                 model: args.model,
                 variant: args.variant,
-                auto: args_auto,
-                bypass,
+                auto: args.auto,
+                bypass: args.dangerously_bypass_approvals_and_sandbox,
                 manual: args.manual,
                 format: "text".to_string(),
                 color: "auto".to_string(),
@@ -8723,5 +8775,102 @@ mod tests {
                 "expected review conflict error for {rev_conflict_argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn full_auto_manual_conflict_resume_fork_pre_flags_and_sandbox_precedence() {
+        let dir = temp_dir("wave20a-cli");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Direct TUI launch (`try_run_cli_sync` and `cmd::run`) rejects `--full-auto --manual`
+        //    and `--auto --manual` with exit 2 instead of entering `Bypass`.
+        let mut synthetic_tui = Cli::parse_from(["freedas", "--full-auto"]);
+        synthetic_tui.manual = true;
+        assert_eq!(
+            try_run_cli_sync(&synthetic_tui, root.clone(), None)
+                .unwrap()
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            rt.block_on(run(synthetic_tui, root.clone(), None)).unwrap(),
+            2
+        );
+
+        let mut synthetic_c_tui = Cli::parse_from(["freedas", "-c", "--full-auto"]);
+        synthetic_c_tui.manual = true;
+        assert!(try_run_cli_sync(&synthetic_c_tui, root.clone(), None).is_none());
+        assert_eq!(
+            rt.block_on(run(synthetic_c_tui, root.clone(), None))
+                .unwrap(),
+            2
+        );
+
+        // 2. `resume` and `fork` reject pre-subcommand `-c`, `-S`, `--fork`, `--worktree`,
+        //    and conflicting `--model` / `--variant` / `--full-auto --manual` with exit 2.
+        for bad_resume_fork in [
+            vec!["freedas", "-c", "resume", "--last"],
+            vec!["freedas", "-S", "ses_x", "resume", "--last"],
+            vec!["freedas", "--fork", "resume", "--last"],
+            vec!["freedas", "--worktree=wt", "resume", "--last"],
+            vec!["freedas", "-c", "fork", "--last"],
+            vec!["freedas", "-S", "ses_x", "fork", "--last"],
+            vec!["freedas", "--fork", "fork", "--last"],
+            vec!["freedas", "--worktree=wt", "fork", "--last"],
+            vec![
+                "freedas",
+                "-m",
+                "openai/gpt-4o",
+                "resume",
+                "--last",
+                "-m",
+                "openai/gpt-5.4",
+            ],
+            vec![
+                "freedas",
+                "--variant",
+                "low",
+                "fork",
+                "--last",
+                "--variant",
+                "high",
+            ],
+            vec!["freedas", "--full-auto", "resume", "--last", "--manual"],
+            vec!["freedas", "--manual", "fork", "--last", "--full-auto"],
+        ] {
+            let cli = Cli::parse_from(&bad_resume_fork);
+            assert_eq!(
+                rt.block_on(run(cli, root.clone(), None)).unwrap(),
+                2,
+                "expected exit 2 for {bad_resume_fork:?}"
+            );
+        }
+
+        // 3. `--sandbox read-only --full-auto` keeps `read-only` sandbox and `auto = true`.
+        let ro_fa_cli = Cli::parse_from([
+            "freedas",
+            "--sandbox",
+            "read-only",
+            "--full-auto",
+            "exec",
+            "hi",
+        ]);
+        let ovr = build_base_overrides(&ro_fa_cli).unwrap();
+        assert!(ovr.contains(&"sandbox.policy=read-only".to_string()));
+        assert!(ovr.contains(&"sandbox.mode=on".to_string()));
+        assert!(!ovr.contains(&"sandbox.policy=workspace-write".to_string()));
+        let Some(Commands::Run(ro_fa_run)) = ro_fa_cli.command.clone() else {
+            panic!("expected Run");
+        };
+        assert!(resolve_run_args(&ro_fa_cli, *ro_fa_run).unwrap().auto);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

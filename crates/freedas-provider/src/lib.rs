@@ -412,36 +412,46 @@ fn provider_for_model_config_inner(
         if !endpoint_url_ok(&cfg.base_url) {
             return None;
         }
-        let resolved_key = cfg
+        let env_var = cfg
             .env_key
             .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let resolved_key = env_var
             .and_then(|var| std::env::var(var).ok())
-            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
             .or(key);
+        let require_key = env_var.is_some() && !is_loopback_url(&cfg.base_url);
         let extra_headers: Vec<(String, String)> = cfg
             .headers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if cfg.wire_api == "responses" {
-            return Some(std::sync::Arc::new(
-                responses::OpenAiResponses::new(&cfg.base_url, resolved_key)
-                    .with_extra_headers(extra_headers),
-            ));
+            let client = responses::OpenAiResponses::new(&cfg.base_url, resolved_key)
+                .with_extra_headers(extra_headers);
+            return Some(std::sync::Arc::new(if require_key {
+                client.with_required_auth_env(provider_id, env_var)
+            } else {
+                client
+            }));
         }
         if cfg.wire_api == "anthropic" {
             let mut client = anthropic::Anthropic::with_base_url(&cfg.base_url, resolved_key)
-                .with_required_auth(false);
+                .with_provider_auth_env(provider_id, env_var, require_key);
             client.headers = extra_headers;
             return Some(std::sync::Arc::new(client));
         }
         if cfg.wire_api == "gemini" {
             let mut client = gemini::Gemini::with_base_url(&cfg.base_url, resolved_key)
-                .with_required_auth(false);
+                .with_provider_auth_env(provider_id, env_var, require_key);
             client.headers = extra_headers;
             return Some(std::sync::Arc::new(client));
         }
-        let mut client = openai_compatible::OpenAiCompatible::new(&cfg.base_url, resolved_key);
+        let mut client = openai_compatible::OpenAiCompatible::new(&cfg.base_url, resolved_key)
+            .with_provider_auth(provider_id, require_key)
+            .with_env_key_hint(env_var);
         client.headers = extra_headers;
         return Some(std::sync::Arc::new(client));
     }
@@ -651,6 +661,24 @@ pub fn missing_auth_message(provider_id: &str) -> String {
         "{primary_env} is not set. {}",
         auth_remediation_hint(canonical)
     )
+}
+
+/// Concise missing-credential error for a custom provider declaring `env_key`.
+pub fn missing_custom_auth_message(provider_id: &str, env_key: &str) -> String {
+    let var = env_key.trim();
+    if var.is_empty() {
+        return missing_auth_message(provider_id);
+    }
+    format!(
+        "{var} is not set for provider `{provider_id}`. Export {var} or run `freedas login {provider_id}` (or `freedas providers login {provider_id}`)."
+    )
+}
+
+pub(crate) fn missing_auth_message_for(provider_id: &str, env_key: Option<&str>) -> String {
+    match env_key.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(var) => missing_custom_auth_message(provider_id, var),
+        None => missing_auth_message(provider_id),
+    }
 }
 
 pub fn http_error(status: u16, body: &str) -> ProviderError {
@@ -1020,7 +1048,7 @@ pub(crate) fn has_header_ignore_ascii_case<'a>(
 /// True for OpenAI reasoning and GPT-5 family models on Chat Completions
 /// (`o1*`, `o3*`, `o4*`, `gpt-5*`), which require `max_completion_tokens`
 /// instead of `max_tokens` and reject `temperature`.
-pub(crate) fn is_openai_reasoning_chat_model(model_id: &str) -> bool {
+pub fn is_openai_reasoning_chat_model(model_id: &str) -> bool {
     let trimmed = model_id.trim();
     let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let base = short.split(':').next().unwrap_or(short);
@@ -1362,6 +1390,7 @@ pub mod openai_compatible {
         /// API model id stops at the colon.
         pub strip_variant_suffix: bool,
         pub(crate) provider_hint: Option<String>,
+        pub(crate) env_key_hint: Option<String>,
         pub(crate) require_api_key: bool,
     }
 
@@ -1374,6 +1403,7 @@ pub mod openai_compatible {
                 headers: Vec::new(),
                 strip_variant_suffix: false,
                 provider_hint: None,
+                env_key_hint: None,
                 require_api_key: false,
             }
         }
@@ -1388,13 +1418,21 @@ pub mod openai_compatible {
             self
         }
 
+        pub(crate) fn with_env_key_hint(mut self, env_key: Option<&str>) -> Self {
+            self.env_key_hint = env_key
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            self
+        }
+
         fn ensure_auth(&self) -> Result<(), ProviderError> {
             if self.require_api_key && self.api_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
                 let id = self.provider_hint.as_deref().unwrap_or("openai");
                 return Err(ProviderError {
                     kind: "auth".into(),
                     status: None,
-                    message: missing_auth_message(id),
+                    message: missing_auth_message_for(id, self.env_key_hint.as_deref()),
                     retryable: false,
                 });
             }
@@ -1976,6 +2014,8 @@ pub mod anthropic {
         pub client: reqwest::Client,
         pub headers: Vec<(String, String)>,
         pub require_api_key: bool,
+        pub(crate) provider_hint: Option<String>,
+        pub(crate) env_key_hint: Option<String>,
     }
 
     impl Anthropic {
@@ -1990,11 +2030,28 @@ pub mod anthropic {
                 client: http_client(),
                 headers: Vec::new(),
                 require_api_key: true,
+                provider_hint: None,
+                env_key_hint: None,
             }
         }
 
         pub fn with_required_auth(mut self, required: bool) -> Self {
             self.require_api_key = required;
+            self
+        }
+
+        pub(crate) fn with_provider_auth_env(
+            mut self,
+            provider_id: &str,
+            env_key: Option<&str>,
+            required: bool,
+        ) -> Self {
+            self.provider_hint = Some(provider_id.to_string());
+            self.env_key_hint = env_key
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            self.require_api_key = required && !is_loopback_url(&self.base_url);
             self
         }
     }
@@ -2647,10 +2704,11 @@ pub mod anthropic {
                 .map(str::trim)
                 .filter(|k| !k.is_empty());
             if self.require_api_key && api_key.is_none() {
+                let hint = self.provider_hint.as_deref().unwrap_or(provider_hint);
                 return Err(ProviderError {
                     kind: "auth".into(),
                     status: None,
-                    message: missing_auth_message(provider_hint),
+                    message: missing_auth_message_for(hint, self.env_key_hint.as_deref()),
                     retryable: false,
                 });
             }
@@ -2729,6 +2787,8 @@ pub mod gemini {
         pub client: reqwest::Client,
         pub headers: Vec<(String, String)>,
         pub require_api_key: bool,
+        pub(crate) provider_hint: Option<String>,
+        pub(crate) env_key_hint: Option<String>,
     }
 
     fn percent_encode_path(s: &str) -> String {
@@ -2755,11 +2815,28 @@ pub mod gemini {
                 client: http_client(),
                 headers: Vec::new(),
                 require_api_key: true,
+                provider_hint: None,
+                env_key_hint: None,
             }
         }
 
         pub fn with_required_auth(mut self, required: bool) -> Self {
             self.require_api_key = required;
+            self
+        }
+
+        pub(crate) fn with_provider_auth_env(
+            mut self,
+            provider_id: &str,
+            env_key: Option<&str>,
+            required: bool,
+        ) -> Self {
+            self.provider_hint = Some(provider_id.to_string());
+            self.env_key_hint = env_key
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            self.require_api_key = required && !is_loopback_url(&self.base_url);
             self
         }
     }
@@ -3359,10 +3436,11 @@ pub mod gemini {
                 .map(str::trim)
                 .filter(|k| !k.is_empty());
             if self.require_api_key && api_key.is_none() {
+                let hint = self.provider_hint.as_deref().unwrap_or("google");
                 return Err(ProviderError {
                     kind: "auth".into(),
                     status: None,
-                    message: missing_auth_message("google"),
+                    message: missing_auth_message_for(hint, self.env_key_hint.as_deref()),
                     retryable: false,
                 });
             }
@@ -6208,5 +6286,128 @@ mod tests {
             assert_eq!(tc["includeThoughts"], true);
             assert!(tc.get("thinkingBudget").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn custom_provider_fails_closed_on_unset_env_key_only_for_non_loopback() {
+        let dir = std::env::temp_dir().join(format!("freedas-prov-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let remote_providers: Vec<(&str, std::sync::Arc<dyn Provider>)> = {
+            let _lock = crate::test_env::LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _env = crate::test_env::EnvGuard::clear(&["FREEDAS_CUSTOM_PROV_TEST_KEY"]);
+            ["chat", "responses", "anthropic", "gemini"]
+                .into_iter()
+                .map(|wire_api| {
+                    let cfg = freedas_core::config::CustomProviderConfig {
+                        base_url: "https://api.example.invalid/v1".into(),
+                        wire_api: wire_api.into(),
+                        env_key: Some("FREEDAS_CUSTOM_PROV_TEST_KEY".into()),
+                        headers: Default::default(),
+                        models: vec!["m1".into()],
+                        model_context_window: None,
+                    };
+                    let provider = provider_for_auth(
+                        &dir,
+                        "remote_unset",
+                        Some("m1"),
+                        "http://127.0.0.1:8081/v1",
+                        Some(&cfg),
+                    )
+                    .expect("custom provider should construct");
+                    (wire_api, provider)
+                })
+                .collect()
+        };
+
+        for (wire_api, provider) in remote_providers {
+            let err = match provider
+                .stream(request("remote_unset", "m1"), CancellationToken::new())
+                .await
+            {
+                Ok(_) => panic!("expected auth failure for {wire_api} with unset env_key"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind, "auth", "{wire_api}: {err:?}");
+            assert!(
+                err.message.contains("FREEDAS_CUSTOM_PROV_TEST_KEY")
+                    && err.message.contains("remote_unset"),
+                "{wire_api}: {}",
+                err.message
+            );
+        }
+
+        // Loopback custom providers remain auth-optional even when env_key is unset.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(sse(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/models/m1:streamGenerateContent"))
+            .respond_with(sse(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            ))
+            .mount(&server)
+            .await;
+
+        let local_providers: Vec<(&str, std::sync::Arc<dyn Provider>)> = {
+            let _lock = crate::test_env::LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _env = crate::test_env::EnvGuard::clear(&["FREEDAS_CUSTOM_PROV_TEST_KEY"]);
+            ["chat", "responses", "anthropic", "gemini"]
+                .into_iter()
+                .map(|wire_api| {
+                    let local_cfg = freedas_core::config::CustomProviderConfig {
+                        base_url: format!("{}/v1", server.uri()),
+                        wire_api: wire_api.into(),
+                        env_key: Some("FREEDAS_CUSTOM_PROV_TEST_KEY".into()),
+                        headers: Default::default(),
+                        models: vec!["m1".into()],
+                        model_context_window: None,
+                    };
+                    let provider = provider_for_auth(
+                        &dir,
+                        "local_unset",
+                        Some("m1"),
+                        "http://127.0.0.1:8081/v1",
+                        Some(&local_cfg),
+                    )
+                    .expect("loopback custom provider");
+                    (wire_api, provider)
+                })
+                .collect()
+        };
+
+        for (wire_api, provider) in local_providers {
+            let mut stream = provider
+                .stream(request("local_unset", "m1"), CancellationToken::new())
+                .await
+                .unwrap_or_else(|e| panic!("loopback {wire_api} should stay auth-optional: {e:?}"));
+            while stream.next().await.is_some() {}
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

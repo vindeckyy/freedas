@@ -204,3 +204,78 @@ fn cli_headless_run_with_pty_stdin_never_hangs_in_json_or_redirected_stderr() {
         }
     }
 }
+
+#[test]
+fn cli_full_auto_manual_and_resume_fork_conflicts_exit_2_and_sandbox_read_only_overrides_full_auto()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    for args in [
+        vec!["--full-auto", "--manual"],
+        vec!["--manual", "--full-auto"],
+        vec!["resume", "--last", "--full-auto", "--manual"],
+        vec!["--full-auto", "resume", "--last", "--manual"],
+        vec!["fork", "--last", "--full-auto", "--manual"],
+        vec!["--manual", "fork", "--last", "--full-auto"],
+        vec!["exec", "--full-auto", "--manual", "hi"],
+        vec!["--full-auto", "exec", "--manual", "hi"],
+        vec!["review", "--uncommitted", "--full-auto", "--manual"],
+        vec!["-c", "resume", "--last"],
+        vec!["-S", "ses_1", "resume", "--last"],
+        vec!["--fork", "resume", "--last"],
+        vec!["-c", "fork", "--last"],
+        vec!["-S", "ses_1", "fork", "--last"],
+        vec!["--fork", "fork", "--last"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_freedas"))
+            .current_dir(&proj)
+            .args(&args)
+            .env("FREEDAS_HOME", dir.path().join("home"))
+            .env("FREEDAS_DATA", dir.path().join("data"))
+            .env("FREEDAS_CONFIG_DIR", dir.path().join("config"))
+            .env("FREEDAS_STATE", dir.path().join("state"))
+            .env("FREEDAS_CACHE", dir.path().join("cache"))
+            .output()
+            .expect("spawn freedas");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}, stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let ro_fa = Command::new(env!("CARGO_BIN_EXE_freedas"))
+        .current_dir(&proj)
+        .args([
+            "--sandbox",
+            "read-only",
+            "--full-auto",
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--format",
+            "json",
+            "WRITE:ro-fa.txt:nope",
+        ])
+        .env("FREEDAS_TEST_PROVIDER", "fake")
+        .env("FREEDAS_HOME", dir.path().join("home"))
+        .env("FREEDAS_DATA", dir.path().join("data"))
+        .env("FREEDAS_CONFIG_DIR", dir.path().join("config"))
+        .env("FREEDAS_STATE", dir.path().join("state"))
+        .env("FREEDAS_CACHE", dir.path().join("cache"))
+        .output()
+        .expect("spawn freedas sandbox read-only --full-auto");
+    let stderr = String::from_utf8_lossy(&ro_fa.stderr);
+    assert!(
+        stderr.contains("--sandbox read-only overrides --full-auto"),
+        "expected sandbox override note in stderr, got: {stderr}"
+    );
+    assert!(
+        !proj.join("ro-fa.txt").exists(),
+        "read-only sandbox must not allow writing ro-fa.txt"
+    );
+}

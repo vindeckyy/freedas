@@ -386,29 +386,49 @@ impl Runner {
         if std::env::var("FREEDAS_TEST_PROVIDER").as_deref() == Ok("fake") {
             return Ok(());
         }
-        if let Some(custom) = self.config.providers.get(provider_id)
-            && custom
+        let custom_env_var = self.config.providers.get(provider_id).and_then(|custom| {
+            let var = custom
                 .env_key
                 .as_deref()
-                .and_then(|var| std::env::var(var).ok())
-                .is_some_and(|v| !v.trim().is_empty())
-        {
+                .map(str::trim)
+                .filter(|v| !v.is_empty())?;
+            let has_env = std::env::var(var)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            Some((custom, var, has_env))
+        });
+        if let Some((_, _, true)) = custom_env_var {
             return Ok(());
         }
-        freedas_provider::oauth::resolve_access_token(&self.paths.data_dir, provider_id)
-            .await
-            .map(|_| ())
-            .map_err(|e| {
-                FreedasError::Provider(actionable_provider_error(
-                    provider_id,
-                    &ProviderError {
-                        kind: "auth".into(),
-                        status: None,
-                        message: e,
-                        retryable: false,
-                    },
-                ))
-            })
+        let token =
+            freedas_provider::oauth::resolve_access_token(&self.paths.data_dir, provider_id)
+                .await
+                .map_err(|e| {
+                    FreedasError::Provider(actionable_provider_error(
+                        provider_id,
+                        &ProviderError {
+                            kind: "auth".into(),
+                            status: None,
+                            message: e,
+                            retryable: false,
+                        },
+                    ))
+                })?;
+        if token.is_none()
+            && let Some((custom, var, false)) = custom_env_var
+            && !freedas_provider::is_loopback_url(&custom.base_url)
+        {
+            return Err(FreedasError::Provider(actionable_provider_error(
+                provider_id,
+                &ProviderError {
+                    kind: "auth".into(),
+                    status: None,
+                    message: freedas_provider::missing_custom_auth_message(provider_id, var),
+                    retryable: false,
+                },
+            )));
+        }
+        Ok(())
     }
 
     fn provider_for_model(&self, provider_id: &str, model_id: &str) -> Arc<dyn Provider> {
@@ -4079,10 +4099,13 @@ fn split_model(full: &str) -> (String, String) {
 
 fn config_max_tokens(config: &Config, catalog: &[ModelInfo], full: &str) -> Option<u32> {
     let _ = config;
-    catalog
-        .iter()
-        .find(|m| m.full_id() == full)
-        .map(|m| (m.max_output.min(8000)) as u32)
+    if let Some(m) = catalog.iter().find(|m| m.matches_full_id(full)) {
+        return Some((m.max_output.min(8000)) as u32);
+    }
+    if freedas_provider::is_openai_reasoning_chat_model(full) {
+        return Some(8000);
+    }
+    None
 }
 
 /// Whether the OS sandbox backend exists. `freedas_sandbox::available()`
@@ -11835,7 +11858,11 @@ for line in sys.stdin:
         ]);
 
         let db = Arc::new(Db::memory().unwrap());
-        let runner = Runner::with_configured_catalog(db, paths, Config::default());
+        let mut cfg = Config::default();
+        cfg.router.mode = "static".into();
+        cfg.router.learn = false;
+        cfg.router.quality_floor = 0.93;
+        let runner = Runner::with_configured_catalog(db, paths, cfg);
         let res = runner
             .run_task_opts(
                 RunOpts {
@@ -11870,5 +11897,201 @@ for line in sys.stdin:
             .find(|m| m["role"] == "assistant")
             .expect("assistant tool call message");
         assert_eq!(assistant_msg["reasoning_content"], "plan step");
+    }
+
+    #[test]
+    fn config_max_tokens_applies_limit_for_non_catalog_openai_reasoning_models() {
+        let cfg = Config::default();
+        assert_eq!(config_max_tokens(&cfg, &[], "openai/o3"), Some(8000));
+        assert_eq!(config_max_tokens(&cfg, &[], "openai/o3-mini"), Some(8000));
+        assert_eq!(config_max_tokens(&cfg, &[], "openai/o4-mini"), Some(8000));
+        assert_eq!(config_max_tokens(&cfg, &[], "openai/gpt-5"), Some(8000));
+        assert_eq!(config_max_tokens(&cfg, &[], "custom/o3:high"), Some(8000));
+        assert_eq!(config_max_tokens(&cfg, &[], "openai/gpt-4o-custom"), None);
+
+        let catalog = vec![ModelInfo {
+            provider: "openai".into(),
+            id: "o3".into(),
+            name: "o3".into(),
+            context: 200_000,
+            max_output: 4096,
+            cost_input: 1.0,
+            cost_output: 2.0,
+            cost_cache_read: 0.0,
+            cost_cache_write: 0.0,
+            tools: true,
+            reasoning: true,
+            vision: false,
+            quality: 0.9,
+            tier: "frontier".into(),
+            variants: std::borrow::Cow::Borrowed(&[]),
+        }];
+        assert_eq!(config_max_tokens(&cfg, &catalog, "openai/o3"), Some(4096));
+    }
+
+    #[tokio::test]
+    async fn session_non_catalog_openai_o3_sends_max_completion_tokens_on_turn_0() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let (base, log) = start_mock_http(|_req| {
+            (
+                200,
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"o3-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_string(),
+            )
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("cfg");
+        paths.data_dir = dir.path().join("data");
+        paths.cache_dir = dir.path().join("cache");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_TEST_PROVIDER", None),
+            ("FREEDAS_OPENAI_WIRE_API", None),
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_BASE_URL", Some(&base)),
+        ]);
+
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::with_configured_catalog(db, paths, Config::default());
+        assert!(
+            freedas_catalog::get_model(runner.catalog(), "openai/o3").is_none(),
+            "test assumes openai/o3 is absent from builtin catalog"
+        );
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("openai/o3".into()),
+                    prompt: "say hi".into(),
+                    auto: true,
+                    ephemeral: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res.completed);
+        assert_eq!(res.text, "o3-ok");
+
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let b0: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(b0["model"], "o3");
+        assert_eq!(b0["max_completion_tokens"], 8000);
+        assert!(b0.get("max_tokens").is_none());
+        assert!(b0.get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn session_non_loopback_custom_provider_with_unset_env_key_fails_closed() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_TEST_PROVIDER", None),
+            ("FREEDAS_SESS_UNSET_REMOTE_KEY", None),
+        ]);
+
+        let (base, log) = start_mock_http(|_req| {
+            (
+                200,
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"local-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_string(),
+            )
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("cfg");
+        paths.data_dir = dir.path().join("data");
+        paths.cache_dir = dir.path().join("cache");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "remote_unset".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "https://api.example.invalid/v1".into(),
+                wire_api: "chat".into(),
+                env_key: Some("FREEDAS_SESS_UNSET_REMOTE_KEY".into()),
+                headers: Default::default(),
+                models: vec!["m1".into()],
+                model_context_window: None,
+            },
+        );
+        cfg.providers.insert(
+            "local_unset".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: base,
+                wire_api: "chat".into(),
+                env_key: Some("FREEDAS_SESS_UNSET_REMOTE_KEY".into()),
+                headers: Default::default(),
+                models: vec!["m1".into()],
+                model_context_window: None,
+            },
+        );
+
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::with_configured_catalog(db, paths, cfg);
+
+        let err = match runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("remote_unset/m1".into()),
+                    prompt: "hi".into(),
+                    auto: true,
+                    ephemeral: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+        {
+            Ok(_) => panic!("non-loopback unset env_key must fail closed"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("auth") && msg.contains("FREEDAS_SESS_UNSET_REMOTE_KEY"),
+            "unexpected error: {msg}"
+        );
+
+        let local_res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("local_unset/m1".into()),
+                    prompt: "hi".into(),
+                    auto: true,
+                    ephemeral: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("loopback custom provider remains auth-optional");
+        assert!(local_res.completed);
+        assert_eq!(local_res.text, "local-ok");
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 }

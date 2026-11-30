@@ -120,7 +120,7 @@ pub(crate) struct Cli {
     )]
     pub dangerously_bypass_approvals_and_sandbox: bool,
     /// Prompt before every permissioned action
-    #[arg(long, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox"])]
+    #[arg(long, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox", "full_auto"])]
     pub manual: bool,
 }
 
@@ -163,7 +163,7 @@ pub(crate) struct ResumeForkArgs {
     )]
     pub dangerously_bypass_approvals_and_sandbox: bool,
     /// Prompt before every permissioned action
-    #[arg(long, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox"])]
+    #[arg(long, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox", "full_auto"])]
     pub manual: bool,
     /// Optional prompt to send after opening (reads stdin when `-`)
     #[arg(value_name = "PROMPT")]
@@ -347,7 +347,7 @@ pub(crate) struct RunArgs {
         id = "run_manual",
         long = "manual",
         global = true,
-        conflicts_with_all = ["run_auto", "run_dangerously_bypass_approvals_and_sandbox"]
+        conflicts_with_all = ["run_auto", "run_dangerously_bypass_approvals_and_sandbox", "full_auto"]
     )]
     pub manual: bool,
 }
@@ -393,7 +393,7 @@ pub(crate) enum Commands {
         )]
         dangerously_bypass_approvals_and_sandbox: bool,
         /// Prompt before every permissioned action
-        #[arg(long, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox"])]
+        #[arg(long, conflicts_with_all = ["auto", "dangerously_bypass_approvals_and_sandbox", "full_auto"])]
         manual: bool,
     },
     /// Resume a previous interactive session
@@ -1583,6 +1583,34 @@ where
             json,
         });
     }
+    let has_auto = cli.auto
+        || cli.full_auto
+        || cli.dangerously_bypass_approvals_and_sandbox
+        || match &cli.command {
+            Some(Commands::Run(r)) => r.auto || r.dangerously_bypass_approvals_and_sandbox,
+            Some(Commands::Resume(a) | Commands::Fork(a)) => {
+                a.auto || a.dangerously_bypass_approvals_and_sandbox
+            }
+            Some(Commands::Review {
+                auto,
+                dangerously_bypass_approvals_and_sandbox,
+                ..
+            }) => *auto || *dangerously_bypass_approvals_and_sandbox,
+            _ => false,
+        };
+    let has_manual = cli.manual
+        || match &cli.command {
+            Some(Commands::Run(r)) => r.manual,
+            Some(Commands::Resume(a) | Commands::Fork(a)) => a.manual,
+            Some(Commands::Review { manual, .. }) => *manual,
+            _ => false,
+        };
+    if has_auto && has_manual {
+        return Err(CliParseError::Conflict {
+            message: "freedas: cannot combine --manual with --auto, --full-auto, or --dangerously-bypass-approvals-and-sandbox".to_string(),
+            json,
+        });
+    }
     if cli.command.is_some()
         && (cli.cd.is_some()
             || cli.profile.is_some()
@@ -2219,6 +2247,60 @@ mod tests {
         ] {
             parse_cli_from(&valid)
                 .unwrap_or_else(|e| panic!("expected valid parse for {valid:?}: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn full_auto_and_manual_conflicts_across_root_and_subcommands() {
+        for clap_conflict in [
+            vec!["freedas", "--full-auto", "--manual"],
+            vec!["freedas", "--manual", "--full-auto"],
+            vec!["freedas", "resume", "--last", "--full-auto", "--manual"],
+            vec!["freedas", "fork", "--last", "--full-auto", "--manual"],
+            vec!["freedas", "exec", "--full-auto", "--manual", "hi"],
+            vec![
+                "freedas",
+                "review",
+                "--uncommitted",
+                "--full-auto",
+                "--manual",
+            ],
+        ] {
+            let err = Cli::try_parse_from(&clap_conflict).expect_err("expected clap conflict");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "argv={clap_conflict:?}, err={err}"
+            );
+        }
+
+        for parse_conflict in [
+            vec!["freedas", "--full-auto", "resume", "--last", "--manual"],
+            vec!["freedas", "--manual", "resume", "--last", "--full-auto"],
+            vec!["freedas", "--full-auto", "fork", "--last", "--manual"],
+            vec!["freedas", "--full-auto", "exec", "--manual", "hi"],
+            vec!["freedas", "--manual", "exec", "--full-auto", "hi"],
+            vec![
+                "freedas",
+                "--full-auto",
+                "review",
+                "--uncommitted",
+                "--manual",
+            ],
+            vec![
+                "freedas",
+                "--manual",
+                "review",
+                "--uncommitted",
+                "--full-auto",
+            ],
+        ] {
+            let err =
+                parse_cli_from(&parse_conflict).expect_err("expected parse_cli_from conflict");
+            assert!(
+                matches!(err, CliParseError::Conflict { .. } | CliParseError::Clap(_)),
+                "argv={parse_conflict:?}, err={err:?}"
+            );
         }
     }
 }
