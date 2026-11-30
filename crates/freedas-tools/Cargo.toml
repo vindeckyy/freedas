@@ -20,7 +20,6 @@ ulid.workspace = true
 regex.workspace = true
 freedas-provider = { path = "../freedas-provider" }
 reqwest.workspace = true
-html2md = "0.2"
 freedas-skill = { path = "../freedas-skill" }
 freedas-db = { path = "../freedas-db" }
 freedas-lsp = { path = "../freedas-lsp" }

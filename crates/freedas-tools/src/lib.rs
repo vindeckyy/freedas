@@ -1,6 +1,7 @@
 //! Built-in file/shell tools.
 
 pub mod bg;
+mod html_md;
 mod patch;
 
 use async_trait::async_trait;
@@ -3149,7 +3150,7 @@ impl Tool for WebFetch {
             .await
             .map_err(|e| FreedasError::Tool(format!("read: {e}")))?;
         let (text, truncated) = truncate_text(&String::from_utf8_lossy(&bytes), 5 * 1024 * 1024);
-        let content = html2md::parse_html(&text);
+        let content = html_md::parse_html(&text);
         Ok(ToolOutput {
             content,
             metadata: json!({"url": url}),
@@ -3227,7 +3228,7 @@ impl Tool for WebSearch {
             .text()
             .await
             .map_err(|e| FreedasError::Tool(format!("read: {e}")))?;
-        let md = html2md::parse_html(&text);
+        let md = html_md::parse_html(&text);
         let (content, truncated) = truncate_text(&md, 100_000);
         Ok(ToolOutput {
             content,
