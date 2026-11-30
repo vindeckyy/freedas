@@ -97,7 +97,9 @@ pub(crate) struct FooterState {
     pub trust_prompt: bool,
     pub cwd_mismatch: bool,
     pub login_picker: bool,
+    pub login_picker_method: bool,
     pub sessions_picker: bool,
+    pub sessions_fork: bool,
     pub backtrack: bool,
     pub shortcuts: bool,
     pub help: bool,
@@ -111,6 +113,7 @@ pub(crate) struct FooterState {
     pub running: bool,
     pub queued: usize,
     pub picker: bool,
+    pub picker_models: bool,
     pub slash: bool,
     pub file: bool,
     pub quit_armed: bool,
@@ -129,9 +132,17 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
     } else if s.cwd_mismatch {
         "Up/Down move · Enter confirm · Esc cancel".to_string()
     } else if s.login_picker {
-        "Type to filter · Up/Down move · Enter select · Esc cancel".to_string()
+        if s.login_picker_method {
+            "Up/Down move · Enter sign in · 1-9 quick select · Esc back".to_string()
+        } else {
+            "Type to filter · Up/Down move · Enter select · Esc cancel".to_string()
+        }
     } else if s.sessions_picker {
-        "Enter resume · Tab scope · Ctrl+O archived · Ctrl+T preview · Esc close".to_string()
+        if s.sessions_fork {
+            "Enter fork · Tab scope · Ctrl+O archived · Ctrl+T preview · Esc close".to_string()
+        } else {
+            "Enter resume · Tab scope · Ctrl+O archived · Ctrl+T preview · Esc close".to_string()
+        }
     } else if s.backtrack {
         "Up/Down select · Enter confirm · Esc cancel".to_string()
     } else if s.help || s.diff_view {
@@ -139,11 +150,15 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
     } else if s.shortcuts {
         "Esc close · PgUp/PgDn scroll".to_string()
     } else if s.picker {
-        "Up/Down move · type to filter · Enter select · Esc close".to_string()
+        if s.picker_models {
+            "Up/Down move · Tab reasoning · Enter apply · Esc close".to_string()
+        } else {
+            "Up/Down move · type to filter · Enter select · Esc close".to_string()
+        }
     } else if s.slash || s.file {
         "Up/Down move · Tab/Enter complete · Esc dismiss".to_string()
     } else if s.transcript_find {
-        "Enter/n/N jump match · Up/Down move · Esc close".to_string()
+        "Enter jump · Up/Down or Ctrl+N/P step · Esc close".to_string()
     } else if s.search {
         "Type to filter · Ctrl+R/S step · Enter insert · Esc cancel".to_string()
     } else if s.transcript {
@@ -210,6 +225,17 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
+/// Shared permission mode label used across both the status footer and `/status`.
+pub(crate) fn permission_mode_label(auto: bool, manual: bool) -> &'static str {
+    if auto {
+        "auto"
+    } else if manual {
+        "manual"
+    } else {
+        "ask"
+    }
+}
+
 /// Right-aligned footer status: session, collaboration mode, permission mode, sandbox, relay.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn status_right_with_mode(
@@ -223,13 +249,7 @@ pub(crate) fn status_right_with_mode(
     width: u16,
 ) -> String {
     let id = session.map(short_id).unwrap_or_else(|| "new".to_string());
-    let mode = if auto {
-        "auto"
-    } else if manual {
-        "manual"
-    } else {
-        "ask"
-    };
+    let mode = permission_mode_label(auto, manual);
     let collab = if collab_plan { "plan · " } else { "" };
     let ctx = context_pct
         .map(|pct| format!(" · ctx {pct}%"))
@@ -525,11 +545,13 @@ pub(crate) fn draw_search(
     if inner.height == 0 {
         return;
     }
-    let preview_h: u16 = if inner.height >= 8 { 4 } else { 0 };
-    let [input_area, list_area, preview_area] = Layout::vertical([
+    let footer_h: u16 = if inner.height >= 2 { 1 } else { 0 };
+    let preview_h: u16 = if inner.height >= 9 { 4 } else { 0 };
+    let [input_area, list_area, preview_area, footer_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(preview_h),
+        Constraint::Length(footer_h),
     ])
     .areas(inner);
     let keep = input_area.width.saturating_sub(4).max(1) as usize;
@@ -567,6 +589,13 @@ pub(crate) fn draw_search(
                 pinner,
             );
         }
+    }
+    if footer_h > 0 {
+        let hint = truncate(
+            "Type to filter · Up/Down or Ctrl+R/S step · Enter insert · Esc cancel",
+            footer_area.width as usize,
+        );
+        f.render_widget(Paragraph::new(hint).style(style::dim()), footer_area);
     }
 }
 
@@ -647,12 +676,28 @@ pub(crate) fn draw_transcript_overlay(
     area: Rect,
     lines: &[Line<'static>],
     scroll: u16,
-) {
+) -> u16 {
     let block = overlay_block("Transcript");
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
-    draw_pane(f, inner, lines, scroll);
+    if inner.height == 0 || inner.width == 0 {
+        return 0;
+    }
+    if inner.height >= 2 {
+        let [body_area, footer_area] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        draw_pane(f, body_area, lines, scroll);
+        let hint = truncate(
+            "Esc/Ctrl+T close · PgUp/PgDn scroll · Home/End jump",
+            footer_area.width as usize,
+        );
+        f.render_widget(Paragraph::new(hint).style(style::dim()), footer_area);
+        (lines.len().min(u16::MAX as usize) as u16).saturating_sub(body_area.height)
+    } else {
+        draw_pane(f, inner, lines, scroll);
+        (lines.len().min(u16::MAX as usize) as u16).saturating_sub(inner.height)
+    }
 }
 
 /// Scrollable colored diff viewer for `/diff`. Wraps long lines and adds syntax emphasis.
@@ -662,10 +707,30 @@ pub(crate) fn draw_diff_overlay(f: &mut Frame, area: Rect, lines: &[String], scr
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
-    let width = inner.width.max(1) as usize;
+    if inner.height == 0 || inner.width == 0 {
+        return 0;
+    }
+    let (body_area, footer_area) = if inner.height >= 2 {
+        let [body, footer] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        (body, Some(footer))
+    } else {
+        (inner, None)
+    };
+    let width = body_area.width.max(1) as usize;
     let styled = crate::diff_render::render_diff(lines, width);
-    let max = (styled.len().min(u16::MAX as usize) as u16).saturating_sub(inner.height);
-    f.render_widget(Paragraph::new(styled).scroll((scroll.min(max), 0)), inner);
+    let max = (styled.len().min(u16::MAX as usize) as u16).saturating_sub(body_area.height);
+    f.render_widget(
+        Paragraph::new(styled).scroll((scroll.min(max), 0)),
+        body_area,
+    );
+    if let Some(footer) = footer_area {
+        let hint = truncate(
+            "Esc/q close · Up/Down/j/k/PgUp/PgDn scroll · g/G jump",
+            footer.width as usize,
+        );
+        f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
+    }
     max
 }
 
@@ -684,8 +749,13 @@ pub(crate) fn draw_transcript_find(
     if inner.height == 0 {
         return;
     }
-    let [input_area, list_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let footer_h: u16 = if inner.height >= 2 { 1 } else { 0 };
+    let [input_area, list_area, footer_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(footer_h),
+    ])
+    .areas(inner);
     let keep = input_area.width.saturating_sub(4).max(1) as usize;
     let shown: String = query
         .chars()
@@ -712,6 +782,13 @@ pub(crate) fn draw_transcript_find(
     ]);
     f.render_widget(Paragraph::new(input), input_area);
     draw_rows_highlighted(f, list_area, lines, selected, query);
+    if footer_h > 0 {
+        let hint = truncate(
+            "Enter jump · Up/Down or Ctrl+N/P step · Esc close",
+            footer_area.width as usize,
+        );
+        f.render_widget(Paragraph::new(hint).style(style::dim()), footer_area);
+    }
 }
 
 #[cfg(test)]
@@ -854,14 +931,31 @@ pub(crate) fn draw_help(f: &mut Frame, area: Rect, lines: &[String], scroll: u16
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return 0;
+    }
+    let (body_area, footer_area) = if inner.height >= 2 {
+        let [body, footer] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        (body, Some(footer))
+    } else {
+        (inner, None)
+    };
     // Pre-wrap so the scroll limit counts the rows actually painted.
     let text: Vec<Line> = lines
         .iter()
-        .flat_map(|line| wrap(line, inner.width.max(1) as usize))
+        .flat_map(|line| wrap(line, body_area.width.max(1) as usize))
         .map(Line::raw)
         .collect();
-    let max = (text.len().min(u16::MAX as usize) as u16).saturating_sub(inner.height);
-    f.render_widget(Paragraph::new(text).scroll((scroll.min(max), 0)), inner);
+    let max = (text.len().min(u16::MAX as usize) as u16).saturating_sub(body_area.height);
+    f.render_widget(Paragraph::new(text).scroll((scroll.min(max), 0)), body_area);
+    if let Some(footer) = footer_area {
+        let hint = truncate(
+            "Esc/?/q close · Up/Down/PgUp/PgDn scroll · Home/End jump",
+            footer.width as usize,
+        );
+        f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
+    }
     max
 }
 
@@ -895,14 +989,21 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
     let counter_width = (counter.len() as u16).min(inner.width / 4);
     let [search_area, counter_area] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(counter_width)]).areas(top);
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("/ ", style::accent()),
-            Span::raw(panel.query.as_str()),
-            Span::styled(if panel.searching { "▏" } else { "" }, style::accent()),
-        ])),
-        search_area,
-    );
+    if panel.searching || !panel.query.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("/ ", style::accent()),
+                Span::raw(panel.query.as_str()),
+                Span::styled(if panel.searching { "▏" } else { "" }, style::accent()),
+            ])),
+            search_area,
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new("Press / to filter").style(style::dim()),
+            search_area,
+        );
+    }
     f.render_widget(
         Paragraph::new(counter)
             .alignment(Alignment::Right)
@@ -941,32 +1042,41 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
             selected_line = lines.len();
         }
         let editing = panel.editing.as_ref().filter(|(path, _)| path == &row.path);
-        let value = match editing {
-            Some((_, buffer)) => buffer.clone(),
-            None => config_panel::value_text(row),
-        };
         let marker = if is_selected { "▸ " } else { "  " };
-        let label = format!(
-            "{marker}{:<key_width$}  {value}",
-            row.key,
-            key_width = key_width
-        );
-        if let (true, Some(_)) = (is_selected, editing) {
+        if let (true, Some((_, buffer))) = (is_selected, editing) {
             edit_cursor = Some(
                 body.x
                     .saturating_add(2 + key_width as u16 + 2)
                     .saturating_add(panel.edit_cursor_col() as u16)
                     .min(body.x + body.width.saturating_sub(1)),
             );
+            let cur_char = panel.edit_cursor_char();
+            let before: String = buffer.chars().take(cur_char).collect();
+            let after: String = buffer.chars().skip(cur_char).collect();
+            let row_style = Style::default().add_modifier(Modifier::REVERSED);
+            let prefix = format!("{marker}{:<key_width$}  ", row.key, key_width = key_width);
+            lines.push(Line::from(vec![
+                Span::styled(prefix, row_style),
+                Span::styled(before, row_style),
+                Span::styled("▏", style::accent().add_modifier(Modifier::REVERSED)),
+                Span::styled(after, row_style),
+            ]));
+        } else {
+            let value = config_panel::value_text(row);
+            let label = format!(
+                "{marker}{:<key_width$}  {value}",
+                row.key,
+                key_width = key_width
+            );
+            lines.push(Line::styled(
+                label,
+                if is_selected {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                },
+            ));
         }
-        lines.push(Line::styled(
-            label,
-            if is_selected {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            },
-        ));
     }
 
     let height = body.height as usize;
@@ -1001,28 +1111,36 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
         .as_ref()
         .filter(|(_, at)| Instant::now().duration_since(*at) < Duration::from_secs(3))
         .map(|(message, _)| message.as_str());
+    let allowed = rows
+        .get(selected)
+        .and_then(|r| config_panel::allowed_values(&r.path));
     let hint = if let Some(message) = notice {
         message.to_string()
     } else if panel.editing.is_some() {
-        let allowed = rows
-            .get(selected)
-            .and_then(|r| config_panel::allowed_values(&r.path));
         if let Some(vals) = allowed {
-            format!("Values: {} · Enter save · Esc cancel", vals.join("|"))
+            format!(
+                "Tab/Space cycle ({}) · Enter save · Esc cancel",
+                vals.join("|")
+            )
         } else {
             "Left/Right/Home/End move · Enter save · Esc cancel".to_string()
         }
     } else if panel.searching {
-        "Type to filter · Esc back".to_string()
+        "Type to filter · Enter select · Esc clear".to_string()
     } else if rows
         .get(selected)
         .is_some_and(|row| row.kind == config_panel::Kind::ReadOnly)
     {
-        "edit rules in freedas.json · / search · Esc close".to_string()
+        "edit rules in freedas.jsonc · / search · Esc close".to_string()
+    } else if allowed.is_some() {
+        "Left/Right/Space/Tab cycle · Enter edit · / search · Esc close".to_string()
     } else {
         "Enter edit/toggle · / search · Esc close".to_string()
     };
-    f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
+    f.render_widget(
+        Paragraph::new(truncate(&hint, footer.width as usize)).style(style::dim()),
+        footer,
+    );
     max_offset.min(u16::MAX as usize) as u16
 }
 
@@ -1260,5 +1378,108 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("unique_preview_marker"), "{text}");
+    }
+
+    #[test]
+    fn overlay_footers_and_modal_hints_reflect_state_and_bindings() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        assert_eq!(permission_mode_label(false, false), "ask");
+        assert_eq!(permission_mode_label(true, false), "auto");
+        assert_eq!(permission_mode_label(false, true), "manual");
+
+        assert!(
+            footer_hint(&FooterState {
+                sessions_picker: true,
+                sessions_fork: true,
+                ..Default::default()
+            })
+            .contains("Enter fork")
+        );
+        assert!(
+            footer_hint(&FooterState {
+                login_picker: true,
+                login_picker_method: true,
+                ..Default::default()
+            })
+            .contains("1-9 quick select")
+        );
+        assert!(
+            footer_hint(&FooterState {
+                picker: true,
+                picker_models: true,
+                ..Default::default()
+            })
+            .contains("Tab reasoning")
+        );
+        let find_hint = footer_hint(&FooterState {
+            transcript_find: true,
+            ..Default::default()
+        });
+        assert!(find_hint.contains("Ctrl+N/P"), "{find_hint}");
+        assert!(!find_hint.contains("n/N"), "{find_hint}");
+
+        let render = |draw: &mut dyn FnMut(&mut Frame, Rect)| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+            terminal.draw(|f| draw(f, f.area())).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+
+        let help = render(&mut |f, a| {
+            let _ = draw_help(f, a, &["line 1".to_string()], 0);
+        });
+        assert!(help.contains("Esc/?/q close"), "{help}");
+
+        let diff = render(&mut |f, a| {
+            let _ = draw_diff_overlay(f, a, &["+added".to_string()], 0);
+        });
+        assert!(diff.contains("Esc/q close"), "{diff}");
+
+        let tfind = render(&mut |f, a| {
+            draw_transcript_find(f, a, "foo", &["L1: foo".to_string()], 0);
+        });
+        assert!(tfind.contains("Ctrl+N/P"), "{tfind}");
+
+        let hsearch = render(&mut |f, a| {
+            draw_search(f, a, "foo", &["foo bar".to_string()], 0);
+        });
+        assert!(hsearch.contains("Ctrl+R/S step"), "{hsearch}");
+
+        let toverlay = render(&mut |f, a| {
+            let _ = draw_transcript_overlay(f, a, &[Line::raw("hello")], 0);
+        });
+        assert!(toverlay.contains("Esc/Ctrl+T close"), "{toverlay}");
+
+        // Config inactive bar vs active filter & inline edit cursor.
+        let mut panel = config_panel::Panel::new(&freedas_core::config::Config::default());
+        let inactive_cfg = render(&mut |f, a| {
+            let _ = draw_config(f, a, &panel);
+        });
+        assert!(inactive_cfg.contains("Press / to filter"), "{inactive_cfg}");
+        assert!(inactive_cfg.contains("1/59"), "{inactive_cfg}");
+
+        panel.query = "quality_floor".to_string();
+        panel.select(0);
+        let float_cfg = render(&mut |f, a| {
+            let _ = draw_config(f, a, &panel);
+        });
+        assert!(float_cfg.contains("0.8"), "{float_cfg}");
+        assert!(!float_cfg.contains("0.8000000"), "{float_cfg}");
+
+        panel.query.clear();
+        panel.select(0);
+        panel.begin_edit();
+        panel.edit_home();
+        let edit_cfg = render(&mut |f, a| {
+            let _ = draw_config(f, a, &panel);
+        });
+        assert!(edit_cfg.contains("▏freedas/auto"), "{edit_cfg}");
     }
 }

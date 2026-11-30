@@ -37,7 +37,6 @@ pub(crate) struct Panel {
     /// `(config path, edit buffer)` while the inline editor is open.
     pub editing: Option<(String, String)>,
     /// Character index of the cursor inside the active `editing` buffer.
-    #[allow(dead_code)]
     pub edit_cursor: usize,
     /// `(message, shown_at)`; the view drops it after a few seconds.
     pub notice: Option<(String, Instant)>,
@@ -205,6 +204,25 @@ pub(crate) fn value_text(row: &Row) -> String {
     }
 }
 
+/// Format JSON numbers cleanly, trimming `f32`-to-`f64` cast precision noise
+/// such as `0.800000011920929` back to `0.8`.
+pub(crate) fn format_number(n: &serde_json::Number) -> String {
+    if n.is_u64() || n.is_i64() {
+        return n.to_string();
+    }
+    if let Some(f) = n.as_f64() {
+        let f32_val = f as f32;
+        if f.is_finite() && f64::from(f32_val) == f && f.fract() != 0.0 {
+            let short = f32_val.to_string();
+            let raw = n.to_string();
+            if short.len() + 2 < raw.len() {
+                return short;
+            }
+        }
+    }
+    n.to_string()
+}
+
 /// Prefill for the inline editor, without the display-only placeholder.
 pub(crate) fn edit_text(row: &Row) -> String {
     match &row.value {
@@ -216,12 +234,12 @@ pub(crate) fn edit_text(row: &Row) -> String {
             .map(|item| item.as_str().unwrap_or_default().to_string())
             .collect::<Vec<_>>()
             .join(", "),
+        Value::Number(n) => format_number(n),
         other => other.to_string(),
     }
 }
 
 /// Known discrete values for enum-like string settings, in cycle order.
-#[allow(dead_code)]
 pub(crate) fn allowed_values(path: &str) -> Option<&'static [&'static str]> {
     match path {
         "permission_mode" => Some(&["auto", "ask", "bypass"]),
@@ -234,12 +252,28 @@ pub(crate) fn allowed_values(path: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Step to the next (or previous) value in [`allowed_values`] for `path`.
+pub(crate) fn cycle_allowed_value(path: &str, current: &str, back: bool) -> Option<&'static str> {
+    let vals = allowed_values(path)?;
+    if vals.is_empty() {
+        return None;
+    }
+    let normalized = current.trim().to_ascii_lowercase();
+    let idx = vals.iter().position(|v| *v == normalized);
+    let next = match (idx, back) {
+        (Some(i), false) => (i + 1) % vals.len(),
+        (Some(i), true) => (i + vals.len() - 1) % vals.len(),
+        (None, false) => 0,
+        (None, true) => vals.len() - 1,
+    };
+    Some(vals[next])
+}
+
 /// Parse and normalize an edited buffer string into a config JSON value.
-#[allow(dead_code)]
 pub(crate) fn parse_edit_value(row: &Row, raw: &str) -> Result<Value, String> {
     let text = raw.trim();
     match row.kind {
-        Kind::ReadOnly => Err("read-only setting; edit freedas.json directly".to_string()),
+        Kind::ReadOnly => Err("read-only setting; edit freedas.jsonc directly".to_string()),
         Kind::Bool => match text.to_ascii_lowercase().as_str() {
             "on" | "true" | "1" | "yes" => Ok(json!(true)),
             "off" | "false" | "0" | "no" => Ok(json!(false)),
@@ -579,8 +613,22 @@ impl Panel {
         self.edit_cursor = pos;
     }
 
+    /// Replace the inline edit buffer and move `edit_cursor` to the end.
+    pub(crate) fn set_edit_text(&mut self, next: &str) {
+        if let Some((_, buf)) = &mut self.editing {
+            *buf = next.to_string();
+            self.edit_cursor = buf.chars().count();
+        }
+    }
+
+    /// Character index of the active `edit_cursor` clamped to the buffer.
+    pub(crate) fn edit_cursor_char(&self) -> usize {
+        self.editing
+            .as_ref()
+            .map_or(0, |(_, buf)| self.edit_cursor.min(buf.chars().count()))
+    }
+
     /// Terminal display column width of the edit buffer prefix before `edit_cursor`.
-    #[allow(dead_code)]
     pub(crate) fn edit_cursor_col(&self) -> usize {
         let Some((_, buf)) = &self.editing else {
             return 0;
@@ -1067,5 +1115,38 @@ mod tests {
             original
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn formats_f32_cleanly_and_cycles_allowed_values() {
+        let rows = flatten(&Config::default());
+        let quality = rows
+            .iter()
+            .find(|r| r.path == "router.quality_floor")
+            .unwrap();
+        assert_eq!(value_text(quality), "0.8");
+
+        assert_eq!(cycle_allowed_value("theme", "", false), Some("dark"));
+        assert_eq!(cycle_allowed_value("theme", "dark", false), Some("light"));
+        assert_eq!(cycle_allowed_value("theme", "dark", true), Some("mono"));
+        assert_eq!(
+            cycle_allowed_value("sandbox.policy", "workspace-write", false),
+            Some("read-only")
+        );
+        assert_eq!(
+            cycle_allowed_value("permission_mode", "ask", true),
+            Some("auto")
+        );
+        assert_eq!(cycle_allowed_value("model", "freedas/auto", false), None);
+
+        let readonly = Row {
+            category: "permissions",
+            key: "bash git push".into(),
+            path: String::new(),
+            value: json!("ask"),
+            kind: Kind::ReadOnly,
+        };
+        let err = parse_edit_value(&readonly, "allow").unwrap_err();
+        assert!(err.contains("freedas.jsonc"), "{err}");
     }
 }

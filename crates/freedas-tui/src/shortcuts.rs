@@ -450,14 +450,22 @@ pub(crate) fn draw_shortcuts(f: &mut Frame, area: Rect, scroll: u16, vim_enabled
         return 0;
     }
 
-    let columns = build_columns(area.width, inner.width, vim_enabled);
+    let (body_area, footer_area) = if inner.height >= 2 {
+        let [body, footer] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        (body, Some(footer))
+    } else {
+        (inner, None)
+    };
+
+    let columns = build_columns(area.width, body_area.width, vim_enabled);
     let max_rows = columns.iter().map(Vec::len).max().unwrap_or(0);
-    let max_scroll = (max_rows.min(u16::MAX as usize) as u16).saturating_sub(inner.height);
+    let max_scroll = (max_rows.min(u16::MAX as usize) as u16).saturating_sub(body_area.height);
     let offset = scroll.min(max_scroll);
 
     let block = if max_scroll > 0 && area.width >= 28 {
         let top = offset + 1;
-        let bot = (offset + inner.height).min(max_rows as u16);
+        let bot = (offset + body_area.height).min(max_rows as u16);
         block.title_bottom(
             Line::styled(format!(" {top}-{bot} / {max_rows} "), style::dim()).right_aligned(),
         )
@@ -470,31 +478,38 @@ pub(crate) fn draw_shortcuts(f: &mut Frame, area: Rect, scroll: u16, vim_enabled
     if cols == 1 {
         f.render_widget(
             Paragraph::new(columns.into_iter().next().unwrap_or_default()).scroll((offset, 0)),
-            inner,
+            body_area,
         );
-        return max_scroll;
+    } else {
+        let gap = 2u16;
+        let total_gap = gap * (cols as u16 - 1);
+        let base_w = body_area.width.saturating_sub(total_gap) / cols as u16;
+        let mut constraints = Vec::with_capacity(cols * 2 - 1);
+        for idx in 0..cols {
+            if idx > 0 {
+                constraints.push(Constraint::Length(gap));
+            }
+            if idx + 1 == cols {
+                constraints.push(Constraint::Min(base_w));
+            } else {
+                constraints.push(Constraint::Length(base_w));
+            }
+        }
+        let rects = Layout::horizontal(constraints).split(body_area);
+        for (idx, col_lines) in columns.into_iter().enumerate() {
+            let rect = rects[idx * 2];
+            if rect.width > 0 {
+                f.render_widget(Paragraph::new(col_lines).scroll((offset, 0)), rect);
+            }
+        }
     }
 
-    let gap = 2u16;
-    let total_gap = gap * (cols as u16 - 1);
-    let base_w = inner.width.saturating_sub(total_gap) / cols as u16;
-    let mut constraints = Vec::with_capacity(cols * 2 - 1);
-    for idx in 0..cols {
-        if idx > 0 {
-            constraints.push(Constraint::Length(gap));
-        }
-        if idx + 1 == cols {
-            constraints.push(Constraint::Min(base_w));
-        } else {
-            constraints.push(Constraint::Length(base_w));
-        }
-    }
-    let rects = Layout::horizontal(constraints).split(inner);
-    for (idx, col_lines) in columns.into_iter().enumerate() {
-        let rect = rects[idx * 2];
-        if rect.width > 0 {
-            f.render_widget(Paragraph::new(col_lines).scroll((offset, 0)), rect);
-        }
+    if let Some(footer) = footer_area {
+        let hint = crate::approval::truncate_display(
+            "Esc/?/q close · Up/Down/PgUp/PgDn scroll · Home/End jump",
+            footer.width as usize,
+        );
+        f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
     }
 
     max_scroll
@@ -557,6 +572,7 @@ mod tests {
         for (width, height) in [(60, 70), (90, 40), (130, 30)] {
             let (text, max_scroll) = render_to_string(width, height, 0, false);
             assert_eq!(max_scroll, 0, "expected full fit at {width}x{height}");
+            assert!(text.contains("Esc/?/q close"), "{text}");
             for expected in [
                 "Shortcuts",
                 "? (empty) / F1",

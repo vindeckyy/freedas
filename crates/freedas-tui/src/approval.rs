@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::composer::wrap;
+use crate::composer::wrap_words;
 use crate::style;
 use crate::view::centered;
 
@@ -281,8 +281,15 @@ impl TextField {
     /// Slice of text visible inside `max_width` cells and the cursor's display
     /// column relative to the start of that slice.
     pub(crate) fn visible_slice(&self, max_width: usize) -> (String, usize) {
+        let (before, after, col) = self.visible_parts(max_width);
+        (format!("{before}{after}"), col)
+    }
+
+    /// Visible text split around the cursor (`before`, `after`, `cursor_col`)
+    /// so inline cursor indicators track left/right cursor edits.
+    pub(crate) fn visible_parts(&self, max_width: usize) -> (String, String, usize) {
         if max_width == 0 {
-            return (String::new(), 0);
+            return (String::new(), String::new(), 0);
         }
         let chars: Vec<char> = self.text.chars().collect();
         let cur = self.cursor.min(chars.len());
@@ -292,7 +299,9 @@ impl TextField {
             .sum();
         let total_w: usize = chars.iter().map(|c| c.width().unwrap_or(1).max(1)).sum();
         if total_w <= max_width {
-            return (self.text.clone(), prefix_w);
+            let before: String = chars[..cur].iter().collect();
+            let after: String = chars[cur..].iter().collect();
+            return (before, after, prefix_w);
         }
         let start_target = prefix_w.saturating_sub(max_width.saturating_sub(1));
         let mut skipped_w = 0usize;
@@ -301,18 +310,23 @@ impl TextField {
             skipped_w += chars[start_idx].width().unwrap_or(1).max(1);
             start_idx += 1;
         }
-        let mut out = String::new();
+        let mut before = String::new();
+        let mut after = String::new();
         let mut used = 0usize;
-        for &ch in &chars[start_idx..] {
+        for (offset, &ch) in chars[start_idx..].iter().enumerate() {
             let w = ch.width().unwrap_or(1).max(1);
             if used + w > max_width {
                 break;
             }
-            out.push(ch);
+            if start_idx + offset < cur {
+                before.push(ch);
+            } else {
+                after.push(ch);
+            }
             used += w;
         }
         let cursor_col = prefix_w.saturating_sub(skipped_w).min(max_width);
-        (out, cursor_col)
+        (before, after, cursor_col)
     }
 }
 
@@ -429,11 +443,10 @@ impl QuestionState {
                 let chosen = self.prompt.options[self.highlighted.min(len - 1)]
                     .label
                     .clone();
-                let extra = (!self.input.text.trim().is_empty())
-                    .then(|| self.input.text.trim().to_string());
+                self.input.clear();
                 return Some(QuestionReply::Answered(QuestionResponse {
                     selected: vec![chosen],
-                    text: extra,
+                    text: None,
                     declined: false,
                 }));
             }
@@ -840,7 +853,9 @@ impl ApprovalState {
     pub(crate) fn footer_hint(&self) -> &'static str {
         match self {
             Self::Permission(req) => {
-                if req.can_allow_prefix() {
+                if !req.can_remember() {
+                    "a/1 allow once · d/4/Esc deny"
+                } else if req.can_allow_prefix() {
                     "a/1 allow once · A/2 always · p/3 allow prefix · d/4/Esc deny"
                 } else {
                     "a/1 allow once · A/2 always · d/4/Esc deny"
@@ -1073,7 +1088,10 @@ fn summarize_resolution(req: &ApprovalRequest, resp: &ApprovalResponse) -> Resol
                         .then(|| (p.action.clone(), p.resource.clone())),
                 },
                 ApprovalDecision::AllowPrefix(prefix) => ResolvedSummary {
-                    summary: format!("allowed prefix ({}): {action}", prefix.join(" ")),
+                    summary: format!(
+                        "allowed prefix: {action} ({})",
+                        sanitize_text(&prefix.join(" "))
+                    ),
                     cancel_run: false,
                     rejected: false,
                     remember: None,
@@ -1147,6 +1165,56 @@ fn preview_row(row: &str) -> Line<'static> {
     Line::styled(row.to_string(), s)
 }
 
+fn danger_warning_box(reason: &str, box_width: usize) -> Vec<Line<'static>> {
+    let safe_reason = sanitize_text(reason);
+    if box_width < 8 {
+        let mut out = vec![Line::styled(
+            "DANGER WARNING",
+            style::error().add_modifier(Modifier::BOLD),
+        )];
+        for row in wrap_words(&safe_reason, box_width.max(1)) {
+            out.push(Line::styled(
+                row,
+                style::warning().add_modifier(Modifier::BOLD),
+            ));
+        }
+        return out;
+    }
+
+    let inner_w = box_width - 4;
+    let top = if box_width >= 20 {
+        format!("┌─ DANGER WARNING {}┐", "─".repeat(box_width - 19))
+    } else {
+        format!("┌{}┐", "─".repeat(box_width - 2))
+    };
+    let mut out = vec![Line::styled(
+        top,
+        style::error().add_modifier(Modifier::BOLD),
+    )];
+
+    let mut push_box_rows = |text: &str, row_style: ratatui::style::Style| {
+        for row in wrap_words(text, inner_w) {
+            let used = UnicodeWidthStr::width(row.as_str());
+            let pad = " ".repeat(inner_w.saturating_sub(used));
+            out.push(Line::from(vec![
+                Span::styled("│ ", style::error()),
+                Span::styled(row, row_style),
+                Span::styled(format!("{pad} │"), style::error()),
+            ]));
+        }
+    };
+    push_box_rows(&safe_reason, style::warning().add_modifier(Modifier::BOLD));
+    push_box_rows(
+        "Permanent always-allow is disabled for destructive commands.",
+        style::dim(),
+    );
+    out.push(Line::styled(
+        format!("└{}┘", "─".repeat(box_width - 2)),
+        style::error(),
+    ));
+    out
+}
+
 fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
     if area.width < 4 || area.height < 4 {
         return;
@@ -1172,29 +1240,11 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if let Some(reason) = req.danger_reason.as_deref() {
-        let safe_reason = sanitize_text(reason);
-        lines.push(Line::styled(
-            "┌─ DANGER WARNING ─────────────────────────────".to_string(),
-            style::error().add_modifier(Modifier::BOLD),
-        ));
-        for row in wrap(&safe_reason, content_width.saturating_sub(4).max(1)) {
-            lines.push(Line::from(vec![
-                Span::styled("│ ", style::error()),
-                Span::styled(row, style::warning().add_modifier(Modifier::BOLD)),
-            ]));
-        }
-        lines.push(Line::styled(
-            "│ Permanent always-allow is disabled for destructive commands.".to_string(),
-            style::dim(),
-        ));
-        lines.push(Line::styled(
-            "└──────────────────────────────────────────────".to_string(),
-            style::error(),
-        ));
+        lines.extend(danger_warning_box(reason, content_width));
         lines.push(Line::raw(""));
     }
 
-    for row in wrap(&format!("{action}: {resource}"), content_width) {
+    for row in wrap_words(&format!("{action}: {resource}"), content_width) {
         lines.push(Line::styled(row, style::bold()));
     }
 
@@ -1207,13 +1257,13 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         const TAIL: usize = 5;
         if rows.len() <= HEAD + TAIL + 1 {
             for row in &rows {
-                for wrapped in wrap(row, content_width) {
+                for wrapped in wrap_words(row, content_width) {
                     lines.push(preview_row(&wrapped));
                 }
             }
         } else {
             for row in &rows[..HEAD] {
-                for wrapped in wrap(row, content_width) {
+                for wrapped in wrap_words(row, content_width) {
                     lines.push(preview_row(&wrapped));
                 }
             }
@@ -1229,7 +1279,7 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
                 style::warning(),
             ));
             for row in &rows[rows.len() - TAIL..] {
-                for wrapped in wrap(row, content_width) {
+                for wrapped in wrap_words(row, content_width) {
                     lines.push(preview_row(&wrapped));
                 }
             }
@@ -1245,7 +1295,7 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
     if let Some(prefix) = req.suggested_prefix.as_ref().filter(|p| !p.is_empty()) {
         lines.push(Line::raw(""));
         let prefix_str = sanitize_text(&prefix.join(" "));
-        for row in wrap(&format!("Safe prefix: {prefix_str}"), content_width) {
+        for row in wrap_words(&format!("Safe prefix: {prefix_str}"), content_width) {
             lines.push(Line::styled(row, style::accent()));
         }
     }
@@ -1309,7 +1359,9 @@ fn draw_permission_modal(f: &mut Frame, area: Rect, req: &PermissionRequest) {
         }
     }
 
-    let key_hint = if req.can_allow_prefix() {
+    let key_hint = if !req.can_remember() {
+        "1 allow once · 4/Esc deny"
+    } else if req.can_allow_prefix() {
         "1 allow once · 2 always · 3 allow prefix · 4/Esc deny"
     } else {
         "1 allow once · 2 always · 4/Esc deny"
@@ -1390,7 +1442,7 @@ fn draw_question_modal(f: &mut Frame, area: Rect, state: &QuestionState) {
 
     let mut body: Vec<Line<'static>> = Vec::new();
     let q = sanitize_text(&state.prompt.question);
-    for row in wrap(&q, content_w) {
+    for row in wrap_words(&q, content_w) {
         body.push(Line::styled(row, style::bold()));
     }
     body.push(Line::raw(""));
@@ -1443,7 +1495,7 @@ fn draw_question_modal(f: &mut Frame, area: Rect, state: &QuestionState) {
             "[f/Tab] Custom answer: "
         };
         let avail = content_w.saturating_sub(prefix.len()).max(1);
-        let (shown, _) = state.input.visible_slice(avail);
+        let (before, after, _) = state.input.visible_parts(avail);
         body.push(Line::from(vec![
             Span::styled(
                 prefix,
@@ -1453,11 +1505,12 @@ fn draw_question_modal(f: &mut Frame, area: Rect, state: &QuestionState) {
                     style::dim()
                 },
             ),
-            Span::raw(shown),
+            Span::raw(before),
             Span::styled(
                 if state.freeform_active { "▏" } else { "" },
                 style::accent(),
             ),
+            Span::raw(after),
         ]));
         Some((row_idx, prefix.len()))
     } else {
@@ -1553,14 +1606,14 @@ fn draw_elicitation_modal(f: &mut Frame, area: Rect, state: &ElicitationState) {
         ),
     ]));
     lines.push(Line::raw(""));
-    for row in wrap(&sanitize_text(message), content_w) {
+    for row in wrap_words(&sanitize_text(message), content_w) {
         lines.push(Line::styled(row, style::bold()));
     }
 
     if let Some(url) = url_opt {
         lines.push(Line::raw(""));
         lines.push(Line::styled("Verification URL:", style::dim()));
-        for row in wrap(&sanitize_text(url), content_w) {
+        for row in wrap_words(&sanitize_text(url), content_w) {
             lines.push(Line::styled(row, style::accent()));
         }
         if let Some(eid) = id_opt.filter(|s| !s.is_empty()) {
@@ -1577,11 +1630,12 @@ fn draw_elicitation_modal(f: &mut Frame, area: Rect, state: &ElicitationState) {
         lines.push(Line::styled("Raw JSON object:", style::accent()));
         let row_idx = lines.len();
         let avail = content_w.saturating_sub(2).max(1);
-        let (shown, col) = state.raw_input.visible_slice(avail);
+        let (before, after, col) = state.raw_input.visible_parts(avail);
         lines.push(Line::from(vec![
             Span::styled("> ", style::accent()),
-            Span::raw(shown),
+            Span::raw(before),
             Span::styled("▏", style::accent()),
+            Span::raw(after),
         ]));
         cursor_target = Some((row_idx, 2 + col));
     } else if !state.fields.is_empty() {
@@ -1600,7 +1654,7 @@ fn draw_elicitation_modal(f: &mut Frame, area: Rect, state: &ElicitationState) {
                     format!(": {}", sanitize_text(&field.description))
                 }
             );
-            for row in wrap(&header, content_w) {
+            for row in wrap_words(&header, content_w) {
                 lines.push(Line::styled(
                     row,
                     if focused {
@@ -1625,7 +1679,7 @@ fn draw_elicitation_modal(f: &mut Frame, area: Rect, state: &ElicitationState) {
                 "    "
             };
             let avail = content_w.saturating_sub(prefix.len()).max(1);
-            let (shown, col) = field.input.visible_slice(avail);
+            let (before, after, col) = field.input.visible_parts(avail);
             let value_style = if focused && state.editing {
                 style::bold()
             } else if focused {
@@ -1633,32 +1687,24 @@ fn draw_elicitation_modal(f: &mut Frame, area: Rect, state: &ElicitationState) {
             } else {
                 ratatui::style::Style::default()
             };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    prefix,
-                    if focused {
-                        style::accent()
-                    } else {
-                        style::dim()
-                    },
-                ),
-                Span::styled(
-                    if shown.is_empty() && !(focused && state.editing) {
-                        "(empty)".to_string()
-                    } else {
-                        shown
-                    },
-                    if field.input.text.is_empty() && !(focused && state.editing) {
-                        style::dim()
-                    } else {
-                        value_style
-                    },
-                ),
-                Span::styled(
-                    if focused && state.editing { "▏" } else { "" },
-                    style::accent(),
-                ),
-            ]));
+            let mut row_spans = vec![Span::styled(
+                prefix,
+                if focused {
+                    style::accent()
+                } else {
+                    style::dim()
+                },
+            )];
+            if field.input.text.is_empty() && !(focused && state.editing) {
+                row_spans.push(Span::styled("(empty)".to_string(), style::dim()));
+            } else if focused && state.editing {
+                row_spans.push(Span::styled(before, value_style));
+                row_spans.push(Span::styled("▏", style::accent()));
+                row_spans.push(Span::styled(after, value_style));
+            } else {
+                row_spans.push(Span::styled(format!("{before}{after}"), value_style));
+            }
+            lines.push(Line::from(row_spans));
             if focused && state.editing {
                 cursor_target = Some((row_idx, prefix.len() + col));
             }
@@ -2059,5 +2105,92 @@ mod tests {
                 declined: false,
             })
         );
+    }
+
+    #[test]
+    fn question_option_enter_clears_and_ignores_stale_freeform_buffer() {
+        let (approver, rx) = channel_approver();
+        let prompt = QuestionPrompt {
+            question: "Deploy target?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Staging".into(),
+                    description: String::new(),
+                },
+                QuestionOption {
+                    label: "Production".into(),
+                    description: String::new(),
+                },
+            ],
+            allow_freeform: true,
+        };
+        let handle = std::thread::spawn(move || approver.ask_question(&prompt));
+        let mut modal = ApprovalModal::new();
+        modal.enqueue(rx.recv().unwrap());
+
+        // Enter freeform, type text, switch back to options with Tab, pick option 2.
+        modal.handle_key(key(KeyCode::Char('f')));
+        for c in "canary".chars() {
+            modal.handle_key(key(KeyCode::Char(c)));
+        }
+        modal.handle_key(key(KeyCode::Tab));
+        modal.handle_key(key(KeyCode::Char('j')));
+        modal.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            handle.join().unwrap(),
+            QuestionReply::Answered(QuestionResponse {
+                selected: vec!["Production".into()],
+                text: None,
+                declined: false,
+            })
+        );
+    }
+
+    #[test]
+    fn dangerous_permission_omits_always_hint_and_draws_right_border_on_warning_box() {
+        let (approver, rx) = channel_approver();
+        let handle = std::thread::spawn(move || {
+            let req = PermissionRequest::new("bash", "rm -rf /tmp/something", None);
+            approver.ask_permission(&req)
+        });
+        let mut modal = ApprovalModal::new();
+        let t0 = Instant::now();
+        modal.enqueue_at(rx.recv().unwrap(), t0);
+
+        let hint = modal.footer_hint().unwrap();
+        assert!(!hint.contains("always"), "{hint}");
+
+        let rows = render_rows(&modal, 90, 24);
+        let text = rows.join("\n");
+        assert!(!text.contains("2 always"), "{text}");
+        let top_warn = rows.iter().find(|r| r.contains("DANGER WARNING")).unwrap();
+        let bot_warn = rows.iter().find(|r| r.contains("└──────")).unwrap();
+        assert!(top_warn.contains('┐'), "{top_warn}");
+        assert!(bot_warn.contains('┘'), "{bot_warn}");
+
+        modal.handle_key_at(key(KeyCode::Char('4')), t0 + Duration::from_millis(350));
+        assert_eq!(handle.join().unwrap(), ApprovalDecision::Reject);
+    }
+
+    #[test]
+    fn allow_prefix_summary_formats_action_then_prefix_in_parens() {
+        let (approver, rx) = channel_approver();
+        let handle = std::thread::spawn(move || {
+            let req = PermissionRequest::new("bash", "cargo test --all", None);
+            approver.ask_permission(&req)
+        });
+        let mut modal = ApprovalModal::new();
+        let t0 = Instant::now();
+        modal.enqueue_at(rx.recv().unwrap(), t0);
+
+        let res = modal.handle_key_at(key(KeyCode::Char('p')), t0 + Duration::from_millis(350));
+        assert_eq!(
+            res.outcome.unwrap().summary,
+            "allowed prefix: bash (cargo test)"
+        );
+        assert!(matches!(
+            handle.join().unwrap(),
+            ApprovalDecision::AllowPrefix(_)
+        ));
     }
 }

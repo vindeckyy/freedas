@@ -18,7 +18,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use crate::approval::{TextField, sanitize_text, truncate_display};
-use crate::composer::wrap;
+use crate::composer::wrap_words;
 use crate::style;
 use crate::view::centered;
 
@@ -399,7 +399,7 @@ impl TrustPromptState {
 
         if self.cwd != self.trust_target {
             lines.push(Line::raw(""));
-            for row in wrap(
+            for row in wrap_words(
                 "Note: this directory is inside a repository; trust applies to the repository root:",
                 content_w,
             ) {
@@ -412,7 +412,7 @@ impl TrustPromptState {
         }
 
         lines.push(Line::raw(""));
-        for row in wrap(
+        for row in wrap_words(
             "Project config (.freedas/), project MCP servers, hooks, and instruction files in this directory can configure tools or execute local commands. Trust this directory only if you created or reviewed these files.",
             content_w,
         ) {
@@ -443,14 +443,14 @@ impl TrustPromptState {
                     style::bold()
                 },
             )]));
-            for drow in wrap(detail, content_w.saturating_sub(4).max(1)) {
+            for drow in wrap_words(detail, content_w.saturating_sub(4).max(1)) {
                 lines.push(Line::styled(format!("    {drow}"), style::dim()));
             }
         }
 
         if let Some(err) = &self.error {
             lines.push(Line::raw(""));
-            for row in wrap(&sanitize_text(err), content_w) {
+            for row in wrap_words(&sanitize_text(err), content_w) {
                 lines.push(Line::styled(row, style::error()));
             }
         }
@@ -588,7 +588,7 @@ impl CwdMismatchState {
         let cur_trunc = center_truncate_path(&cur_cwd_raw, content_w.saturating_sub(32).max(16));
 
         let mut lines: Vec<Line<'static>> = Vec::new();
-        for row in wrap(
+        for row in wrap_words(
             &format!(
                 "Session `{title_clean}` ({}) was recorded in another directory while {verb}. Choose which working directory to use:",
                 truncate_display(&sanitize_text(&self.session_id), 20)
@@ -913,11 +913,11 @@ impl LoginPickerState {
             return;
         }
         let width = 84u16.min(area.width);
-        let height = 18u16.min(area.height);
-        let rect = centered(area, width, height);
 
         match &self.step {
             LoginStep::SelectProvider => {
+                let height = 18u16.min(area.height);
+                let rect = centered(area, width, height);
                 let block = Block::new()
                     .borders(Borders::ALL)
                     .title(" Sign in to provider ")
@@ -936,12 +936,13 @@ impl LoginPickerState {
                 .areas(inner);
 
                 let avail = input_area.width.saturating_sub(3).max(1) as usize;
-                let (shown, cursor_col) = self.filter.visible_slice(avail);
+                let (before, after, cursor_col) = self.filter.visible_parts(avail);
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled("> ", style::accent()),
-                        Span::raw(shown),
+                        Span::raw(before),
                         Span::styled("▏", style::accent()),
+                        Span::raw(after),
                     ])),
                     input_area,
                 );
@@ -1044,21 +1045,7 @@ impl LoginPickerState {
                 let Some(entry) = self.providers.get(*provider_idx) else {
                     return;
                 };
-                let title = format!(" Sign in: {} ", sanitize_text(&entry.id));
-                let block = Block::new()
-                    .borders(Borders::ALL)
-                    .title(title)
-                    .border_style(style::accent());
-                let inner = block.inner(rect);
-                f.render_widget(Clear, rect);
-                f.render_widget(block, rect);
-                if inner.height < 3 || inner.width == 0 {
-                    return;
-                }
-                let [body_area, footer_area] =
-                    Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-                let content_w = body_area.width as usize;
-
+                let content_w = width.saturating_sub(2).max(1) as usize;
                 let mut lines: Vec<Line<'static>> = Vec::new();
                 if let Some(detail) = &entry.status_detail {
                     lines.push(Line::from(vec![
@@ -1125,6 +1112,23 @@ impl LoginPickerState {
                         ));
                     }
                 }
+
+                let height = (lines.len() as u16 + 4).min(18).min(area.height);
+                let rect = centered(area, width, height);
+                let title = format!(" Sign in: {} ", sanitize_text(&entry.id));
+                let block = Block::new()
+                    .borders(Borders::ALL)
+                    .title(title)
+                    .border_style(style::accent());
+                let inner = block.inner(rect);
+                f.render_widget(Clear, rect);
+                f.render_widget(block, rect);
+                if inner.height < 3 || inner.width == 0 {
+                    return;
+                }
+                let [body_area, footer_area] =
+                    Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+
                 f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body_area);
                 f.render_widget(
                     Paragraph::new(truncate_display(
@@ -1377,6 +1381,53 @@ mod tests {
             picker2.handle_key(key(KeyCode::Esc)),
             Some(LoginPickerAction::Cancel)
         );
+        let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
+    }
+
+    #[test]
+    fn trust_prompt_wraps_words_without_midword_splits() {
+        let paths = temp_paths("trust-wrap");
+        let cfg = Config::default();
+        let state = TrustPromptState::new(&paths, &cfg);
+        let rendered = render_str(78, 22, |f, a| state.draw(f, a));
+        assert!(
+            rendered.contains("files in this directory")
+                && rendered.contains("    untrusted")
+                && rendered.contains("Trust this directory"),
+            "{rendered}"
+        );
+        let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
+    }
+
+    #[test]
+    fn login_picker_tracks_filter_cursor_and_compacts_method_height() {
+        let paths = temp_paths("login-cursor-compact");
+        let mut picker = LoginPickerState::load(&paths.data_dir, None);
+        for c in "open".chars() {
+            picker.handle_key(key(KeyCode::Char(c)));
+        }
+        picker.handle_key(key(KeyCode::Left));
+        picker.handle_key(key(KeyCode::Left));
+        let step1 = render_str(90, 22, |f, a| picker.draw(f, a));
+        assert!(step1.contains("> op▏en"), "{step1}");
+
+        // Transition to SelectMethod for openai and check compact modal box height < 18.
+        picker.handle_key(key(KeyCode::Enter));
+        assert!(matches!(picker.step, LoginStep::SelectMethod { .. }));
+        let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        term.draw(|f| picker.draw(f, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..90).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        let top = rows.iter().position(|r| r.contains('┌')).unwrap();
+        let bot = rows.iter().position(|r| r.contains('└')).unwrap();
+        assert!(
+            bot - top + 1 < 18,
+            "SelectMethod should shrink tightly instead of using fixed 18 rows:\n{}",
+            rows.join("\n")
+        );
+
         let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
     }
 }

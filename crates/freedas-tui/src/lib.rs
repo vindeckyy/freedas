@@ -1791,15 +1791,12 @@ fn slash_arg_rows(
             .map(|t| popup::row(t, t, t))
             .collect(),
         "sandbox" => [
-            "on",
-            "off",
-            "auto",
-            "read-only",
-            "workspace-write",
-            "danger-full-access",
+            ("read-only", "no filesystem writes or network"),
+            ("workspace-write", "write inside workspace only"),
+            ("full-access", "unrestricted access (sandbox off)"),
         ]
         .into_iter()
-        .map(|s| popup::row(s, s, s))
+        .map(|(s, desc)| popup::detailed_row(s, s, desc, s))
         .collect(),
         "sessions" | "resume" | "fork" | "archive" | "unarchive" | "delete" => db
             .list_sessions(project_id, 40)
@@ -1824,6 +1821,316 @@ fn slash_arg_rows(
             .collect(),
         _ => Vec::new(),
     }
+}
+
+#[derive(Debug, Clone)]
+struct RedrawTracker {
+    dirty: bool,
+    last_spinner_step: Option<u128>,
+}
+
+impl Default for RedrawTracker {
+    fn default() -> Self {
+        Self {
+            dirty: true,
+            last_spinner_step: None,
+        }
+    }
+}
+
+impl RedrawTracker {
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn sync_run(&mut self, run_started: Option<Instant>, stream_changed: bool, now: Instant) {
+        if let Some(started) = run_started {
+            let step = now.saturating_duration_since(started).as_millis() / 100;
+            if self.last_spinner_step != Some(step) || stream_changed {
+                self.last_spinner_step = Some(step);
+                self.dirty = true;
+            }
+        } else if self.last_spinner_step.is_some() {
+            self.last_spinner_step = None;
+            self.dirty = true;
+        }
+    }
+
+    fn take_redraw(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+}
+
+fn poll_timeout_for_state(
+    dirty: bool,
+    paste_burst_active: bool,
+    run_active: bool,
+    has_bg_jobs: bool,
+    login_pending: bool,
+    file_index_pending: bool,
+    has_countdown: bool,
+) -> Duration {
+    if dirty {
+        Duration::ZERO
+    } else if paste_burst_active {
+        Duration::from_millis(20)
+    } else if run_active || has_bg_jobs || login_pending || file_index_pending || has_countdown {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(200)
+    }
+}
+
+fn resolve_sandbox_arg(arg: &str, current_policy: &str) -> Result<(String, String), String> {
+    let normalized_current = freedas_core::config::normalize_sandbox_policy(current_policy)
+        .unwrap_or_else(|_| "workspace-write".to_string());
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "on" => {
+            let policy = if normalized_current == "full-access" {
+                "workspace-write".to_string()
+            } else {
+                normalized_current
+            };
+            Ok(("on".to_string(), policy))
+        }
+        "auto" => {
+            let policy = if normalized_current == "full-access" {
+                "workspace-write".to_string()
+            } else {
+                normalized_current
+            };
+            Ok(("auto".to_string(), policy))
+        }
+        "off" => Ok(("off".to_string(), "full-access".to_string())),
+        _ => freedas_core::config::normalize_sandbox_policy(arg)
+            .map(|policy| {
+                let mode = if policy == "full-access" { "off" } else { "on" };
+                (mode.to_string(), policy)
+            })
+            .map_err(|e| e.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionKeyAction {
+    NotHandled,
+    Consumed,
+    ExecuteSlash,
+}
+
+fn requires_inline_arg(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "btw"
+            | "side"
+            | "move"
+            | "cd"
+            | "unarchive"
+            | "quick-plan"
+            | "plan-quick"
+            | "deep-plan"
+            | "plan-deep"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_completion_key<F>(
+    key: crossterm::event::KeyEvent,
+    composer: &mut Composer,
+    slash_items: &[popup::Row],
+    mut arg_rows_for: F,
+    file_items: &[popup::Row],
+    slash_selected: &mut usize,
+    file_selected: &mut usize,
+    slash_arg_navigated: &mut bool,
+    last_completion_draft: &mut String,
+    slash_dismissed: &mut Option<String>,
+    file_dismissed: &mut Option<String>,
+    completion_visible: bool,
+) -> CompletionKeyAction
+where
+    F: FnMut(&str) -> Vec<popup::Row>,
+{
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let draft = composer.text().to_string();
+    if draft != *last_completion_draft {
+        *last_completion_draft = draft.clone();
+        *slash_selected = 0;
+        *file_selected = 0;
+        *slash_arg_navigated = false;
+    }
+    let slash = popup::slash_query(&draft)
+        .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
+        .map(|query| popup::rank(query, slash_items, popup::MENU_ROWS))
+        .filter(|picks| !picks.is_empty());
+    let slash_arg = popup::slash_arg_query(&draft)
+        .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
+        .and_then(|(cmd, arg, start, end)| {
+            let rows = arg_rows_for(cmd);
+            if rows.is_empty() {
+                None
+            } else {
+                let picks = popup::rank(arg, &rows, popup::MENU_ROWS);
+                if picks.is_empty() {
+                    None
+                } else {
+                    Some((arg.to_string(), rows, picks, start, end))
+                }
+            }
+        });
+    let file = popup::at_token(&draft, composer.cursor())
+        .filter(|_| file_dismissed.as_deref() != Some(draft.as_str()))
+        .map(|(_, _, query)| popup::rank(&query, file_items, popup::MENU_ROWS))
+        .filter(|picks| !picks.is_empty());
+
+    if !((slash.is_some() || slash_arg.is_some() || file.is_some()) && completion_visible) {
+        return CompletionKeyAction::NotHandled;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            *slash_dismissed = Some(draft);
+            *file_dismissed = Some(composer.text().to_string());
+            CompletionKeyAction::Consumed
+        }
+        KeyCode::Up if !ctrl && !alt => {
+            if slash.is_some() {
+                *slash_selected = slash_selected.saturating_sub(1);
+            } else if slash_arg.is_some() {
+                *slash_selected = slash_selected.saturating_sub(1);
+                *slash_arg_navigated = true;
+            } else {
+                *file_selected = file_selected.saturating_sub(1);
+            }
+            CompletionKeyAction::Consumed
+        }
+        KeyCode::Down if !ctrl && !alt => {
+            if let Some(picks) = &slash {
+                *slash_selected = (*slash_selected + 1).min(picks.len().saturating_sub(1));
+            } else if let Some((_, _, picks, _, _)) = &slash_arg {
+                *slash_selected = (*slash_selected + 1).min(picks.len().saturating_sub(1));
+                *slash_arg_navigated = true;
+            } else if let Some(picks) = &file {
+                *file_selected = (*file_selected + 1).min(picks.len().saturating_sub(1));
+            }
+            CompletionKeyAction::Consumed
+        }
+        KeyCode::Tab if !ctrl && !alt => {
+            if let Some(picks) = slash {
+                let pick = picks[popup::clamp(&picks, *slash_selected)];
+                composer.set(format!("/{} ", slash_items[pick].value));
+            } else if let Some((arg, rows, picks, start, end)) = slash_arg {
+                let cur_idx = popup::clamp(&picks, *slash_selected);
+                let pick = if picks.len() > 1 && arg == rows[picks[cur_idx]].value {
+                    *slash_selected = (cur_idx + 1) % picks.len();
+                    picks[*slash_selected]
+                } else {
+                    picks[cur_idx]
+                };
+                composer.replace_range(start, end, &rows[pick].value);
+            } else if let Some(picks) = file {
+                let pick = picks[popup::clamp(&picks, *file_selected)];
+                if let Some((start, end, _)) = popup::at_token(&draft, composer.cursor()) {
+                    composer.replace_range(start, end, &format!("@{} ", file_items[pick].value));
+                }
+            }
+            CompletionKeyAction::Consumed
+        }
+        KeyCode::Enter if !ctrl && !alt && !shift => {
+            if let Some(picks) = slash {
+                let pick = picks[popup::clamp(&picks, *slash_selected)];
+                let cmd = &slash_items[pick].value;
+                if requires_inline_arg(cmd) {
+                    composer.set(format!("/{cmd} "));
+                    CompletionKeyAction::Consumed
+                } else {
+                    composer.set(format!("/{cmd}"));
+                    *slash_dismissed = None;
+                    CompletionKeyAction::ExecuteSlash
+                }
+            } else if let Some((arg, rows, picks, start, end)) = slash_arg {
+                if !arg.is_empty() || *slash_arg_navigated {
+                    let pick = picks[popup::clamp(&picks, *slash_selected)];
+                    composer.replace_range(start, end, &rows[pick].value);
+                }
+                *slash_dismissed = None;
+                CompletionKeyAction::ExecuteSlash
+            } else if let Some(picks) = file {
+                let pick = picks[popup::clamp(&picks, *file_selected)];
+                if let Some((start, end, _)) = popup::at_token(&draft, composer.cursor()) {
+                    composer.replace_range(start, end, &format!("@{} ", file_items[pick].value));
+                }
+                CompletionKeyAction::Consumed
+            } else {
+                CompletionKeyAction::NotHandled
+            }
+        }
+        _ => CompletionKeyAction::NotHandled,
+    }
+}
+
+fn should_open_shortcuts_on_question(
+    key: crossterm::event::KeyEvent,
+    composer: &Composer,
+    pending_login: Option<&str>,
+    has_login_prompt: bool,
+    has_login_manual: bool,
+    paste_burst: &paste::PasteBurst,
+    next_event_ready: bool,
+) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    key.code == KeyCode::Char('?')
+        && !ctrl
+        && !alt
+        && composer.is_empty()
+        && pending_login.is_none()
+        && !has_login_prompt
+        && !has_login_manual
+        && !paste_burst.is_active()
+        && !next_event_ready
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_burst_for_key(
+    key: crossterm::event::KeyEvent,
+    vim_normal_active: bool,
+    login_or_sync_pending: bool,
+    more_input_follows: bool,
+    paste_burst: &mut paste::PasteBurst,
+    composer: &mut Composer,
+    large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut Vec<std::path::PathBuf>,
+    transcript: &mut Transcript,
+) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let should_defer_enter = key.code == KeyCode::Enter
+        && !ctrl
+        && !alt
+        && !shift
+        && !login_or_sync_pending
+        && paste_burst.is_active()
+        && !paste_burst.combined_starts_with_slash(composer.text())
+        && more_input_follows;
+    let is_plain_char = matches!(key.code, KeyCode::Char(_)) && !ctrl && !alt && !vim_normal_active;
+    if !is_plain_char
+        && !should_defer_enter
+        && let Some(flushed) = paste_burst.flush()
+    {
+        apply_pasted_text(
+            &flushed,
+            composer,
+            large_pastes,
+            attached_images,
+            transcript,
+        );
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1868,6 +2175,10 @@ fn event_loop(
     let mut large_pastes = paste::LargePasteStore::default();
     let mut attached_images: Vec<std::path::PathBuf> = Vec::new();
     apply_startup_extra(&mut composer, &mut attached_images, &extra);
+    let mut pending_initial_submit = extra
+        .initial_prompt
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let mut shell_mode = composer.text().starts_with('!');
     let mut collab_mode = cfg
         .tui
@@ -2034,6 +2345,7 @@ fn event_loop(
     let mut file_index_started = false;
     let mut slash_selected = 0usize;
     let mut file_selected = 0usize;
+    let mut slash_arg_navigated = false;
     let mut last_completion_draft = String::new();
     let mut slash_dismissed: Option<String> = None;
     let mut file_dismissed: Option<String> = None;
@@ -2071,6 +2383,8 @@ fn event_loop(
     let live_events = Arc::new(Mutex::new(Vec::<String>::new()));
     let live_reasoning = Arc::new(Mutex::new(String::new()));
     let thinking_flag = Arc::new(AtomicBool::new(false));
+    let stream_dirty = Arc::new(AtomicBool::new(false));
+    let mut redraw = RedrawTracker::default();
     let mut pending: Option<mpsc::Receiver<Outcome>> = None;
     let mut worker: Option<std::thread::JoinHandle<()>> = None;
     enum BgDone {
@@ -2173,24 +2487,29 @@ fn event_loop(
                         let events = live_events.clone();
                         let reasoning = live_reasoning.clone();
                         let thinking = thinking_flag.clone();
+                        let sdirty = stream_dirty.clone();
                         Arc::new(move |chunk: String| {
                             if let Some(marker) = chunk.strip_prefix('\u{1}') {
                                 events.lock().unwrap().push(sanitize_terminal(marker));
+                                sdirty.store(true, Ordering::Release);
                             } else if let Some(json) = chunk.strip_prefix('\u{2}') {
                                 // Sanitize the JSON payload text fields, not the framing.
                                 events
                                     .lock()
                                     .unwrap()
                                     .push(format!("\u{2}{}", sanitize_terminal(json)));
+                                sdirty.store(true, Ordering::Release);
                             } else if let Some(delta) = chunk.strip_prefix('\u{3}') {
                                 if thinking.load(Ordering::Relaxed) {
                                     reasoning
                                         .lock()
                                         .unwrap()
                                         .push_str(&sanitize_terminal(delta));
+                                    sdirty.store(true, Ordering::Release);
                                 }
                             } else {
                                 text.lock().unwrap().push_str(&sanitize_terminal(&chunk));
+                                sdirty.store(true, Ordering::Release);
                             }
                         })
                     }),
@@ -2371,7 +2690,8 @@ fn event_loop(
     let mut config_max_scroll: u16 = 0;
 
     loop {
-        if let Some(flushed) = paste_burst.tick(Instant::now()) {
+        let now = Instant::now();
+        if let Some(flushed) = paste_burst.tick(now) {
             apply_pasted_text(
                 &flushed,
                 &mut composer,
@@ -2380,335 +2700,370 @@ fn event_loop(
                 &mut transcript,
             );
             shell_mode = composer.text().starts_with('!');
+            redraw.mark_dirty();
+        }
+        if quit_armed.is_some_and(|t| t.elapsed() >= ARMED) {
+            quit_armed = None;
+            redraw.mark_dirty();
+        }
+        if esc_armed.is_some_and(|t| t.elapsed() >= ARMED) {
+            esc_armed = None;
+            redraw.mark_dirty();
+        }
+        if let Some(panel) = settings.as_mut()
+            && panel
+                .notice
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(3))
+        {
+            panel.notice = None;
+            redraw.mark_dirty();
         }
         if relay_checked.elapsed() > Duration::from_secs(2) {
-            relay_on = relay_state(&paths)["running"].as_bool().unwrap_or(false);
-            relay_checked = Instant::now();
+            let next_relay = relay_state(&paths)["running"].as_bool().unwrap_or(false);
+            if next_relay != relay_on {
+                relay_on = next_relay;
+                redraw.mark_dirty();
+            }
+            relay_checked = now;
         }
-        let unseen = if scroll > 0 {
-            transcript.len().saturating_sub(tail_mark)
-        } else {
-            0
-        };
-        terminal.draw(|f| {
-            let area = f.area();
-            let content_width = area.width.max(1) as usize;
-            last_frame_width = content_width;
-            // Mask secret login input (API keys, tokens) both for structured
-            // OAuth prompts AND legacy paste fallback (`pending_login` without worker).
-            let composer_secret = pending_login_prompt
-                .as_ref()
-                .is_some_and(|(prompt, _)| prompt.secret)
-                || (pending_login.is_some() && login_rx.is_none());
-            let composer_display = if composer_secret {
-                "•".repeat(composer.text().chars().count())
-            } else {
-                composer.text().to_string()
-            };
-            let composer_height =
-                (wrapped_height(&composer_display, content_width) as u16 + 2).clamp(3, 8);
-            let live_thinking = live_reasoning.lock().unwrap().clone();
-            let thinking_lines = if run_started.is_some() && !live_thinking.is_empty() {
-                view::reasoning_lines(&live_thinking, content_width)
-            } else {
-                Vec::new()
-            };
-            let run_height = if run_started.is_some() {
-                1 + thinking_lines.len() as u16
+        redraw.sync_run(run_started, stream_dirty.swap(false, Ordering::AcqRel), now);
+        if redraw.take_redraw() {
+            let unseen = if scroll > 0 {
+                transcript.len().saturating_sub(tail_mark)
             } else {
                 0
             };
-            let chunks = Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Min(1),
-                Constraint::Length(run_height),
-                Constraint::Length(composer_height),
-                Constraint::Length(1),
-            ])
-            .split(area);
-            last_pane_height = chunks[1].height as usize;
+            terminal.draw(|f| {
+                let area = f.area();
+                let content_width = area.width.max(1) as usize;
+                last_frame_width = content_width;
+                // Mask secret login input (API keys, tokens) both for structured
+                // OAuth prompts AND legacy paste fallback (`pending_login` without worker).
+                let composer_secret = pending_login_prompt
+                    .as_ref()
+                    .is_some_and(|(prompt, _)| prompt.secret)
+                    || (pending_login.is_some() && login_rx.is_none());
+                let composer_display = if composer_secret {
+                    "•".repeat(composer.text().chars().count())
+                } else {
+                    composer.text().to_string()
+                };
+                let composer_height =
+                    (wrapped_height(&composer_display, content_width) as u16 + 2).clamp(3, 8);
+                let live_thinking = live_reasoning.lock().unwrap().clone();
+                let thinking_lines = if run_started.is_some() && !live_thinking.is_empty() {
+                    view::reasoning_lines(&live_thinking, content_width)
+                } else {
+                    Vec::new()
+                };
+                let run_height = if run_started.is_some() {
+                    1 + thinking_lines.len() as u16
+                } else {
+                    0
+                };
+                let chunks = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                    Constraint::Length(run_height),
+                    Constraint::Length(composer_height),
+                    Constraint::Length(1),
+                ])
+                .split(area);
+                last_pane_height = chunks[1].height as usize;
 
-            view::draw_header(
-                f,
-                chunks[0],
-                &view::header_line(
-                    &project_name(&project_root),
-                    &branch,
-                    &agent,
-                    &view::model_label(model.as_deref(), variant.as_deref()),
-                    usage,
-                    area.width,
-                ),
-            );
-            let live = live_text.lock().unwrap().clone();
-            let lines = transcript.display_lines(&live, content_width);
-            // The pane scrolls over rendered lines, so a stale count after
-            // compaction/undo must not leave a blank view.
-            let max_scroll = lines
-                .len()
-                .saturating_sub(chunks[1].height as usize)
-                .min(u16::MAX as usize) as u16;
-            scroll = scroll.min(max_scroll);
-            let welcome = transcript.len() == 0
-                && live.is_empty()
-                && run_started.is_none()
-                && !approval_modal.is_open();
-            if welcome {
-                view::draw_welcome(
+                view::draw_header(
                     f,
-                    chunks[1],
-                    &project_name(&project_root),
-                    &branch,
-                    at_home,
-                    signed_in,
+                    chunks[0],
+                    &view::header_line(
+                        &project_name(&project_root),
+                        &branch,
+                        &agent,
+                        &view::model_label(model.as_deref(), variant.as_deref()),
+                        usage,
+                        area.width,
+                    ),
                 );
-            } else {
-                view::draw_pane(f, chunks[1], &lines, scroll);
-            }
-            if let Some(started) = run_started {
-                let mut act_label = activity.clone();
-                if !bg_jobs.is_empty() {
-                    let tags: Vec<&str> = bg_jobs.iter().map(|j| j.tag).collect();
-                    act_label.push_str(&format!(" · bg:{}", tags.join(",")));
-                }
-                view::draw_running(
-                    f,
-                    Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
-                    &view::running_line(&act_label, started.elapsed(), queue.len()),
-                );
-                if !thinking_lines.is_empty() {
-                    view::draw_thinking(
+                let live = live_text.lock().unwrap().clone();
+                let lines = transcript.display_lines(&live, content_width);
+                // The pane scrolls over rendered lines, so a stale count after
+                // compaction/undo must not leave a blank view.
+                let max_scroll = lines
+                    .len()
+                    .saturating_sub(chunks[1].height as usize)
+                    .min(u16::MAX as usize) as u16;
+                scroll = scroll.min(max_scroll);
+                let welcome = transcript.len() == 0
+                    && live.is_empty()
+                    && run_started.is_none()
+                    && !approval_modal.is_open();
+                if welcome {
+                    view::draw_welcome(
                         f,
-                        Rect::new(
-                            chunks[2].x,
-                            chunks[2].y + 1,
-                            chunks[2].width,
-                            thinking_lines.len() as u16,
-                        ),
-                        thinking_lines,
+                        chunks[1],
+                        &project_name(&project_root),
+                        &branch,
+                        at_home,
+                        signed_in,
                     );
+                } else {
+                    view::draw_pane(f, chunks[1], &lines, scroll);
                 }
-            }
-            let composer_rows = chunks[3].height.saturating_sub(1);
-            let (cursor_row, cursor_col) =
-                cursor_row_col(&composer_display, composer.cursor(), content_width);
-            let composer_scroll =
-                (cursor_row as u16).saturating_sub(composer_rows.saturating_sub(1));
-            let placeholder = if shell_mode {
-                "Enter shell command (Esc/Backspace to exit)"
-            } else if collab_mode.is_plan() {
-                "Plan mode active: ask to design a plan (/ for commands)"
-            } else {
-                "Ask anything, / for commands, ! for shell"
-            };
-            let inner = view::draw_composer_with_mode(
-                f,
-                chunks[3],
-                &composer_display,
-                placeholder,
-                composer_scroll,
-                shell_mode,
-                attached_images.len(),
-                collab_mode.is_plan(),
-            );
+                if let Some(started) = run_started {
+                    let mut act_label = activity.clone();
+                    if !bg_jobs.is_empty() {
+                        let tags: Vec<&str> = bg_jobs.iter().map(|j| j.tag).collect();
+                        act_label.push_str(&format!(" · bg:{}", tags.join(",")));
+                    }
+                    view::draw_running(
+                        f,
+                        Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
+                        &view::running_line(&act_label, started.elapsed(), queue.len()),
+                    );
+                    if !thinking_lines.is_empty() {
+                        view::draw_thinking(
+                            f,
+                            Rect::new(
+                                chunks[2].x,
+                                chunks[2].y + 1,
+                                chunks[2].width,
+                                thinking_lines.len() as u16,
+                            ),
+                            thinking_lines,
+                        );
+                    }
+                }
+                let composer_rows = chunks[3].height.saturating_sub(1);
+                let (cursor_row, cursor_col) =
+                    cursor_row_col(&composer_display, composer.cursor(), content_width);
+                let composer_scroll =
+                    (cursor_row as u16).saturating_sub(composer_rows.saturating_sub(1));
+                let placeholder = if composer_secret {
+                    "Paste API key..."
+                } else if pending_login_manual.is_some() {
+                    "Paste redirect URL or authorization code..."
+                } else if shell_mode {
+                    "Enter shell command (Esc/Backspace to exit)"
+                } else if collab_mode.is_plan() {
+                    "Plan mode active: ask to design a plan (/ for commands)"
+                } else {
+                    "Ask anything, / for commands, ! for shell"
+                };
+                let inner = view::draw_composer_with_mode(
+                    f,
+                    chunks[3],
+                    &composer_display,
+                    placeholder,
+                    composer_scroll,
+                    shell_mode,
+                    attached_images.len(),
+                    collab_mode.is_plan(),
+                );
 
-            // Composer completion lists, filtered from what is typed so far.
-            let draft = composer.text();
-            if draft != last_completion_draft.as_str() {
-                last_completion_draft = draft.to_string();
-                slash_selected = 0;
-                file_selected = 0;
-            }
-            let completions = pending_login.is_none()
-                && pending_sync.is_none()
-                && trust_prompt.is_none()
-                && cwd_mismatch.is_none()
-                && login_picker.is_none()
-                && sessions_picker.is_none();
-            let slash_arg_items = popup::slash_arg_query(draft)
-                .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
-                .and_then(|(cmd, arg, _, _)| {
-                    let rows = slash_arg_rows(cmd, &paths, &project_root, &cfg, &db, &project_id);
-                    if rows.is_empty() {
-                        None
-                    } else {
-                        let picks = popup::rank(arg, &rows, popup::MENU_ROWS);
-                        if picks.is_empty() {
+                // Composer completion lists, filtered from what is typed so far.
+                let draft = composer.text();
+                if draft != last_completion_draft.as_str() {
+                    last_completion_draft = draft.to_string();
+                    slash_selected = 0;
+                    file_selected = 0;
+                    slash_arg_navigated = false;
+                }
+                let completions = pending_login.is_none()
+                    && pending_sync.is_none()
+                    && trust_prompt.is_none()
+                    && cwd_mismatch.is_none()
+                    && login_picker.is_none()
+                    && sessions_picker.is_none();
+                let slash_arg_items = popup::slash_arg_query(draft)
+                    .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
+                    .and_then(|(cmd, arg, _, _)| {
+                        let rows =
+                            slash_arg_rows(cmd, &paths, &project_root, &cfg, &db, &project_id);
+                        if rows.is_empty() {
                             None
                         } else {
-                            Some((rows, picks))
+                            let picks = popup::rank(arg, &rows, popup::MENU_ROWS);
+                            if picks.is_empty() {
+                                None
+                            } else {
+                                Some((rows, picks))
+                            }
                         }
+                    });
+                let slash_picks = popup::slash_query(draft)
+                    .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
+                    .map(|query| popup::rank(query, &slash_items, popup::MENU_ROWS))
+                    .filter(|picks| !picks.is_empty());
+                let file_picks = popup::at_token(draft, composer.cursor())
+                    .filter(|_| completions && file_dismissed.as_deref() != Some(draft))
+                    .map(|(_, _, query)| popup::rank(&query, &file_items, popup::MENU_ROWS))
+                    .filter(|picks| !picks.is_empty());
+                // The key handler and the renderer must agree on whether the
+                // list exists: an invisible list must not swallow Enter.
+                completion_visible = match (&slash_picks, &slash_arg_items, &file_picks) {
+                    (Some(picks), _, _) => {
+                        popup::completion_visible(chunks[3], area.height, picks.len())
                     }
-                });
-            let slash_picks = popup::slash_query(draft)
-                .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
-                .map(|query| popup::rank(query, &slash_items, popup::MENU_ROWS))
-                .filter(|picks| !picks.is_empty());
-            let file_picks = popup::at_token(draft, composer.cursor())
-                .filter(|_| completions && file_dismissed.as_deref() != Some(draft))
-                .map(|(_, _, query)| popup::rank(&query, &file_items, popup::MENU_ROWS))
-                .filter(|picks| !picks.is_empty());
-            // The key handler and the renderer must agree on whether the
-            // list exists: an invisible list must not swallow Enter.
-            completion_visible = match (&slash_picks, &slash_arg_items, &file_picks) {
-                (Some(picks), _, _) => {
-                    popup::completion_visible(chunks[3], area.height, picks.len())
+                    (None, Some((_, picks)), _) => {
+                        popup::completion_visible(chunks[3], area.height, picks.len())
+                    }
+                    (None, None, Some(picks)) => {
+                        popup::completion_visible(chunks[3], area.height, picks.len())
+                    }
+                    _ => false,
+                };
+                if let Some(picks) = &slash_picks {
+                    popup::draw_completion(f, chunks[3], &slash_items, picks, slash_selected);
+                } else if let Some((rows, picks)) = &slash_arg_items {
+                    popup::draw_completion(f, chunks[3], rows, picks, slash_selected);
+                } else if let Some(picks) = &file_picks {
+                    popup::draw_completion(f, chunks[3], &file_items, picks, file_selected);
                 }
-                (None, Some((_, picks)), _) => {
-                    popup::completion_visible(chunks[3], area.height, picks.len())
+                if let Some(active) = &picker {
+                    popup::draw_picker(f, area, active);
                 }
-                (None, None, Some(picks)) => {
-                    popup::completion_visible(chunks[3], area.height, picks.len())
-                }
-                _ => false,
-            };
-            if let Some(picks) = &slash_picks {
-                popup::draw_completion(f, chunks[3], &slash_items, picks, slash_selected);
-            } else if let Some((rows, picks)) = &slash_arg_items {
-                popup::draw_completion(f, chunks[3], rows, picks, slash_selected);
-            } else if let Some(picks) = &file_picks {
-                popup::draw_completion(f, chunks[3], &file_items, picks, file_selected);
-            }
-            if let Some(active) = &picker {
-                popup::draw_picker(f, area, active);
-            }
 
-            let state = FooterState {
-                permission: approval_modal.is_open(),
-                permission_hint: approval_modal.footer_hint(),
-                trust_prompt: trust_prompt.is_some(),
-                cwd_mismatch: cwd_mismatch.is_some(),
-                login_picker: login_picker.is_some(),
-                sessions_picker: sessions_picker.is_some(),
-                backtrack: backtrack.is_some(),
-                shortcuts: shortcuts_open,
-                help: help_open,
-                diff_view: diff_view.is_some(),
-                transcript_find: transcript_find.is_some(),
-                search: search.is_some(),
-                transcript: transcript_open,
-                login: pending_login.is_some(),
-                sync: pending_sync.is_some(),
-                shell_mode,
-                running: run_started.is_some(),
-                queued: queue.len(),
-                picker: picker.is_some(),
-                slash: slash_picks.is_some() || slash_arg_items.is_some(),
-                file: file_picks.is_some(),
-                quit_armed: quit_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
-                esc_armed: esc_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
-                draft: !composer.is_empty(),
-                vim_enabled: vim_mode,
-                vim_normal,
-                unseen,
-            };
-            view::draw_footer(
-                f,
-                chunks[4],
-                &view::footer_hint(&state),
-                &view::status_right_with_mode(
-                    current_session.as_deref(),
-                    collab_mode.is_plan(),
-                    auto,
-                    manual,
-                    cfg.sandbox.mode == "on" || cfg.sandbox.mode == "auto",
-                    relay_on,
-                    context_pct,
-                    area.width,
-                ),
-            );
+                let state = FooterState {
+                    permission: approval_modal.is_open(),
+                    permission_hint: approval_modal.footer_hint(),
+                    trust_prompt: trust_prompt.is_some(),
+                    cwd_mismatch: cwd_mismatch.is_some(),
+                    login_picker: login_picker.is_some(),
+                    login_picker_method: login_picker.as_ref().is_some_and(|lp| {
+                        matches!(lp.step, onboarding::LoginStep::SelectMethod { .. })
+                    }),
+                    sessions_picker: sessions_picker.is_some(),
+                    sessions_fork: sessions_picker.as_ref().is_some_and(|sp| sp.fork_on_pick),
+                    backtrack: backtrack.is_some(),
+                    shortcuts: shortcuts_open,
+                    help: help_open,
+                    diff_view: diff_view.is_some(),
+                    transcript_find: transcript_find.is_some(),
+                    search: search.is_some(),
+                    transcript: transcript_open,
+                    login: pending_login.is_some(),
+                    sync: pending_sync.is_some(),
+                    shell_mode,
+                    running: run_started.is_some(),
+                    queued: queue.len(),
+                    picker: picker.is_some(),
+                    picker_models: picker
+                        .as_ref()
+                        .is_some_and(|p| p.kind == popup::Kind::Models),
+                    slash: slash_picks.is_some() || slash_arg_items.is_some(),
+                    file: file_picks.is_some(),
+                    quit_armed: quit_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
+                    esc_armed: esc_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
+                    draft: !composer.is_empty(),
+                    vim_enabled: vim_mode,
+                    vim_normal,
+                    unseen,
+                };
+                view::draw_footer(
+                    f,
+                    chunks[4],
+                    &view::footer_hint(&state),
+                    &view::status_right_with_mode(
+                        current_session.as_deref(),
+                        collab_mode.is_plan(),
+                        auto,
+                        manual,
+                        cfg.sandbox.mode == "on" || cfg.sandbox.mode == "auto",
+                        relay_on,
+                        context_pct,
+                        area.width,
+                    ),
+                );
 
-            let overlay = approval_modal.is_open()
-                || trust_prompt.is_some()
-                || cwd_mismatch.is_some()
-                || login_picker.is_some()
-                || sessions_picker.is_some()
-                || backtrack.is_some()
-                || shortcuts_open
-                || help_open
-                || diff_view.is_some()
-                || transcript_find.is_some()
-                || search.is_some()
-                || transcript_open
-                || picker.is_some()
-                || settings.is_some();
-            if !overlay {
-                f.set_cursor_position((
-                    inner.x + (cursor_col as u16).min(inner.width.saturating_sub(1)),
-                    inner.y
-                        + (cursor_row as u16)
-                            .saturating_sub(composer_scroll)
-                            .min(inner.height.saturating_sub(1)),
-                ));
-            }
-            if let Some(sp) = &sessions_picker {
-                sp.draw(f, area);
-            }
-            if let Some(lp) = &login_picker {
-                lp.draw(f, area);
-            }
-            if let Some(bt) = &backtrack {
-                view::draw_backtrack(f, area, bt.can_undo, &bt.prompt, bt.selected);
-            }
-            if let Some((cm, _)) = &cwd_mismatch {
-                cm.draw(f, area);
-            }
-            if let Some(tp) = &trust_prompt {
-                tp.draw(f, area);
-            }
-            if approval_modal.is_open() {
-                approval_modal.draw(f, area);
-            }
-            if shortcuts_open {
-                let max = shortcuts::draw_shortcuts(f, area, shortcuts_scroll, vim_mode);
-                shortcuts_scroll = shortcuts_scroll.min(max);
-            }
-            if help_open {
-                let max = view::draw_help(f, area, &help_text, help_scroll);
-                help_scroll = help_scroll.min(max);
-            }
-            if let Some((lines, dscroll)) = diff_view.as_mut() {
-                let max = view::draw_diff_overlay(f, area, lines, *dscroll);
-                *dscroll = (*dscroll).min(max);
-            }
-            if let Some((query, selected)) = &transcript_find {
-                let hits = transcript.find_display_hits(query, content_width);
-                let labels: Vec<String> = hits.into_iter().map(|(_, label)| label).collect();
-                view::draw_transcript_find(
-                    f,
-                    area,
-                    query,
-                    &labels,
-                    (*selected).min(labels.len().saturating_sub(1)),
-                );
-            }
-            if let Some((query, selected)) = &search {
-                let found = search_matches(&history, query);
-                view::draw_search(
-                    f,
-                    area,
-                    query,
-                    &found,
-                    (*selected).min(found.len().saturating_sub(1)),
-                );
-            }
-            if transcript_open {
-                let overlay =
-                    transcript.display_lines(&live, (area.width.saturating_sub(2)).max(1) as usize);
-                // The scroll is clamped to the content: the "jump to the top"
-                // sentinel must become a real offset, or the next page down
-                // would stay pinned at the top.
-                let max_scroll = overlay
-                    .len()
-                    .saturating_sub(area.height as usize)
-                    .min(u16::MAX as usize) as u16;
-                transcript_scroll = transcript_scroll.min(max_scroll);
-                view::draw_transcript_overlay(f, area, &overlay, transcript_scroll);
-            }
-            if let Some(panel) = &settings {
-                config_max_scroll = view::draw_config(f, area, panel);
-            }
-        })?;
+                let overlay = approval_modal.is_open()
+                    || trust_prompt.is_some()
+                    || cwd_mismatch.is_some()
+                    || login_picker.is_some()
+                    || sessions_picker.is_some()
+                    || backtrack.is_some()
+                    || shortcuts_open
+                    || help_open
+                    || diff_view.is_some()
+                    || transcript_find.is_some()
+                    || search.is_some()
+                    || transcript_open
+                    || picker.is_some()
+                    || settings.is_some();
+                if !overlay {
+                    f.set_cursor_position((
+                        inner.x + (cursor_col as u16).min(inner.width.saturating_sub(1)),
+                        inner.y
+                            + (cursor_row as u16)
+                                .saturating_sub(composer_scroll)
+                                .min(inner.height.saturating_sub(1)),
+                    ));
+                }
+                if let Some(sp) = &sessions_picker {
+                    sp.draw(f, area);
+                }
+                if let Some(lp) = &login_picker {
+                    lp.draw(f, area);
+                }
+                if let Some(bt) = &backtrack {
+                    view::draw_backtrack(f, area, bt.can_undo, &bt.prompt, bt.selected);
+                }
+                if let Some((cm, _)) = &cwd_mismatch {
+                    cm.draw(f, area);
+                }
+                if let Some(tp) = &trust_prompt {
+                    tp.draw(f, area);
+                }
+                if approval_modal.is_open() {
+                    approval_modal.draw(f, area);
+                }
+                if shortcuts_open {
+                    let max = shortcuts::draw_shortcuts(f, area, shortcuts_scroll, vim_mode);
+                    shortcuts_scroll = shortcuts_scroll.min(max);
+                }
+                if help_open {
+                    let max = view::draw_help(f, area, &help_text, help_scroll);
+                    help_scroll = help_scroll.min(max);
+                }
+                if let Some((lines, dscroll)) = diff_view.as_mut() {
+                    let max = view::draw_diff_overlay(f, area, lines, *dscroll);
+                    *dscroll = (*dscroll).min(max);
+                }
+                if let Some((query, selected)) = &transcript_find {
+                    let hits = transcript.find_display_hits(query, content_width);
+                    let labels: Vec<String> = hits.into_iter().map(|(_, label)| label).collect();
+                    view::draw_transcript_find(
+                        f,
+                        area,
+                        query,
+                        &labels,
+                        (*selected).min(labels.len().saturating_sub(1)),
+                    );
+                }
+                if let Some((query, selected)) = &search {
+                    let found = search_matches(&history, query);
+                    view::draw_search(
+                        f,
+                        area,
+                        query,
+                        &found,
+                        (*selected).min(found.len().saturating_sub(1)),
+                    );
+                }
+                if transcript_open {
+                    let overlay = transcript
+                        .display_lines(&live, (area.width.saturating_sub(2)).max(1) as usize);
+                    // The scroll is clamped to the content: the "jump to the top"
+                    // sentinel must become a real offset, or the next page down
+                    // would stay pinned at the top.
+                    let max_scroll =
+                        view::draw_transcript_overlay(f, area, &overlay, transcript_scroll);
+                    transcript_scroll = transcript_scroll.min(max_scroll);
+                }
+                if let Some(panel) = &settings {
+                    config_max_scroll = view::draw_config(f, area, panel);
+                }
+            })?;
+        }
 
         if !file_index_started {
             file_index_started = true;
@@ -2719,6 +3074,9 @@ fn event_loop(
                 Ok(rows) => {
                     file_items = rows;
                     file_index_rx = None;
+                    if popup::at_token(composer.text(), composer.cursor()).is_some() {
+                        redraw.mark_dirty();
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     file_index_rx = None;
@@ -2731,6 +3089,7 @@ fn event_loop(
         if let Some(rx) = &approval_rx {
             while let Ok(req) = rx.try_recv() {
                 approval_modal.enqueue(req);
+                redraw.mark_dirty();
             }
         }
         // Login worker events update the transcript or park a synchronous
@@ -2741,6 +3100,9 @@ fn event_loop(
                 while let Ok(event) = rx.try_recv() {
                     events.push(event);
                 }
+            }
+            if !events.is_empty() {
+                redraw.mark_dirty();
             }
             for event in events {
                 match event {
@@ -2856,12 +3218,16 @@ fn event_loop(
                     let _ = handle.join();
                 }
                 transcript.push_error("login failed: worker stopped".into());
+                redraw.mark_dirty();
             }
         }
         // Drain streamed markers: `\u{1}name` starts a tool card, `\u{2}<json>`
         // completes it with status, output, and diff.
         {
             let mut events = live_events.lock().unwrap();
+            if !events.is_empty() {
+                redraw.mark_dirty();
+            }
             for marker in events.drain(..) {
                 if let Some(json) = marker.strip_prefix('\u{2}') {
                     let event: serde_json::Value =
@@ -2885,6 +3251,7 @@ fn event_loop(
             Some(Err(mpsc::TryRecvError::Disconnected)) => Some(None),
         };
         if let Some(outcome) = finished {
+            redraw.mark_dirty();
             pending = None;
             if let Some(handle) = worker.take() {
                 let _ = handle.join();
@@ -2979,6 +3346,7 @@ fn event_loop(
             while idx < bg_jobs.len() {
                 match bg_jobs[idx].rx.try_recv() {
                     Ok(done) => {
+                        redraw.mark_dirty();
                         let mut job = bg_jobs.swap_remove(idx);
                         if let Some(handle) = job.worker.take() {
                             let _ = handle.join();
@@ -3207,6 +3575,7 @@ fn event_loop(
                         idx += 1;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
+                        redraw.mark_dirty();
                         let mut job = bg_jobs.swap_remove(idx);
                         let tag = job.tag;
                         if let Some(handle) = job.worker.take() {
@@ -3219,8 +3588,41 @@ fn event_loop(
                 }
             }
         }
-        if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
+        let next_event = if pending_initial_submit
+            && trust_prompt.is_none()
+            && sessions_picker.is_none()
+            && cwd_mismatch.is_none()
+            && !approval_modal.is_open()
+            && run_started.is_none()
+        {
+            pending_initial_submit = false;
+            Some(Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+        } else {
+            let timeout = poll_timeout_for_state(
+                redraw.dirty,
+                paste_burst.is_active(),
+                run_started.is_some(),
+                !bg_jobs.is_empty(),
+                pending_login.is_some(),
+                file_index_rx.is_some(),
+                quit_armed.is_some()
+                    || esc_armed.is_some()
+                    || settings.as_ref().is_some_and(|p| p.notice.is_some()),
+            );
+            if event::poll(timeout)? {
+                Some(event::read()?)
+            } else {
+                None
+            }
+        };
+        if let Some(ev) = next_event {
+            match ev {
+                Event::Resize(_, _) => {
+                    redraw.mark_dirty();
+                }
                 Event::Paste(text) => {
                     if !approval_modal.is_open()
                         && trust_prompt.is_none()
@@ -3245,6 +3647,7 @@ fn event_loop(
                             &mut transcript,
                         );
                         shell_mode = composer.text().starts_with('!');
+                        redraw.mark_dirty();
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
@@ -3274,6 +3677,7 @@ fn event_loop(
                         } else {
                             scroll = scroll.saturating_add(3);
                         }
+                        redraw.mark_dirty();
                     }
                     MouseEventKind::ScrollDown
                         if !approval_modal.is_open()
@@ -3303,6 +3707,7 @@ fn event_loop(
                         } else {
                             scroll = scroll.saturating_sub(3);
                         }
+                        redraw.mark_dirty();
                     }
                     _ => {}
                 },
@@ -3310,6 +3715,8 @@ fn event_loop(
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
+                    let prev_dirty = redraw.dirty;
+                    redraw.mark_dirty();
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     let alt = key.modifiers.contains(KeyModifiers::ALT);
                     let running = run_started.is_some();
@@ -3358,6 +3765,7 @@ fn event_loop(
                     if let Some(tp) = trust_prompt.as_mut() {
                         if ctrl && key.code == KeyCode::Char('c') {
                             trust_prompt = None;
+                            pending_initial_submit = false;
                             continue;
                         }
                         if let Some(outcome) = tp.handle_key(key, &paths) {
@@ -3414,7 +3822,9 @@ fn event_loop(
                             };
                             let is_fork = matches!(pending_res, PendingCwdResolution::Fork(_));
                             match action {
-                                onboarding::CwdMismatchAction::Cancel => {}
+                                onboarding::CwdMismatchAction::Cancel => {
+                                    pending_initial_submit = false;
+                                }
                                 onboarding::CwdMismatchAction::UseSessionCwd => {
                                     let sess_dir = std::path::PathBuf::from(&target_session.cwd);
                                     if sess_dir.is_dir() {
@@ -3699,6 +4109,7 @@ fn event_loop(
                             sessions_picker::SessionsPickerOutcome::Pending => {}
                             sessions_picker::SessionsPickerOutcome::Close => {
                                 sessions_picker = None;
+                                pending_initial_submit = false;
                             }
                             sessions_picker::SessionsPickerOutcome::Deleted(id) => {
                                 if current_session.as_deref() == Some(id.as_str()) {
@@ -3825,6 +4236,41 @@ fn event_loop(
                     }
 
                     if settings.is_some() {
+                        macro_rules! apply_and_refresh {
+                            ($panel:expr, $path:expr, $value:expr) => {{
+                                if apply_setting(
+                                    &mut cfg,
+                                    &mut layers,
+                                    &mut runner,
+                                    $panel,
+                                    &paths,
+                                    &load_opts,
+                                    &db,
+                                    $path,
+                                    $value,
+                                ) {
+                                    if let Some(theme) = cfg.theme.as_deref() {
+                                        let _ = style::set_theme(theme);
+                                    }
+                                    vim_mode = cfg.vim_mode;
+                                    if !vim_mode {
+                                        vim_normal = false;
+                                        vim_pending_d = false;
+                                    }
+                                    freedas_skill::invalidate_discovery_cache();
+                                    commands = discover_commands(
+                                        &project_root,
+                                        &paths,
+                                        &cfg.skills,
+                                        cfg.trust_project_code,
+                                    );
+                                    slash_items = slash_rows(&commands);
+                                    help_text = help_lines(&commands);
+                                    file_index_rx = Some(spawn_file_index(project_root.clone()));
+                                }
+                            }};
+                        }
+
                         // Esc leaves search/edit first; from the list it closes.
                         let back = settings
                             .as_ref()
@@ -3835,8 +4281,25 @@ fn event_loop(
                         }
                         let panel = settings.as_mut().expect("checked above");
                         if let Some((path, buffer)) = panel.editing.clone() {
+                            let has_allowed = config_panel::allowed_values(&path).is_some();
                             match key.code {
                                 KeyCode::Esc => panel.cancel_edit(),
+                                KeyCode::Tab | KeyCode::Char(' ')
+                                    if has_allowed && !ctrl && !alt =>
+                                {
+                                    if let Some(next) =
+                                        config_panel::cycle_allowed_value(&path, &buffer, false)
+                                    {
+                                        panel.set_edit_text(next);
+                                    }
+                                }
+                                KeyCode::BackTab if has_allowed => {
+                                    if let Some(prev) =
+                                        config_panel::cycle_allowed_value(&path, &buffer, true)
+                                    {
+                                        panel.set_edit_text(prev);
+                                    }
+                                }
                                 KeyCode::Left if alt => panel.edit_word_left(),
                                 KeyCode::Right if alt => panel.edit_word_right(),
                                 KeyCode::Char('b') if alt => panel.edit_word_left(),
@@ -3867,43 +4330,14 @@ fn event_loop(
                                             continue;
                                         }
                                     };
-                                    if apply_setting(
-                                        &mut cfg,
-                                        &mut layers,
-                                        &mut runner,
-                                        panel,
-                                        &paths,
-                                        &load_opts,
-                                        &db,
-                                        &path,
-                                        value,
-                                    ) {
-                                        if let Some(theme) = cfg.theme.as_deref() {
-                                            let _ = style::set_theme(theme);
-                                        }
-                                        vim_mode = cfg.vim_mode;
-                                        if !vim_mode {
-                                            vim_normal = false;
-                                            vim_pending_d = false;
-                                        }
-                                        freedas_skill::invalidate_discovery_cache();
-                                        commands = discover_commands(
-                                            &project_root,
-                                            &paths,
-                                            &cfg.skills,
-                                            cfg.trust_project_code,
-                                        );
-                                        slash_items = slash_rows(&commands);
-                                        help_text = help_lines(&commands);
-                                        file_index_rx =
-                                            Some(spawn_file_index(project_root.clone()));
-                                    }
+                                    apply_and_refresh!(panel, &path, value);
                                 }
                                 KeyCode::Char(c) if !ctrl => panel.edit_insert(c),
                                 _ => {}
                             }
                             continue;
                         }
+                        let mut enter_after_search = false;
                         if panel.searching {
                             match key.code {
                                 KeyCode::Esc => {
@@ -3911,7 +4345,10 @@ fn event_loop(
                                     panel.query.clear();
                                     panel.selected = 0;
                                 }
-                                KeyCode::Enter => panel.searching = false,
+                                KeyCode::Enter => {
+                                    panel.searching = false;
+                                    enter_after_search = true;
+                                }
                                 KeyCode::Up => panel.move_by(-1),
                                 KeyCode::Down => panel.move_by(1),
                                 KeyCode::Backspace => {
@@ -3924,7 +4361,9 @@ fn event_loop(
                                 }
                                 _ => {}
                             }
-                            continue;
+                            if !enter_after_search {
+                                continue;
+                            }
                         }
                         match key.code {
                             KeyCode::Char('/') => panel.searching = true,
@@ -3934,6 +4373,39 @@ fn event_loop(
                             KeyCode::PageDown => panel.move_by(8),
                             KeyCode::Home => panel.select(0),
                             KeyCode::End => panel.select(usize::MAX),
+                            KeyCode::Left | KeyCode::BackTab => {
+                                if let Some(row) = panel.selected_row()
+                                    && let Some(prev) = config_panel::cycle_allowed_value(
+                                        &row.path,
+                                        &config_panel::edit_text(&row),
+                                        true,
+                                    )
+                                {
+                                    apply_and_refresh!(panel, &row.path, serde_json::json!(prev));
+                                }
+                            }
+                            KeyCode::Right | KeyCode::Tab | KeyCode::Char(' ') => {
+                                if let Some(row) = panel.selected_row() {
+                                    if key.code == KeyCode::Char(' ')
+                                        && row.kind == config_panel::Kind::Bool
+                                    {
+                                        let value = serde_json::Value::Bool(
+                                            !row.value.as_bool().unwrap_or(false),
+                                        );
+                                        apply_and_refresh!(panel, &row.path, value);
+                                    } else if let Some(next) = config_panel::cycle_allowed_value(
+                                        &row.path,
+                                        &config_panel::edit_text(&row),
+                                        false,
+                                    ) {
+                                        apply_and_refresh!(
+                                            panel,
+                                            &row.path,
+                                            serde_json::json!(next)
+                                        );
+                                    }
+                                }
+                            }
                             KeyCode::Enter => {
                                 let Some(row) = panel.selected_row() else {
                                     continue;
@@ -3941,7 +4413,7 @@ fn event_loop(
                                 match row.kind {
                                     config_panel::Kind::ReadOnly => {
                                         panel.notice = Some((
-                                            "edit rules in freedas.json".to_string(),
+                                            "edit rules in freedas.jsonc".to_string(),
                                             Instant::now(),
                                         ));
                                     }
@@ -3949,37 +4421,7 @@ fn event_loop(
                                         let value = serde_json::Value::Bool(
                                             !row.value.as_bool().unwrap_or(false),
                                         );
-                                        if apply_setting(
-                                            &mut cfg,
-                                            &mut layers,
-                                            &mut runner,
-                                            panel,
-                                            &paths,
-                                            &load_opts,
-                                            &db,
-                                            &row.path,
-                                            value,
-                                        ) {
-                                            if let Some(theme) = cfg.theme.as_deref() {
-                                                let _ = style::set_theme(theme);
-                                            }
-                                            vim_mode = cfg.vim_mode;
-                                            if !vim_mode {
-                                                vim_normal = false;
-                                                vim_pending_d = false;
-                                            }
-                                            freedas_skill::invalidate_discovery_cache();
-                                            commands = discover_commands(
-                                                &project_root,
-                                                &paths,
-                                                &cfg.skills,
-                                                cfg.trust_project_code,
-                                            );
-                                            slash_items = slash_rows(&commands);
-                                            help_text = help_lines(&commands);
-                                            file_index_rx =
-                                                Some(spawn_file_index(project_root.clone()));
-                                        }
+                                        apply_and_refresh!(panel, &row.path, value);
                                     }
                                     _ => {
                                         panel.begin_edit();
@@ -4391,11 +4833,6 @@ fn event_loop(
                         transcript_find = Some((String::new(), 0));
                         continue;
                     }
-                    if key.code == KeyCode::Char('?') && composer.is_empty() && !ctrl && !alt {
-                        shortcuts_open = true;
-                        shortcuts_scroll = 0;
-                        continue;
-                    }
                     if key.code == KeyCode::Char('r') && alt {
                         let raw = term_guard.toggle_raw();
                         transcript.push(if raw {
@@ -4406,99 +4843,97 @@ fn event_loop(
                         continue;
                     }
 
-                    // Composer completions: Enter/Tab accept, Esc dismisses and
-                    // keeps the text, Up/Down move. Enter here never submits.
-                    if pending_login.is_none() && pending_sync.is_none() {
-                        let draft = composer.text().to_string();
-                        if draft != last_completion_draft {
-                            last_completion_draft = draft.clone();
-                            slash_selected = 0;
-                            file_selected = 0;
-                        }
-                        let slash = popup::slash_query(&draft)
-                            .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
-                            .map(|query| popup::rank(query, &slash_items, popup::MENU_ROWS))
-                            .filter(|picks| !picks.is_empty());
-                        let slash_arg = popup::slash_arg_query(&draft)
-                            .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
-                            .and_then(|(cmd, arg, start, end)| {
-                                let rows = slash_arg_rows(
+                    // Drain expired paste bursts before checking `?` so pasted `?`
+                    // or post-burst `?` stays text instead of opening shortcuts.
+                    if let Some(flushed) = paste_burst.tick(Instant::now()) {
+                        apply_pasted_text(
+                            &flushed,
+                            &mut composer,
+                            &mut large_pastes,
+                            &mut attached_images,
+                            &mut transcript,
+                        );
+                        shell_mode = composer.text().starts_with('!');
+                    }
+                    let next_event_ready = key.code == KeyCode::Char('?')
+                        && !ctrl
+                        && !alt
+                        && composer.is_empty()
+                        && event::poll(Duration::ZERO).unwrap_or(false);
+                    if should_open_shortcuts_on_question(
+                        key,
+                        &composer,
+                        pending_login.as_deref(),
+                        pending_login_prompt.is_some(),
+                        pending_login_manual.is_some(),
+                        &paste_burst,
+                        next_event_ready,
+                    ) {
+                        shortcuts_open = true;
+                        shortcuts_scroll = 0;
+                        paste_burst.reset();
+                        continue;
+                    }
+
+                    // Flush any buffered PasteBurst before completion or Enter/submit
+                    // so fast-typed `/status\r` never splits across partial matches.
+                    let login_or_sync = pending_login.is_some()
+                        || pending_login_prompt.is_some()
+                        || pending_login_manual.is_some()
+                        || pending_sync.is_some();
+                    let more_input_follows = key.code == KeyCode::Enter
+                        && !ctrl
+                        && !alt
+                        && !key.modifiers.contains(KeyModifiers::SHIFT)
+                        && !login_or_sync
+                        && paste_burst.is_active()
+                        && !paste_burst.combined_starts_with_slash(composer.text())
+                        && event::poll(Duration::from_millis(2)).unwrap_or(false);
+                    if flush_burst_for_key(
+                        key,
+                        vim_mode && vim_normal,
+                        login_or_sync,
+                        more_input_follows,
+                        &mut paste_burst,
+                        &mut composer,
+                        &mut large_pastes,
+                        &mut attached_images,
+                        &mut transcript,
+                    ) {
+                        shell_mode = composer.text().starts_with('!');
+                    }
+
+                    // Composer completions: Tab completes, Enter runs top-level/arg
+                    // commands (or inserts trailing space when inline args are required),
+                    // Esc dismisses and keeps the text, Up/Down move.
+                    if pending_login.is_none()
+                        && pending_sync.is_none()
+                        && matches!(
+                            handle_completion_key(
+                                key,
+                                &mut composer,
+                                &slash_items,
+                                |cmd| slash_arg_rows(
                                     cmd,
                                     &paths,
                                     &project_root,
                                     &cfg,
                                     &db,
-                                    &project_id,
-                                );
-                                if rows.is_empty() {
-                                    None
-                                } else {
-                                    let picks = popup::rank(arg, &rows, popup::MENU_ROWS);
-                                    if picks.is_empty() {
-                                        None
-                                    } else {
-                                        Some((rows, picks, start, end))
-                                    }
-                                }
-                            });
-                        let file = popup::at_token(&draft, composer.cursor())
-                            .filter(|_| file_dismissed.as_deref() != Some(draft.as_str()))
-                            .map(|(_, _, query)| popup::rank(&query, &file_items, popup::MENU_ROWS))
-                            .filter(|picks| !picks.is_empty());
-                        if (slash.is_some() || slash_arg.is_some() || file.is_some())
-                            && completion_visible
-                        {
-                            match key.code {
-                                KeyCode::Esc => {
-                                    slash_dismissed = Some(draft);
-                                    file_dismissed = Some(composer.text().to_string());
-                                    continue;
-                                }
-                                KeyCode::Up => {
-                                    if slash.is_some() || slash_arg.is_some() {
-                                        slash_selected = slash_selected.saturating_sub(1);
-                                    } else {
-                                        file_selected = file_selected.saturating_sub(1);
-                                    }
-                                    continue;
-                                }
-                                KeyCode::Down => {
-                                    if let Some(picks) = &slash {
-                                        slash_selected =
-                                            (slash_selected + 1).min(picks.len().saturating_sub(1));
-                                    } else if let Some((_, picks, _, _)) = &slash_arg {
-                                        slash_selected =
-                                            (slash_selected + 1).min(picks.len().saturating_sub(1));
-                                    } else if let Some(picks) = &file {
-                                        file_selected =
-                                            (file_selected + 1).min(picks.len().saturating_sub(1));
-                                    }
-                                    continue;
-                                }
-                                KeyCode::Tab | KeyCode::Enter => {
-                                    if let Some(picks) = slash {
-                                        let pick = picks[popup::clamp(&picks, slash_selected)];
-                                        composer.set(format!("/{} ", slash_items[pick].value));
-                                    } else if let Some((rows, picks, start, end)) = slash_arg {
-                                        let pick = picks[popup::clamp(&picks, slash_selected)];
-                                        composer.replace_range(start, end, &rows[pick].value);
-                                    } else if let Some(picks) = file {
-                                        let pick = picks[popup::clamp(&picks, file_selected)];
-                                        if let Some((start, end, _)) =
-                                            popup::at_token(&draft, composer.cursor())
-                                        {
-                                            composer.replace_range(
-                                                start,
-                                                end,
-                                                &format!("@{} ", file_items[pick].value),
-                                            );
-                                        }
-                                    }
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
+                                    &project_id
+                                ),
+                                &file_items,
+                                &mut slash_selected,
+                                &mut file_selected,
+                                &mut slash_arg_navigated,
+                                &mut last_completion_draft,
+                                &mut slash_dismissed,
+                                &mut file_dismissed,
+                                completion_visible,
+                            ),
+                            CompletionKeyAction::Consumed
+                        )
+                    {
+                        continue;
                     }
 
                     if vim_mode
@@ -4645,29 +5080,13 @@ fn event_loop(
                         }
                     }
 
-                    if (!matches!(key.code, KeyCode::Char(_) | KeyCode::Enter) || ctrl || alt)
-                        && let Some(flushed) = paste_burst.flush()
-                    {
-                        apply_pasted_text(
-                            &flushed,
-                            &mut composer,
-                            &mut large_pastes,
-                            &mut attached_images,
-                            &mut transcript,
-                        );
-                        shell_mode = composer.text().starts_with('!');
-                    }
-
                     match key.code {
                         KeyCode::Enter => {
                             if key.modifiers.contains(KeyModifiers::SHIFT) {
                                 composer.newline();
                                 continue;
                             }
-                            if pending_login.is_none()
-                                && pending_sync.is_none()
-                                && paste_burst.on_enter(Instant::now())
-                            {
+                            if !login_or_sync && paste_burst.on_enter(Instant::now()) {
                                 continue;
                             }
                             if let Some((root, entries)) = pending_sync.take() {
@@ -5372,13 +5791,7 @@ fn event_loop(
                                             cfg.sandbox.mode,
                                             cfg.sandbox.policy,
                                             if cfg.trust_project_code { "trusted" } else { "untrusted" },
-                                            permission_mode_str = if auto {
-                                                "bypass"
-                                            } else if manual {
-                                                "ask"
-                                            } else {
-                                                "auto"
-                                            }
+                                            permission_mode_str = view::permission_mode_label(auto, manual)
                                         ));
                                         transcript.push(format!(
                                             "  usage   : in={input} out={output} cost=${cost:.4}{}",
@@ -5468,7 +5881,7 @@ fn event_loop(
                                             }
                                         }
                                     }
-                                    "agents" => {
+                                    "agents" | "agent" => {
                                         let agents = freedas_agent::merged_agents(
                                             &project_root,
                                             cfg.trust_project_code,
@@ -5546,15 +5959,8 @@ fn event_loop(
                                                 cfg.sandbox.writable_roots.len()
                                             ));
                                         } else {
-                                            match freedas_core::config::normalize_sandbox_policy(
-                                                args,
-                                            ) {
-                                                Ok(policy) => {
-                                                    let mode = if policy == "full-access" {
-                                                        "off"
-                                                    } else {
-                                                        "on"
-                                                    };
+                                            match resolve_sandbox_arg(args, &cfg.sandbox.policy) {
+                                                Ok((mode, policy)) => {
                                                     load_opts.overrides.retain(|o| {
                                                         !o.starts_with("sandbox.policy=")
                                                             && !o.starts_with("sandbox.mode=")
@@ -5587,7 +5993,7 @@ fn event_loop(
                                                         )),
                                                     }
                                                 }
-                                                Err(e) => transcript.push(e.to_string()),
+                                                Err(e) => transcript.push(e),
                                             }
                                         }
                                     }
@@ -5611,7 +6017,7 @@ fn event_loop(
                                             transcript.push(format!("variant -> {args}"));
                                         }
                                     }
-                                    "mcps" => {
+                                    "mcps" | "mcp" => {
                                         if args.is_empty() {
                                             picker = Some(open_picker(
                                                 popup::Kind::Mcp,
@@ -7288,7 +7694,9 @@ fn event_loop(
                                         shell_mode = true;
                                     }
                                 }
-                                paste::BurstAction::Buffered => {}
+                                paste::BurstAction::Buffered => {
+                                    redraw.dirty = prev_dirty;
+                                }
                                 paste::BurstAction::FlushAndEmit { flushed, ch } => {
                                     apply_pasted_text(
                                         &flushed,
@@ -7714,5 +8122,405 @@ mod keymap_tests {
         assert!(submitted.contains("fix bug"));
         assert!(submitted.contains(&big));
         assert_eq!(imgs, vec![std::path::PathBuf::from("/tmp/shot.png")]);
+    }
+
+    #[test]
+    fn slash_completion_separates_tab_from_enter_execution() {
+        let paths = temp_paths("slash-enter");
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let cfg = Config::default();
+        let slash_items = slash_rows(&[]);
+        let file_items = Vec::new();
+        let key_ev = |code: KeyCode| {
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+        };
+
+        // 1. `/theme light` + Enter -> executes immediately instead of looping.
+        let mut composer = Composer::default();
+        composer.set("/theme light");
+        let (mut s_sel, mut f_sel, mut nav) = (0usize, 0usize, false);
+        let mut last = String::new();
+        let (mut s_dis, mut f_dis) = (None, None);
+        let act = handle_completion_key(
+            key_ev(KeyCode::Enter),
+            &mut composer,
+            &slash_items,
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+            &file_items,
+            &mut s_sel,
+            &mut f_sel,
+            &mut nav,
+            &mut last,
+            &mut s_dis,
+            &mut f_dis,
+            true,
+        );
+        assert_eq!(act, CompletionKeyAction::ExecuteSlash);
+        assert_eq!(composer.text(), "/theme light");
+
+        // 2. `/theme l` + Enter -> completes "light" and executes immediately.
+        composer.set("/theme l");
+        let act = handle_completion_key(
+            key_ev(KeyCode::Enter),
+            &mut composer,
+            &slash_items,
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+            &file_items,
+            &mut s_sel,
+            &mut f_sel,
+            &mut nav,
+            &mut last,
+            &mut s_dis,
+            &mut f_dis,
+            true,
+        );
+        assert_eq!(act, CompletionKeyAction::ExecuteSlash);
+        assert_eq!(composer.text(), "/theme light");
+
+        // 3. `/theme ` + Tab -> completes "dark" without executing.
+        composer.set("/theme ");
+        let act = handle_completion_key(
+            key_ev(KeyCode::Tab),
+            &mut composer,
+            &slash_items,
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+            &file_items,
+            &mut s_sel,
+            &mut f_sel,
+            &mut nav,
+            &mut last,
+            &mut s_dis,
+            &mut f_dis,
+            true,
+        );
+        assert_eq!(act, CompletionKeyAction::Consumed);
+        assert_eq!(composer.text(), "/theme dark");
+
+        // 4. `/theme ` + Down + Enter -> chooses "light" and executes immediately.
+        composer.set("/theme ");
+        assert_eq!(
+            handle_completion_key(
+                key_ev(KeyCode::Down),
+                &mut composer,
+                &slash_items,
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                &file_items,
+                &mut s_sel,
+                &mut f_sel,
+                &mut nav,
+                &mut last,
+                &mut s_dis,
+                &mut f_dis,
+                true,
+            ),
+            CompletionKeyAction::Consumed
+        );
+        assert_eq!(
+            handle_completion_key(
+                key_ev(KeyCode::Enter),
+                &mut composer,
+                &slash_items,
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                &file_items,
+                &mut s_sel,
+                &mut f_sel,
+                &mut nav,
+                &mut last,
+                &mut s_dis,
+                &mut f_dis,
+                true,
+            ),
+            CompletionKeyAction::ExecuteSlash
+        );
+        assert_eq!(composer.text(), "/theme light");
+
+        // 5. Top-level `/status` (or `/st`) + Enter executes directly; `/th` + Tab inserts space;
+        // `/bt` + Enter inserts `/btw ` because `/btw` requires an inline arg.
+        composer.set("/status");
+        assert_eq!(
+            handle_completion_key(
+                key_ev(KeyCode::Enter),
+                &mut composer,
+                &slash_items,
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                &file_items,
+                &mut s_sel,
+                &mut f_sel,
+                &mut nav,
+                &mut last,
+                &mut s_dis,
+                &mut f_dis,
+                true,
+            ),
+            CompletionKeyAction::ExecuteSlash
+        );
+        assert_eq!(composer.text(), "/status");
+
+        composer.set("/the");
+        s_sel = 0;
+        last.clear();
+        assert_eq!(
+            handle_completion_key(
+                key_ev(KeyCode::Tab),
+                &mut composer,
+                &slash_items,
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                &file_items,
+                &mut s_sel,
+                &mut f_sel,
+                &mut nav,
+                &mut last,
+                &mut s_dis,
+                &mut f_dis,
+                true,
+            ),
+            CompletionKeyAction::Consumed
+        );
+        assert_eq!(composer.text(), "/theme ");
+
+        composer.set("/bt");
+        assert_eq!(
+            handle_completion_key(
+                key_ev(KeyCode::Enter),
+                &mut composer,
+                &slash_items,
+                |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+                &file_items,
+                &mut s_sel,
+                &mut f_sel,
+                &mut nav,
+                &mut last,
+                &mut s_dis,
+                &mut f_dis,
+                true,
+            ),
+            CompletionKeyAction::Consumed
+        );
+        assert_eq!(composer.text(), "/btw ");
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn paste_burst_flushes_before_slash_enter_and_gates_question_hotkey() {
+        let paths = temp_paths("paste-slash");
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let cfg = Config::default();
+        let slash_items = slash_rows(&[]);
+        let file_items = Vec::new();
+
+        let mut composer = Composer::default();
+        let mut paste_burst = paste::PasteBurst::new();
+        let mut large_pastes = paste::LargePasteStore::default();
+        let mut attached_images = Vec::new();
+        let mut transcript = Transcript::new();
+        let t0 = Instant::now();
+
+        // Simulate fast-typed `/status\r` (<10ms/char).
+        for (i, ch) in "/status".chars().enumerate() {
+            let now = t0 + Duration::from_millis(i as u64 * 2);
+            match paste_burst.on_char(ch, now) {
+                paste::BurstAction::EmitChar(c) => composer.insert_char(c),
+                paste::BurstAction::Buffered => {}
+                paste::BurstAction::FlushAndEmit { flushed, ch } => {
+                    apply_pasted_text(
+                        &flushed,
+                        &mut composer,
+                        &mut large_pastes,
+                        &mut attached_images,
+                        &mut transcript,
+                    );
+                    composer.insert_char(ch);
+                }
+            }
+        }
+        assert_eq!(composer.text(), "/s");
+        assert!(paste_burst.is_active());
+
+        let enter_key =
+            crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+        assert!(flush_burst_for_key(
+            enter_key,
+            false,
+            false,
+            true,
+            &mut paste_burst,
+            &mut composer,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut transcript,
+        ));
+        assert_eq!(composer.text(), "/status");
+        assert!(!paste_burst.is_active());
+
+        let (mut s_sel, mut f_sel, mut nav) = (0usize, 0usize, false);
+        let mut last = String::new();
+        let (mut s_dis, mut f_dis) = (None, None);
+        let act = handle_completion_key(
+            enter_key,
+            &mut composer,
+            &slash_items,
+            |cmd| slash_arg_rows(cmd, &paths, &paths.project_root, &cfg, &db, &pid),
+            &file_items,
+            &mut s_sel,
+            &mut f_sel,
+            &mut nav,
+            &mut last,
+            &mut s_dis,
+            &mut f_dis,
+            true,
+        );
+        assert_eq!(act, CompletionKeyAction::ExecuteSlash);
+        assert_eq!(composer.text(), "/status");
+
+        // `?` gating: blocked during login, active burst, or buffered paste input.
+        let q_key = crossterm::event::KeyEvent::new(
+            KeyCode::Char('?'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        let empty = Composer::default();
+        let clean_burst = paste::PasteBurst::new();
+        assert!(should_open_shortcuts_on_question(
+            q_key,
+            &empty,
+            None,
+            false,
+            false,
+            &clean_burst,
+            false,
+        ));
+        assert!(!should_open_shortcuts_on_question(
+            q_key,
+            &empty,
+            Some("openai"),
+            false,
+            false,
+            &clean_burst,
+            false,
+        ));
+        assert!(!should_open_shortcuts_on_question(
+            q_key,
+            &empty,
+            None,
+            true,
+            false,
+            &clean_burst,
+            false,
+        ));
+        assert!(!should_open_shortcuts_on_question(
+            q_key,
+            &empty,
+            None,
+            false,
+            false,
+            &clean_burst,
+            true,
+        ));
+        let mut active_burst = paste::PasteBurst::new();
+        for (i, ch) in "abc".chars().enumerate() {
+            active_burst.on_char(ch, t0 + Duration::from_millis(i as u64));
+        }
+        assert!(active_burst.is_active());
+        assert!(!should_open_shortcuts_on_question(
+            q_key,
+            &empty,
+            None,
+            false,
+            false,
+            &active_burst,
+            false,
+        ));
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn sandbox_completions_and_normalization_align_without_rejects() {
+        let paths = temp_paths("sandbox-norm");
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let cfg = Config::default();
+
+        let rows = slash_arg_rows("sandbox", &paths, &paths.project_root, &cfg, &db, &pid);
+        let values: Vec<&str> = rows.iter().map(|r| r.value.as_str()).collect();
+        assert_eq!(values, vec!["read-only", "workspace-write", "full-access"]);
+        for val in &values {
+            assert!(
+                resolve_sandbox_arg(val, &cfg.sandbox.policy).is_ok(),
+                "suggested value `{val}` must be accepted"
+            );
+        }
+
+        assert_eq!(
+            resolve_sandbox_arg("on", "workspace-write").unwrap(),
+            ("on".to_string(), "workspace-write".to_string())
+        );
+        assert_eq!(
+            resolve_sandbox_arg("on", "full-access").unwrap(),
+            ("on".to_string(), "workspace-write".to_string())
+        );
+        assert_eq!(
+            resolve_sandbox_arg("auto", "read-only").unwrap(),
+            ("auto".to_string(), "read-only".to_string())
+        );
+        assert_eq!(
+            resolve_sandbox_arg("off", "workspace-write").unwrap(),
+            ("off".to_string(), "full-access".to_string())
+        );
+        assert!(resolve_sandbox_arg("invalid-mode", "workspace-write").is_err());
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn redraw_tracker_skips_idle_frames_and_wakes_on_activity() {
+        let mut tracker = RedrawTracker::default();
+        let t0 = Instant::now();
+        // Initial frame must paint once, then idle ticks skip drawing.
+        assert!(tracker.take_redraw());
+        tracker.sync_run(None, false, t0);
+        assert!(!tracker.take_redraw());
+        tracker.sync_run(None, false, t0 + Duration::from_millis(50));
+        assert!(!tracker.take_redraw());
+
+        // Active run redraws at 10Hz spinner boundary and on stream deltas.
+        tracker.sync_run(Some(t0), false, t0 + Duration::from_millis(10));
+        assert!(tracker.take_redraw());
+        tracker.sync_run(Some(t0), false, t0 + Duration::from_millis(50));
+        assert!(!tracker.take_redraw());
+        tracker.sync_run(Some(t0), true, t0 + Duration::from_millis(60));
+        assert!(tracker.take_redraw());
+        tracker.sync_run(Some(t0), false, t0 + Duration::from_millis(110));
+        assert!(tracker.take_redraw());
+
+        // Ending a run triggers one cleanup frame, then returns to idle.
+        tracker.sync_run(None, false, t0 + Duration::from_millis(150));
+        assert!(tracker.take_redraw());
+        tracker.sync_run(None, false, t0 + Duration::from_millis(200));
+        assert!(!tracker.take_redraw());
+
+        // Explicit dirty events wake immediately.
+        tracker.mark_dirty();
+        assert!(tracker.take_redraw());
+
+        // Poll timeouts adapt to activity.
+        assert_eq!(
+            poll_timeout_for_state(true, false, false, false, false, false, false),
+            Duration::ZERO
+        );
+        assert_eq!(
+            poll_timeout_for_state(false, true, false, false, false, false, false),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            poll_timeout_for_state(false, false, true, false, false, false, false),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            poll_timeout_for_state(false, false, false, false, false, false, false),
+            Duration::from_millis(200)
+        );
     }
 }

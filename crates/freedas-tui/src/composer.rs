@@ -354,6 +354,91 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// Word-boundary wrapper for modal prose and previews; falls back to character
+/// splitting only for individual tokens wider than `width`.
+pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            rows.push(String::new());
+            continue;
+        }
+        let indent_chars: String = line.chars().take_while(|c| *c == ' ').collect();
+        let indent_w = UnicodeWidthStr::width(indent_chars.as_str());
+        let body = &line[indent_chars.len()..];
+        if body.is_empty() {
+            rows.push(String::new());
+            continue;
+        }
+
+        let mut row = if indent_w < width {
+            indent_chars
+        } else {
+            String::new()
+        };
+        let mut used = UnicodeWidthStr::width(row.as_str());
+        let mut first_word = true;
+
+        for word in body.split_whitespace() {
+            let w = UnicodeWidthStr::width(word);
+            if first_word {
+                first_word = false;
+                if used + w <= width {
+                    row.push_str(word);
+                    used += w;
+                } else if used == 0 {
+                    push_broken_word(word, width, &mut row, &mut used, &mut rows);
+                } else {
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                    if w <= width {
+                        row.push_str(word);
+                        used = w;
+                    } else {
+                        push_broken_word(word, width, &mut row, &mut used, &mut rows);
+                    }
+                }
+            } else if used + 1 + w <= width {
+                row.push(' ');
+                row.push_str(word);
+                used += 1 + w;
+            } else {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+                if w <= width {
+                    row.push_str(word);
+                    used = w;
+                } else {
+                    push_broken_word(word, width, &mut row, &mut used, &mut rows);
+                }
+            }
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn push_broken_word(
+    word: &str,
+    width: usize,
+    current: &mut String,
+    used: &mut usize,
+    rows: &mut Vec<String>,
+) {
+    for ch in word.chars() {
+        let w = ch.width().unwrap_or(1).max(1);
+        if *used + w > width && !current.is_empty() {
+            rows.push(std::mem::take(current));
+            *used = 0;
+        }
+        current.push(ch);
+        *used += w;
+    }
+}
+
 pub(crate) fn wrapped_height(text: &str, width: usize) -> usize {
     wrap(text, width).len()
 }
@@ -554,5 +639,19 @@ mod tests {
         assert_eq!(c.text(), "");
         assert_eq!(cursor_row_col("ab\n\ncd", 0, 0), (0, 0));
         assert_eq!(cursor_row_col("ab\n\ncd", 99, 0), (4, 1));
+    }
+
+    #[test]
+    fn wrap_words_keeps_words_intact_and_breaks_long_tokens() {
+        assert_eq!(
+            wrap_words("Check files in untrusted directory", 18),
+            vec!["Check files in", "untrusted", "directory"]
+        );
+        assert_eq!(
+            wrap_words("line one\n\n  indented words here", 16),
+            vec!["line one", "", "  indented words", "here"]
+        );
+        assert_eq!(wrap_words("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap_words("ab", 0), vec!["a", "b"]);
     }
 }

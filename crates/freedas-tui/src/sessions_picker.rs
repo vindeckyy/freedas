@@ -14,7 +14,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::approval::{TextField, sanitize_text, truncate_display};
-use crate::composer::wrap;
+use crate::composer::wrap_words;
 use crate::onboarding::center_truncate_path;
 use crate::style;
 use crate::view::centered;
@@ -701,18 +701,13 @@ impl SessionsPicker {
             Layout::horizontal([Constraint::Min(0), Constraint::Length(right_u16)]).areas(area);
 
         let avail = search_area.width.saturating_sub(3).max(1) as usize;
-        let (shown, cursor_col) = self.query.visible_slice(avail);
+        let (before, after, cursor_col) = self.query.visible_parts(avail);
+        let active_cursor = matches!(self.mode, PickerSubMode::List);
         let search_line = Line::from(vec![
             Span::styled("> ", style::accent()),
-            Span::raw(shown),
-            Span::styled(
-                if matches!(self.mode, PickerSubMode::List) {
-                    "▏"
-                } else {
-                    ""
-                },
-                style::accent(),
-            ),
+            Span::raw(before),
+            Span::styled(if active_cursor { "▏" } else { "" }, style::accent()),
+            Span::raw(after),
         ]);
         f.render_widget(Paragraph::new(search_line), search_area);
         if matches!(self.mode, PickerSubMode::List) {
@@ -929,7 +924,7 @@ impl SessionsPicker {
 
         if self.preview_entries.is_empty() {
             if let Some(p) = &session.preview {
-                for row in wrap(&sanitize_text(p), w) {
+                for row in wrap_words(&sanitize_text(p), w) {
                     lines.push(Line::raw(row));
                 }
             } else {
@@ -950,7 +945,7 @@ impl SessionsPicker {
                     other => other,
                 };
                 lines.push(Line::styled(format!("{label}:"), role_style));
-                for row in wrap(&entry.text, w.saturating_sub(2).max(1)) {
+                for row in wrap_words(&entry.text, w.saturating_sub(2).max(1)) {
                     lines.push(Line::styled(
                         format!("  {row}"),
                         if entry.is_error {
@@ -977,12 +972,13 @@ impl SessionsPicker {
                     Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
                 let prefix = "Rename: ";
                 let avail = w.saturating_sub(prefix.len() + 2).max(1);
-                let (shown, col) = input.visible_slice(avail);
+                let (before, after, col) = input.visible_parts(avail);
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled(prefix, style::accent().add_modifier(Modifier::BOLD)),
-                        Span::raw(shown),
+                        Span::raw(before),
                         Span::styled("▏", style::accent()),
+                        Span::raw(after),
                     ])),
                     top,
                 );
@@ -1373,6 +1369,47 @@ mod tests {
         assert!(matches!(picker.mode, PickerSubMode::List));
         let closed = picker.handle_key(key(KeyCode::Esc), &db);
         assert!(matches!(closed, SessionsPickerOutcome::Close));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_wraps_on_word_boundaries() {
+        let (db, dir) = temp_db("preview-wrap");
+        let pid = db.ensure_project(&dir).unwrap();
+        let sid = db
+            .create_session_with(
+                &pid,
+                "build",
+                "Long preview",
+                None,
+                Some(&dir.to_string_lossy()),
+                true,
+            )
+            .unwrap();
+        let mid = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &mid,
+            0,
+            "text",
+            &serde_json::json!({"text": "Check files inside untrusted repositories carefully"}),
+        )
+        .unwrap();
+
+        let picker = SessionsPicker::open(&db, &pid, dir.clone(), SessionsPickerOptions::default());
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        term.draw(|f| picker.draw(f, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        let rendered_rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        let joined = rendered_rows.join("\n");
+        assert!(joined.contains("untrusted"), "{joined}");
+        assert!(joined.contains("repositories"), "{joined}");
+        assert!(joined.contains("carefully"), "{joined}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
