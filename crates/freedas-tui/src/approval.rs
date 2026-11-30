@@ -157,6 +157,16 @@ impl TextField {
         self.cursor = (self.cursor + 1).min(self.char_len());
     }
 
+    pub(crate) fn insert_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let pos = self.cursor.min(self.char_len());
+        let idx = self.byte_idx(pos);
+        self.text.insert_str(idx, s);
+        self.cursor = pos + s.chars().count();
+    }
+
     pub(crate) fn backspace(&mut self) {
         if self.cursor == 0 {
             return;

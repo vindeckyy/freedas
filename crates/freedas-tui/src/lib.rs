@@ -41,6 +41,26 @@ use ratatui::backend::{Backend as RatatuiBackend, ClearType, CrosstermBackend, W
 use ratatui::prelude::*;
 use view::FooterState;
 
+static TUI_RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+    std::sync::OnceLock::new();
+
+/// Shared lazy single-worker Tokio runtime initialized only after Frame 1.
+/// Uses `multi_thread` with `worker_threads(1)` so concurrent `block_on` callers
+/// (e.g. `/review` calling `model_fn` inside `block_on`, or `!cmd` + `/btw`) never deadlock.
+fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    match TUI_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("freedas-tui-rt")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(e) => Err(e.clone()),
+    }
+}
+
 struct CachedLines {
     rev: u64,
     width: usize,
@@ -49,25 +69,30 @@ struct CachedLines {
     lines: Vec<Line<'static>>,
 }
 
+type FlatCacheKey = (u64, usize, &'static str, bool, usize);
+
 struct TranscriptEntry {
     ts: i64,
     rev: u64,
     cell: Cell,
-    cache: Option<CachedLines>,
+    /// Two-slot width cache so toggling `Ctrl+T` does not evict alternating widths.
+    caches: [Option<CachedLines>; 2],
 }
 
 /// Transcript cells with their timestamps; rendered according to the
-/// `/timestamps` toggle, with per-cell `(rev, width, theme, timestamps)`
-/// rendered line caching so idle redraws avoid re-parsing markdown/wrapping.
+/// `/timestamps` toggle, with two-slot per-cell `(rev, width, theme, timestamps)`
+/// rendered line caching so idle redraws and `Ctrl+T` toggles avoid re-parsing markdown/wrapping.
 #[derive(Default)]
 struct Transcript {
     entries: Vec<TranscriptEntry>,
     timestamps: bool,
     next_rev: u64,
     live_cache: markdown::StreamingCache,
-    /// Cache of flattened display lines when `live` is empty and no cell rev changed.
-    flat_cache_key: Option<(u64, usize, &'static str, bool, usize)>,
+    /// Two-slot cache of flattened display lines when `live` is empty and no cell rev changed.
+    flat_caches: [Option<(FlatCacheKey, Arc<Vec<Line<'static>>>)>; 2],
     flat_cache_lines: Arc<Vec<Line<'static>>>,
+    #[cfg(test)]
+    cell_render_count: usize,
 }
 
 fn stamp(ts: i64) -> String {
@@ -175,7 +200,7 @@ impl Transcript {
 
     fn alloc_rev(&mut self) -> u64 {
         self.next_rev = self.next_rev.wrapping_add(1);
-        self.flat_cache_key = None;
+        self.flat_caches = [None, None];
         self.next_rev
     }
 
@@ -185,7 +210,7 @@ impl Transcript {
             ts,
             rev,
             cell,
-            cache: None,
+            caches: [None, None],
         });
     }
 
@@ -213,10 +238,30 @@ impl Transcript {
     }
 
     /// Apply a `\u{2}` result event to the newest running cell for `name`.
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn complete_tool(&mut self, name: &str, ok: bool, output: &str, diff: Option<String>) {
+        self.complete_tool_with(name, ok, output, diff, None, Vec::new());
+    }
+
+    fn complete_tool_with(
+        &mut self,
+        name: &str,
+        ok: bool,
+        output: &str,
+        diff: Option<String>,
+        kind: Option<String>,
+        files: Vec<String>,
+    ) {
         let name = sanitize_terminal(name);
         let output = sanitize_terminal(output);
         let diff = diff.map(|d| sanitize_terminal(&d));
+        let kind = kind.map(|k| sanitize_terminal(&k));
+        let files: Vec<String> = files
+            .into_iter()
+            .map(|f| sanitize_terminal(&f))
+            .filter(|f| !f.trim().is_empty())
+            .collect();
         let next_rev = self.alloc_rev();
         for entry in self.entries.iter_mut().rev() {
             if let Cell::Tool(tool) = &mut entry.cell
@@ -225,8 +270,10 @@ impl Transcript {
                 tool.ok = Some(ok);
                 tool.output = output;
                 tool.diff = diff;
+                tool.kind = kind;
+                tool.files = files;
                 entry.rev = next_rev;
-                entry.cache = None;
+                entry.caches = [None, None];
                 return;
             }
         }
@@ -235,12 +282,90 @@ impl Transcript {
             ok: Some(ok),
             output,
             diff,
+            kind,
+            files,
         });
+    }
+
+    fn start_exec(&mut self, id: u64, command: String) {
+        self.push_entry(
+            freedas_core::paths::now_ms(),
+            Cell::Exec(cell::Exec::running(id, sanitize_terminal(&command))),
+        );
+    }
+
+    fn append_exec_chunk(&mut self, id: u64, chunk: freedas_tools::BashOutputChunk) {
+        const MAX_LIVE_EXEC_BYTES: usize = 64 * 1024;
+        let text = match chunk {
+            freedas_tools::BashOutputChunk::Stdout(s) => sanitize_terminal(&s),
+            freedas_tools::BashOutputChunk::Stderr(s) => sanitize_terminal(&s),
+        };
+        if text.is_empty() {
+            return;
+        }
+        let next_rev = self.alloc_rev();
+        for entry in self.entries.iter_mut().rev() {
+            if let Cell::Exec(exec) = &mut entry.cell
+                && exec.id == id
+            {
+                exec.output.push_str(&text);
+                if exec.output.len() > MAX_LIVE_EXEC_BYTES {
+                    let mut cut = exec.output.len() - MAX_LIVE_EXEC_BYTES;
+                    while !exec.output.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    exec.output.drain(..cut);
+                }
+                entry.rev = next_rev;
+                entry.caches = [None, None];
+                return;
+            }
+        }
+    }
+
+    fn finish_exec(
+        &mut self,
+        id: u64,
+        exit_code: Option<i32>,
+        cancelled: bool,
+        final_output: Option<String>,
+    ) {
+        let next_rev = self.alloc_rev();
+        for entry in self.entries.iter_mut().rev() {
+            if let Cell::Exec(exec) = &mut entry.cell
+                && exec.id == id
+            {
+                exec.exit_code = exit_code;
+                exec.cancelled = cancelled;
+                exec.finished = true;
+                if let Some(raw) = final_output {
+                    let clean = sanitize_terminal(&raw);
+                    let trimmed = if let Some(code) = exit_code {
+                        let suffix = format!("\nexit={code}");
+                        clean
+                            .strip_suffix(&suffix)
+                            .unwrap_or(&clean)
+                            .trim_end()
+                            .to_string()
+                    } else {
+                        clean
+                    };
+                    if trimmed == "(no output)" {
+                        exec.output.clear();
+                    } else if !trimmed.is_empty() {
+                        exec.output = trimmed;
+                    }
+                }
+                entry.rev = next_rev;
+                entry.caches = [None, None];
+                return;
+            }
+        }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.flat_cache_key = None;
+        self.flat_caches = [None, None];
         self.flat_cache_lines = Arc::new(Vec::new());
         self.live_cache.clear();
     }
@@ -254,7 +379,7 @@ impl Transcript {
         {
             Some(at) => {
                 self.entries.truncate(at);
-                self.flat_cache_key = None;
+                self.flat_caches = [None, None];
                 true
             }
             None => false,
@@ -269,7 +394,7 @@ impl Transcript {
         }
     }
     fn split_off(&mut self, at: usize) -> Vec<(i64, Cell)> {
-        self.flat_cache_key = None;
+        self.flat_caches = [None, None];
         self.entries
             .split_off(at)
             .into_iter()
@@ -350,39 +475,72 @@ impl Transcript {
     fn ensure_flat_cache(&mut self, width: usize, theme: &'static str) {
         let timestamps = self.timestamps;
         let flat_key = (self.next_rev, width, theme, timestamps, self.entries.len());
-        if self.flat_cache_key == Some(flat_key) {
+        if let Some((_, lines)) = &self.flat_caches[0]
+            && self.flat_caches[0]
+                .as_ref()
+                .is_some_and(|(k, _)| *k == flat_key)
+        {
+            self.flat_cache_lines = Arc::clone(lines);
             return;
         }
+        if self.flat_caches[1]
+            .as_ref()
+            .is_some_and(|(k, _)| *k == flat_key)
+        {
+            self.flat_caches.swap(0, 1);
+            if let Some((_, lines)) = &self.flat_caches[0] {
+                self.flat_cache_lines = Arc::clone(lines);
+            }
+            return;
+        }
+
         let mut out = Vec::with_capacity(self.entries.len() * 2 + 4);
         for entry in &mut self.entries {
-            let hit = entry.cache.as_ref().is_some_and(|c| {
-                c.rev == entry.rev
-                    && c.width == width
-                    && c.theme == theme
-                    && c.timestamps == timestamps
+            let hit_slot = entry.caches.iter().position(|slot| {
+                slot.as_ref().is_some_and(|c| {
+                    c.rev == entry.rev
+                        && c.width == width
+                        && c.theme == theme
+                        && c.timestamps == timestamps
+                })
             });
-            if !hit {
-                let mut lines = entry.cell.lines(width);
-                if timestamps && let Some(first) = lines.first_mut() {
-                    first.spans.insert(
-                        0,
-                        Span::styled(format!("[{}] ", stamp(entry.ts)), style::dim()),
-                    );
+            let slot_idx = match hit_slot {
+                Some(0) => 0,
+                Some(1) => {
+                    entry.caches.swap(0, 1);
+                    0
                 }
-                entry.cache = Some(CachedLines {
-                    rev: entry.rev,
-                    width,
-                    theme,
-                    timestamps,
-                    lines,
-                });
-            }
-            if let Some(c) = &entry.cache {
+                _ => {
+                    let mut lines = entry.cell.lines(width);
+                    if timestamps && let Some(first) = lines.first_mut() {
+                        first.spans.insert(
+                            0,
+                            Span::styled(format!("[{}] ", stamp(entry.ts)), style::dim()),
+                        );
+                    }
+                    #[cfg(test)]
+                    {
+                        self.cell_render_count += 1;
+                    }
+                    entry.caches[1] = entry.caches[0].take();
+                    entry.caches[0] = Some(CachedLines {
+                        rev: entry.rev,
+                        width,
+                        theme,
+                        timestamps,
+                        lines,
+                    });
+                    0
+                }
+            };
+            if let Some(c) = &entry.caches[slot_idx] {
                 out.extend(c.lines.iter().cloned());
             }
         }
-        self.flat_cache_key = Some(flat_key);
-        self.flat_cache_lines = Arc::new(out);
+        let arc = Arc::new(out);
+        self.flat_caches[1] = self.flat_caches[0].take();
+        self.flat_caches[0] = Some((flat_key, Arc::clone(&arc)));
+        self.flat_cache_lines = arc;
     }
 
     /// Borrow rendered display lines without cloning `flat_cache_lines` or
@@ -939,16 +1097,146 @@ fn format_status_lines(input: &StatusSummaryInput<'_>) -> Vec<String> {
     ]
 }
 
-/// Most recent submitted prompts matching `query`, newest first.
+/// Most recent unique submitted prompts matching `query`, newest first.
 fn search_matches(history: &[String], query: &str) -> Vec<String> {
     let needle = query.to_lowercase();
-    history
-        .iter()
-        .rev()
-        .filter(|h| h.to_lowercase().contains(&needle))
-        .take(50)
-        .cloned()
-        .collect()
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in history.iter().rev() {
+        if entry.to_lowercase().contains(&needle) && seen.insert(entry.as_str()) {
+            out.push(entry.clone());
+            if out.len() >= 50 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+struct HistorySearchState {
+    query: String,
+    selected: usize,
+    matches: Vec<String>,
+    #[cfg(test)]
+    recompute_count: usize,
+}
+
+impl HistorySearchState {
+    fn new(history: &[String]) -> Self {
+        let mut s = Self {
+            query: String::new(),
+            selected: 0,
+            matches: Vec::new(),
+            #[cfg(test)]
+            recompute_count: 0,
+        };
+        s.recompute(history);
+        s
+    }
+
+    fn recompute(&mut self, history: &[String]) {
+        self.matches = search_matches(history, &self.query);
+        self.selected = self.selected.min(self.matches.len().saturating_sub(1));
+        #[cfg(test)]
+        {
+            self.recompute_count += 1;
+        }
+    }
+
+    fn push_str(&mut self, raw: &str, history: &[String]) {
+        let clean: String = raw
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n') && !c.is_control())
+            .collect();
+        if !clean.is_empty() {
+            self.query.push_str(&clean);
+            self.selected = 0;
+            self.recompute(history);
+        }
+    }
+
+    fn pop_char(&mut self, history: &[String]) {
+        if self.query.pop().is_some() {
+            self.selected = 0;
+            self.recompute(history);
+        }
+    }
+
+    fn clear_query(&mut self, history: &[String]) {
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.selected = 0;
+            self.recompute(history);
+        }
+    }
+
+    fn pop_word(&mut self, history: &[String]) {
+        if self.query.is_empty() {
+            return;
+        }
+        while self.query.chars().last().is_some_and(char::is_whitespace) {
+            self.query.pop();
+        }
+        while self
+            .query
+            .chars()
+            .last()
+            .is_some_and(|c| !c.is_whitespace())
+        {
+            self.query.pop();
+        }
+        self.selected = 0;
+        self.recompute(history);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupKind {
+    Command,
+    Arg,
+    Skill,
+    File,
+}
+
+#[derive(Default)]
+struct PopupRankCache {
+    key: Option<(PopupKind, String, u64)>,
+    arg_cmd: String,
+    ranked: Vec<usize>,
+    scratch: popup::RankScratch,
+    #[cfg(test)]
+    rank_count: usize,
+}
+
+impl PopupRankCache {
+    fn ensure(
+        &mut self,
+        kind: PopupKind,
+        query: &str,
+        rev: u64,
+        arg_cmd: &str,
+        items: &[popup::Row],
+    ) -> &[usize] {
+        let hit = self
+            .key
+            .as_ref()
+            .is_some_and(|(k, q, r)| *k == kind && *q == query && *r == rev)
+            && (kind != PopupKind::Arg || self.arg_cmd == arg_cmd);
+        if !hit {
+            self.ranked =
+                popup::rank_with_scratch(query, items, popup::MENU_ROWS, &mut self.scratch);
+            self.key = Some((kind, query.to_string(), rev));
+            self.arg_cmd.clear();
+            if kind == PopupKind::Arg {
+                self.arg_cmd.push_str(arg_cmd);
+            }
+            #[cfg(test)]
+            {
+                self.rank_count += 1;
+            }
+        }
+        &self.ranked
+    }
 }
 
 /// Next prompt-history index for Up/Down. `None` means "off the history"
@@ -1059,39 +1347,47 @@ fn is_valid_id_component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Collect git diff against HEAD plus untracked file list for `/diff`.
+fn push_diff_output(out: &mut Vec<String>, bytes: &[u8], max_lines: usize) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        if out.len() >= max_lines {
+            out.push("... diff truncated at 4000 lines ...".to_string());
+            return true;
+        }
+        out.push(sanitize_terminal(line));
+    }
+    false
+}
+
+/// Collect git diff against HEAD plus untracked file diffs for `/diff`.
 fn git_diff_lines(root: &std::path::Path) -> Vec<String> {
     const MAX_DIFF_LINES: usize = 4000;
     let mut out = Vec::new();
     let diff = std::process::Command::new("git")
-        .args(["diff", "HEAD"])
+        .args(["diff", "--no-textconv", "--no-ext-diff", "HEAD"])
         .current_dir(root)
         .output();
     match diff {
         Ok(o) if o.status.success() => {
-            let text = String::from_utf8_lossy(&o.stdout);
-            for line in text.lines() {
-                if out.len() >= MAX_DIFF_LINES {
-                    out.push("... diff truncated at 4000 lines ...".to_string());
-                    break;
-                }
-                out.push(sanitize_terminal(line));
-            }
+            let _ = push_diff_output(&mut out, &o.stdout, MAX_DIFF_LINES);
         }
         Ok(o) => {
-            // Fresh repo without HEAD: fall back to unstaged + cached diff.
-            let unstaged = std::process::Command::new("git")
-                .args(["diff"])
+            // Fresh repo without HEAD: fall back to cached + unstaged diff.
+            let staged = std::process::Command::new("git")
+                .args(["diff", "--no-textconv", "--no-ext-diff", "--cached"])
                 .current_dir(root)
                 .output();
-            if let Ok(u) = unstaged
+            let unstaged = std::process::Command::new("git")
+                .args(["diff", "--no-textconv", "--no-ext-diff"])
+                .current_dir(root)
+                .output();
+            if let Ok(s) = staged
+                && s.status.success()
+                && let Ok(u) = unstaged
                 && u.status.success()
             {
-                for line in String::from_utf8_lossy(&u.stdout)
-                    .lines()
-                    .take(MAX_DIFF_LINES)
-                {
-                    out.push(sanitize_terminal(line));
+                if !push_diff_output(&mut out, &s.stdout, MAX_DIFF_LINES) {
+                    let _ = push_diff_output(&mut out, &u.stdout, MAX_DIFF_LINES);
                 }
             } else {
                 let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -1104,23 +1400,45 @@ fn git_diff_lines(root: &std::path::Path) -> Vec<String> {
         }
         Err(e) => return vec![format!("git unavailable: {e}")],
     }
-    if let Ok(status) = std::process::Command::new("git")
-        .args(["status", "--short", "--untracked-files=normal"])
-        .current_dir(root)
-        .output()
-        && status.status.success()
+    if out.len() < MAX_DIFF_LINES
+        && let Ok(untracked) = std::process::Command::new("git")
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .current_dir(root)
+            .output()
+        && untracked.status.success()
     {
-        let untracked: Vec<String> = String::from_utf8_lossy(&status.stdout)
-            .lines()
-            .filter(|l| l.starts_with("?? "))
-            .map(sanitize_terminal)
-            .collect();
-        if !untracked.is_empty() {
-            if !out.is_empty() {
-                out.push(String::new());
+        for raw_rel in untracked.stdout.split(|&b| b == 0) {
+            if raw_rel.is_empty() || out.len() >= MAX_DIFF_LINES {
+                break;
             }
-            out.push("Untracked files:".to_string());
-            out.extend(untracked);
+            let rel = String::from_utf8_lossy(raw_rel).to_string();
+            let full = root.join(&rel);
+            if !full.is_file() {
+                continue;
+            }
+            if let Ok(ni) = std::process::Command::new("git")
+                .args([
+                    "diff",
+                    "--no-index",
+                    "--no-textconv",
+                    "--no-ext-diff",
+                    "--",
+                    "/dev/null",
+                    &rel,
+                ])
+                .current_dir(root)
+                .output()
+            {
+                let code = ni.status.code().unwrap_or(2);
+                if code == 0 || code == 1 {
+                    if ni.stdout.is_empty() {
+                        out.push(sanitize_terminal(&format!("diff --git a/{rel} b/{rel}")));
+                        out.push("new file mode 100644".to_string());
+                    } else if push_diff_output(&mut out, &ni.stdout, MAX_DIFF_LINES) {
+                        break;
+                    }
+                }
+            }
         }
     }
     if out.is_empty() {
@@ -1182,12 +1500,17 @@ fn create_worktree_sync(
     Ok(dest)
 }
 
+struct FileIndexResult {
+    rows: Vec<popup::Row>,
+    truncated: bool,
+}
+
 /// Index project files for `@` completion off the UI thread so frame 1 paints
 /// without walking the repository tree.
-fn spawn_file_index(root: std::path::PathBuf) -> mpsc::Receiver<Vec<popup::Row>> {
+fn spawn_file_index(root: std::path::PathBuf) -> mpsc::Receiver<FileIndexResult> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(project_file_rows(&root));
+        let _ = tx.send(project_file_rows_with_cap(&root));
     });
     rx
 }
@@ -1378,7 +1701,7 @@ fn one_line(text: &str, max: usize) -> String {
 /// `/help` text, shared with the Ctrl+P keybinding.
 fn help_lines(commands: &[SlashCommand]) -> Vec<String> {
     let mut out = vec![
-        "session: /new /sessions /rename /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /search /editor /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /status /debug /debug-config /changelog /help /exit".to_string(),
+        "session: /new /sessions /rename /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /search /editor /image /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /status /debug /debug-config /changelog /help /exit".to_string(),
         "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /sandbox /variants /mcps /hooks /ps /stop /login /logout /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
         "review: /review /standards-review /standards-audit /ui-review /ui-audit /quick-plan /deep-plan".to_string(),
         "keys: Enter submit (or steer while running) · !<cmd> shell · Shift/Alt+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down multiline or history · PgUp/PgDn scroll · Tab agent/queue · Shift+Tab Default/Plan mode · ? shortcuts".to_string(),
@@ -1426,6 +1749,10 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("diff", "inspect git diff and untracked files"),
         ("search", "search the current transcript"),
         ("editor", "compose the next message in $EDITOR"),
+        (
+            "image",
+            "attach an image path or clear attachments (/image <path|clear>)",
+        ),
         ("move", "move the session to another project"),
         ("cd", "change the active working directory"),
         ("pwd", "show the active working directory and branch"),
@@ -1614,10 +1941,11 @@ fn expand_skill_mentions(prompt: &str, commands: &[SlashCommand]) -> String {
 
 /// Up to 10,000 project files for `@` completion, sorted deterministically and
 /// skipping heavy directories.
-fn project_file_rows(root: &std::path::Path) -> Vec<popup::Row> {
+fn project_file_rows_with_cap(root: &std::path::Path) -> FileIndexResult {
     const SKIP: [&str; 4] = [".git", "target", "node_modules", ".freedas"];
     const MAX_FILES: usize = 10_000;
     let mut paths = Vec::new();
+    let mut truncated = false;
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
         .sort_by_file_path(|a, b| a.cmp(b))
@@ -1632,17 +1960,24 @@ fn project_file_rows(root: &std::path::Path) -> Vec<popup::Row> {
         if entry.file_type().is_some_and(|t| t.is_file())
             && let Ok(relative) = entry.path().strip_prefix(root)
         {
-            paths.push(relative.to_string_lossy().replace('\\', "/"));
             if paths.len() >= MAX_FILES {
+                truncated = true;
                 break;
             }
+            paths.push(relative.to_string_lossy().replace('\\', "/"));
         }
     }
     paths.sort();
-    paths
+    let rows = paths
         .into_iter()
         .map(|path| popup::row(path.clone(), path.clone(), path))
-        .collect()
+        .collect();
+    FileIndexResult { rows, truncated }
+}
+
+#[cfg(test)]
+fn project_file_rows(root: &std::path::Path) -> Vec<popup::Row> {
+    project_file_rows_with_cap(root).rows
 }
 
 fn last_user_message_id(db: &Db, session_id: Option<&str>) -> Option<String> {
@@ -1893,10 +2228,12 @@ fn open_picker(
     }
 }
 
-/// A private scratch file for `/editor`; `create_new` refuses to follow a
+/// A private scratch file (`0o600` on Unix) for `/editor`; `create_new` refuses to follow a
 /// planted symlink.
 fn editor_temp(contents: &str) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
 
     let dir = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
@@ -1908,12 +2245,17 @@ fn editor_temp(contents: &str) -> std::io::Result<std::path::PathBuf> {
             "freedas-{}-{nanos}-{attempt}.md",
             std::process::id()
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&path) {
             Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
                 file.write_all(contents.as_bytes())?;
                 return Ok(path);
             }
@@ -1993,12 +2335,40 @@ fn split_shell_command(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((prog, it.collect()))
 }
 
+fn prepare_editor_contents(draft: &str, large_pastes: &paste::LargePasteStore) -> String {
+    large_pastes.expand(draft)
+}
+
+fn finish_editor_output(
+    updated: String,
+    had_trailing_newline: bool,
+    composer: &mut Composer,
+    large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut AttachedImageStore,
+    shell_mode: &mut bool,
+) {
+    let normalized = paste::normalize_pasted_text(&updated);
+    let cleaned = if !had_trailing_newline {
+        normalized.strip_suffix('\n').unwrap_or(&normalized)
+    } else {
+        &normalized
+    };
+    composer.set(cleaned);
+    large_pastes.prune_missing(composer.text());
+    attached_images.prune_missing(composer.text());
+    *shell_mode = composer.text().starts_with('!');
+}
+
+#[allow(clippy::too_many_arguments)]
 fn edit_in_editor(
     terminal: &mut Terminal<InlineBackend<CrosstermBackend<std::io::Stdout>>>,
     requested_alt_screen: bool,
     alt_screen: &mut bool,
     mouse_capture: bool,
     composer: &mut Composer,
+    large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut AttachedImageStore,
+    shell_mode: &mut bool,
     transcript: &mut Transcript,
 ) {
     let editor = std::env::var("VISUAL")
@@ -2008,7 +2378,9 @@ fn edit_in_editor(
         transcript.push_error(format!("invalid $EDITOR command: {editor}"));
         return;
     };
-    let path = match editor_temp(composer.text()) {
+    let initial = prepare_editor_contents(composer.text(), large_pastes);
+    let had_trailing_newline = initial.ends_with('\n');
+    let path = match editor_temp(&initial) {
         Ok(path) => path,
         Err(e) => {
             transcript.push_error(format!("editor unavailable: {e}"));
@@ -2029,7 +2401,14 @@ fn edit_in_editor(
     match status {
         Ok(s) if s.success() => {
             if let Ok(updated) = std::fs::read_to_string(&path) {
-                composer.set(updated);
+                finish_editor_output(
+                    updated,
+                    had_trailing_newline,
+                    composer,
+                    large_pastes,
+                    attached_images,
+                    shell_mode,
+                );
             }
         }
         Ok(s) => {
@@ -2504,30 +2883,241 @@ fn apply_model_command(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttachedImage {
+    id: usize,
+    path: std::path::PathBuf,
+    dims: Option<(u32, u32)>,
+}
+
+impl AttachedImage {
+    fn chip(&self) -> String {
+        format!("[Image #{}]", self.id)
+    }
+
+    fn badge_label(&self) -> String {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| one_line(n, 24))
+            .unwrap_or_else(|| "image".to_string());
+        match self.dims {
+            Some((w, h)) => format!("[Image #{}] {name} ({w}x{h})", self.id),
+            None => format!("[Image #{}] {name}", self.id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct AttachedImageStore {
+    next_id: usize,
+    items: Vec<AttachedImage>,
+}
+
+impl AttachedImageStore {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    #[cfg(test)]
+    fn paths(&self) -> Vec<std::path::PathBuf> {
+        self.items.iter().map(|i| i.path.clone()).collect()
+    }
+
+    fn push(&mut self, path: std::path::PathBuf) -> Option<usize> {
+        if self.items.len() >= freedas_provider::MAX_IMAGE_COUNT {
+            return None;
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let dims = clipboard::read_image_dimensions(&path);
+        self.items.push(AttachedImage { id, path, dims });
+        Some(id)
+    }
+
+    fn placeholder_span_at(&self, text: &str, char_idx: usize) -> Option<(usize, usize)> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let b_idx = text
+            .char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len());
+        for item in &self.items {
+            let chip = item.chip();
+            let mut search_from = 0usize;
+            while let Some(rel) = text[search_from..].find(&chip) {
+                let start_b = search_from + rel;
+                let end_b = start_b + chip.len();
+                if b_idx >= start_b && b_idx < end_b {
+                    let start_c = text[..start_b].chars().count();
+                    let end_c = start_c + chip.chars().count();
+                    return Some((start_c, end_c));
+                }
+                search_from = end_b;
+            }
+        }
+        None
+    }
+
+    fn prune_missing(&mut self, text: &str) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.items.retain(|item| text.contains(&item.chip()));
+    }
+
+    fn badge(&self) -> Option<String> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = self.items.iter().map(AttachedImage::badge_label).collect();
+        Some(if self.items.len() == 1 {
+            format!("1 image: {}", labels[0])
+        } else {
+            format!("{} images: {}", self.items.len(), labels.join(", "))
+        })
+    }
+}
+
+fn active_model_variants(
+    catalog: &[freedas_catalog::ModelInfo],
+    model_id: Option<&str>,
+) -> Option<Vec<String>> {
+    let mid = model_id?;
+    freedas_catalog::get_model(catalog, mid)
+        .or_else(|| freedas_catalog::get_model(freedas_catalog::builtin(), mid))
+        .map(|m| m.variants.iter().map(|v| v.to_string()).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_variant_command(
+    raw_arg: &str,
+    catalog: &[freedas_catalog::ModelInfo],
+    paths: &Paths,
+    load_opts: &freedas_core::config::LoadOptions,
+    db: &Arc<Db>,
+    cfg: &mut Config,
+    layers: &mut Vec<freedas_core::config::ConfigLayerInfo>,
+    runner: &mut Option<Arc<freedas_session::Runner>>,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
+    model: Option<&str>,
+    variant: &mut Option<String>,
+    transcript: &mut Transcript,
+) {
+    let arg = raw_arg.trim();
+    if arg.is_empty() {
+        let active_model = model.or(cfg.model.as_deref());
+        let avail = active_model_variants(catalog, active_model)
+            .filter(|v| !v.is_empty())
+            .map(|v| format!(" (available: {})", v.join(", ")))
+            .unwrap_or_default();
+        transcript.push(format!(
+            "variant: {}{avail}",
+            variant.as_deref().unwrap_or("auto")
+        ));
+        return;
+    }
+
+    if matches!(
+        arg.to_ascii_lowercase().as_str(),
+        "clear" | "none" | "auto" | "off" | "reset" | "default"
+    ) {
+        *variant = None;
+        match save_setting_with(paths, load_opts, "variant", serde_json::Value::Null) {
+            Ok((next, next_layers)) => {
+                reload_into(
+                    cfg,
+                    layers,
+                    runner,
+                    paths,
+                    db,
+                    auth_snapshot,
+                    next,
+                    next_layers,
+                );
+                transcript.push("variant cleared (auto)".to_string());
+            }
+            Err(e) => transcript.push(format!("variant cleared (session only: {e})")),
+        }
+        return;
+    }
+
+    let Some(active_id) = model.or(cfg.model.as_deref()) else {
+        transcript.push("no active model selected; choose a model first with /model".to_string());
+        return;
+    };
+    let Some(allowed) = active_model_variants(catalog, Some(active_id)) else {
+        transcript.push(format!("model `{active_id}` has no catalog variants"));
+        return;
+    };
+    if allowed.is_empty() {
+        transcript.push(format!("model `{active_id}` has no configurable variants"));
+        return;
+    }
+    let Some(canonical) = allowed
+        .iter()
+        .find(|v| v.eq_ignore_ascii_case(arg))
+        .cloned()
+    else {
+        transcript.push(format!(
+            "unsupported variant `{arg}` for `{active_id}` (available: {})",
+            allowed.join(", ")
+        ));
+        return;
+    };
+
+    *variant = Some(canonical.clone());
+    match save_setting_with(paths, load_opts, "variant", serde_json::json!(canonical)) {
+        Ok((next, next_layers)) => {
+            reload_into(
+                cfg,
+                layers,
+                runner,
+                paths,
+                db,
+                auth_snapshot,
+                next,
+                next_layers,
+            );
+            transcript.push(format!("variant -> {canonical}"));
+        }
+        Err(e) => transcript.push(format!("variant -> {canonical} (session only: {e})")),
+    }
+}
+
 /// Expand `[Pasted Content ...]` placeholders and strip image chips `[Image #N]`
 /// when submitting, returning `(prompt_text, attached_image_paths)`.
 fn finalize_submission(
     raw_draft: &str,
     large_pastes: &mut paste::LargePasteStore,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
 ) -> (String, Vec<std::path::PathBuf>) {
     let mut expanded = large_pastes.expand_and_clear(raw_draft);
-    let mut imgs = std::mem::take(attached_images);
-    if !imgs.is_empty() {
-        let mut kept = Vec::new();
-        for (idx, path) in imgs.drain(..).enumerate() {
-            let chip = format!("[Image #{}]", idx + 1);
-            if expanded.contains(&chip) {
-                expanded = expanded.replace(&chip, "");
-                kept.push(path);
-            } else if raw_draft == expanded && !raw_draft.contains("[Image #") {
-                kept.push(path);
-            }
+    let items = std::mem::take(&mut attached_images.items);
+    let mut kept = Vec::new();
+    for item in items {
+        let chip = item.chip();
+        if expanded.contains(&chip) {
+            expanded = expanded.replace(&chip, "");
+            kept.push(item.path);
+        } else if raw_draft == expanded && !raw_draft.contains("[Image #") {
+            kept.push(item.path);
         }
-        imgs = kept;
     }
     let cleaned = expanded.trim().to_string();
-    (cleaned, imgs)
+    (cleaned, kept)
 }
 
 /// Populate initial composer text and visible `[Image #N]` chips from CLI
@@ -2535,7 +3125,7 @@ fn finalize_submission(
 /// pasted images during `finalize_submission`.
 fn apply_startup_extra(
     composer: &mut Composer,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     extra: &TuiExtraOptions,
 ) {
     if let Some(init) = extra.initial_prompt.as_deref()
@@ -2550,22 +3140,20 @@ fn apply_startup_extra(
 
 fn attach_images_to_composer(
     composer: &mut Composer,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     paths: Vec<std::path::PathBuf>,
 ) -> usize {
     let mut added = 0usize;
     for path in paths {
-        if attached_images.len() >= freedas_provider::MAX_IMAGE_COUNT {
+        let Some(id) = attached_images.push(path) else {
             break;
-        }
-        attached_images.push(path);
-        let n = attached_images.len();
+        };
         let needs_space =
             !composer.text().is_empty() && !composer.text().ends_with(char::is_whitespace);
         if needs_space {
-            composer.insert_str(&format!(" [Image #{n}] "));
+            composer.insert_str(&format!(" [Image #{id}] "));
         } else {
-            composer.insert_str(&format!("[Image #{n}] "));
+            composer.insert_str(&format!("[Image #{id}] "));
         }
         added += 1;
     }
@@ -2578,15 +3166,23 @@ fn apply_pasted_text(
     raw: &str,
     composer: &mut Composer,
     large_pastes: &mut paste::LargePasteStore,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     transcript: &mut Transcript,
 ) {
     let normalized = paste::normalize_pasted_text(raw);
     let (images, remaining) = paste::extract_pasted_image_paths(&normalized);
     if !images.is_empty() {
-        let count = attach_images_to_composer(composer, attached_images, images);
-        if count > 0 {
-            transcript.push(format!("attached {count} image(s)"));
+        let total = images.len();
+        let added = attach_images_to_composer(composer, attached_images, images);
+        if added > 0 {
+            transcript.push(format!("attached {added} image(s)"));
+        }
+        if added < total {
+            transcript.push(format!(
+                "image limit reached (max {}): skipped {} image(s)",
+                freedas_provider::MAX_IMAGE_COUNT,
+                total - added
+            ));
         }
     }
     if remaining.is_empty() {
@@ -2594,6 +3190,109 @@ fn apply_pasted_text(
     }
     let inserted = large_pastes.collapse_if_large(&remaining, composer.text());
     composer.insert_str(&inserted);
+}
+
+fn extract_at_mentions(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (b, ch) = chars[i];
+        let at_word_start = i == 0 || chars[i - 1].1.is_whitespace();
+        if ch == '@' && at_word_start && i + 1 < chars.len() {
+            if chars[i + 1].1 == '"' {
+                let start_b = b + 2;
+                let mut j = i + 2;
+                while j < chars.len() && chars[j].1 != '"' {
+                    j += 1;
+                }
+                if j < chars.len() {
+                    let token = &text[start_b..chars[j].0];
+                    if !token.is_empty() && !out.iter().any(|existing| existing == token) {
+                        out.push(token.to_string());
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            let start_b = b + 1;
+            let mut j = i + 1;
+            while j < chars.len() && !chars[j].1.is_whitespace() {
+                j += 1;
+            }
+            let end_b = if j < chars.len() {
+                chars[j].0
+            } else {
+                text.len()
+            };
+            let token = &text[start_b..end_b];
+            if !token.is_empty() && !out.iter().any(|existing| existing == token) {
+                out.push(token.to_string());
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn check_at_mention_warning(root: &std::path::Path, rel_or_path: &str) -> Option<String> {
+    use std::io::Read;
+
+    const MAX_MENTION_BYTES: u64 = 1_048_576;
+    const SNIFF_BYTES: usize = 8192;
+
+    let raw = rel_or_path.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let resolve = |candidate: &str| {
+        let p = std::path::Path::new(candidate);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        }
+    };
+    let (label, full) = {
+        let primary = resolve(raw);
+        if primary.is_file() {
+            (raw, primary)
+        } else {
+            let trimmed = raw.trim_end_matches([',', '.', ';', ':', ')', ']', '}']);
+            let alt = resolve(trimmed);
+            if !trimmed.is_empty() && alt.is_file() {
+                (trimmed, alt)
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let mut notes = Vec::new();
+    if let Ok(meta) = std::fs::metadata(&full)
+        && meta.len() > MAX_MENTION_BYTES
+    {
+        notes.push(format!(
+            "exceeds 1 MiB ({:.1} MiB)",
+            meta.len() as f64 / MAX_MENTION_BYTES as f64
+        ));
+    }
+    if let Ok(file) = std::fs::File::open(&full) {
+        let mut buf = Vec::with_capacity(512);
+        if file.take(SNIFF_BYTES as u64).read_to_end(&mut buf).is_ok() && buf.contains(&0u8) {
+            notes.push("appears to be binary".to_string());
+        }
+    }
+    (!notes.is_empty()).then(|| format!("warning: @{label} {}", notes.join("; ")))
+}
+
+fn check_at_mention_warnings(root: &std::path::Path, text: &str) -> Vec<String> {
+    extract_at_mentions(text)
+        .into_iter()
+        .filter_map(|m| check_at_mention_warning(root, &m))
+        .collect()
 }
 
 /// Lazily populate `history` (oldest-first) from `freedas_db::prompt_history`.
@@ -2629,6 +3328,7 @@ fn ensure_prompt_history_loaded(
 fn canonical_slash_arg_cmd(cmd: &str) -> &str {
     match cmd {
         "model" | "models" => "model",
+        "variant" | "variants" => "variants",
         "agent" | "agents" => "agent",
         "mcp" | "mcps" => "mcp",
         "sessions" | "resume" | "fork" | "archive" | "unarchive" | "delete" => "sessions",
@@ -2645,6 +3345,7 @@ struct SlashArgCache {
     rows: Vec<popup::Row>,
     picks_key: Option<(String, String, u64)>,
     picks: Vec<usize>,
+    scratch: popup::RankScratch,
     #[cfg(test)]
     row_builds: usize,
     #[cfg(test)]
@@ -2690,7 +3391,8 @@ impl SlashArgCache {
             .as_ref()
             .is_some_and(|(k, q, r)| k == canonical && q == query && *r == self.rev);
         if !pick_hit {
-            self.picks = popup::rank(query, &self.rows, popup::MENU_ROWS);
+            self.picks =
+                popup::rank_with_scratch(query, &self.rows, popup::MENU_ROWS, &mut self.scratch);
             self.picks_key = Some((canonical.to_string(), query.to_string(), self.rev));
             #[cfg(test)]
             {
@@ -2702,7 +3404,8 @@ impl SlashArgCache {
 }
 
 /// Candidate completion rows for `/<cmd> <arg>`.
-fn slash_arg_rows(
+#[allow(clippy::too_many_arguments)]
+fn slash_arg_rows_for_model(
     cmd: &str,
     paths: &Paths,
     root: &std::path::Path,
@@ -2710,26 +3413,56 @@ fn slash_arg_rows(
     db: &Db,
     project_id: &str,
     auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
+    active_model: Option<&str>,
 ) -> Vec<popup::Row> {
+    let catalog = || match auth_snapshot {
+        Some(snap) => snap.configured_catalog_with_home(Some(&paths.home), Some(cfg)),
+        None => freedas_provider::configured_catalog_with_home(
+            &paths.data_dir,
+            Some(&paths.home),
+            Some(cfg),
+        ),
+    };
     match canonical_slash_arg_cmd(cmd) {
-        "model" => match auth_snapshot {
-            Some(snap) => snap.configured_catalog_with_home(Some(&paths.home), Some(cfg)),
-            None => freedas_provider::configured_catalog_with_home(
-                &paths.data_dir,
-                Some(&paths.home),
-                Some(cfg),
-            ),
+        "model" => catalog()
+            .into_iter()
+            .map(|m| {
+                popup::detailed_row(
+                    m.full_id(),
+                    m.full_id(),
+                    format!("{} · {} · {}K", m.name, m.tier, m.context / 1000),
+                    m.full_id(),
+                )
+            })
+            .collect(),
+        "variants" => {
+            let model_id = active_model.or(cfg.model.as_deref());
+            let mut rows: Vec<popup::Row> = active_model_variants(&catalog(), model_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| {
+                    popup::detailed_row(
+                        v.clone(),
+                        v.clone(),
+                        "model catalog variant".to_string(),
+                        v,
+                    )
+                })
+                .collect();
+            rows.push(popup::detailed_row(
+                "clear",
+                "clear",
+                "reset variant to auto",
+                "clear",
+            ));
+            rows
         }
-        .into_iter()
-        .map(|m| {
-            popup::detailed_row(
-                m.full_id(),
-                m.full_id(),
-                format!("{} · {} · {}K", m.name, m.tier, m.context / 1000),
-                m.full_id(),
-            )
-        })
-        .collect(),
+        "image" => vec![popup::detailed_row(
+            "clear",
+            "clear",
+            "remove all attached images",
+            "clear",
+        )],
         "theme" => ["dark", "light", "high-contrast", "mono"]
             .into_iter()
             .map(|t| popup::row(t, t, t))
@@ -2772,6 +3505,28 @@ fn slash_arg_rows(
             .collect(),
         _ => Vec::new(),
     }
+}
+
+#[cfg(test)]
+fn slash_arg_rows(
+    cmd: &str,
+    paths: &Paths,
+    root: &std::path::Path,
+    cfg: &Config,
+    db: &Db,
+    project_id: &str,
+    auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
+) -> Vec<popup::Row> {
+    slash_arg_rows_for_model(
+        cmd,
+        paths,
+        root,
+        cfg,
+        db,
+        project_id,
+        auth_snapshot,
+        cfg.model.as_deref(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -2891,11 +3646,22 @@ fn is_newline_enter(key: crossterm::event::KeyEvent) -> bool {
             || key.modifiers.contains(KeyModifiers::ALT))
 }
 
+fn prune_composer_draft(
+    composer: &Composer,
+    large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut AttachedImageStore,
+    shell_mode: &mut bool,
+) {
+    large_pastes.prune_missing(composer.text());
+    attached_images.prune_missing(composer.text());
+    *shell_mode = composer.text().starts_with('!');
+}
+
 fn clear_composer_draft(
     composer: &mut Composer,
     paste_burst: &mut paste::PasteBurst,
     large_pastes: &mut paste::LargePasteStore,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     shell_mode: &mut bool,
 ) {
     composer.clear();
@@ -2908,6 +3674,7 @@ fn clear_composer_draft(
 fn composer_backspace(
     composer: &mut Composer,
     large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut AttachedImageStore,
     shell_mode: &mut bool,
 ) {
     if *shell_mode && composer.cursor() == 0 {
@@ -2916,41 +3683,47 @@ fn composer_backspace(
             composer.set(rest);
             composer.home();
         }
-        *shell_mode = composer.text().starts_with('!');
-        large_pastes.prune_missing(composer.text());
+        prune_composer_draft(composer, large_pastes, attached_images, shell_mode);
         return;
     }
-    if composer.cursor() > 0
-        && let Some((start, end)) =
-            large_pastes.placeholder_span_at(composer.text(), composer.cursor() - 1)
-    {
-        composer.delete_range(start, end);
+    if composer.cursor() > 0 {
+        let target = composer.cursor() - 1;
+        if let Some((start, end)) = large_pastes
+            .placeholder_span_at(composer.text(), target)
+            .or_else(|| attached_images.placeholder_span_at(composer.text(), target))
+        {
+            composer.delete_range(start, end);
+        } else {
+            composer.backspace();
+        }
     } else {
         composer.backspace();
     }
-    large_pastes.prune_missing(composer.text());
-    *shell_mode = composer.text().starts_with('!');
+    prune_composer_draft(composer, large_pastes, attached_images, shell_mode);
 }
 
 fn composer_delete(
     composer: &mut Composer,
     large_pastes: &mut paste::LargePasteStore,
+    attached_images: &mut AttachedImageStore,
     shell_mode: &mut bool,
 ) {
-    if let Some((start, end)) = large_pastes.placeholder_span_at(composer.text(), composer.cursor())
+    let cursor = composer.cursor();
+    if let Some((start, end)) = large_pastes
+        .placeholder_span_at(composer.text(), cursor)
+        .or_else(|| attached_images.placeholder_span_at(composer.text(), cursor))
     {
         composer.delete_range(start, end);
     } else {
         composer.delete();
     }
-    large_pastes.prune_missing(composer.text());
-    *shell_mode = composer.text().starts_with('!');
+    prune_composer_draft(composer, large_pastes, attached_images, shell_mode);
 }
 
 fn restore_queued_prompt(
     queue: &mut VecDeque<QueuedPrompt>,
     composer: &mut Composer,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     shell_mode: &mut bool,
 ) -> bool {
     let Some(queued) = queue.pop_back() else {
@@ -3074,7 +3847,7 @@ fn handle_ctrl_c_main(
     composer: &mut Composer,
     paste_burst: &mut paste::PasteBurst,
     large_pastes: &mut paste::LargePasteStore,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     shell_mode: &mut bool,
     quit_armed: &mut Option<Instant>,
     armed_window: Duration,
@@ -3398,7 +4171,7 @@ fn flush_burst_for_key(
     paste_burst: &mut paste::PasteBurst,
     composer: &mut Composer,
     large_pastes: &mut paste::LargePasteStore,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     transcript: &mut Transcript,
 ) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -3536,7 +4309,7 @@ fn cancel_pending_login(
     composer: &mut Composer,
     paste_burst: &mut paste::PasteBurst,
     large_pastes: &mut paste::LargePasteStore,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     shell_mode: &mut bool,
     history_pos: &mut Option<usize>,
     transcript: &mut Transcript,
@@ -3593,10 +4366,10 @@ fn maybe_trigger_file_index_with<F>(
     cursor: usize,
     completions_active: bool,
     file_index_started: &mut bool,
-    file_index_rx: &mut Option<mpsc::Receiver<Vec<popup::Row>>>,
+    file_index_rx: &mut Option<mpsc::Receiver<FileIndexResult>>,
     spawn: F,
 ) where
-    F: FnOnce() -> mpsc::Receiver<Vec<popup::Row>>,
+    F: FnOnce() -> mpsc::Receiver<FileIndexResult>,
 {
     if !*file_index_started && completions_active && popup::at_token(draft, cursor).is_some() {
         *file_index_started = true;
@@ -3604,9 +4377,12 @@ fn maybe_trigger_file_index_with<F>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_file_index(
-    file_index_rx: &mut Option<mpsc::Receiver<Vec<popup::Row>>>,
+    file_index_rx: &mut Option<mpsc::Receiver<FileIndexResult>>,
     file_items: &mut Vec<popup::Row>,
+    file_truncated: &mut bool,
+    file_index_rev: &mut u64,
     file_selected: &mut usize,
     draft: &str,
     cursor: usize,
@@ -3616,8 +4392,10 @@ fn poll_file_index(
         return false;
     };
     match rx.try_recv() {
-        Ok(rows) => {
-            *file_items = rows;
+        Ok(res) => {
+            *file_items = res.rows;
+            *file_truncated = res.truncated;
+            *file_index_rev = file_index_rev.wrapping_add(1).max(1);
             *file_index_rx = None;
             *file_selected = 0;
             if popup::at_token(draft, cursor).is_some() {
@@ -3656,7 +4434,7 @@ fn sync_startup_onboarding(
     pending_login_manual_active: bool,
     deferred_startup_extra: &mut Option<TuiExtraOptions>,
     composer: &mut Composer,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     shell_mode: &mut bool,
 ) -> bool {
     sync_startup_onboarding_with(
@@ -3699,7 +4477,7 @@ fn sync_startup_onboarding_with<F>(
     pending_login_manual_active: bool,
     deferred_startup_extra: &mut Option<TuiExtraOptions>,
     composer: &mut Composer,
-    attached_images: &mut Vec<std::path::PathBuf>,
+    attached_images: &mut AttachedImageStore,
     shell_mode: &mut bool,
 ) -> bool
 where
@@ -3736,6 +4514,67 @@ where
         changed = true;
     }
     changed
+}
+
+fn sanitize_single_line_paste(raw: &str) -> String {
+    let normalized = paste::normalize_pasted_text(raw);
+    normalized
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n') && !c.is_control())
+        .collect()
+}
+
+fn is_plan_agent(agent: &str) -> bool {
+    agent == "plan" || agent == "plan-quick"
+}
+
+fn apply_collab_mode_change(
+    next: freedas_session::interactive::CollaborationMode,
+    collab_mode: &mut freedas_session::interactive::CollaborationMode,
+    agent: &mut String,
+    last_non_plan_agent: &mut String,
+) {
+    *collab_mode = next;
+    if next.is_plan() {
+        if !is_plan_agent(agent) {
+            *last_non_plan_agent = agent.clone();
+        }
+        *agent = "plan".to_string();
+    } else if is_plan_agent(agent) {
+        *agent = last_non_plan_agent.clone();
+    }
+}
+
+fn apply_agent_change(
+    next_agent: String,
+    collab_mode: &mut freedas_session::interactive::CollaborationMode,
+    agent: &mut String,
+    last_non_plan_agent: &mut String,
+) {
+    if is_plan_agent(&next_agent) {
+        if !is_plan_agent(agent) {
+            *last_non_plan_agent = agent.clone();
+        }
+        *agent = next_agent;
+        *collab_mode = freedas_session::interactive::CollaborationMode::Plan;
+    } else {
+        *last_non_plan_agent = next_agent.clone();
+        *agent = next_agent;
+        *collab_mode = freedas_session::interactive::CollaborationMode::Default;
+    }
+}
+
+fn sync_initial_plan_agent(
+    collab_mode: &mut freedas_session::interactive::CollaborationMode,
+    agent: &mut String,
+    last_non_plan_agent: &mut String,
+) {
+    if is_plan_agent(agent) {
+        *collab_mode = freedas_session::interactive::CollaborationMode::Plan;
+    } else if collab_mode.is_plan() {
+        *last_non_plan_agent = agent.clone();
+        *agent = "plan".to_string();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3785,7 +4624,7 @@ fn event_loop(
     let mut composer = Composer::default();
     let mut paste_burst = paste::PasteBurst::new();
     let mut large_pastes = paste::LargePasteStore::default();
-    let mut attached_images: Vec<std::path::PathBuf> = Vec::new();
+    let mut attached_images = AttachedImageStore::default();
     let mut deferred_startup_extra: Option<TuiExtraOptions> =
         has_startup_composer_payload(&extra).then(|| extra.clone());
     let mut pending_initial_submit = extra
@@ -3895,6 +4734,14 @@ fn event_loop(
     let mut show_thinking = false;
     let mut disabled_mcps: Vec<String> = Vec::new();
     let mut agent = opts.agent.clone();
+    let mut last_non_plan_agent = if is_plan_agent(&agent) {
+        "build".to_string()
+    } else {
+        agent.clone()
+    };
+    sync_initial_plan_agent(&mut collab_mode, &mut agent, &mut last_non_plan_agent);
+    let mut plan_prompt: Option<view::PlanPromptState> = None;
+    let mut last_run_was_plan = false;
     let mut model = opts.model.clone().or_else(|| cfg.model.clone());
     let mut variant = opts.variant.clone().or_else(|| cfg.variant.clone());
     // The CLI flags win at startup; after that `auto`/`manual` are the source
@@ -3915,12 +4762,13 @@ fn event_loop(
     if timing {
         eprintln!("branch: {:?}", t0.elapsed());
     }
-    let mut usage = usage_of(&db, &project_id);
+    let mut usage = (0_i64, 0_i64, 0.0_f64);
     let mut context_pct: Option<u8> = None;
     let mut history: Vec<String> = Vec::new();
     let mut history_loaded = false;
     let mut history_pos: Option<usize> = None;
     let mut scroll: u16 = 0;
+    let mut prev_pane_layout: Option<(usize, usize)> = None;
     let mut tail_mark = 0usize;
     let mut run_started: Option<Instant> = None;
     let mut activity = String::from("Working");
@@ -3936,6 +4784,7 @@ fn event_loop(
     let mut help_open = false;
     let mut help_scroll: u16 = 0;
     let mut diff_view: Option<view::DiffOverlayState> = None;
+    let mut diff_generation: u64 = 0;
     let mut transcript_find: Option<(String, usize)> = None;
     let mut vim_mode = cfg.vim_mode;
     let mut vim_normal = false;
@@ -3951,15 +4800,18 @@ fn event_loop(
     // window, so a session in the picker is always reachable by name.
     let mut settings: Option<config_panel::Panel> = None;
     let mut help_text: Option<Vec<String>> = None;
-    let mut search: Option<(String, usize)> = None;
+    let mut search: Option<HistorySearchState> = None;
     let mut transcript_overlay = view::TranscriptOverlayState::default();
     let mut picker: Option<popup::Picker> = None;
     let mut slash_items: Option<Vec<popup::Row>> = None;
     let mut skill_items: Option<Vec<popup::Row>> = None;
     let mut slash_arg_cache = SlashArgCache::default();
+    let mut popup_rank_cache = PopupRankCache::default();
     // Indexed asynchronously on first `@` in composer so startup stays fast and idle RSS stays low.
     let mut file_items: Vec<popup::Row> = Vec::new();
-    let mut file_index_rx: Option<mpsc::Receiver<Vec<popup::Row>>> = None;
+    let mut file_truncated = false;
+    let mut file_index_rev: u64 = 1;
+    let mut file_index_rx: Option<mpsc::Receiver<FileIndexResult>> = None;
     let mut file_index_started = false;
     let mut slash_selected = 0usize;
     let mut file_selected = 0usize;
@@ -4017,7 +4869,10 @@ fn event_loop(
             sid: String,
             result: Result<String, String>,
         },
-        Compact(Result<String, String>),
+        Compact {
+            sid: String,
+            result: Result<String, String>,
+        },
         Undo(Result<String, String>),
         Redo(Result<String, String>),
         Credits(Result<serde_json::Value, String>),
@@ -4027,8 +4882,15 @@ fn event_loop(
         Side(Result<String, String>),
         Recap(Result<String, String>),
         Shell {
+            id: u64,
             cmd: String,
+            exit_code: Option<i32>,
+            cancelled: bool,
             result: Result<String, String>,
+        },
+        Diff {
+            generation: u64,
+            lines: Vec<String>,
         },
         Worktree(Result<std::path::PathBuf, String>),
     }
@@ -4039,6 +4901,8 @@ fn event_loop(
         cancel: Option<tokio_util::sync::CancellationToken>,
     }
     let mut bg_jobs: Vec<BgJob> = Vec::new();
+    let mut next_shell_id: u64 = 1;
+    let (shell_chunk_tx, shell_chunk_rx) = mpsc::channel::<(u64, freedas_tools::BashOutputChunk)>();
 
     macro_rules! spawn_bg {
         ($tag:expr, $rx:expr, $handle:expr) => {{
@@ -4060,10 +4924,32 @@ fn event_loop(
     }
 
     macro_rules! run_prompt {
-        ($prompt:expr, $auto:expr) => {{ run_prompt!($prompt, $auto, Vec::new()) }};
+        ($prompt:expr, $auto:expr) => {{
+            run_prompt!(
+                $prompt,
+                $auto,
+                Vec::new(),
+                agent.clone(),
+                collab_mode,
+                collab_mode.is_plan() || is_plan_agent(&agent)
+            )
+        }};
         ($prompt:expr, $auto:expr, $images:expr) => {{
+            run_prompt!(
+                $prompt,
+                $auto,
+                $images,
+                agent.clone(),
+                collab_mode,
+                collab_mode.is_plan() || is_plan_agent(&agent)
+            )
+        }};
+        ($prompt:expr, $auto:expr, $images:expr, $run_agent:expr, $run_collab:expr, $is_plan_turn:expr) => {{
             let __prompt: String = $prompt.to_string();
             let __images: Vec<std::path::PathBuf> = $images;
+            let __run_agent: String = $run_agent;
+            let __run_collab = $run_collab;
+            last_run_was_plan = $is_plan_turn;
             // Create the session up front so a run that fails before its first
             // model call still leaves a session the next prompt continues.
             if current_session.is_none() {
@@ -4071,7 +4957,7 @@ fn event_loop(
                 let cwd_str = project_root.to_string_lossy().to_string();
                 match db.create_session_with(
                     &project_id,
-                    &agent,
+                    &__run_agent,
                     &title,
                     cfg.workspace.as_deref(),
                     Some(&cwd_str),
@@ -4096,7 +4982,7 @@ fn event_loop(
                 );
                 let opts = freedas_session::RunOpts {
                     project_root: project_root.clone(),
-                    agent: agent.clone(),
+                    agent: __run_agent,
                     model: model.clone(),
                     prompt: __prompt.clone(),
                     auto: $auto,
@@ -4112,7 +4998,7 @@ fn event_loop(
                     mcp_disabled: disabled_mcps.clone(),
                     approver: None,
                     interactive: Some(interactive_approver.clone()),
-                    collaboration_mode: collab_mode,
+                    collaboration_mode: __run_collab,
                     image_paths: __images,
                     session_rules: session_rules.clone(),
                     steer_queue: Some(steer_queue.clone()),
@@ -4155,10 +5041,7 @@ fn event_loop(
                 let token = tokio_util::sync::CancellationToken::new();
                 let run_token = token.clone();
                 worker = Some(std::thread::spawn(move || {
-                    let rt = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
+                    let rt = match shared_runtime() {
                         Ok(rt) => rt,
                         Err(e) => {
                             let _ = tx.send(Outcome::Failed(format!("cannot start runtime: {e}")));
@@ -4271,10 +5154,7 @@ fn event_loop(
                         open_browser: false,
                         data_dir: &__data_dir,
                     };
-                    let rt = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
+                    let rt = match shared_runtime() {
                         Ok(rt) => rt,
                         Err(e) => {
                             let _ = __tx.send(LoginEvent::Done {
@@ -4397,15 +5277,22 @@ fn event_loop(
             &mut file_index_rx,
             || spawn_file_index(project_root.clone()),
         );
+        while let Ok((exec_id, chunk)) = shell_chunk_rx.try_recv() {
+            transcript.append_exec_chunk(exec_id, chunk);
+            redraw.mark_dirty();
+        }
         poll_file_index(
             &mut file_index_rx,
             &mut file_items,
+            &mut file_truncated,
+            &mut file_index_rev,
             &mut file_selected,
             composer.text(),
             composer.cursor(),
             &mut redraw,
         );
         let modal_open = approval_modal.is_open()
+            || plan_prompt.is_some()
             || trust_prompt.is_some()
             || cwd_mismatch.is_some()
             || login_picker.is_some()
@@ -4515,6 +5402,7 @@ fn event_loop(
                     && !approval_modal.is_open();
                 if welcome {
                     scroll = 0;
+                    prev_pane_layout = None;
                     view::draw_welcome(f, chunks[1], &project_shown, &branch, at_home, signed_in);
                 } else {
                     let segments = transcript.display_segments(&live, content_width);
@@ -4524,7 +5412,15 @@ fn event_loop(
                     let max_scroll = total_lines
                         .saturating_sub(chunks[1].height as usize)
                         .min(u16::MAX as usize) as u16;
-                    scroll = scroll.min(max_scroll);
+                    let (pinned_scroll, next_layout) = view::pin_scroll_for_live_growth(
+                        scroll,
+                        prev_pane_layout,
+                        total_lines,
+                        content_width,
+                        max_scroll,
+                    );
+                    scroll = pinned_scroll;
+                    prev_pane_layout = next_layout;
                     view::draw_pane_segments(f, chunks[1], &segments, scroll);
                 }
                 if let Some(started) = run_started {
@@ -4570,6 +5466,7 @@ fn event_loop(
                 } else {
                     "Ask anything, / for commands, ! for shell"
                 };
+                let attachment_badge = attached_images.badge();
                 let inner = view::draw_composer_with_mode(
                     f,
                     chunks[4],
@@ -4577,7 +5474,7 @@ fn event_loop(
                     placeholder,
                     composer_scroll,
                     shell_mode,
-                    attached_images.len(),
+                    attachment_badge.as_deref(),
                     collab_mode.is_plan(),
                 );
 
@@ -4592,6 +5489,7 @@ fn event_loop(
                 }
                 let completions = pending_login.is_none()
                     && pending_sync.is_none()
+                    && plan_prompt.is_none()
                     && trust_prompt.is_none()
                     && cwd_mismatch.is_none()
                     && login_picker.is_none()
@@ -4600,7 +5498,7 @@ fn event_loop(
                     .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
                     .and_then(|(cmd, arg, _, _)| {
                         let (rows, picks) = slash_arg_cache.rank_for(cmd, arg, |c| {
-                            slash_arg_rows(
+                            slash_arg_rows_for_model(
                                 c,
                                 &paths,
                                 &project_root,
@@ -4608,23 +5506,35 @@ fn event_loop(
                                 &db,
                                 &project_id,
                                 Some(&auth_snapshot),
+                                model.as_deref(),
                             )
                         });
                         (!rows.is_empty() && !picks.is_empty()).then_some(())
                     })
                     .is_some();
-                let slash_picks = popup::slash_query(draft)
+                let catalog_rev = slash_arg_cache.rev;
+                let slash_picks: Option<Vec<usize>> = popup::slash_query(draft)
                     .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
                     .and_then(|query| {
                         let items = ensure_slash_rows(&mut slash_items, cmds_slice);
-                        let picks = popup::rank(query, items, popup::MENU_ROWS);
-                        (!picks.is_empty()).then_some(picks)
+                        let ranked = popup_rank_cache.ensure(
+                            PopupKind::Command,
+                            query,
+                            catalog_rev,
+                            "",
+                            items,
+                        );
+                        (!ranked.is_empty()).then(|| ranked.to_vec())
                     });
-                let file_picks = popup::at_token(draft, composer.cursor())
+                let file_picks: Option<Vec<usize>> = popup::at_token(draft, composer.cursor())
                     .filter(|_| completions && file_dismissed.as_deref() != Some(draft))
-                    .map(|(_, _, query)| popup::rank(&query, &file_items, popup::MENU_ROWS))
+                    .map(|(_, _, query)| {
+                        popup_rank_cache
+                            .ensure(PopupKind::File, &query, file_index_rev, "", &file_items)
+                            .to_vec()
+                    })
                     .filter(|picks| !picks.is_empty());
-                let skill_picks = (completions
+                let skill_picks: Option<Vec<usize>> = (completions
                     && !shell_mode
                     && !draft.trim_start().starts_with('/')
                     && skill_dismissed.as_deref() != Some(draft))
@@ -4635,8 +5545,14 @@ fn event_loop(
                     if items.is_empty() {
                         None
                     } else {
-                        let picks = popup::rank(&query, items, popup::MENU_ROWS);
-                        (!picks.is_empty()).then_some(picks)
+                        let ranked = popup_rank_cache.ensure(
+                            PopupKind::Skill,
+                            &query,
+                            catalog_rev,
+                            "",
+                            items,
+                        );
+                        (!ranked.is_empty()).then(|| ranked.to_vec())
                     }
                 });
                 let file_loading = completions
@@ -4680,7 +5596,15 @@ fn event_loop(
                         slash_selected,
                     );
                 } else if let Some(picks) = &file_picks {
-                    popup::draw_completion(f, chunks[4], &file_items, picks, file_selected);
+                    let hint = file_truncated.then_some("capped at 10,000 files");
+                    popup::draw_completion_with_hint(
+                        f,
+                        chunks[4],
+                        &file_items,
+                        picks,
+                        file_selected,
+                        hint,
+                    );
                 } else if let Some(picks) = &skill_picks {
                     let items = ensure_skill_rows(&mut skill_items, cmds_slice);
                     popup::draw_completion(f, chunks[4], items, picks, skill_selected);
@@ -4694,6 +5618,7 @@ fn event_loop(
                 let state = FooterState {
                     permission: approval_modal.is_open(),
                     permission_hint: approval_modal.footer_hint(),
+                    plan_prompt: plan_prompt.is_some(),
                     trust_prompt: trust_prompt.is_some(),
                     cwd_mismatch: cwd_mismatch.is_some(),
                     login_picker: login_picker.is_some(),
@@ -4713,6 +5638,7 @@ fn event_loop(
                     login: pending_login.is_some(),
                     sync: pending_sync.is_some(),
                     shell_mode,
+                    shell_running: bg_jobs.iter().any(|j| j.tag == "shell"),
                     running: run_started.is_some(),
                     queued: queue.len(),
                     picker: picker.is_some(),
@@ -4754,6 +5680,7 @@ fn event_loop(
                 );
 
                 let overlay = approval_modal.is_open()
+                    || plan_prompt.is_some()
                     || trust_prompt.is_some()
                     || cwd_mismatch.is_some()
                     || login_picker.is_some()
@@ -4775,6 +5702,9 @@ fn event_loop(
                                 .saturating_sub(composer_scroll)
                                 .min(inner.height.saturating_sub(1)),
                     ));
+                }
+                if let Some(pp) = &plan_prompt {
+                    view::draw_plan_prompt(f, area, pp);
                 }
                 if let Some(sp) = &sessions_picker {
                     sp.draw(f, area);
@@ -4818,15 +5748,8 @@ fn event_loop(
                         (*selected).min(labels.len().saturating_sub(1)),
                     );
                 }
-                if let Some((query, selected)) = &search {
-                    let found = search_matches(&history, query);
-                    view::draw_search(
-                        f,
-                        area,
-                        query,
-                        &found,
-                        (*selected).min(found.len().saturating_sub(1)),
-                    );
+                if let Some(s) = &search {
+                    view::draw_inline_search(f, chunks[4], &s.query, &s.matches, s.selected);
                 }
                 if transcript_overlay.open {
                     let overlay_width = (area.width.saturating_sub(2)).max(1) as usize;
@@ -4843,7 +5766,12 @@ fn event_loop(
             })?;
             if !post_frame1_done {
                 post_frame1_done = true;
-                // Defer non-Frame-1 probes (such as relay status) until after the initial draw.
+                // Defer non-Frame-1 DB/filesystem probes until after the initial draw.
+                let next_usage = usage_of(&db, &project_id);
+                if next_usage != usage {
+                    usage = next_usage;
+                    redraw.mark_dirty();
+                }
                 let next_relay = relay_state(&paths)["running"].as_bool().unwrap_or(false);
                 relay_checked = Some(Instant::now());
                 if next_relay != relay_on {
@@ -5037,11 +5965,22 @@ fn event_loop(
                 if let Some(json) = marker.strip_prefix('\u{2}') {
                     let event: serde_json::Value =
                         serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
-                    transcript.complete_tool(
+                    let kind = event["kind"].as_str().map(str::to_string);
+                    let files: Vec<String> = event["files"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    transcript.complete_tool_with(
                         event["tool"].as_str().unwrap_or("tool"),
                         event["ok"].as_bool().unwrap_or(true),
                         event["output"].as_str().unwrap_or(""),
                         event["diff"].as_str().map(str::to_string),
+                        kind,
+                        files,
                     );
                 } else {
                     activity = marker.clone();
@@ -5069,12 +6008,16 @@ fn event_loop(
             live_reasoning.lock().unwrap().clear();
             steer_queue.lock().unwrap().clear();
             let mut completed = false;
+            let mut completed_plan_text: Option<String> = None;
             match outcome {
                 Some(Outcome::Done(result)) => {
                     completed = !interrupted;
                     let text = if result.text.is_empty() {
                         "(no text output)".to_string()
                     } else {
+                        if completed && last_run_was_plan && !result.text.trim().is_empty() {
+                            completed_plan_text = Some(result.text.clone());
+                        }
                         result.text
                     };
                     transcript.push_assistant(text);
@@ -5161,6 +6104,10 @@ fn event_loop(
                 };
                 let expanded = expand_skill_mentions(&next.text, cmds_slice);
                 run_prompt!(expanded, auto, next.images);
+            } else if let Some(plan_text) = completed_plan_text
+                && pending_sync.is_none()
+            {
+                plan_prompt = Some(view::PlanPromptState::new(plan_text));
             }
         }
         // Concurrent tagged background jobs keep !cmd, /btw, /review, /compact,
@@ -5186,27 +6133,37 @@ fn event_loop(
                                     transcript.push(format!("rename failed: {e}"));
                                 }
                             },
-                            BgDone::Compact(result) => match result {
-                                Ok(summary) => {
-                                    let kept =
-                                        transcript.split_off(transcript.len().saturating_sub(20));
-                                    let keep_ts = transcript.timestamps;
-                                    let mut fresh = Transcript::new();
-                                    fresh.timestamps = keep_ts;
-                                    fresh.push(
-                                        "[context compacted - older turns summarized]".to_string(),
-                                    );
-                                    fresh.extend(kept);
-                                    transcript = fresh;
-                                    transcript.push(summary);
-                                    context_pct = context_used_pct(&db, current_session.as_deref());
-                                    tail_mark = transcript.len();
+                            BgDone::Compact { sid, result } => {
+                                if current_session.as_deref() != Some(sid.as_str()) {
+                                    transcript.push(format!(
+                                        "ignored stale compaction for inactive session {sid}"
+                                    ));
+                                } else {
+                                    match result {
+                                        Ok(summary) => {
+                                            let kept = transcript
+                                                .split_off(transcript.len().saturating_sub(20));
+                                            let keep_ts = transcript.timestamps;
+                                            let mut fresh = Transcript::new();
+                                            fresh.timestamps = keep_ts;
+                                            fresh.push(
+                                                "[context compacted - older turns summarized]"
+                                                    .to_string(),
+                                            );
+                                            fresh.extend(kept);
+                                            transcript = fresh;
+                                            transcript.push(summary);
+                                            context_pct =
+                                                context_used_pct(&db, current_session.as_deref());
+                                            tail_mark = transcript.len();
+                                        }
+                                        Err(e) => {
+                                            last_error = Some(format!("compact failed: {e}"));
+                                            transcript.push(format!("compact failed: {e}"));
+                                        }
+                                    }
                                 }
-                                Err(e) => {
-                                    last_error = Some(format!("compact failed: {e}"));
-                                    transcript.push(format!("compact failed: {e}"));
-                                }
-                            },
+                            }
                             BgDone::Undo(result) => match result {
                                 Ok(sha) => {
                                     sync_after_undo(
@@ -5323,20 +6280,44 @@ fn event_loop(
                                     transcript.push_error(format!("recap failed: {e}"));
                                 }
                             },
-                            BgDone::Shell { cmd, result } => match result {
-                                Ok(output) => {
-                                    let trimmed = output.trim_end();
-                                    if trimmed.is_empty() {
-                                        transcript.push(format!("! {cmd} (no output)"));
-                                    } else {
-                                        transcript.push(format!("! {cmd}\n{trimmed}"));
+                            BgDone::Shell {
+                                id,
+                                cmd,
+                                exit_code,
+                                cancelled,
+                                result,
+                            } => {
+                                while let Ok((cid, chunk)) = shell_chunk_rx.try_recv() {
+                                    transcript.append_exec_chunk(cid, chunk);
+                                }
+                                match result {
+                                    Ok(output) => {
+                                        let final_output =
+                                            if cancelled { None } else { Some(output) };
+                                        transcript.finish_exec(
+                                            id,
+                                            exit_code,
+                                            cancelled,
+                                            final_output,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        if cancelled {
+                                            transcript.finish_exec(id, None, true, None);
+                                        } else {
+                                            last_error = Some(format!("! {cmd} failed: {e}"));
+                                            transcript.finish_exec(id, exit_code, false, Some(e));
+                                        }
                                     }
                                 }
-                                Err(e) => {
-                                    last_error = Some(format!("! {cmd} failed: {e}"));
-                                    transcript.push_error(format!("! {cmd} failed: {e}"));
+                            }
+                            BgDone::Diff { generation, lines } => {
+                                if generation == diff_generation
+                                    && let Some(state) = diff_view.as_mut()
+                                {
+                                    state.set_lines(lines);
                                 }
-                            },
+                            }
                             BgDone::Worktree(result) => match result {
                                 Ok(path) => match db.ensure_project(&path) {
                                     Ok(pid) => {
@@ -5475,19 +6456,56 @@ fn event_loop(
                     redraw.mark_dirty();
                 }
                 Event::Paste(text) => {
-                    if !approval_modal.is_open()
+                    redraw.mark_dirty();
+                    if let Some(sp) = sessions_picker.as_mut() {
+                        sp.handle_paste(&text, &db);
+                    } else if let Some(state) = diff_view.as_mut() {
+                        state.handle_paste(&text);
+                    } else if let Some((query, selected)) = transcript_find.as_mut() {
+                        let clean = sanitize_single_line_paste(&text);
+                        if !clean.is_empty() {
+                            query.push_str(&clean);
+                            *selected = 0;
+                            let next_hits = transcript.find_display_hits(query, last_frame_width);
+                            let total = transcript.display_segments("", last_frame_width)[0].len();
+                            if let Some((line_idx, _)) = next_hits.first() {
+                                let bottom_dist = total.saturating_sub(*line_idx + 1);
+                                let centered = bottom_dist.saturating_sub(last_pane_height / 2);
+                                scroll = centered.min(u16::MAX as usize) as u16;
+                            }
+                        }
+                    } else if let Some(s) = search.as_mut() {
+                        s.push_str(&text, &history);
+                    } else if transcript_overlay.open {
+                        let live_snapshot = live_text.lock().unwrap().clone();
+                        let overlay_width = last_frame_width.saturating_sub(2).max(1);
+                        let segments = transcript.display_segments(&live_snapshot, overlay_width);
+                        transcript_overlay.handle_paste(&text, &segments);
+                    } else if let Some(active) = picker.as_mut() {
+                        let clean = sanitize_single_line_paste(&text);
+                        if !clean.is_empty() {
+                            active.filter.push_str(&clean);
+                            active.selected = 0;
+                            active.follow(variant.as_deref());
+                        }
+                    } else if let Some(panel) = settings.as_mut() {
+                        let clean = sanitize_single_line_paste(&text);
+                        if !clean.is_empty() {
+                            if panel.editing.is_some() {
+                                panel.edit_insert_str(&clean);
+                            } else if panel.searching {
+                                panel.query.push_str(&clean);
+                                panel.selected = 0;
+                            }
+                        }
+                    } else if !approval_modal.is_open()
+                        && plan_prompt.is_none()
                         && trust_prompt.is_none()
                         && cwd_mismatch.is_none()
                         && login_picker.is_none()
-                        && sessions_picker.is_none()
+                        && backtrack.is_none()
                         && !shortcuts_open
                         && !help_open
-                        && diff_view.is_none()
-                        && transcript_find.is_none()
-                        && search.is_none()
-                        && !transcript_overlay.open
-                        && picker.is_none()
-                        && settings.is_none()
                     {
                         paste_burst.reset();
                         apply_pasted_text(
@@ -5498,12 +6516,12 @@ fn event_loop(
                             &mut transcript,
                         );
                         shell_mode = composer.text().starts_with('!');
-                        redraw.mark_dirty();
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::ScrollUp
                         if !approval_modal.is_open()
+                            && plan_prompt.is_none()
                             && trust_prompt.is_none()
                             && cwd_mismatch.is_none()
                             && login_picker.is_none()
@@ -5532,6 +6550,7 @@ fn event_loop(
                     }
                     MouseEventKind::ScrollDown
                         if !approval_modal.is_open()
+                            && plan_prompt.is_none()
                             && trust_prompt.is_none()
                             && cwd_mismatch.is_none()
                             && login_picker.is_none()
@@ -5580,6 +6599,7 @@ fn event_loop(
                     // otherwise it deletes forward when in composer.
                     if ctrl && key.code == KeyCode::Char('d') {
                         let any_modal = approval_modal.is_open()
+                            || plan_prompt.is_some()
                             || trust_prompt.is_some()
                             || cwd_mismatch.is_some()
                             || login_picker.is_some()
@@ -5606,7 +6626,12 @@ fn event_loop(
                             if composer.is_empty() {
                                 break;
                             }
-                            composer_delete(&mut composer, &mut large_pastes, &mut shell_mode);
+                            composer_delete(
+                                &mut composer,
+                                &mut large_pastes,
+                                &mut attached_images,
+                                &mut shell_mode,
+                            );
                             continue;
                         }
                     }
@@ -5814,6 +6839,73 @@ fn event_loop(
                         continue;
                     }
 
+                    if let Some(pp) = plan_prompt.as_mut() {
+                        let action = pp.handle_key(key);
+                        match action {
+                            view::PlanPromptAction::Pending => {}
+                            view::PlanPromptAction::StayInPlan => {
+                                plan_prompt = None;
+                                transcript.push("staying in Plan mode".into());
+                            }
+                            view::PlanPromptAction::Implement => {
+                                plan_prompt = None;
+                                apply_collab_mode_change(
+                                    freedas_session::interactive::CollaborationMode::Default,
+                                    &mut collab_mode,
+                                    &mut agent,
+                                    &mut last_non_plan_agent,
+                                );
+                                let impl_prompt =
+                                    "Implement the plan above step by step and verify your changes."
+                                        .to_string();
+                                last_prompt = Some(impl_prompt.clone());
+                                transcript.push(format!(
+                                    "mode -> {} (agent: {agent})",
+                                    collab_mode.label()
+                                ));
+                                transcript.push_user(impl_prompt.clone());
+                                run_prompt!(impl_prompt, auto);
+                            }
+                            view::PlanPromptAction::ClearAndImplement => {
+                                let plan_text = pp.plan_text.clone();
+                                plan_prompt = None;
+                                current_session = None;
+                                last_message = None;
+                                context_pct = None;
+                                transcript.clear();
+                                prev_pane_layout = None;
+                                scroll = 0;
+                                tail_mark = 0;
+                                history_pos = None;
+                                session_rules.lock().unwrap().clear();
+                                session_goal = None;
+                                disabled_mcps.clear();
+                                show_thinking = false;
+                                thinking_flag.store(false, Ordering::Relaxed);
+                                queue.clear();
+                                steer_queue.lock().unwrap().clear();
+                                large_pastes.clear();
+                                attached_images.clear();
+                                last_error = None;
+                                apply_collab_mode_change(
+                                    freedas_session::interactive::CollaborationMode::Default,
+                                    &mut collab_mode,
+                                    &mut agent,
+                                    &mut last_non_plan_agent,
+                                );
+                                let impl_prompt = format!("Implement this plan:\n\n{plan_text}");
+                                last_prompt = Some("Implement this plan".into());
+                                transcript.push(format!(
+                                    "new session; mode -> {} (agent: {agent})",
+                                    collab_mode.label()
+                                ));
+                                transcript.push_user("Implement this plan".into());
+                                run_prompt!(impl_prompt, auto);
+                            }
+                        }
+                        continue;
+                    }
+
                     if let Some(lp) = login_picker.as_mut() {
                         let was_onboarding = lp.onboarding;
                         if let Some(action) = lp.handle_key(key) {
@@ -5965,19 +7057,15 @@ fn event_loop(
                                     );
                                     let (tx, rx) = mpsc::channel();
                                     let handle = std::thread::spawn(move || {
-                                        let rt2 =
-                                            match tokio::runtime::Builder::new_current_thread()
-                                                .enable_all()
-                                                .build()
-                                            {
-                                                Ok(rt2) => rt2,
-                                                Err(e) => {
-                                                    let _ = tx.send(BgDone::Undo(Err(format!(
-                                                        "cannot start runtime: {e}"
-                                                    ))));
-                                                    return;
-                                                }
-                                            };
+                                        let rt2 = match shared_runtime() {
+                                            Ok(rt2) => rt2,
+                                            Err(e) => {
+                                                let _ = tx.send(BgDone::Undo(Err(format!(
+                                                    "cannot start runtime: {e}"
+                                                ))));
+                                                return;
+                                            }
+                                        };
                                         let result = rt2
                                             .block_on(runner2.undo(&root2, &sid2, &mid2))
                                             .map_err(|e| e.to_string());
@@ -6334,9 +7422,19 @@ fn event_loop(
                     }
 
                     if let Some(state) = diff_view.as_mut() {
-                        if !state.handle_key(key) {
-                            diff_view = None;
-                            quit_armed = None;
+                        match state.handle_key_action(key) {
+                            view::DiffKeyAction::Keep => {}
+                            view::DiffKeyAction::Close => {
+                                diff_view = None;
+                                quit_armed = None;
+                            }
+                            view::DiffKeyAction::Copy(text) => {
+                                let sanitized = freedas_core::redact::redact(&text);
+                                state.notice = Some(match copy_to_clipboard(&sanitized) {
+                                    Ok(()) => format!("copied {} diff line(s)", state.lines.len()),
+                                    Err(e) => format!("copy failed: {e}"),
+                                });
+                            }
                         }
                         continue;
                     }
@@ -6457,49 +7555,58 @@ fn event_loop(
                         continue;
                     }
 
-                    if let Some((query, selected)) = search.clone() {
+                    if let Some(s) = search.as_mut() {
                         if ctrl && key.code == KeyCode::Char('c') {
                             search = None;
                             quit_armed = None;
                             continue;
                         }
-                        let mut query = query;
-                        let mut selected = selected;
-                        let mut keep = true;
+                        let mut close = false;
                         match key.code {
-                            KeyCode::Esc => keep = false,
+                            KeyCode::Esc => close = true,
                             KeyCode::Enter => {
-                                if let Some(m) = search_matches(&history, &query).get(selected) {
+                                if let Some(m) = s.matches.get(s.selected) {
                                     composer.set(m.clone());
-                                    shell_mode = composer.text().starts_with('!');
+                                    prune_composer_draft(
+                                        &composer,
+                                        &mut large_pastes,
+                                        &mut attached_images,
+                                        &mut shell_mode,
+                                    );
                                 }
-                                keep = false;
+                                close = true;
                             }
-                            KeyCode::Up => selected = selected.saturating_sub(1),
-                            KeyCode::Char('r') if ctrl => {
-                                selected = (selected + 1)
-                                    .min(search_matches(&history, &query).len().saturating_sub(1));
+                            KeyCode::Up => s.selected = s.selected.saturating_sub(1),
+                            KeyCode::Char('r') if ctrl && !alt => {
+                                s.selected =
+                                    (s.selected + 1).min(s.matches.len().saturating_sub(1));
                             }
                             KeyCode::Down => {
-                                selected = (selected + 1)
-                                    .min(search_matches(&history, &query).len().saturating_sub(1));
+                                s.selected =
+                                    (s.selected + 1).min(s.matches.len().saturating_sub(1));
                             }
-                            KeyCode::Char('s') if ctrl => {
-                                selected = selected.saturating_sub(1);
+                            KeyCode::Char('s') if ctrl && !alt => {
+                                s.selected = s.selected.saturating_sub(1);
+                            }
+                            KeyCode::Char('u') if ctrl && !alt => {
+                                s.clear_query(&history);
+                            }
+                            KeyCode::Char('w') if ctrl && !alt => {
+                                s.pop_word(&history);
+                            }
+                            KeyCode::Backspace if alt => {
+                                s.pop_word(&history);
                             }
                             KeyCode::Backspace => {
-                                query.pop();
-                                selected = 0;
+                                s.pop_char(&history);
                             }
-                            KeyCode::Char(c) if !ctrl => {
-                                query.push(c);
-                                selected = 0;
+                            KeyCode::Char(c) if !ctrl && !alt => {
+                                let mut buf = [0u8; 4];
+                                s.push_str(c.encode_utf8(&mut buf), &history);
                             }
                             _ => {}
                         }
-                        if keep {
-                            search = Some((query, selected));
-                        } else {
+                        if close {
                             search = None;
                         }
                         continue;
@@ -6631,8 +7738,16 @@ fn event_loop(
                                         }
                                     }
                                     Some((popup::Kind::Agents, id, _)) => {
-                                        agent = id.clone();
-                                        transcript.push(format!("agent -> {id}"));
+                                        apply_agent_change(
+                                            id.clone(),
+                                            &mut collab_mode,
+                                            &mut agent,
+                                            &mut last_non_plan_agent,
+                                        );
+                                        transcript.push(format!(
+                                            "agent -> {agent} (mode: {})",
+                                            collab_mode.label()
+                                        ));
                                     }
                                     Some((popup::Kind::Mcp, name, _)) => {
                                         toggle_mcp(&mut disabled_mcps, &name);
@@ -6710,6 +7825,23 @@ fn event_loop(
                     }
 
                     if ctrl && key.code == KeyCode::Char('c') {
+                        if !running {
+                            let mut cancelled_shell = false;
+                            for job in &bg_jobs {
+                                if job.tag == "shell"
+                                    && let Some(token) = &job.cancel
+                                    && !token.is_cancelled()
+                                {
+                                    token.cancel();
+                                    cancelled_shell = true;
+                                }
+                            }
+                            if cancelled_shell {
+                                quit_armed = None;
+                                transcript.push("cancelling command...".into());
+                                continue;
+                            }
+                        }
                         match handle_ctrl_c_main(
                             running,
                             &cancel,
@@ -6742,7 +7874,7 @@ fn event_loop(
                             &mut history,
                             &mut history_loaded,
                         );
-                        search = Some((String::new(), 0));
+                        search = Some(HistorySearchState::new(&history));
                         continue;
                     }
                     if ctrl && key.code == KeyCode::Char('f') {
@@ -6826,6 +7958,9 @@ fn event_loop(
                         && pending_sync.is_none()
                         && matches!(
                             {
+                                let had_at_token =
+                                    popup::at_token(composer.text(), composer.cursor()).is_some();
+                                let prev_text = composer.text().to_string();
                                 let needs_cmds = completion_visible
                                     && (popup::slash_query(composer.text()).is_some()
                                         || (!shell_mode
@@ -6847,7 +7982,7 @@ fn event_loop(
                                 let cmds_slice = commands.as_deref().unwrap_or(&[]);
                                 let _ = ensure_skill_rows(&mut skill_items, cmds_slice);
                                 let skills_slice = skill_items.as_deref().unwrap_or(&[]);
-                                handle_completion_key_with_skills(
+                                let action = handle_completion_key_with_skills(
                                     key,
                                     &mut composer,
                                     &mut slash_items,
@@ -6855,7 +7990,7 @@ fn event_loop(
                                     |cmd| {
                                         slash_arg_cache
                                             .rows_for(cmd, |c| {
-                                                slash_arg_rows(
+                                                slash_arg_rows_for_model(
                                                     c,
                                                     &paths,
                                                     &project_root,
@@ -6863,6 +7998,7 @@ fn event_loop(
                                                     &db,
                                                     &project_id,
                                                     Some(&auth_snapshot),
+                                                    model.as_deref(),
                                                 )
                                             })
                                             .to_vec()
@@ -6880,7 +8016,19 @@ fn event_loop(
                                     shell_mode,
                                     file_loading_visible,
                                     completion_visible,
-                                )
+                                );
+                                if action == CompletionKeyAction::Consumed
+                                    && had_at_token
+                                    && matches!(key.code, KeyCode::Tab | KeyCode::Enter)
+                                    && composer.text() != prev_text
+                                    && let Some(mention) =
+                                        extract_at_mentions(composer.text()).last()
+                                    && let Some(warn) =
+                                        check_at_mention_warning(&project_root, mention)
+                                {
+                                    transcript.push(warn);
+                                }
+                                action
                             },
                             CompletionKeyAction::Consumed
                         )
@@ -6951,6 +8099,12 @@ fn event_loop(
                             KeyCode::Char('w') => {
                                 if vim_pending_d {
                                     composer.delete_word_forward();
+                                    prune_composer_draft(
+                                        &composer,
+                                        &mut large_pastes,
+                                        &mut attached_images,
+                                        &mut shell_mode,
+                                    );
                                     vim_pending_d = false;
                                 } else {
                                     composer.word_forward();
@@ -6963,23 +8117,46 @@ fn event_loop(
                                 continue;
                             }
                             KeyCode::Char('x') => {
-                                composer_delete(&mut composer, &mut large_pastes, &mut shell_mode);
+                                composer_delete(
+                                    &mut composer,
+                                    &mut large_pastes,
+                                    &mut attached_images,
+                                    &mut shell_mode,
+                                );
                                 vim_pending_d = false;
                                 continue;
                             }
                             KeyCode::Char('D') => {
                                 composer.kill_to_end();
+                                prune_composer_draft(
+                                    &composer,
+                                    &mut large_pastes,
+                                    &mut attached_images,
+                                    &mut shell_mode,
+                                );
                                 vim_pending_d = false;
                                 continue;
                             }
                             KeyCode::Char('C') => {
                                 composer.kill_to_end();
+                                prune_composer_draft(
+                                    &composer,
+                                    &mut large_pastes,
+                                    &mut attached_images,
+                                    &mut shell_mode,
+                                );
                                 vim_normal = false;
                                 vim_pending_d = false;
                                 continue;
                             }
                             KeyCode::Char('u') => {
                                 composer.undo_edit();
+                                prune_composer_draft(
+                                    &composer,
+                                    &mut large_pastes,
+                                    &mut attached_images,
+                                    &mut shell_mode,
+                                );
                                 vim_pending_d = false;
                                 continue;
                             }
@@ -6987,8 +8164,12 @@ fn event_loop(
                                 if vim_pending_d {
                                     composer.clear();
                                     paste_burst.reset();
-                                    large_pastes.prune_missing(composer.text());
-                                    shell_mode = composer.text().starts_with('!');
+                                    prune_composer_draft(
+                                        &composer,
+                                        &mut large_pastes,
+                                        &mut attached_images,
+                                        &mut shell_mode,
+                                    );
                                     vim_pending_d = false;
                                 } else {
                                     vim_pending_d = true;
@@ -7137,7 +8318,7 @@ fn event_loop(
                             }
                             if running {
                                 let draft = composer.text().trim().to_string();
-                                if draft.is_empty() {
+                                if draft.is_empty() && attached_images.is_empty() {
                                     continue;
                                 }
                                 let safe_slash = draft
@@ -7178,11 +8359,15 @@ fn event_loop(
                                     }
                                     // Live mid-turn steering: injected at the next step boundary.
                                     let raw = composer.take_trimmed();
+                                    shell_mode = false;
                                     let (steered, steered_images) = finalize_submission(
                                         &raw,
                                         &mut large_pastes,
                                         &mut attached_images,
                                     );
+                                    for warn in check_at_mention_warnings(&project_root, &steered) {
+                                        transcript.push(warn);
+                                    }
                                     if !steered.is_empty() || !steered_images.is_empty() {
                                         steer_queue.lock().unwrap().push_back(
                                             freedas_session::SteerMessage {
@@ -7469,10 +8654,7 @@ fn event_loop(
                                                 );
                                                 let (tx, rx) = mpsc::channel();
                                                 let handle = std::thread::spawn(move || {
-                                                    let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                        .enable_all()
-                                                        .build()
-                                                    {
+                                                    let rt2 = match shared_runtime() {
                                                         Ok(rt2) => rt2,
                                                         Err(e) => {
                                                             let _ = tx.send(BgDone::RenameTitle {
@@ -7507,7 +8689,97 @@ fn event_loop(
                                         }
                                     }
                                     "fork" => {
-                                        if let Some(sid) = &current_session {
+                                        let target = args.trim();
+                                        if target.eq_ignore_ascii_case("pick") {
+                                            if running {
+                                                transcript.push(
+                                                    "session switching waits for the current run"
+                                                        .into(),
+                                                );
+                                            } else {
+                                                sessions_picker =
+                                                    Some(sessions_picker::SessionsPicker::open(
+                                                        &db,
+                                                        &project_id,
+                                                        project_root.clone(),
+                                                        sessions_picker::SessionsPickerOptions {
+                                                            scope:
+                                                                sessions_picker::PickerScope::Repo,
+                                                            fork_on_pick: true,
+                                                            current_session_id: current_session
+                                                                .clone(),
+                                                            ..Default::default()
+                                                        },
+                                                    ));
+                                            }
+                                        } else if !target.is_empty() {
+                                            if running {
+                                                transcript.push(
+                                                    "session switching waits for the current run"
+                                                        .into(),
+                                                );
+                                            } else if let Some(sess) =
+                                                db.get_session_any_project(target).ok().flatten()
+                                            {
+                                                let sess_cwd = std::path::PathBuf::from(&sess.cwd);
+                                                if onboarding::cwds_differ(&sess_cwd, &project_root)
+                                                {
+                                                    cwd_mismatch_exit_on_cancel = false;
+                                                    cwd_mismatch = Some((
+                                                        onboarding::CwdMismatchState::new(
+                                                            &sess.id,
+                                                            &sess.title,
+                                                            sess_cwd,
+                                                            project_root.clone(),
+                                                            true,
+                                                        ),
+                                                        PendingCwdResolution::Fork(sess),
+                                                    ));
+                                                } else {
+                                                    match db.fork_session(
+                                                        &project_id,
+                                                        &sess.id,
+                                                        None,
+                                                    ) {
+                                                        Ok(id) => {
+                                                            last_message = load_session(
+                                                                &db,
+                                                                &mut transcript,
+                                                                &id,
+                                                                show_thinking,
+                                                            );
+                                                            context_pct = context_used_pct(
+                                                                &db,
+                                                                Some(id.as_str()),
+                                                            );
+                                                            scroll = 0;
+                                                            tail_mark = transcript.len();
+                                                            history_pos = None;
+                                                            transcript.push(format!(
+                                                                "forked {} -> {id}",
+                                                                sess.id
+                                                            ));
+                                                            current_session = Some(id.clone());
+                                                            slash_arg_cache.invalidate();
+                                                            let dropped = drop_queued_for_session(
+                                                                &mut queue,
+                                                                Some(id.as_str()),
+                                                            );
+                                                            if dropped > 0 {
+                                                                transcript.push(format!(
+                                                                    "· dropped {dropped} queued prompt(s) for previous session"
+                                                                ));
+                                                            }
+                                                        }
+                                                        Err(e) => transcript
+                                                            .push(format!("fork failed: {e}")),
+                                                    }
+                                                }
+                                            } else {
+                                                transcript
+                                                    .push(format!("unknown session: {target}"));
+                                            }
+                                        } else if let Some(sid) = &current_session {
                                             match db.fork_session(&project_id, sid, None) {
                                                 Ok(id) => {
                                                     last_message = load_session(
@@ -7524,6 +8796,7 @@ fn event_loop(
                                                     transcript
                                                         .push(format!("forked {sid} -> {id}"));
                                                     current_session = Some(id.clone());
+                                                    slash_arg_cache.invalidate();
                                                     let dropped = drop_queued_for_session(
                                                         &mut queue,
                                                         Some(id.as_str()),
@@ -7559,7 +8832,14 @@ fn event_loop(
                                         }
                                     }
                                     "compact" | "summarize" => {
-                                        if let Some(sid) = &current_session {
+                                        if running {
+                                            transcript.push(
+                                                "compaction waits for the current run".into(),
+                                            );
+                                        } else if bg_jobs.iter().any(|j| j.tag == "compact") {
+                                            transcript
+                                                .push("compaction already in progress".into());
+                                        } else if let Some(sid) = &current_session {
                                             let sid2 = sid.clone();
                                             let focus2 = (!args.trim().is_empty())
                                                 .then(|| args.trim().to_string());
@@ -7573,15 +8853,15 @@ fn event_loop(
                                             );
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
-                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                                {
+                                                let rt2 = match shared_runtime() {
                                                     Ok(rt2) => rt2,
                                                     Err(e) => {
-                                                        let _ = tx.send(BgDone::Compact(Err(format!(
-                                                            "cannot start runtime: {e}"
-                                                        ))));
+                                                        let _ = tx.send(BgDone::Compact {
+                                                            sid: sid2,
+                                                            result: Err(format!(
+                                                                "cannot start runtime: {e}"
+                                                            )),
+                                                        });
                                                         return;
                                                     }
                                                 };
@@ -7591,7 +8871,8 @@ fn event_loop(
                                                         focus2.as_deref(),
                                                     ))
                                                     .map_err(|e| e.to_string());
-                                                let _ = tx.send(BgDone::Compact(result));
+                                                let _ =
+                                                    tx.send(BgDone::Compact { sid: sid2, result });
                                             });
                                             spawn_bg!("compact", rx, handle);
                                             transcript.push(if has_focus {
@@ -7619,15 +8900,12 @@ fn event_loop(
                                             );
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
-                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                                {
+                                                let rt2 = match shared_runtime() {
                                                     Ok(rt2) => rt2,
                                                     Err(e) => {
-                                                        let _ = tx.send(BgDone::Undo(Err(format!(
-                                                            "cannot start runtime: {e}"
-                                                        ))));
+                                                        let _ = tx.send(BgDone::Undo(Err(
+                                                            format!("cannot start runtime: {e}"),
+                                                        )));
                                                         return;
                                                     }
                                                 };
@@ -7655,15 +8933,12 @@ fn event_loop(
                                             );
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
-                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                                {
+                                                let rt2 = match shared_runtime() {
                                                     Ok(rt2) => rt2,
                                                     Err(e) => {
-                                                        let _ = tx.send(BgDone::Redo(Err(format!(
-                                                            "cannot start runtime: {e}"
-                                                        ))));
+                                                        let _ = tx.send(BgDone::Redo(Err(
+                                                            format!("cannot start runtime: {e}"),
+                                                        )));
                                                         return;
                                                     }
                                                 };
@@ -7819,7 +9094,19 @@ fn event_loop(
                                                 transcript.push(
                                                     "generating repo-aware AGENTS.md...".into(),
                                                 );
-                                                run_prompt!(prompt, auto);
+                                                let writable_agent = if is_plan_agent(&agent) {
+                                                    last_non_plan_agent.clone()
+                                                } else {
+                                                    agent.clone()
+                                                };
+                                                run_prompt!(
+                                                    prompt,
+                                                    auto,
+                                                    Vec::new(),
+                                                    writable_agent,
+                                                    freedas_session::interactive::CollaborationMode::Default,
+                                                    false
+                                                );
                                             }
                                             InitOutcome::WroteScaffold { lines, section } => {
                                                 transcript.push(format!(
@@ -7882,8 +9169,16 @@ fn event_loop(
                                                 &auth_snapshot,
                                             ));
                                         } else if agents.iter().any(|a| a.id == args) {
-                                            agent = args.to_string();
-                                            transcript.push(format!("agent -> {agent}"));
+                                            apply_agent_change(
+                                                args.to_string(),
+                                                &mut collab_mode,
+                                                &mut agent,
+                                                &mut last_non_plan_agent,
+                                            );
+                                            transcript.push(format!(
+                                                "agent -> {agent} (mode: {})",
+                                                collab_mode.label()
+                                            ));
                                         } else {
                                             transcript.push(format!("unknown agent: {args}"));
                                         }
@@ -7986,15 +9281,25 @@ fn event_loop(
                                         ));
                                     }
                                     "variants" => {
-                                        if args.is_empty() {
-                                            transcript.push(format!(
-                                                "variant: {}",
-                                                variant.clone().unwrap_or_else(|| "auto".into())
-                                            ));
-                                        } else {
-                                            variant = Some(args.to_string());
-                                            transcript.push(format!("variant -> {args}"));
-                                        }
+                                        let catalog = auth_snapshot.configured_catalog_with_home(
+                                            Some(&paths.home),
+                                            Some(&cfg),
+                                        );
+                                        apply_variant_command(
+                                            args,
+                                            &catalog,
+                                            &paths,
+                                            &load_opts,
+                                            &db,
+                                            &mut cfg,
+                                            &mut layers,
+                                            &mut runner,
+                                            &auth_snapshot,
+                                            model.as_deref(),
+                                            &mut variant,
+                                            &mut transcript,
+                                        );
+                                        slash_arg_cache.invalidate();
                                     }
                                     "mcps" | "mcp" => {
                                         if args.is_empty() {
@@ -8160,19 +9465,16 @@ fn event_loop(
                                             let prompt = prompt.to_string();
                                             let run_token = model_token.clone();
                                             std::thread::spawn(move || {
-                                                let rt = match tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                                {
-                                                    Ok(rt) => rt,
-                                                    Err(_) => return String::new(),
+                                                let Ok(rt) = shared_runtime() else {
+                                                    return String::new();
                                                 };
-                                                let runner = freedas_session::Runner::with_auth_snapshot(
-                                                    db2,
-                                                    paths2,
-                                                    cfg2.clone(),
-                                                    &auth_snap2,
-                                                );
+                                                let runner =
+                                                    freedas_session::Runner::with_auth_snapshot(
+                                                        db2,
+                                                        paths2,
+                                                        cfg2.clone(),
+                                                        &auth_snap2,
+                                                    );
                                                 rt.block_on(runner.run_task_opts(
                                                     freedas_session::RunOpts {
                                                         project_root: root2,
@@ -8218,19 +9520,15 @@ fn event_loop(
                                                 )));
                                                 return;
                                             }
-                                            let rt2 =
-                                                match tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                                {
-                                                    Ok(rt2) => rt2,
-                                                    Err(e) => {
-                                                        let _ = tx.send(BgDone::Review(Err(
-                                                            format!("cannot start runtime: {e}"),
-                                                        )));
-                                                        return;
-                                                    }
-                                                };
+                                            let rt2 = match shared_runtime() {
+                                                Ok(rt2) => rt2,
+                                                Err(e) => {
+                                                    let _ = tx.send(BgDone::Review(Err(format!(
+                                                        "cannot start runtime: {e}"
+                                                    ))));
+                                                    return;
+                                                }
+                                            };
                                             let result = rt2.block_on(
                                                 freedas_review::run_local_review_target(
                                                     &root3,
@@ -8570,19 +9868,15 @@ fn event_loop(
                                         let paths2 = paths.clone();
                                         let (tx, rx) = mpsc::channel();
                                         let handle = std::thread::spawn(move || {
-                                            let rt2 =
-                                                match tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                                {
-                                                    Ok(rt2) => rt2,
-                                                    Err(e) => {
-                                                        let _ = tx.send(BgDone::Credits(Err(
-                                                            format!("cannot start runtime: {e}"),
-                                                        )));
-                                                        return;
-                                                    }
-                                                };
+                                            let rt2 = match shared_runtime() {
+                                                Ok(rt2) => rt2,
+                                                Err(e) => {
+                                                    let _ = tx.send(BgDone::Credits(Err(format!(
+                                                        "cannot start runtime: {e}"
+                                                    ))));
+                                                    return;
+                                                }
+                                            };
                                             let result = rt2
                                                 .block_on(
                                                     freedas_provider::credentials::control_get(
@@ -8644,15 +9938,12 @@ fn event_loop(
                                             let paths2 = paths.clone();
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
-                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                                {
+                                                let rt2 = match shared_runtime() {
                                                     Ok(rt2) => rt2,
                                                     Err(e) => {
-                                                        let _ = tx.send(BgDone::Orgs(Err(format!(
-                                                            "cannot start runtime: {e}"
-                                                        ))));
+                                                        let _ = tx.send(BgDone::Orgs(Err(
+                                                            format!("cannot start runtime: {e}"),
+                                                        )));
                                                         return;
                                                     }
                                                 };
@@ -8709,9 +10000,88 @@ fn event_loop(
                                             alt_screen,
                                             term_guard.mouse_captured,
                                             &mut composer,
+                                            &mut large_pastes,
+                                            &mut attached_images,
+                                            &mut shell_mode,
                                             &mut transcript,
                                         );
-                                        shell_mode = composer.text().starts_with('!');
+                                    }
+                                    "image" => {
+                                        let target = args.trim();
+                                        if target.is_empty() {
+                                            if let Some(badge) = attached_images.badge() {
+                                                transcript.push(badge);
+                                            } else {
+                                                transcript
+                                                    .push("usage: /image <path|clear>".into());
+                                            }
+                                        } else if target.eq_ignore_ascii_case("clear") {
+                                            let mut next_text = composer.text().to_string();
+                                            for item in &attached_images.items {
+                                                next_text = next_text.replace(&item.chip(), "");
+                                            }
+                                            composer.set(next_text.trim_matches(' ').to_string());
+                                            attached_images.clear();
+                                            prune_composer_draft(
+                                                &composer,
+                                                &mut large_pastes,
+                                                &mut attached_images,
+                                                &mut shell_mode,
+                                            );
+                                            transcript.push("cleared attached images".into());
+                                        } else {
+                                            let unquoted = target
+                                                .strip_prefix('"')
+                                                .and_then(|s| s.strip_suffix('"'))
+                                                .or_else(|| {
+                                                    target
+                                                        .strip_prefix('\'')
+                                                        .and_then(|s| s.strip_suffix('\''))
+                                                })
+                                                .unwrap_or(target);
+                                            let raw_path = std::path::PathBuf::from(unquoted);
+                                            let resolved = if raw_path.is_absolute() {
+                                                raw_path
+                                            } else {
+                                                project_root.join(raw_path)
+                                            };
+                                            if !resolved.is_file() {
+                                                transcript.push_error(format!(
+                                                    "image not found: {}",
+                                                    resolved.display()
+                                                ));
+                                            } else if let Err(e) =
+                                                freedas_provider::load_image_file(&resolved)
+                                            {
+                                                transcript.push_error(format!(
+                                                    "invalid image `{}`: {e}",
+                                                    resolved.display()
+                                                ));
+                                            } else {
+                                                let added = attach_images_to_composer(
+                                                    &mut composer,
+                                                    &mut attached_images,
+                                                    vec![resolved.clone()],
+                                                );
+                                                if added > 0 {
+                                                    if let Some(badge) = attached_images.badge() {
+                                                        transcript.push(format!(
+                                                            "attached image ({badge})"
+                                                        ));
+                                                    } else {
+                                                        transcript.push(format!(
+                                                            "attached {}",
+                                                            resolved.display()
+                                                        ));
+                                                    }
+                                                } else {
+                                                    transcript.push(format!(
+                                                        "image limit reached (max {})",
+                                                        freedas_provider::MAX_IMAGE_COUNT
+                                                    ));
+                                                }
+                                            }
+                                        }
                                     }
                                     "move" => {
                                         if args.is_empty() {
@@ -8820,9 +10190,19 @@ fn event_loop(
                                         }
                                     }
                                     "diff" => {
-                                        diff_view = Some(view::DiffOverlayState::new(
-                                            git_diff_lines(&project_root),
-                                        ));
+                                        diff_generation = diff_generation.wrapping_add(1).max(1);
+                                        let diff_gen = diff_generation;
+                                        diff_view = Some(view::DiffOverlayState::loading());
+                                        let root2 = project_root.clone();
+                                        let (tx, rx) = mpsc::channel();
+                                        let handle = std::thread::spawn(move || {
+                                            let lines = git_diff_lines(&root2);
+                                            let _ = tx.send(BgDone::Diff {
+                                                generation: diff_gen,
+                                                lines,
+                                            });
+                                        });
+                                        spawn_bg!("diff", rx, handle);
                                     }
                                     "search" => {
                                         transcript_find = Some((args.to_string(), 0));
@@ -8845,15 +10225,12 @@ fn event_loop(
                                             let q = args.to_string();
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
-                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                                {
+                                                let rt2 = match shared_runtime() {
                                                     Ok(rt2) => rt2,
                                                     Err(e) => {
-                                                        let _ = tx.send(BgDone::Side(Err(format!(
-                                                            "cannot start runtime: {e}"
-                                                        ))));
+                                                        let _ = tx.send(BgDone::Side(Err(
+                                                            format!("cannot start runtime: {e}"),
+                                                        )));
                                                         return;
                                                     }
                                                 };
@@ -8885,15 +10262,12 @@ fn event_loop(
                                             let model2 = model.clone();
                                             let (tx, rx) = mpsc::channel();
                                             let handle = std::thread::spawn(move || {
-                                                let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                                {
+                                                let rt2 = match shared_runtime() {
                                                     Ok(rt2) => rt2,
                                                     Err(e) => {
-                                                        let _ = tx.send(BgDone::Recap(Err(format!(
-                                                            "cannot start runtime: {e}"
-                                                        ))));
+                                                        let _ = tx.send(BgDone::Recap(Err(
+                                                            format!("cannot start runtime: {e}"),
+                                                        )));
                                                         return;
                                                     }
                                                 };
@@ -8913,8 +10287,16 @@ fn event_loop(
                                         }
                                     }
                                     "plan" => {
-                                        agent = "plan".to_string();
-                                        transcript.push("agent -> plan".into());
+                                        apply_collab_mode_change(
+                                            freedas_session::interactive::CollaborationMode::Plan,
+                                            &mut collab_mode,
+                                            &mut agent,
+                                            &mut last_non_plan_agent,
+                                        );
+                                        transcript.push(format!(
+                                            "agent -> {agent} (mode: {})",
+                                            collab_mode.label()
+                                        ));
                                         if !args.is_empty() {
                                             transcript.push_user(args.to_string());
                                             run_prompt!(args, auto);
@@ -9429,16 +10811,25 @@ fn event_loop(
                                     prefetch: None,
                                 };
                                 let cmd_for_worker = cmd.clone();
+                                let exec_id = next_shell_id;
+                                next_shell_id = next_shell_id.wrapping_add(1).max(1);
+                                transcript.start_exec(exec_id, cmd.clone());
+                                let shell_token = tokio_util::sync::CancellationToken::new();
+                                let worker_token = shell_token.clone();
+                                let chunk_tx = shell_chunk_tx.clone();
+                                let sink: freedas_tools::BashStreamSink = Arc::new(move |chunk| {
+                                    let _ = chunk_tx.send((exec_id, chunk));
+                                });
                                 let (tx, rx) = mpsc::channel();
                                 let handle = std::thread::spawn(move || {
-                                    let rt2 = match tokio::runtime::Builder::new_current_thread()
-                                        .enable_all()
-                                        .build()
-                                    {
+                                    let rt2 = match shared_runtime() {
                                         Ok(rt2) => rt2,
                                         Err(e) => {
                                             let _ = tx.send(BgDone::Shell {
+                                                id: exec_id,
                                                 cmd: cmd_for_worker,
+                                                exit_code: None,
+                                                cancelled: false,
                                                 result: Err(format!("cannot start runtime: {e}")),
                                             });
                                             return;
@@ -9446,20 +10837,52 @@ fn event_loop(
                                     };
                                     let bash = freedas_tools::Bash;
                                     let args = serde_json::json!({"command": cmd_for_worker});
-                                    let res = rt2
-                                        .block_on(freedas_tools::Tool::execute(
-                                            &bash, &args, &tool_ctx,
-                                        ))
-                                        .map(|r| r.content)
-                                        .map_err(|e| e.to_string());
-                                    let _ = tx.send(BgDone::Shell {
-                                        cmd: cmd_for_worker,
-                                        result: res,
-                                    });
+                                    match rt2.block_on(bash.execute_streaming(
+                                        &args,
+                                        &tool_ctx,
+                                        Some(worker_token.clone()),
+                                        Some(sink),
+                                    )) {
+                                        Ok(out) => {
+                                            let exit_code = out
+                                                .metadata
+                                                .get("exit")
+                                                .and_then(|v| v.as_i64())
+                                                .map(|n| n as i32);
+                                            let _ = tx.send(BgDone::Shell {
+                                                id: exec_id,
+                                                cmd: cmd_for_worker,
+                                                exit_code,
+                                                cancelled: false,
+                                                result: Ok(out.content),
+                                            });
+                                        }
+                                        Err(freedas_core::FreedasError::Cancelled) => {
+                                            let _ = tx.send(BgDone::Shell {
+                                                id: exec_id,
+                                                cmd: cmd_for_worker,
+                                                exit_code: None,
+                                                cancelled: true,
+                                                result: Ok(String::new()),
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let cancelled = worker_token.is_cancelled();
+                                            let _ = tx.send(BgDone::Shell {
+                                                id: exec_id,
+                                                cmd: cmd_for_worker,
+                                                exit_code: None,
+                                                cancelled,
+                                                result: Err(e.to_string()),
+                                            });
+                                        }
+                                    }
                                 });
-                                spawn_bg!("shell", rx, handle);
-                                transcript.push(format!("running ! {cmd}"));
+                                spawn_bg!("shell", rx, handle, shell_token);
                                 continue;
+                            }
+                            for warn in check_at_mention_warnings(&project_root, &prompt) {
+                                transcript.push(warn);
                             }
                             transcript.push_user(prompt.clone());
                             let cmds_slice = if prompt.contains('$') {
@@ -9479,18 +10902,28 @@ fn event_loop(
                         KeyCode::Backspace => {
                             if alt {
                                 composer.delete_word();
-                                large_pastes.prune_missing(composer.text());
-                                shell_mode = composer.text().starts_with('!');
+                                prune_composer_draft(
+                                    &composer,
+                                    &mut large_pastes,
+                                    &mut attached_images,
+                                    &mut shell_mode,
+                                );
                             } else {
                                 composer_backspace(
                                     &mut composer,
                                     &mut large_pastes,
+                                    &mut attached_images,
                                     &mut shell_mode,
                                 );
                             }
                         }
                         KeyCode::Delete => {
-                            composer_delete(&mut composer, &mut large_pastes, &mut shell_mode);
+                            composer_delete(
+                                &mut composer,
+                                &mut large_pastes,
+                                &mut attached_images,
+                                &mut shell_mode,
+                            );
                         }
                         KeyCode::Left if alt => composer.word_backward(),
                         KeyCode::Right if alt => composer.word_forward(),
@@ -9513,9 +10946,22 @@ fn event_loop(
                             }
                         }
                         KeyCode::Esc => {
-                            // Pending offers win, then the live run, then the draft,
+                            // Pending offers win, then the live run/shell, then the draft,
                             // then the two-press backtrack / recall menu.
                             let armed = esc_armed.take().is_some_and(|t| t.elapsed() < ARMED);
+                            let cancel_shell = |jobs: &[BgJob]| -> bool {
+                                let mut did = false;
+                                for job in jobs {
+                                    if job.tag == "shell"
+                                        && let Some(token) = &job.cancel
+                                        && !token.is_cancelled()
+                                    {
+                                        token.cancel();
+                                        did = true;
+                                    }
+                                }
+                                did
+                            };
                             if pending_sync.take().is_some() {
                                 transcript.push("import cancelled".into());
                             } else if pending_login.is_some()
@@ -9543,6 +10989,8 @@ fn event_loop(
                                     token.cancel();
                                 }
                                 activity = "interrupting".to_string();
+                            } else if cancel_shell(&bg_jobs) {
+                                transcript.push("cancelling command...".into());
                             } else if vim_mode && !vim_normal {
                                 vim_normal = true;
                                 vim_pending_d = false;
@@ -9613,7 +11061,7 @@ fn event_loop(
                         KeyCode::PageUp => scroll = scroll.saturating_add(5),
                         KeyCode::PageDown => scroll = scroll.saturating_sub(5),
                         KeyCode::BackTab => {
-                            collab_mode = match collab_mode {
+                            let next_mode = match collab_mode {
                                 freedas_session::interactive::CollaborationMode::Default => {
                                     freedas_session::interactive::CollaborationMode::Plan
                                 }
@@ -9621,7 +11069,14 @@ fn event_loop(
                                     freedas_session::interactive::CollaborationMode::Default
                                 }
                             };
-                            transcript.push(format!("mode -> {}", collab_mode.label()));
+                            apply_collab_mode_change(
+                                next_mode,
+                                &mut collab_mode,
+                                &mut agent,
+                                &mut last_non_plan_agent,
+                            );
+                            transcript
+                                .push(format!("mode -> {} (agent: {agent})", collab_mode.label()));
                         }
                         KeyCode::Tab => {
                             if running {
@@ -9657,8 +11112,16 @@ fn event_loop(
                                     Some(i) => (i + 1) % agents.len(),
                                     None => 0,
                                 };
-                                agent = agents[next].clone();
-                                transcript.push(format!("agent -> {agent}"));
+                                apply_agent_change(
+                                    agents[next].clone(),
+                                    &mut collab_mode,
+                                    &mut agent,
+                                    &mut last_non_plan_agent,
+                                );
+                                transcript.push(format!(
+                                    "agent -> {agent} (mode: {})",
+                                    collab_mode.label()
+                                ));
                             }
                         }
                         KeyCode::F(1) => {
@@ -9670,7 +11133,12 @@ fn event_loop(
                             help_scroll = 0;
                         }
                         KeyCode::Char('h') if ctrl => {
-                            composer_backspace(&mut composer, &mut large_pastes, &mut shell_mode);
+                            composer_backspace(
+                                &mut composer,
+                                &mut large_pastes,
+                                &mut attached_images,
+                                &mut shell_mode,
+                            );
                         }
                         KeyCode::Char('a') if ctrl => composer.home(),
                         KeyCode::Char('e') if ctrl => composer.end(),
@@ -9683,9 +11151,11 @@ fn event_loop(
                                 alt_screen,
                                 term_guard.mouse_captured,
                                 &mut composer,
+                                &mut large_pastes,
+                                &mut attached_images,
+                                &mut shell_mode,
                                 &mut transcript,
                             );
-                            shell_mode = composer.text().starts_with('!');
                         }
                         KeyCode::Char('k') if ctrl => {
                             if composer.is_empty() {
@@ -9707,7 +11177,12 @@ fn event_loop(
                                 }
                             } else {
                                 composer.kill_to_end();
-                                large_pastes.prune_missing(composer.text());
+                                prune_composer_draft(
+                                    &composer,
+                                    &mut large_pastes,
+                                    &mut attached_images,
+                                    &mut shell_mode,
+                                );
                             }
                         }
                         KeyCode::Char('l') if ctrl => {
@@ -9758,7 +11233,11 @@ fn event_loop(
                                         vec![img_path],
                                     );
                                     if added > 0 {
-                                        transcript.push("attached clipboard image".into());
+                                        if let Some(badge) = attached_images.badge() {
+                                            transcript.push(format!("attached {badge}"));
+                                        } else {
+                                            transcript.push("attached clipboard image".into());
+                                        }
                                     } else {
                                         transcript.push(format!(
                                             "image limit reached (max {})",
@@ -9780,22 +11259,39 @@ fn event_loop(
                         }
                         KeyCode::Char('z') if alt => {
                             composer.redo_edit();
-                            shell_mode = composer.text().starts_with('!');
+                            prune_composer_draft(
+                                &composer,
+                                &mut large_pastes,
+                                &mut attached_images,
+                                &mut shell_mode,
+                            );
                         }
                         KeyCode::Char('z') if ctrl => {
                             composer.undo_edit();
-                            large_pastes.prune_missing(composer.text());
-                            shell_mode = composer.text().starts_with('!');
+                            prune_composer_draft(
+                                &composer,
+                                &mut large_pastes,
+                                &mut attached_images,
+                                &mut shell_mode,
+                            );
                         }
                         KeyCode::Char('w') if ctrl => {
                             composer.delete_word();
-                            large_pastes.prune_missing(composer.text());
-                            shell_mode = composer.text().starts_with('!');
+                            prune_composer_draft(
+                                &composer,
+                                &mut large_pastes,
+                                &mut attached_images,
+                                &mut shell_mode,
+                            );
                         }
                         KeyCode::Char('u') if ctrl => {
                             composer.clear_line();
-                            large_pastes.prune_missing(composer.text());
-                            shell_mode = composer.text().starts_with('!');
+                            prune_composer_draft(
+                                &composer,
+                                &mut large_pastes,
+                                &mut attached_images,
+                                &mut shell_mode,
+                            );
                         }
                         KeyCode::Char('j') if ctrl => composer.newline(),
                         KeyCode::Char(c) if !ctrl && !alt => {
@@ -10160,10 +11656,9 @@ mod keymap_tests {
         let big = "a".repeat(1200);
         let placeholder = store.collapse_if_large(&big, "");
         let draft = format!("{placeholder} [Image #1] [Image #2]");
-        let mut images = vec![
-            std::path::PathBuf::from("/tmp/a.png"),
-            std::path::PathBuf::from("/tmp/b.png"),
-        ];
+        let mut images = AttachedImageStore::default();
+        images.push(std::path::PathBuf::from("/tmp/a.png"));
+        images.push(std::path::PathBuf::from("/tmp/b.png"));
         // Simulate removing chip #1 from the draft before submission.
         let edited = draft.replace("[Image #1]", "");
         let (prompt, kept) = finalize_submission(&edited, &mut store, &mut images);
@@ -10233,7 +11728,7 @@ mod keymap_tests {
             ..Default::default()
         };
         let mut composer = Composer::default();
-        let mut attached = Vec::new();
+        let mut attached = AttachedImageStore::default();
         apply_startup_extra(&mut composer, &mut attached, &populated);
         assert!(composer.text().starts_with("fix bug"));
         assert!(composer.text().contains("[Image #1]"));
@@ -10455,7 +11950,7 @@ mod keymap_tests {
         let mut composer = Composer::default();
         let mut paste_burst = paste::PasteBurst::new();
         let mut large_pastes = paste::LargePasteStore::default();
-        let mut attached_images = Vec::new();
+        let mut attached_images = AttachedImageStore::default();
         let mut transcript = Transcript::new();
         let t0 = Instant::now();
 
@@ -10753,7 +12248,8 @@ mod keymap_tests {
             paste_burst.on_char(ch, t0 + Duration::from_millis(i as u64));
         }
         let mut large_pastes = paste::LargePasteStore::default();
-        let mut attached_images = vec![std::path::PathBuf::from("/tmp/img.png")];
+        let mut attached_images = AttachedImageStore::default();
+        attached_images.push(std::path::PathBuf::from("/tmp/img.png"));
         let mut shell_mode = true;
         let mut history_pos = Some(0);
         let mut transcript = Transcript::new();
@@ -10811,7 +12307,7 @@ mod keymap_tests {
             ..Default::default()
         });
         let mut composer = Composer::default();
-        let mut attached_images = Vec::new();
+        let mut attached_images = AttachedImageStore::default();
         let mut shell_mode = false;
 
         // While trust_prompt is open, neither login_picker nor initial_prompt opens.
@@ -10958,7 +12454,7 @@ mod keymap_tests {
         use std::sync::atomic::AtomicUsize;
 
         let mut file_started = false;
-        let mut file_rx: Option<mpsc::Receiver<Vec<popup::Row>>> = None;
+        let mut file_rx: Option<mpsc::Receiver<FileIndexResult>> = None;
         let spawn_count = AtomicUsize::new(0);
         let spawn_stub = || {
             spawn_count.fetch_add(1, Ordering::Relaxed);
@@ -11160,6 +12656,8 @@ mod keymap_tests {
         let (tx, rx) = mpsc::channel();
         let mut file_rx = Some(rx);
         let mut file_items = Vec::new();
+        let mut file_truncated = false;
+        let mut file_rev = 1u64;
         let mut file_selected = 2usize;
         let mut redraw = RedrawTracker {
             dirty: false,
@@ -11173,6 +12671,8 @@ mod keymap_tests {
         assert!(!poll_file_index(
             &mut file_rx,
             &mut file_items,
+            &mut file_truncated,
+            &mut file_rev,
             &mut file_selected,
             composer.text(),
             composer.cursor(),
@@ -11233,15 +12733,16 @@ mod keymap_tests {
 
         // Index completes -> poll_file_index populates file_items, resets selection,
         // clears rx, and marks redraw dirty.
-        tx.send(vec![popup::row(
-            "src/main.rs",
-            "src/main.rs",
-            "src/main.rs",
-        )])
+        tx.send(FileIndexResult {
+            rows: vec![popup::row("src/main.rs", "src/main.rs", "src/main.rs")],
+            truncated: false,
+        })
         .unwrap();
         assert!(poll_file_index(
             &mut file_rx,
             &mut file_items,
+            &mut file_truncated,
+            &mut file_rev,
             &mut file_selected,
             composer.text(),
             composer.cursor(),
@@ -11408,7 +12909,8 @@ mod keymap_tests {
         let big = "p".repeat(1200);
         let ph = large_pastes.collapse_if_large(&big, "");
         composer.insert_str(&format!(" {ph} [Image #1]"));
-        let mut attached_images = vec![std::path::PathBuf::from("/tmp/img.png")];
+        let mut attached_images = AttachedImageStore::default();
+        attached_images.push(std::path::PathBuf::from("/tmp/img.png"));
         let mut shell_mode = true;
         let mut quit_armed = Some(Instant::now());
         let mut transcript = Transcript::new();
@@ -11822,7 +13324,8 @@ mod keymap_tests {
         let mut queue: VecDeque<QueuedPrompt> = VecDeque::new();
         let mut composer = Composer::default();
         let mut store = paste::LargePasteStore::default();
-        let mut images = vec![std::path::PathBuf::from("/tmp/queued.png")];
+        let mut images = AttachedImageStore::default();
+        images.push(std::path::PathBuf::from("/tmp/queued.png"));
         let big = "Z".repeat(1200);
         let ph = store.collapse_if_large(&big, "");
         composer.set(format!("explain {ph} [Image #1]"));
@@ -11849,7 +13352,10 @@ mod keymap_tests {
         ));
         assert!(composer.text().starts_with("current partial draft\n"));
         assert!(composer.text().contains(&big));
-        assert_eq!(images, vec![std::path::PathBuf::from("/tmp/queued.png")]);
+        assert_eq!(
+            images.paths(),
+            vec![std::path::PathBuf::from("/tmp/queued.png")]
+        );
         assert!(!shell_mode);
 
         // Restoring onto an empty draft loads the queued item directly.
@@ -12106,7 +13612,7 @@ mod keymap_tests {
         let mut composer = Composer::default();
         let mut paste_burst = paste::PasteBurst::new();
         let mut large_pastes = paste::LargePasteStore::default();
-        let mut attached_images = Vec::new();
+        let mut attached_images = AttachedImageStore::default();
         let mut shell_mode = false;
         let mut quit_armed = None;
         let mut transcript = Transcript::new();
@@ -12273,6 +13779,7 @@ mod keymap_tests {
     fn composer_atomic_backspace_and_delete_for_multiline_and_long_pastes() {
         let mut composer = Composer::default();
         let mut large_pastes = paste::LargePasteStore::default();
+        let mut attached_images = AttachedImageStore::default();
         let mut shell_mode = false;
 
         let multiline = (1..=10)
@@ -12288,7 +13795,12 @@ mod keymap_tests {
         for _ in 0..after_ph {
             composer.right();
         }
-        composer_backspace(&mut composer, &mut large_pastes, &mut shell_mode);
+        composer_backspace(
+            &mut composer,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut shell_mode,
+        );
         assert_eq!(composer.text(), "hi  end");
         assert!(large_pastes.is_empty());
 
@@ -12300,7 +13812,12 @@ mod keymap_tests {
         for _ in 0.."pre ".chars().count() {
             composer.right();
         }
-        composer_delete(&mut composer, &mut large_pastes, &mut shell_mode);
+        composer_delete(
+            &mut composer,
+            &mut large_pastes,
+            &mut attached_images,
+            &mut shell_mode,
+        );
         assert_eq!(composer.text(), "pre  post");
         assert!(large_pastes.is_empty());
     }
@@ -12391,7 +13908,7 @@ mod keymap_tests {
         let mut login_picker = None;
         let mut deferred_extra = None;
         let mut composer = Composer::default();
-        let mut attached_images = Vec::new();
+        let mut attached_images = AttachedImageStore::default();
         let mut shell_mode = false;
 
         let changed = sync_startup_onboarding(
@@ -12443,5 +13960,449 @@ mod keymap_tests {
         assert!(runner.is_some());
 
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn monotonic_image_ids_atomic_delete_max_count_badge_and_steer_images() {
+        let paths = temp_paths("img-store");
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+        // Minimal 12x7 PNG header (magic + IHDR width=12, height=7).
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, // sig
+            0, 0, 0, 13, b'I', b'H', b'D', b'R', // IHDR
+            0, 0, 0, 12, 0, 0, 0, 7, // 12x7
+            8, 2, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        png.resize(40, 0);
+        let p1 = paths.project_root.join("shot1.png");
+        let p2 = paths.project_root.join("shot2.png");
+        let p3 = paths.project_root.join("shot3.png");
+        let p4 = paths.project_root.join("shot4.png");
+        for p in [&p1, &p2, &p3, &p4] {
+            std::fs::write(p, &png).unwrap();
+        }
+
+        let mut composer = Composer::default();
+        let mut large_pastes = paste::LargePasteStore::default();
+        let mut images = AttachedImageStore::default();
+        let mut shell_mode = false;
+
+        let added = attach_images_to_composer(
+            &mut composer,
+            &mut images,
+            vec![p1.clone(), p2.clone(), p3.clone()],
+        );
+        assert_eq!(added, 3);
+        assert!(composer.text().contains("[Image #1]"));
+        assert!(composer.text().contains("[Image #2]"));
+        assert!(composer.text().contains("[Image #3]"));
+        let badge = images.badge().unwrap();
+        assert!(badge.contains("3 images:"), "{badge}");
+        assert!(badge.contains("shot1.png (12x7)"), "{badge}");
+
+        // Atomic Backspace inside `[Image #2]` deletes the entire chip and prunes only #2.
+        let pos_inside = composer.text().find("[Image #2]").unwrap() + 5;
+        let char_pos = composer.text()[..pos_inside].chars().count() + 1;
+        composer.home();
+        for _ in 0..char_pos {
+            composer.right();
+        }
+        composer_backspace(
+            &mut composer,
+            &mut large_pastes,
+            &mut images,
+            &mut shell_mode,
+        );
+        assert!(!composer.text().contains("[Image #2]"));
+        assert_eq!(images.paths(), vec![p1.clone(), p3.clone()]);
+
+        // Next attachment receives monotonic ID #4 without colliding with #3.
+        assert_eq!(
+            attach_images_to_composer(&mut composer, &mut images, vec![p4.clone()]),
+            1
+        );
+        assert!(composer.text().contains("[Image #4]"));
+
+        // MAX_IMAGE_COUNT (8) enforcement rejects overflow cleanly.
+        let overflow: Vec<std::path::PathBuf> = (0..10).map(|_| p4.clone()).collect();
+        let mut transcript = Transcript::new();
+        let raw_list = overflow
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        apply_pasted_text(
+            &raw_list,
+            &mut composer,
+            &mut large_pastes,
+            &mut images,
+            &mut transcript,
+        );
+        assert_eq!(images.len(), freedas_provider::MAX_IMAGE_COUNT);
+        assert!(transcript.text().contains("image limit reached (max 8)"));
+
+        // SteerMessage retains remaining image paths on finalize_submission.
+        let raw = composer.take_trimmed();
+        let (steered_text, steered_paths) =
+            finalize_submission(&raw, &mut large_pastes, &mut images);
+        let steer = freedas_session::SteerMessage {
+            text: steered_text,
+            images: Vec::new(),
+            image_paths: steered_paths,
+        };
+        assert_eq!(steer.image_paths.len(), freedas_provider::MAX_IMAGE_COUNT);
+        assert!(images.is_empty());
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn plan_collab_mode_sync_init_writable_and_variants_validation() {
+        use freedas_session::interactive::CollaborationMode;
+
+        let mut collab = CollaborationMode::Default;
+        let mut agent = "build".to_string();
+        let mut last_non_plan = "build".to_string();
+
+        // /plan or Shift+Tab syncs both directions and remembers last non-plan agent.
+        apply_collab_mode_change(
+            CollaborationMode::Plan,
+            &mut collab,
+            &mut agent,
+            &mut last_non_plan,
+        );
+        assert_eq!(collab, CollaborationMode::Plan);
+        assert_eq!(agent, "plan");
+        assert_eq!(last_non_plan, "build");
+
+        apply_collab_mode_change(
+            CollaborationMode::Default,
+            &mut collab,
+            &mut agent,
+            &mut last_non_plan,
+        );
+        assert_eq!(collab, CollaborationMode::Default);
+        assert_eq!(agent, "build");
+
+        apply_agent_change(
+            "research".to_string(),
+            &mut collab,
+            &mut agent,
+            &mut last_non_plan,
+        );
+        apply_agent_change(
+            "plan".to_string(),
+            &mut collab,
+            &mut agent,
+            &mut last_non_plan,
+        );
+        assert_eq!(collab, CollaborationMode::Plan);
+        assert_eq!(last_non_plan, "research");
+        apply_collab_mode_change(
+            CollaborationMode::Default,
+            &mut collab,
+            &mut agent,
+            &mut last_non_plan,
+        );
+        assert_eq!(agent, "research");
+
+        // Startup sync handles CLI `--agent plan`.
+        let mut boot_collab = CollaborationMode::Default;
+        let mut boot_agent = "plan".to_string();
+        let mut boot_non_plan = "build".to_string();
+        sync_initial_plan_agent(&mut boot_collab, &mut boot_agent, &mut boot_non_plan);
+        assert_eq!(boot_collab, CollaborationMode::Plan);
+
+        // `/variants` validation & persistence against builtin catalog model variants.
+        let catalog = freedas_catalog::builtin();
+        let model_info = catalog
+            .iter()
+            .find(|m| m.variants.len() >= 2)
+            .expect("catalog model with >=2 variants");
+        let chosen_variant = model_info.variants[1].to_string();
+        let paths = temp_paths("variants-validate");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let db = Arc::new(Db::open(&paths.db_path()).unwrap());
+        let auth_snap = freedas_provider::AuthSnapshot::load(&paths.data_dir);
+        let load_opts = freedas_core::config::LoadOptions {
+            disable_project: true,
+            ..Default::default()
+        };
+        let (mut cfg, mut layers) =
+            freedas_core::config::load_detailed(&paths, &load_opts).unwrap();
+        let mut runner = None;
+        let mut variant: Option<String> = None;
+        let mut transcript = Transcript::new();
+        let model_id = model_info.full_id();
+
+        apply_variant_command(
+            "not-a-valid-variant",
+            catalog,
+            &paths,
+            &load_opts,
+            &db,
+            &mut cfg,
+            &mut layers,
+            &mut runner,
+            &auth_snap,
+            Some(&model_id),
+            &mut variant,
+            &mut transcript,
+        );
+        assert!(variant.is_none());
+        assert!(transcript.text().contains("unsupported variant"));
+
+        apply_variant_command(
+            &chosen_variant,
+            catalog,
+            &paths,
+            &load_opts,
+            &db,
+            &mut cfg,
+            &mut layers,
+            &mut runner,
+            &auth_snap,
+            Some(&model_id),
+            &mut variant,
+            &mut transcript,
+        );
+        assert_eq!(variant.as_deref(), Some(chosen_variant.as_str()));
+        let reloaded = freedas_core::config::load_detailed(&paths, &load_opts)
+            .unwrap()
+            .0;
+        assert_eq!(reloaded.variant.as_deref(), Some(chosen_variant.as_str()));
+
+        apply_variant_command(
+            "clear",
+            catalog,
+            &paths,
+            &load_opts,
+            &db,
+            &mut cfg,
+            &mut layers,
+            &mut runner,
+            &auth_snap,
+            Some(&model_id),
+            &mut variant,
+            &mut transcript,
+        );
+        assert!(variant.is_none());
+        let reloaded_after_clear = freedas_core::config::load_detailed(&paths, &load_opts)
+            .unwrap()
+            .0;
+        assert!(reloaded_after_clear.variant.is_none());
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn git_diff_lines_includes_untracked_no_index_and_ignores_ext_diff() {
+        let paths = temp_paths("diff-untracked");
+        let repo = &paths.project_root;
+        std::fs::create_dir_all(repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "diff.external", "/bin/false"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        run_git(&["add", "tracked.txt"]);
+        run_git(&["commit", "-m", "init"]);
+        std::fs::write(repo.join("tracked.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(repo.join("brand_new.txt"), "alpha\nbeta\n").unwrap();
+
+        let lines = git_diff_lines(repo);
+        let joined = lines.join("\n");
+        assert!(joined.contains("+two"), "{joined}");
+        assert!(joined.contains("brand_new.txt"), "{joined}");
+        assert!(joined.contains("+alpha"), "{joined}");
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn transcript_exec_streams_output_and_handles_exit_code_or_cancelled() {
+        let mut t = Transcript::new();
+        t.start_exec(7, "cargo check".into());
+        t.append_exec_chunk(
+            7,
+            freedas_tools::BashOutputChunk::Stdout("Compiling a\n".into()),
+        );
+        let live_rendered: Vec<String> = t.display_segments("", 80)[0]
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let live_text = live_rendered.join("\n");
+        assert!(live_text.contains("! cargo check"), "{live_text}");
+        assert!(live_text.contains("Compiling a"), "{live_text}");
+
+        t.finish_exec(7, Some(0), false, Some("done\nexit=0".into()));
+        let done_text = t.text();
+        assert!(done_text.contains("! cargo check [exit 0]"), "{done_text}");
+        assert!(done_text.contains("done"), "{done_text}");
+
+        t.start_exec(8, "sleep 10".into());
+        t.append_exec_chunk(
+            8,
+            freedas_tools::BashOutputChunk::Stderr("waiting...\n".into()),
+        );
+        t.finish_exec(8, None, true, None);
+        let cancel_text = t.text();
+        assert!(
+            cancel_text.contains("! sleep 10 [cancelled]"),
+            "{cancel_text}"
+        );
+        assert!(cancel_text.contains("waiting..."), "{cancel_text}");
+    }
+
+    #[test]
+    fn ctrl_g_editor_temp_permissions_expand_trim_newline_and_prune() {
+        let mut large_pastes = paste::LargePasteStore::default();
+        let big = "line\n".repeat(12);
+        let ph = large_pastes.collapse_if_large(&big, "");
+        let mut composer = Composer::default();
+        composer.set(format!("intro {ph} [Image #1]"));
+        let mut images = AttachedImageStore::default();
+        images.push(std::path::PathBuf::from("/tmp/kept.png"));
+
+        let expanded = prepare_editor_contents(composer.text(), &large_pastes);
+        assert!(expanded.contains(&big));
+        let scratch = editor_temp(&expanded).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&scratch).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_file(&scratch).ok();
+
+        let mut shell_mode = false;
+        let updated = format!("{expanded}\n");
+        finish_editor_output(
+            updated.replace("[Image #1]", ""),
+            expanded.ends_with('\n'),
+            &mut composer,
+            &mut large_pastes,
+            &mut images,
+            &mut shell_mode,
+        );
+        // Trims excess trailing newline when caller passed non-newline draft, and prunes removed placeholders.
+        let mut composer2 = Composer::default();
+        let mut lp2 = paste::LargePasteStore::default();
+        let mut img2 = AttachedImageStore::default();
+        finish_editor_output(
+            "edited reply\n".to_string(),
+            false,
+            &mut composer2,
+            &mut lp2,
+            &mut img2,
+            &mut shell_mode,
+        );
+        assert_eq!(composer2.text(), "edited reply");
+        assert!(large_pastes.is_empty());
+        assert!(images.is_empty());
+    }
+
+    #[test]
+    fn history_search_dedups_caches_and_supports_ctrl_u_ctrl_w() {
+        let history = vec![
+            "cargo test".to_string(),
+            "git status".to_string(),
+            "cargo test".to_string(),
+            "cargo clippy --all".to_string(),
+        ];
+        let mut hs = HistorySearchState::new(&history);
+        assert_eq!(
+            hs.matches,
+            vec![
+                "cargo clippy --all".to_string(),
+                "cargo test".to_string(),
+                "git status".to_string(),
+            ]
+        );
+        let init_recomputes = hs.recompute_count;
+        hs.push_str("cargo t", &history);
+        assert_eq!(hs.matches, vec!["cargo test".to_string()]);
+        assert_eq!(hs.recompute_count, init_recomputes + 1);
+
+        hs.pop_word(&history);
+        assert_eq!(hs.query, "cargo ");
+        hs.clear_query(&history);
+        assert_eq!(hs.query, "");
+        assert_eq!(hs.matches.len(), 3);
+    }
+
+    #[test]
+    fn at_mention_warnings_flag_binary_and_over_one_mib_files() {
+        let paths = temp_paths("at-warn");
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+        std::fs::write(paths.project_root.join("ok.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(paths.project_root.join("bin.dat"), b"\x7fELF\x00binary").unwrap();
+        std::fs::write(
+            paths.project_root.join("huge log.txt"),
+            vec![b'a'; 1_048_577],
+        )
+        .unwrap();
+
+        let warnings = check_at_mention_warnings(
+            &paths.project_root,
+            "check @ok.rs and @bin.dat and @\"huge log.txt\"",
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("bin.dat") && warnings[0].contains("binary"));
+        assert!(warnings[1].contains("huge log.txt") && warnings[1].contains("1 MiB"));
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn two_slot_transcript_cache_popup_rank_cache_and_shared_runtime_work() {
+        let mut t = Transcript::new();
+        t.push_user("hello".into());
+        t.push_assistant("world **bold**".into());
+        let _ = t.display_segments("", 80);
+        let after_first = t.cell_render_count;
+        assert_eq!(after_first, 2);
+        let _ = t.display_segments("", 78);
+        assert_eq!(t.cell_render_count, 4);
+        // Alternating back and forth between widths 80 and 78 hits both cache slots cleanly!
+        for _ in 0..5 {
+            let _ = t.display_segments("", 80);
+            let _ = t.display_segments("", 78);
+        }
+        assert_eq!(t.cell_render_count, 4);
+
+        let mut pr = PopupRankCache::default();
+        let rows = vec![
+            popup::row("src/lib.rs", "src/lib.rs", "src/lib.rs"),
+            popup::row("src/view.rs", "src/view.rs", "src/view.rs"),
+        ];
+        let _ = pr.ensure(PopupKind::File, "lib", 1, "", &rows).to_vec();
+        let _ = pr.ensure(PopupKind::File, "lib", 1, "", &rows).to_vec();
+        assert_eq!(pr.rank_count, 1);
+
+        // Shared runtime allows nested/concurrent OS thread block_on without deadlocking.
+        let rt = shared_runtime().unwrap();
+        let out = rt.block_on(async {
+            std::thread::spawn(|| {
+                let inner = shared_runtime().unwrap();
+                inner.block_on(async { 42usize })
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(out, 42);
     }
 }

@@ -102,6 +102,7 @@ pub(crate) struct FooterState {
     pub login_picker_onboarding: bool,
     pub sessions_picker: bool,
     pub sessions_fork: bool,
+    pub plan_prompt: bool,
     pub backtrack: bool,
     pub shortcuts: bool,
     pub help: bool,
@@ -112,6 +113,7 @@ pub(crate) struct FooterState {
     pub login: bool,
     pub sync: bool,
     pub shell_mode: bool,
+    pub shell_running: bool,
     pub running: bool,
     pub queued: usize,
     pub picker: bool,
@@ -143,16 +145,20 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
         }
     } else if s.sessions_picker {
         if s.sessions_fork {
-            "Enter fork · Tab scope · Ctrl+O archived · Ctrl+T preview · Esc close".to_string()
+            "Enter fork · Tab scope · Ctrl+O archived · Ctrl+S sort · Ctrl+T preview · Esc close"
+                .to_string()
         } else {
-            "Enter resume · Tab scope · Ctrl+O archived · Ctrl+T preview · Esc close".to_string()
+            "Enter resume · Tab scope · Ctrl+O archived · Ctrl+S sort · Ctrl+T preview · Esc close"
+                .to_string()
         }
+    } else if s.plan_prompt {
+        "Up/Down select · 1-3 quick pick · Enter confirm · Esc stay in Plan".to_string()
     } else if s.backtrack {
         "Up/Down select · Enter confirm · Esc cancel".to_string()
     } else if s.help {
         "Esc/?/q close · Up/Down/PgUp/PgDn scroll · Home/End jump".to_string()
     } else if s.diff_view {
-        "Esc/q close · j/k/PgUp/PgDn scroll · ]/[ hunk · / search".to_string()
+        "Esc/q close · j/k/PgUp/PgDn scroll · ]/[ hunk · / search · y copy".to_string()
     } else if s.shortcuts {
         "Esc close · PgUp/PgDn scroll".to_string()
     } else if s.picker {
@@ -166,7 +172,7 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
     } else if s.transcript_find {
         "Enter jump · Up/Down or Ctrl+N/P step · Esc close".to_string()
     } else if s.search {
-        "Type to filter · Ctrl+R/S step · Enter insert · Esc cancel".to_string()
+        "Type to filter · Ctrl+R/S step · Ctrl+U/W edit · Enter insert · Esc cancel".to_string()
     } else if s.transcript {
         "Esc/Ctrl+T close · q · j/k/PgUp/PgDn · ]/[ turn · / search".to_string()
     } else if s.login {
@@ -179,6 +185,8 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
         } else {
             "Enter steer · Tab queue · Esc interrupt · Ctrl+C cancel".to_string()
         }
+    } else if s.shell_running && !s.draft {
+        "Shell command running · Esc/Ctrl+C cancel".to_string()
     } else if s.quit_armed {
         "Press Ctrl+C again to quit".to_string()
     } else if s.esc_armed {
@@ -195,6 +203,7 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
         || s.cwd_mismatch
         || s.login_picker
         || s.sessions_picker
+        || s.plan_prompt
         || s.backtrack
         || s.help
         || s.diff_view
@@ -524,7 +533,7 @@ pub(crate) fn draw_composer_with_mode(
     placeholder: &str,
     scroll: u16,
     shell_mode: bool,
-    image_count: usize,
+    attachment_badge: Option<&str>,
     collab_plan: bool,
 ) -> Rect {
     let border_style = if shell_mode {
@@ -537,7 +546,7 @@ pub(crate) fn draw_composer_with_mode(
     let mut block = Block::new()
         .borders(Borders::TOP)
         .border_style(border_style);
-    if shell_mode || collab_plan || image_count > 0 {
+    if shell_mode || collab_plan || attachment_badge.is_some() {
         let mut title_spans = Vec::new();
         if shell_mode {
             title_spans.push(Span::styled(
@@ -550,13 +559,10 @@ pub(crate) fn draw_composer_with_mode(
                 style::accent().add_modifier(Modifier::BOLD),
             ));
         }
-        if image_count > 0 {
-            let label = if image_count == 1 {
-                " [1 image attached] ".to_string()
-            } else {
-                format!(" [{image_count} images attached] ")
-            };
-            title_spans.push(Span::styled(label, style::accent()));
+        if let Some(badge) = attachment_badge.filter(|b| !b.is_empty()) {
+            let max_w = (area.width as usize).saturating_sub(20).max(16);
+            let shown = truncate(badge, max_w);
+            title_spans.push(Span::styled(format!(" {shown} "), style::accent()));
         }
         block = block.title(Line::from(title_spans));
     }
@@ -584,7 +590,7 @@ pub(crate) fn draw_composer(
     placeholder: &str,
     scroll: u16,
 ) -> Rect {
-    draw_composer_with_mode(f, area, text, placeholder, scroll, false, 0, false)
+    draw_composer_with_mode(f, area, text, placeholder, scroll, false, None, false)
 }
 
 /// First-run screen: wordmark, where you are, and four tips.
@@ -720,6 +726,37 @@ pub(crate) fn centered(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
+/// Inline Ctrl+R / Ctrl+S history search anchored immediately above `anchor`
+/// so the header and transcript above remain visible.
+pub(crate) fn inline_search_rect(anchor: Rect, area: Rect, match_count: usize) -> Option<Rect> {
+    let min_y = area.y.saturating_add(1);
+    let avail_above = anchor.y.saturating_sub(min_y);
+    if avail_above < 4 || area.width < 10 {
+        return None;
+    }
+    let rows = match_count.clamp(1, 5) as u16;
+    let desired = rows + 4;
+    let height = desired.min(avail_above).max(4);
+    let y = anchor.y.saturating_sub(height);
+    let rect = Rect::new(anchor.x, y, anchor.width.min(96), height).intersection(area);
+    (rect.height >= 4 && rect.width >= 10).then_some(rect)
+}
+
+pub(crate) fn draw_inline_search(
+    f: &mut Frame,
+    anchor: Rect,
+    query: &str,
+    lines: &[String],
+    selected: usize,
+) {
+    let area = f.area();
+    if let Some(rect) = inline_search_rect(anchor, area, lines.len()) {
+        draw_search(f, rect, query, lines, selected);
+    } else {
+        draw_search(f, area, query, lines, selected);
+    }
+}
+
 /// Ctrl+R / Ctrl+S history search: the query line sits above matching prompts and preview.
 pub(crate) fn draw_search(
     f: &mut Frame,
@@ -728,7 +765,16 @@ pub(crate) fn draw_search(
     lines: &[String],
     selected: usize,
 ) {
-    let block = overlay_block("History search (Ctrl+R/Ctrl+S)");
+    let title = if lines.is_empty() {
+        "History search (Ctrl+R/Ctrl+S · 0 matches)".to_string()
+    } else {
+        format!(
+            "History search (Ctrl+R/Ctrl+S · {}/{})",
+            selected.min(lines.len() - 1) + 1,
+            lines.len()
+        )
+    };
+    let block = overlay_block(title);
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -782,7 +828,7 @@ pub(crate) fn draw_search(
     }
     if footer_h > 0 {
         let hint = truncate(
-            "Type to filter · Up/Down or Ctrl+R/S step · Enter insert · Esc cancel",
+            "Type to filter · Ctrl+R/S step · Ctrl+U/W edit · Enter insert · Esc cancel",
             footer_area.width as usize,
         );
         f.render_widget(Paragraph::new(hint).style(style::dim()), footer_area);
@@ -1013,6 +1059,30 @@ fn render_search_bar(
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+/// Keep the visible top row pinned when `scroll > 0` and live output grows `total_lines`.
+pub(crate) fn pin_scroll_for_live_growth(
+    scroll: u16,
+    prev_layout: Option<(usize, usize)>,
+    total_lines: usize,
+    width: usize,
+    max_scroll: u16,
+) -> (u16, Option<(usize, usize)>) {
+    let next_scroll = if scroll > 0 {
+        if let Some((prev_total, prev_w)) = prev_layout
+            && prev_w == width
+            && total_lines > prev_total
+        {
+            let delta = (total_lines - prev_total).min(u16::MAX as usize) as u16;
+            scroll.saturating_add(delta).min(max_scroll)
+        } else {
+            scroll.min(max_scroll)
+        }
+    } else {
+        0
+    };
+    (next_scroll, Some((total_lines, width)))
+}
+
 #[derive(Default)]
 pub(crate) struct TranscriptOverlayState {
     pub open: bool,
@@ -1023,6 +1093,7 @@ pub(crate) struct TranscriptOverlayState {
     pub search_active: bool,
     pub search_query: String,
     pub search_selected: usize,
+    prev_layout: Option<(usize, usize)>,
 }
 
 impl TranscriptOverlayState {
@@ -1032,6 +1103,7 @@ impl TranscriptOverlayState {
         self.search_active = false;
         self.search_query.clear();
         self.search_selected = 0;
+        self.prev_layout = None;
     }
 
     pub(crate) fn close(&mut self) {
@@ -1040,6 +1112,20 @@ impl TranscriptOverlayState {
         self.search_active = false;
         self.search_query.clear();
         self.search_selected = 0;
+        self.prev_layout = None;
+    }
+
+    pub(crate) fn handle_paste(&mut self, raw: &str, segments: &[&[Line<'static>]]) {
+        if !self.search_active {
+            return;
+        }
+        let cleaned = crate::approval::sanitize_text(raw).replace(['\r', '\n'], " ");
+        if cleaned.is_empty() {
+            return;
+        }
+        self.search_query.push_str(&cleaned);
+        self.search_selected = 0;
+        self.sync_search_jump(segments);
     }
 
     fn jump_to_line(&mut self, line_idx: usize, total: usize, page: usize, center: bool) {
@@ -1236,7 +1322,16 @@ impl TranscriptOverlayState {
         self.page_height = body_h.max(1);
         let max_scroll = total.saturating_sub(body_h as usize);
         self.max_scroll = max_scroll.min(u16::MAX as usize) as u16;
-        self.scroll = self.scroll.min(self.max_scroll);
+        let overlay_w = probe.width.max(1) as usize;
+        let (pinned, next_layout) = pin_scroll_for_live_growth(
+            self.scroll,
+            self.prev_layout,
+            total,
+            overlay_w,
+            self.max_scroll,
+        );
+        self.scroll = pinned;
+        self.prev_layout = next_layout;
         let top_offset = max_scroll.saturating_sub(self.scroll as usize);
         let pct = scroll_percent(top_offset, max_scroll);
         let block = overlay_block(format!("Transcript ({pct}%)"));
@@ -1330,6 +1425,13 @@ pub(crate) fn draw_transcript_overlay(
     state.draw(f, area, &[lines])
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DiffKeyAction {
+    Keep,
+    Close,
+    Copy(String),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DiffOverlayState {
     pub lines: Vec<String>,
@@ -1341,6 +1443,14 @@ pub(crate) struct DiffOverlayState {
     pub search_active: bool,
     pub search_query: String,
     pub search_selected: usize,
+    pub notice: Option<String>,
+    lines_rev: u64,
+    cached_key: Option<(u64, usize, &'static str)>,
+    cached_lines: Vec<Line<'static>>,
+    cached_search_key: Option<(u64, usize, &'static str, String)>,
+    cached_search_matches: Vec<usize>,
+    #[cfg(test)]
+    pub render_count: usize,
 }
 
 impl DiffOverlayState {
@@ -1354,38 +1464,104 @@ impl DiffOverlayState {
             search_active: false,
             search_query: String::new(),
             search_selected: 0,
+            notice: None,
+            lines_rev: 1,
+            cached_key: None,
+            cached_lines: Vec::new(),
+            cached_search_key: None,
+            cached_search_matches: Vec::new(),
+            #[cfg(test)]
+            render_count: 0,
         }
     }
 
-    fn rendered(&self) -> Vec<Line<'static>> {
-        crate::diff_render::render_diff(&self.lines, self.last_width.max(1))
+    pub(crate) fn loading() -> Self {
+        Self::new(vec!["Loading git diff...".to_string()])
     }
 
-    fn collect_matches(styled: &[Line<'static>], query: &str) -> Vec<usize> {
-        collect_segment_matches(&[styled], query)
+    pub(crate) fn set_lines(&mut self, lines: Vec<String>) {
+        self.lines = lines;
+        self.lines_rev = self.lines_rev.wrapping_add(1).max(1);
+        self.scroll = 0;
+        self.max_scroll = 0;
+        self.search_selected = 0;
+        self.notice = None;
+        self.cached_key = None;
+        self.cached_lines.clear();
+        self.cached_search_key = None;
+        self.cached_search_matches.clear();
+    }
+
+    fn ensure_rendered(&mut self, width: usize) -> &[Line<'static>] {
+        let w = width.max(1);
+        let key = (self.lines_rev, w, style::current_theme());
+        if self.cached_key != Some(key) {
+            self.cached_lines = crate::diff_render::render_diff(&self.lines, w);
+            self.cached_key = Some(key);
+            self.cached_search_key = None;
+            #[cfg(test)]
+            {
+                self.render_count += 1;
+            }
+        }
+        &self.cached_lines
+    }
+
+    fn ensure_search_matches(&mut self, width: usize) -> &[usize] {
+        let w = width.max(1);
+        let theme = style::current_theme();
+        let _ = self.ensure_rendered(w);
+        let need_recompute = self.cached_search_key.as_ref().is_none_or(|k| {
+            k.0 != self.lines_rev || k.1 != w || k.2 != theme || k.3 != self.search_query
+        });
+        if need_recompute {
+            self.cached_search_matches =
+                collect_segment_matches(&[&self.cached_lines], &self.search_query);
+            self.cached_search_key = Some((self.lines_rev, w, theme, self.search_query.clone()));
+        }
+        &self.cached_search_matches
+    }
+
+    pub(crate) fn handle_paste(&mut self, raw: &str) {
+        if !self.search_active {
+            return;
+        }
+        let clean: String = raw
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n') && !ch.is_control())
+            .collect();
+        if !clean.is_empty() {
+            self.search_query.push_str(&clean);
+            self.search_selected = 0;
+            self.notice = None;
+            self.sync_search_jump();
+        }
     }
 
     fn sync_search_jump(&mut self) {
-        let styled = self.rendered();
+        let w = self.last_width.max(1);
         let page = self.page_height.max(1) as usize;
-        let max_scroll = styled.len().saturating_sub(page);
+        let total = self.ensure_rendered(w).len();
+        let max_scroll = total.saturating_sub(page);
         self.max_scroll = max_scroll.min(u16::MAX as usize) as u16;
-        let matches = Self::collect_matches(&styled, &self.search_query);
-        if let Some(&idx) = matches.get(self.search_selected.min(matches.len().saturating_sub(1))) {
+        let selected = self.search_selected;
+        let matches = self.ensure_search_matches(w);
+        if let Some(&idx) = matches.get(selected.min(matches.len().saturating_sub(1))) {
             let centered = idx.saturating_sub(page / 2).min(max_scroll);
             self.scroll = centered.min(u16::MAX as usize) as u16;
         }
     }
 
-    /// Handle a key event; returns `false` when the overlay should close.
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
+    pub(crate) fn handle_key_action(&mut self, key: KeyEvent) -> DiffKeyAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let w = self.last_width.max(1);
         let page = self.page_height.max(1) as usize;
         let page_step = page.saturating_sub(1).max(10).min(u16::MAX as usize) as u16;
+        self.notice = None;
 
         if ctrl && key.code == KeyCode::Char('c') {
-            return false;
+            return DiffKeyAction::Close;
         }
 
         if self.search_active {
@@ -1398,21 +1574,23 @@ impl DiffOverlayState {
                     self.sync_search_jump();
                 }
                 KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl || alt => {
-                    let styled = self.rendered();
-                    let matches = Self::collect_matches(&styled, &self.search_query);
-                    if !matches.is_empty() {
+                    let has_matches = !self.ensure_search_matches(w).is_empty();
+                    if has_matches {
                         self.search_selected = self.search_selected.saturating_sub(1);
                         self.sync_search_jump();
                     }
                 }
                 KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || ctrl || alt => {
-                    let styled = self.rendered();
-                    let matches = Self::collect_matches(&styled, &self.search_query);
-                    if !matches.is_empty() {
-                        self.search_selected =
-                            (self.search_selected + 1).min(matches.len().saturating_sub(1));
+                    let count = self.ensure_search_matches(w).len();
+                    if count > 0 {
+                        self.search_selected = (self.search_selected + 1).min(count - 1);
                         self.sync_search_jump();
                     }
+                }
+                KeyCode::Char('u') if ctrl && !alt => {
+                    self.search_query.clear();
+                    self.search_selected = 0;
+                    self.sync_search_jump();
                 }
                 KeyCode::Backspace => {
                     self.search_query.pop();
@@ -1426,7 +1604,7 @@ impl DiffOverlayState {
                 }
                 _ => {}
             }
-            return true;
+            return DiffKeyAction::Keep;
         }
 
         match key.code {
@@ -1434,11 +1612,17 @@ impl DiffOverlayState {
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
                     self.search_selected = 0;
-                    return true;
+                    return DiffKeyAction::Keep;
                 }
-                return false;
+                return DiffKeyAction::Close;
             }
-            KeyCode::Char('q') if !ctrl && !alt => return false,
+            KeyCode::Char('q') if !ctrl && !alt => return DiffKeyAction::Close,
+            KeyCode::Char('y') if !ctrl && !alt => {
+                return DiffKeyAction::Copy(self.lines.join("\n"));
+            }
+            KeyCode::Char('y' | 'Y') if ctrl && !alt => {
+                return DiffKeyAction::Copy(self.lines.join("\n"));
+            }
             KeyCode::Char('/') if !ctrl && !alt => {
                 self.search_active = true;
                 self.search_query.clear();
@@ -1455,69 +1639,79 @@ impl DiffOverlayState {
             KeyCode::Home | KeyCode::Char('g') if !ctrl && !alt => self.scroll = 0,
             KeyCode::End | KeyCode::Char('G') if !ctrl && !alt => self.scroll = u16::MAX,
             KeyCode::Char(']') if !ctrl && !alt => {
-                let styled = self.rendered();
+                let cur_scroll = self.scroll;
+                let styled = self.ensure_rendered(w);
                 let max_s = styled.len().saturating_sub(page).min(u16::MAX as usize) as u16;
+                let targets = diff_jump_targets(styled);
                 self.max_scroll = max_s;
-                let targets = diff_jump_targets(&styled);
-                if let Some(pos) = next_jump_after(&targets, self.scroll.min(max_s) as usize) {
+                if let Some(pos) = next_jump_after(&targets, cur_scroll.min(max_s) as usize) {
                     self.scroll = (pos.min(u16::MAX as usize) as u16).min(max_s);
                 }
             }
             KeyCode::Char('[') if !ctrl && !alt => {
-                let styled = self.rendered();
+                let cur_scroll = self.scroll;
+                let styled = self.ensure_rendered(w);
                 let max_s = styled.len().saturating_sub(page).min(u16::MAX as usize) as u16;
+                let targets = diff_jump_targets(styled);
                 self.max_scroll = max_s;
-                let targets = diff_jump_targets(&styled);
-                if let Some(pos) = prev_jump_before(&targets, self.scroll.min(max_s) as usize) {
+                if let Some(pos) = prev_jump_before(&targets, cur_scroll.min(max_s) as usize) {
                     self.scroll = (pos.min(u16::MAX as usize) as u16).min(max_s);
                 }
             }
             KeyCode::Char('n') if ctrl || !self.search_query.is_empty() => {
-                let styled = self.rendered();
-                let max_s = styled.len().saturating_sub(page).min(u16::MAX as usize) as u16;
+                let has_query = !self.search_query.is_empty();
+                let cur_scroll = self.scroll;
+                let styled_len = self.ensure_rendered(w).len();
+                let max_s = styled_len.saturating_sub(page).min(u16::MAX as usize) as u16;
                 self.max_scroll = max_s;
-                if !self.search_query.is_empty() {
-                    let matches = Self::collect_matches(&styled, &self.search_query);
-                    if !matches.is_empty() {
-                        self.search_selected =
-                            (self.search_selected + 1).min(matches.len().saturating_sub(1));
+                if has_query {
+                    let count = self.ensure_search_matches(w).len();
+                    if count > 0 {
+                        self.search_selected = (self.search_selected + 1).min(count - 1);
                         self.sync_search_jump();
                     }
                 } else {
-                    let targets = diff_jump_targets(&styled);
-                    if let Some(pos) = next_jump_after(&targets, self.scroll.min(max_s) as usize) {
+                    let targets = diff_jump_targets(self.ensure_rendered(w));
+                    if let Some(pos) = next_jump_after(&targets, cur_scroll.min(max_s) as usize) {
                         self.scroll = (pos.min(u16::MAX as usize) as u16).min(max_s);
                     }
                 }
             }
             KeyCode::Char('p') if ctrl => {
-                let styled = self.rendered();
-                let max_s = styled.len().saturating_sub(page).min(u16::MAX as usize) as u16;
+                let has_query = !self.search_query.is_empty();
+                let cur_scroll = self.scroll;
+                let styled_len = self.ensure_rendered(w).len();
+                let max_s = styled_len.saturating_sub(page).min(u16::MAX as usize) as u16;
                 self.max_scroll = max_s;
-                if !self.search_query.is_empty() {
-                    let matches = Self::collect_matches(&styled, &self.search_query);
-                    if !matches.is_empty() {
+                if has_query {
+                    let count = self.ensure_search_matches(w).len();
+                    if count > 0 {
                         self.search_selected = self.search_selected.saturating_sub(1);
                         self.sync_search_jump();
                     }
                 } else {
-                    let targets = diff_jump_targets(&styled);
-                    if let Some(pos) = prev_jump_before(&targets, self.scroll.min(max_s) as usize) {
+                    let targets = diff_jump_targets(self.ensure_rendered(w));
+                    if let Some(pos) = prev_jump_before(&targets, cur_scroll.min(max_s) as usize) {
                         self.scroll = (pos.min(u16::MAX as usize) as u16).min(max_s);
                     }
                 }
             }
             KeyCode::Char('N') if !ctrl && !alt && !self.search_query.is_empty() => {
-                let styled = self.rendered();
-                let matches = Self::collect_matches(&styled, &self.search_query);
-                if !matches.is_empty() {
+                let count = self.ensure_search_matches(w).len();
+                if count > 0 {
                     self.search_selected = self.search_selected.saturating_sub(1);
                     self.sync_search_jump();
                 }
             }
             _ => {}
         }
-        true
+        DiffKeyAction::Keep
+    }
+
+    /// Handle a key event; returns `false` when the overlay should close.
+    #[cfg(test)]
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
+        !matches!(self.handle_key_action(key), DiffKeyAction::Close)
     }
 }
 
@@ -1538,8 +1732,8 @@ pub(crate) fn draw_diff_overlay_state(
     };
     state.last_width = body_w;
     state.page_height = body_h.max(1);
-    let mut styled = crate::diff_render::render_diff(&state.lines, body_w);
-    let max_scroll = styled.len().saturating_sub(body_h as usize);
+    let total_len = state.ensure_rendered(body_w).len();
+    let max_scroll = total_len.saturating_sub(body_h as usize);
     let max_u16 = max_scroll.min(u16::MAX as usize) as u16;
     state.max_scroll = max_u16;
     state.scroll = state.scroll.min(max_u16);
@@ -1566,15 +1760,20 @@ pub(crate) fn draw_diff_overlay_state(
         (None, inner, None)
     };
 
-    let mut match_count = 0usize;
-    if !state.search_query.trim().is_empty() {
-        for line in &mut styled {
+    let has_query = !state.search_query.trim().is_empty();
+    let match_count = if has_query {
+        state.ensure_search_matches(body_w).len()
+    } else {
+        0
+    };
+    let start = (state.scroll as usize).min(state.cached_lines.len());
+    let end = (start + body_area.height as usize).min(state.cached_lines.len());
+    let mut visible: Vec<Line<'static>> = state.cached_lines[start..end].to_vec();
+    if has_query {
+        for line in &mut visible {
             let owned = std::mem::take(line);
-            let (hl, matched) = highlight_line_spans(owned, &state.search_query);
+            let (hl, _) = highlight_line_spans(owned, &state.search_query);
             *line = hl;
-            if matched {
-                match_count += 1;
-            }
         }
     }
     if let Some(sa) = search_area {
@@ -1588,15 +1787,22 @@ pub(crate) fn draw_diff_overlay_state(
         );
     }
 
-    f.render_widget(Paragraph::new(styled).scroll((state.scroll, 0)), body_area);
+    f.render_widget(Paragraph::new(visible), body_area);
     if let Some(footer) = footer_area {
-        let msg = if state.search_active {
-            "Type query · Enter apply · Up/Down or Ctrl+N/P step · Esc stop"
+        if let Some(notice) = &state.notice
+            && !state.search_active
+        {
+            let msg = truncate(notice, footer.width as usize);
+            f.render_widget(Paragraph::new(msg).style(style::success()), footer);
         } else {
-            "Esc/q close · j/k/PgUp/PgDn scroll · ]/[ hunk · / search · g/G jump"
-        };
-        let hint = truncate(msg, footer.width as usize);
-        f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
+            let msg = if state.search_active {
+                "Type query · Enter apply · Up/Down or Ctrl+N/P step · Ctrl+U clear · Esc stop"
+            } else {
+                "Esc/q close · j/k/PgUp/PgDn scroll · ]/[ hunk · / search · y copy · g/G jump"
+            };
+            let hint = truncate(msg, footer.width as usize);
+            f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
+        }
     }
     max_u16
 }
@@ -1605,16 +1811,10 @@ pub(crate) fn draw_diff_overlay_state(
 /// Returns the max scroll offset.
 #[cfg(test)]
 pub(crate) fn draw_diff_overlay(f: &mut Frame, area: Rect, lines: &[String], scroll: u16) -> u16 {
-    let mut state = DiffOverlayState {
-        lines: lines.to_vec(),
-        scroll,
-        max_scroll: 0,
-        page_height: area.height.max(1),
-        last_width: area.width.max(1) as usize,
-        search_active: false,
-        search_query: String::new(),
-        search_selected: 0,
-    };
+    let mut state = DiffOverlayState::new(lines.to_vec());
+    state.scroll = scroll;
+    state.page_height = area.height.max(1);
+    state.last_width = area.width.max(1) as usize;
     draw_diff_overlay_state(f, area, &mut state)
 }
 
@@ -2098,6 +2298,114 @@ pub(crate) fn draw_backtrack(
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanPromptAction {
+    Pending,
+    Implement,
+    ClearAndImplement,
+    StayInPlan,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PlanPromptState {
+    pub plan_text: String,
+    pub selected: usize,
+}
+
+impl PlanPromptState {
+    pub(crate) fn new(plan_text: String) -> Self {
+        Self {
+            plan_text,
+            selected: 0,
+        }
+    }
+
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> PlanPromptAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                self.selected = self.selected.saturating_sub(1);
+                PlanPromptAction::Pending
+            }
+            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                self.selected = (self.selected + 1).min(2);
+                PlanPromptAction::Pending
+            }
+            KeyCode::Char('1') if !ctrl && !alt => PlanPromptAction::Implement,
+            KeyCode::Char('2') if !ctrl && !alt => PlanPromptAction::ClearAndImplement,
+            KeyCode::Char('3') | KeyCode::Esc if !ctrl && !alt => PlanPromptAction::StayInPlan,
+            KeyCode::Char('c') if ctrl => PlanPromptAction::StayInPlan,
+            KeyCode::Enter => match self.selected {
+                0 => PlanPromptAction::Implement,
+                1 => PlanPromptAction::ClearAndImplement,
+                _ => PlanPromptAction::StayInPlan,
+            },
+            _ => PlanPromptAction::Pending,
+        }
+    }
+}
+
+/// Interactive post-plan prompt asking whether to implement, clear context, or stay in Plan mode.
+pub(crate) fn draw_plan_prompt(f: &mut Frame, area: Rect, state: &PlanPromptState) {
+    let width = 62u16.min(area.width);
+    let height = 10u16.min(area.height);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(style::accent())
+        .title(" Implement this plan? ");
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let first_line = state
+        .plan_text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("Plan ready.");
+    let snippet = truncate(
+        first_line.trim(),
+        inner.width.saturating_sub(10).max(1) as usize,
+    );
+    let mut lines = vec![
+        Line::styled(format!("Summary: {snippet}"), style::dim()),
+        Line::raw(""),
+    ];
+    let options = [
+        "1. Yes, implement",
+        "2. Clear context & implement",
+        "3. Stay in Plan mode",
+    ];
+    let selected = state.selected.min(options.len().saturating_sub(1));
+    for (idx, label) in options.iter().enumerate() {
+        let marker = if idx == selected { ">" } else { " " };
+        let row_style = if idx == selected {
+            style::selected()
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(format!("{marker} {label}"), row_style));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        truncate(
+            "1-3 or Enter confirm · Up/Down select · Esc stay in Plan mode",
+            inner.width as usize,
+        ),
+        style::dim(),
+    ));
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2569,5 +2877,158 @@ mod tests {
             &segs,
         );
         assert!(!t_state.open);
+    }
+
+    #[test]
+    fn diff_overlay_caches_rendered_lines_and_copies_via_y_and_ctrl_y() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let diff_lines = vec![
+            "diff --git a/a.rs b/a.rs".to_string(),
+            "@@ -1,2 +1,2 @@".to_string(),
+            "-old".to_string(),
+            "+new".to_string(),
+            " tail 1".to_string(),
+            " tail 2".to_string(),
+        ];
+        let mut state = DiffOverlayState::new(diff_lines.clone());
+        let mut term = Terminal::new(TestBackend::new(60, 6)).unwrap();
+        term.draw(|f| {
+            let _ = draw_diff_overlay_state(f, f.area(), &mut state);
+        })
+        .unwrap();
+        assert_eq!(state.render_count, 1);
+
+        // Scrolling does not re-render cached diff lines.
+        assert_eq!(
+            state.handle_key_action(KeyEvent::from(KeyCode::Char('j'))),
+            DiffKeyAction::Keep
+        );
+        term.draw(|f| {
+            let _ = draw_diff_overlay_state(f, f.area(), &mut state);
+        })
+        .unwrap();
+        assert_eq!(state.render_count, 1);
+
+        assert_eq!(
+            state.handle_key_action(KeyEvent::from(KeyCode::Char('y'))),
+            DiffKeyAction::Copy(diff_lines.join("\n"))
+        );
+        assert_eq!(
+            state.handle_key_action(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            DiffKeyAction::Copy(diff_lines.join("\n"))
+        );
+
+        // Width change invalidates and re-renders once.
+        let mut wider = Terminal::new(TestBackend::new(80, 6)).unwrap();
+        wider
+            .draw(|f| {
+                let _ = draw_diff_overlay_state(f, f.area(), &mut state);
+            })
+            .unwrap();
+        assert_eq!(state.render_count, 2);
+    }
+
+    #[test]
+    fn plan_prompt_modal_renders_choices_and_maps_keys() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut prompt = PlanPromptState::new("1. Wire streaming bash".to_string());
+        let mut term = Terminal::new(TestBackend::new(72, 12)).unwrap();
+        term.draw(|f| draw_plan_prompt(f, f.area(), &prompt))
+            .unwrap();
+        let buf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf.contains("Implement this plan?"), "{buf}");
+        assert!(buf.contains("1. Yes, implement"), "{buf}");
+        assert!(buf.contains("2. Clear context & implement"), "{buf}");
+        assert!(buf.contains("3. Stay in Plan mode"), "{buf}");
+
+        assert_eq!(
+            prompt.handle_key(KeyEvent::from(KeyCode::Down)),
+            PlanPromptAction::Pending
+        );
+        assert_eq!(prompt.selected, 1);
+        assert_eq!(
+            prompt.handle_key(KeyEvent::from(KeyCode::Enter)),
+            PlanPromptAction::ClearAndImplement
+        );
+        assert_eq!(
+            prompt.handle_key(KeyEvent::from(KeyCode::Char('1'))),
+            PlanPromptAction::Implement
+        );
+        assert_eq!(
+            prompt.handle_key(KeyEvent::from(KeyCode::Esc)),
+            PlanPromptAction::StayInPlan
+        );
+    }
+
+    #[test]
+    fn inline_search_and_scroll_pin_preserve_visibility_and_badge() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        assert_eq!(
+            pin_scroll_for_live_growth(0, Some((10, 80)), 15, 80, u16::MAX),
+            (0, Some((15, 80)))
+        );
+        assert_eq!(
+            pin_scroll_for_live_growth(4, Some((10, 80)), 15, 80, u16::MAX),
+            (9, Some((15, 80)))
+        );
+        assert_eq!(
+            pin_scroll_for_live_growth(4, Some((10, 80)), 15, 90, u16::MAX),
+            (4, Some((15, 90)))
+        );
+
+        let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        let area = Rect::new(0, 0, 80, 14);
+        let anchor = Rect::new(0, 10, 80, 3);
+        let rect = inline_search_rect(anchor, area, 1).unwrap();
+        assert!(rect.y >= 1 && rect.y + rect.height <= anchor.y);
+        let matches = vec!["cargo test -p freedas-tui".to_string()];
+        term.draw(|f| draw_inline_search(f, anchor, "test", &matches, 0))
+            .unwrap();
+        let buf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf.contains("History search"), "{buf}");
+        assert!(buf.contains("cargo test -p freedas-tui"), "{buf}");
+
+        let comp = crate::composer::Composer::default();
+        term.draw(|f| {
+            draw_composer_with_mode(
+                f,
+                Rect::new(0, 8, 80, 4),
+                comp.text(),
+                "Ask anything",
+                0,
+                false,
+                Some("2 images ([Image #1]: a.png 10x10)"),
+                false,
+            );
+        })
+        .unwrap();
+        let cbuf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(cbuf.contains("[Image #1]: a.png 10x10"), "{cbuf}");
     }
 }

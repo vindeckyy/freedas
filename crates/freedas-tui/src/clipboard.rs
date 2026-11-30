@@ -154,6 +154,96 @@ pub(crate) fn validate_image_magic(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Parse `(width, height)` pixels from PNG, GIF, WebP, or JPEG header bytes.
+pub(crate) fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if bytes.len() >= 30 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        if &bytes[12..16] == b"VP8 " && bytes[23..26] == [0x9d, 0x01, 0x2a] {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        if &bytes[12..16] == b"VP8L" && bytes[20] == 0x2f {
+            let b = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (b & 0x3FFF) + 1;
+            let h = ((b >> 14) & 0x3FFF) + 1;
+            return Some((w, h));
+        }
+        if &bytes[12..16] == b"VP8X" {
+            let w = (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16)) + 1;
+            let h = (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16)) + 1;
+            return Some((w, h));
+        }
+    }
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker)
+            {
+                continue;
+            }
+            if marker == 0xDA || i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
+                && seg_len >= 7
+            {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+/// Read up to 64 KiB from a regular image file to extract pixel dimensions.
+pub(crate) fn read_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    parse_image_dimensions(&buf[..read_total])
+}
+
 /// Lazily extract an image from the system clipboard into `temp_dir`.
 ///
 /// Returns `Ok(Some(path))` when an image was found, validated, and saved;
@@ -290,7 +380,22 @@ end run"#;
 fn paste_image_linux(temp_dir: &Path) -> Result<Option<PathBuf>, String> {
     let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    paste_image_linux_with(temp_dir, has_wayland, has_x11, run_image_capture)
+}
 
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+const LINUX_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn paste_image_linux_with<F>(
+    temp_dir: &Path,
+    has_wayland: bool,
+    has_x11: bool,
+    mut capture: F,
+) -> Result<Option<PathBuf>, String>
+where
+    F: FnMut(&str, &[&str]) -> Result<Option<Vec<u8>>, CaptureErr>,
+{
     if !has_wayland && !has_x11 {
         return Err(
             "no clipboard display available (WAYLAND_DISPLAY and DISPLAY are unset)".to_string(),
@@ -298,37 +403,65 @@ fn paste_image_linux(temp_dir: &Path) -> Result<Option<PathBuf>, String> {
     }
 
     if has_wayland {
-        match run_image_capture("wl-paste", &["--type", "image/png"]) {
-            Ok(Some(bytes)) => return save_validated_image(temp_dir, &bytes),
-            Ok(None) => return Ok(None),
-            Err(CaptureErr::NotFound) if has_x11 => {}
-            Err(CaptureErr::NotFound) => {
-                return Err("wl-paste not found (install wl-clipboard)".to_string());
+        let mut wl_not_found = false;
+        for mime in LINUX_IMAGE_MIMES {
+            match capture("wl-paste", &["--type", mime]) {
+                Ok(Some(bytes)) => return save_validated_image(temp_dir, &bytes),
+                Ok(None) => {}
+                Err(CaptureErr::NotFound) => {
+                    wl_not_found = true;
+                    break;
+                }
+                Err(CaptureErr::Failed(msg)) => return Err(msg),
             }
-            Err(CaptureErr::Failed(msg)) => return Err(msg),
+        }
+        if wl_not_found && !has_x11 {
+            return Err("wl-paste not found (install wl-clipboard)".to_string());
+        }
+        if !wl_not_found && !has_x11 {
+            return Ok(None);
         }
     }
 
     if has_x11 {
-        match run_image_capture(
-            "xclip",
-            &["-selection", "clipboard", "-t", "image/png", "-o"],
-        ) {
-            Ok(Some(bytes)) => return save_validated_image(temp_dir, &bytes),
-            Ok(None) => return Ok(None),
-            Err(CaptureErr::NotFound) => {
-                return Err("xclip not found (install xclip)".to_string());
+        let mut xclip_not_found = false;
+        for mime in LINUX_IMAGE_MIMES {
+            match capture("xclip", &["-selection", "clipboard", "-t", mime, "-o"]) {
+                Ok(Some(bytes)) => return save_validated_image(temp_dir, &bytes),
+                Ok(None) => {}
+                Err(CaptureErr::NotFound) => {
+                    xclip_not_found = true;
+                    break;
+                }
+                Err(CaptureErr::Failed(msg)) => return Err(msg),
             }
-            Err(CaptureErr::Failed(msg)) => return Err(msg),
+        }
+        if xclip_not_found {
+            match capture("xsel", &["--clipboard", "--output"]) {
+                Ok(Some(bytes)) => {
+                    if validate_image_magic(&bytes).is_some() {
+                        return save_validated_image(temp_dir, &bytes);
+                    }
+                    // xsel cannot filter by image MIME type; plain text means no image.
+                    return Ok(None);
+                }
+                Ok(None) => return Ok(None),
+                Err(CaptureErr::NotFound) => {
+                    return Err("neither xclip nor xsel found (install xclip or xsel)".to_string());
+                }
+                Err(CaptureErr::Failed(msg)) => return Err(msg),
+            }
         }
     }
 
     Ok(None)
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[derive(Debug)]
 enum CaptureErr {
     NotFound,
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
     Failed(String),
 }
 
@@ -365,7 +498,8 @@ fn run_image_capture(cmd: &str, args: &[&str]) -> Result<Option<Vec<u8>>, Captur
     )))
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 fn is_no_image_clipboard_msg(stderr_lower: &str) -> bool {
     [
         "no selection",
@@ -375,6 +509,10 @@ fn is_no_image_clipboard_msg(stderr_lower: &str) -> bool {
         "mime type",
         "cannot convert",
         "no data",
+        "no owner",
+        "does not exist",
+        "zero-length",
+        "target ",
     ]
     .iter()
     .any(|needle| stderr_lower.contains(needle))
@@ -605,5 +743,103 @@ mod tests {
     fn osc52_respects_cap_via_public_entry() {
         assert!(encode_osc52("ok").is_some());
         assert_eq!(encode_osc52(&"x".repeat(OSC52_MAX_BYTES + 1)), None);
+    }
+
+    #[test]
+    fn parses_png_gif_webp_and_jpeg_dimensions() {
+        // 1x2 PNG IHDR
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(parse_image_dimensions(&png), Some((640, 480)));
+
+        // GIF89a 320x240
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&320u16.to_le_bytes());
+        gif.extend_from_slice(&240u16.to_le_bytes());
+        assert_eq!(parse_image_dimensions(&gif), Some((320, 240)));
+
+        // WebP VP8X 800x600 (stored as dim - 1 in 24-bit LE)
+        let mut webp = b"RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        webp.extend_from_slice(&[799u16.to_le_bytes()[0], 799u16.to_le_bytes()[1], 0]);
+        webp.extend_from_slice(&[599u16.to_le_bytes()[0], 599u16.to_le_bytes()[1], 0]);
+        assert_eq!(parse_image_dimensions(&webp), Some((800, 600)));
+
+        // JPEG SOF0 1024x768 after an APP0 segment
+        let jpeg: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x03,
+            0x00, 0x04, 0x00, 0x03, 0x01, 0x11, 0x00,
+        ];
+        assert_eq!(parse_image_dimensions(jpeg), Some((1024, 768)));
+
+        assert_eq!(parse_image_dimensions(b"not an image"), None);
+    }
+
+    #[test]
+    fn paste_image_linux_falls_back_across_mimes_and_xclip_to_xsel() {
+        let dir = TestDir::new("linux-fallback");
+        let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let webp_bytes = b"RIFF\x12\x00\x00\x00WEBPVP8 ".to_vec();
+
+        // Wayland falls back from image/png -> image/jpeg.
+        let mut seen = Vec::new();
+        let saved_jpg = paste_image_linux_with(dir.path(), true, false, |cmd, args| {
+            seen.push((cmd.to_string(), args.join(" ")));
+            if args == ["--type", "image/jpeg"] {
+                Ok(Some(jpeg_bytes.clone()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved_jpg.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(
+            seen,
+            vec![
+                ("wl-paste".to_string(), "--type image/png".to_string()),
+                ("wl-paste".to_string(), "--type image/jpeg".to_string()),
+            ]
+        );
+
+        // X11 xclip checks PNG -> JPEG -> WebP.
+        let saved_webp = paste_image_linux_with(dir.path(), false, true, |cmd, args| {
+            if cmd == "xclip" && args.contains(&"image/webp") {
+                Ok(Some(webp_bytes.clone()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            saved_webp.extension().and_then(|e| e.to_str()),
+            Some("webp")
+        );
+
+        // When xclip is missing, falls back to xsel: image succeeds, plain text returns Ok(None).
+        let saved_xsel = paste_image_linux_with(dir.path(), false, true, |cmd, _args| match cmd {
+            "xclip" => Err(CaptureErr::NotFound),
+            "xsel" => Ok(Some(jpeg_bytes.clone())),
+            _ => Ok(None),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved_xsel.extension().and_then(|e| e.to_str()), Some("jpg"));
+
+        let text_only = paste_image_linux_with(dir.path(), false, true, |cmd, _args| match cmd {
+            "xclip" => Err(CaptureErr::NotFound),
+            "xsel" => Ok(Some(b"plain clipboard text".to_vec())),
+            _ => Ok(None),
+        })
+        .unwrap();
+        assert_eq!(text_only, None);
+
+        // Both xclip and xsel missing reports clear error.
+        let err = paste_image_linux_with(dir.path(), false, true, |_cmd, _args| {
+            Err(CaptureErr::NotFound)
+        })
+        .unwrap_err();
+        assert!(err.contains("xsel"), "{err}");
     }
 }

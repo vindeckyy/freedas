@@ -68,7 +68,8 @@ impl ArchivedView {
     pub(crate) fn toggled(self) -> Self {
         match self {
             Self::Active => Self::Archived,
-            Self::Archived | Self::All => Self::Active,
+            Self::Archived => Self::All,
+            Self::All => Self::Active,
         }
     }
 
@@ -77,6 +78,29 @@ impl ArchivedView {
             Self::Active => "Active",
             Self::Archived => "Archived",
             Self::All => "All",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SessionSort {
+    #[default]
+    Updated,
+    Created,
+}
+
+impl SessionSort {
+    pub(crate) fn toggled(self) -> Self {
+        match self {
+            Self::Updated => Self::Created,
+            Self::Created => Self::Updated,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Updated => "Updated",
+            Self::Created => "Created",
         }
     }
 }
@@ -141,6 +165,7 @@ pub(crate) struct SessionsPicker {
     pub cwd: PathBuf,
     pub scope: PickerScope,
     pub archived: ArchivedView,
+    pub sort: SessionSort,
     pub include_non_interactive: bool,
     pub fork_on_pick: bool,
     pub current_session_id: Option<String>,
@@ -169,6 +194,7 @@ impl SessionsPicker {
             cwd,
             scope: opts.scope,
             archived: opts.archived,
+            sort: SessionSort::Updated,
             include_non_interactive: opts.include_non_interactive,
             fork_on_pick: opts.fork_on_pick,
             current_session_id: opts.current_session_id,
@@ -232,35 +258,91 @@ impl SessionsPicker {
         }
     }
 
-    /// Re-query the database for the current scope, archive mode, search, and page.
+    /// Re-query the database for the current scope, archive mode, sort, search, and page.
     pub(crate) fn refresh(&mut self, db: &Db) {
-        let filter = self.build_filter();
-        match db.query_sessions(&filter) {
-            Ok(mut rows) => {
-                self.has_next_page = rows.len() > PAGE_SIZE;
-                rows.truncate(PAGE_SIZE);
-                if rows.is_empty() && self.page > 0 {
-                    // If the last row on a later page was deleted/archived, step back one page.
-                    self.page -= 1;
-                    let retry = self.build_filter();
-                    if let Ok(mut prev_rows) = db.query_sessions(&retry) {
-                        self.has_next_page = prev_rows.len() > PAGE_SIZE;
-                        prev_rows.truncate(PAGE_SIZE);
-                        rows = prev_rows;
+        let mut filter = self.build_filter();
+        match self.sort {
+            SessionSort::Updated => match db.query_sessions(&filter) {
+                Ok(mut rows) => {
+                    self.has_next_page = rows.len() > PAGE_SIZE;
+                    rows.truncate(PAGE_SIZE);
+                    if rows.is_empty() && self.page > 0 {
+                        // If the last row on a later page was deleted/archived, step back one page.
+                        self.page -= 1;
+                        let retry = self.build_filter();
+                        if let Ok(mut prev_rows) = db.query_sessions(&retry) {
+                            self.has_next_page = prev_rows.len() > PAGE_SIZE;
+                            prev_rows.truncate(PAGE_SIZE);
+                            rows = prev_rows;
+                        }
+                    }
+                    self.sessions = rows;
+                    self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
+                }
+                Err(e) => {
+                    self.sessions.clear();
+                    self.has_next_page = false;
+                    self.selected = 0;
+                    self.notice = Some((format!("query failed: {e}"), true));
+                }
+            },
+            SessionSort::Created => {
+                filter.limit = usize::MAX;
+                filter.offset = 0;
+                match db.query_sessions(&filter) {
+                    Ok(mut all) => {
+                        all.sort_by(|a, b| {
+                            b.created_at
+                                .cmp(&a.created_at)
+                                .then_with(|| b.id.cmp(&a.id))
+                        });
+                        if self.page > 0 && self.page.saturating_mul(PAGE_SIZE) >= all.len() {
+                            self.page = all.len().saturating_sub(1) / PAGE_SIZE;
+                        }
+                        let offset = self.page.saturating_mul(PAGE_SIZE);
+                        let end = (offset + PAGE_SIZE).min(all.len());
+                        self.has_next_page = all.len() > end;
+                        self.sessions = if offset < all.len() {
+                            all[offset..end].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
+                    }
+                    Err(e) => {
+                        self.sessions.clear();
+                        self.has_next_page = false;
+                        self.selected = 0;
+                        self.notice = Some((format!("query failed: {e}"), true));
                     }
                 }
-                self.sessions = rows;
-                self.selected = self.selected.min(self.sessions.len().saturating_sub(1));
-            }
-            Err(e) => {
-                self.sessions.clear();
-                self.has_next_page = false;
-                self.selected = 0;
-                self.notice = Some((format!("query failed: {e}"), true));
             }
         }
         self.preview_for_id = None;
         self.sync_preview(db);
+    }
+
+    pub(crate) fn handle_paste(&mut self, raw: &str, db: &Db) {
+        let cleaned = sanitize_text(raw).replace(['\r', '\n'], " ");
+        if cleaned.is_empty() {
+            return;
+        }
+        match &mut self.mode {
+            PickerSubMode::List => {
+                let prev = self.query.text.clone();
+                self.query.insert_str(&cleaned);
+                if self.query.text != prev {
+                    self.page = 0;
+                    self.selected = 0;
+                    self.notice = None;
+                    self.refresh(db);
+                }
+            }
+            PickerSubMode::Rename { input, .. } => {
+                input.insert_str(&cleaned);
+            }
+            PickerSubMode::ConfirmDelete { .. } => {}
+        }
     }
 
     fn select_by_id(&mut self, id: &str) {
@@ -492,6 +574,13 @@ impl SessionsPicker {
             }
             KeyCode::Char('o') | KeyCode::Char('v') if ctrl => {
                 self.archived = self.archived.toggled();
+                self.page = 0;
+                self.selected = 0;
+                self.notice = None;
+                self.refresh(db);
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') if ctrl || alt => {
+                self.sort = self.sort.toggled();
                 self.page = 0;
                 self.selected = 0;
                 self.notice = None;
@@ -731,10 +820,10 @@ impl SessionsPicker {
 
         scope_spans.push(Span::styled(
             arch_badge,
-            if self.archived == ArchivedView::Archived {
-                style::warning().add_modifier(Modifier::BOLD)
-            } else {
-                style::muted()
+            match self.archived {
+                ArchivedView::Archived => style::warning().add_modifier(Modifier::BOLD),
+                ArchivedView::All => style::accent().add_modifier(Modifier::BOLD),
+                ArchivedView::Active => style::muted(),
             },
         ));
         f.render_widget(Paragraph::new(Line::from(scope_spans)), tabs_area);
@@ -754,9 +843,10 @@ impl SessionsPicker {
             );
             return;
         }
+        let sort_label = self.sort.label();
         let cwd_text = center_truncate_path(
             &sanitize_text(&self.cwd.to_string_lossy()),
-            (area.width as usize).saturating_sub(32).max(12),
+            (area.width as usize).saturating_sub(46).max(10),
         );
         let page_str = if self.has_next_page {
             format!("page {}+", self.page + 1)
@@ -772,7 +862,7 @@ impl SessionsPicker {
                 self.sessions.len()
             )
         };
-        let text = format!("{pos_str} · {page_str} · dir: {cwd_text}");
+        let text = format!("{pos_str} · {page_str} · sort: {sort_label} · dir: {cwd_text}");
         f.render_widget(
             Paragraph::new(truncate_display(&text, area.width as usize)).style(style::dim()),
             area,
@@ -837,7 +927,11 @@ impl SessionsPicker {
             } else {
                 raw_title
             };
-            let time_str = format_relative_ms(s.updated_at, now_ms);
+            let ts = match self.sort {
+                SessionSort::Updated => s.updated_at,
+                SessionSort::Created => s.created_at,
+            };
+            let time_str = format_relative_ms(ts, now_ms);
             let arch_tag = if s.archived { " [archived]" } else { "" };
             let cur_tag = if is_cur { " (current)" } else { "" };
             let meta_right = format!(
@@ -879,7 +973,16 @@ impl SessionsPicker {
                 let snippet = s.preview.as_deref().map(sanitize_text).unwrap_or_else(|| {
                     center_truncate_path(&sanitize_text(&s.cwd), w.saturating_sub(24).max(10))
                 });
-                let detail = format!("  {} · {} · {}", short_id(&s.id), model, snippet);
+                let branch = s
+                    .git_branch
+                    .as_deref()
+                    .map(sanitize_text)
+                    .filter(|b| !b.trim().is_empty());
+                let detail = if let Some(b) = branch {
+                    format!("  {} · {b} · {model} · {snippet}", short_id(&s.id))
+                } else {
+                    format!("  {} · {model} · {snippet}", short_id(&s.id))
+                };
                 let line2 = Line::styled(
                     truncate_display(&detail, w),
                     if is_sel {
@@ -925,6 +1028,17 @@ impl SessionsPicker {
             truncate_display(&format!("cwd: {cwd_clean}"), w),
             style::dim(),
         ));
+        if let Some(branch) = session
+            .git_branch
+            .as_deref()
+            .map(sanitize_text)
+            .filter(|b| !b.trim().is_empty())
+        {
+            lines.push(Line::styled(
+                truncate_display(&format!("branch: {branch}"), w),
+                style::dim(),
+            ));
+        }
         if let Some(model) = &session.model {
             lines.push(Line::styled(
                 truncate_display(&format!("model: {}", sanitize_text(model)), w),
@@ -1029,7 +1143,7 @@ impl SessionsPicker {
         let line1 = format!(
             "Enter {primary} · Alt+F/Ctrl+F fork · Alt+R/F2 rename · Alt+A/Ctrl+A archive · Alt+D/Del delete"
         );
-        let line2 = "Tab scope · Ctrl+O archived · Ctrl+T preview · PgUp/PgDn page · Esc close";
+        let line2 = "Tab scope · Ctrl+O archived · Ctrl+S sort · Ctrl+T preview · PgUp/PgDn page · Esc close";
         if area.height >= 2 {
             f.render_widget(
                 Paragraph::new(vec![
@@ -1210,6 +1324,14 @@ mod tests {
         assert_eq!(picker.archived, ArchivedView::Archived);
         assert_eq!(picker.sessions.len(), 1);
         assert_eq!(picker.sessions[0].id, target_id);
+
+        // Second Ctrl+O reaches ArchivedView::All; third returns to Active.
+        picker.handle_key(ctrl('o'), &db);
+        assert_eq!(picker.archived, ArchivedView::All);
+        assert_eq!(picker.sessions.len(), 3);
+        picker.handle_key(ctrl('o'), &db);
+        assert_eq!(picker.archived, ArchivedView::Active);
+        assert_eq!(picker.sessions.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1472,6 +1594,79 @@ mod tests {
             &db,
         );
         assert!(matches!(outcome, SessionsPickerOutcome::Close));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_git_branch_sort_toggle_and_paste_in_sessions_picker() {
+        let (db, dir) = temp_db("branch-sort-paste");
+        let pid = db.ensure_project(&dir).unwrap();
+        let s_old = db
+            .create_session_with(
+                &pid,
+                "build",
+                "Alpha session",
+                None,
+                Some(&dir.to_string_lossy()),
+                true,
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let s_new = db
+            .create_session_with(
+                &pid,
+                "build",
+                "Beta session",
+                None,
+                Some(&dir.to_string_lossy()),
+                true,
+            )
+            .unwrap();
+        db.set_session_git_branch(&s_old, "feat/wave9c").unwrap();
+        db.set_session_git_branch(&s_new, "main").unwrap();
+        // Touch s_old so its updated_at becomes newer than s_new, while created_at stays older.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        db.rename_session(&s_old, "Alpha session").unwrap();
+
+        let mut picker = SessionsPicker::open(
+            &db,
+            &pid,
+            dir.clone(),
+            SessionsPickerOptions {
+                scope: PickerScope::Repo,
+                ..Default::default()
+            },
+        );
+        assert_eq!(picker.sort, SessionSort::Updated);
+        assert_eq!(picker.sessions[0].id, s_old);
+        let rendered = render_picker(&picker, 120, 26);
+        assert!(rendered.contains("feat/wave9c"), "{rendered}");
+        assert!(rendered.contains("sort: Updated"), "{rendered}");
+
+        // Toggle sort with Ctrl+S -> Created puts s_new first.
+        picker.handle_key(ctrl('s'), &db);
+        assert_eq!(picker.sort, SessionSort::Created);
+        assert_eq!(picker.sessions[0].id, s_new);
+        let rendered_created = render_picker(&picker, 120, 26);
+        assert!(
+            rendered_created.contains("sort: Created"),
+            "{rendered_created}"
+        );
+
+        // Paste filters list in List mode and edits title in Rename mode.
+        picker.handle_paste("Alpha\n", &db);
+        assert_eq!(picker.sessions.len(), 1);
+        assert_eq!(picker.sessions[0].id, s_old);
+
+        picker.handle_key(alt('r'), &db);
+        picker.handle_key(ctrl('u'), &db);
+        picker.handle_paste("Pasted\nTitle", &db);
+        let renamed = picker.handle_key(key(KeyCode::Enter), &db);
+        assert!(matches!(
+            renamed,
+            SessionsPickerOutcome::Renamed { ref title, .. } if title == "Pasted Title"
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

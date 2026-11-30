@@ -499,6 +499,20 @@ impl Panel {
         self.edit_cursor = pos + 1;
     }
 
+    pub(crate) fn edit_insert_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let Some((_, buf)) = &mut self.editing else {
+            return;
+        };
+        let len = buf.chars().count();
+        let pos = self.edit_cursor.min(len);
+        let at = byte_index_at(buf, pos);
+        buf.insert_str(at, s);
+        self.edit_cursor = pos + s.chars().count();
+    }
+
     #[allow(dead_code)]
     pub(crate) fn edit_backspace(&mut self) {
         let Some((_, buf)) = &mut self.editing else {

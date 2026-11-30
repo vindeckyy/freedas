@@ -5,6 +5,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::style;
 
@@ -13,7 +14,10 @@ pub(crate) const MENU_ROWS: usize = 8;
 #[derive(Clone)]
 pub(crate) struct Row {
     /// Text the typed filter matches against.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub key: String,
+    /// Pre-lowercased `key` so repeated ranking over large file lists avoids allocations.
+    pub key_lower: String,
     pub display: String,
     /// Dim detail shown after `display` on the same line.
     pub detail: String,
@@ -26,8 +30,11 @@ pub(crate) fn row(
     display: impl Into<String>,
     value: impl Into<String>,
 ) -> Row {
+    let key = key.into();
+    let key_lower = key.to_lowercase();
     Row {
-        key: key.into(),
+        key,
+        key_lower,
         display: display.into(),
         detail: String::new(),
         value: value.into(),
@@ -40,18 +47,43 @@ pub(crate) fn detailed_row(
     detail: impl Into<String>,
     value: impl Into<String>,
 ) -> Row {
+    let key = key.into();
+    let key_lower = key.to_lowercase();
     Row {
-        key: key.into(),
+        key,
+        key_lower,
         display: display.into(),
         detail: detail.into(),
         value: value.into(),
     }
 }
 
+/// Reusable DP and sort scratch buffers for [`rank_with_scratch`].
+#[derive(Default)]
+pub(crate) struct RankScratch {
+    nchars: Vec<char>,
+    hchars: Vec<char>,
+    pos_scores: Vec<i32>,
+    prev: Vec<i32>,
+    curr: Vec<i32>,
+    prefix: Vec<(bool, bool, usize, usize, usize)>,
+    fuzzy: Vec<(i32, usize, usize, usize)>,
+}
+
 /// Prefix matches first, then optimal fuzzy subsequence matches scored by
 /// basename/stem relevance, contiguous runs, path-segment/subword boundaries,
 /// shallower depth, and shorter length, capped at `limit`.
 pub(crate) fn rank(query: &str, rows: &[Row], limit: usize) -> Vec<usize> {
+    let mut scratch = RankScratch::default();
+    rank_with_scratch(query, rows, limit, &mut scratch)
+}
+
+pub(crate) fn rank_with_scratch(
+    query: &str,
+    rows: &[Row],
+    limit: usize,
+    scratch: &mut RankScratch,
+) -> Vec<usize> {
     if limit == 0 || rows.is_empty() {
         return Vec::new();
     }
@@ -60,28 +92,30 @@ pub(crate) fn rank(query: &str, rows: &[Row], limit: usize) -> Vec<usize> {
         return (0..rows.len().min(limit)).collect();
     }
 
-    let mut prefix: Vec<(bool, bool, usize, usize, usize)> = Vec::new();
-    let mut fuzzy: Vec<(i32, usize, usize, usize)> = Vec::new();
+    scratch.prefix.clear();
+    scratch.fuzzy.clear();
+    scratch.nchars.clear();
+    scratch.nchars.extend(query.chars());
 
     for (i, row) in rows.iter().enumerate() {
-        let key = row.key.to_lowercase();
+        let key = row.key_lower.as_str();
         let depth = key.bytes().filter(|&b| b == b'/').count();
         let len = key.chars().count();
-        let basename = key.rsplit('/').next().unwrap_or(&key);
+        let basename = key.rsplit('/').next().unwrap_or(key);
         let stem = basename.split('.').next().unwrap_or(basename);
 
         if key.starts_with(&query) {
             let exact_key = key == query;
             let exact_stem = basename == query || stem == query;
-            prefix.push((exact_key, exact_stem, depth, len, i));
-        } else if is_subsequence(&query, &key)
-            && let Some(score) = fuzzy_score(&query, &key)
+            scratch.prefix.push((exact_key, exact_stem, depth, len, i));
+        } else if is_subsequence(&query, key)
+            && let Some(score) = fuzzy_score_with_scratch(&query, key, scratch)
         {
-            fuzzy.push((score, depth, len, i));
+            scratch.fuzzy.push((score, depth, len, i));
         }
     }
 
-    prefix.sort_by(|a, b| {
+    scratch.prefix.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
@@ -89,21 +123,22 @@ pub(crate) fn rank(query: &str, rows: &[Row], limit: usize) -> Vec<usize> {
             .then_with(|| a.4.cmp(&b.4))
     });
 
-    let mut out: Vec<usize> = prefix
-        .into_iter()
-        .map(|(_, _, _, _, i)| i)
+    let mut out: Vec<usize> = scratch
+        .prefix
+        .iter()
+        .map(|&(_, _, _, _, i)| i)
         .take(limit)
         .collect();
 
-    if out.len() < limit && !fuzzy.is_empty() {
-        fuzzy.sort_by(|a, b| {
+    if out.len() < limit && !scratch.fuzzy.is_empty() {
+        scratch.fuzzy.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.3.cmp(&b.3))
         });
         let remaining = limit - out.len();
-        out.extend(fuzzy.into_iter().take(remaining).map(|(_, _, _, i)| i));
+        out.extend(scratch.fuzzy.iter().take(remaining).map(|&(_, _, _, i)| i));
     }
     out
 }
@@ -138,7 +173,7 @@ fn is_subsequence(needle: &str, hay: &str) -> bool {
 
 /// Optimal DP subsequence matcher rewarding contiguous runs, path-segment and
 /// basename boundaries, shallower depth, and shorter paths.
-fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
+fn fuzzy_score_with_scratch(needle: &str, hay: &str, scratch: &mut RankScratch) -> Option<i32> {
     const NEG_INF: i32 = i32::MIN / 4;
     const BASE_MATCH: i32 = 10;
     const CONTIGUOUS_BONUS: i32 = 24;
@@ -147,57 +182,63 @@ fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
     const BASENAME_BONUS: i32 = 10;
     const GAP_PENALTY: i32 = 4;
 
-    let nchars: Vec<char> = needle.chars().collect();
-    let hchars: Vec<char> = hay.chars().collect();
-    if nchars.is_empty() {
+    if scratch.nchars.is_empty() {
         return Some(0);
     }
-    if nchars.len() > hchars.len() {
+    scratch.hchars.clear();
+    scratch.hchars.extend(hay.chars());
+    let hlen = scratch.hchars.len();
+    if scratch.nchars.len() > hlen {
         return None;
     }
 
-    let basename_start = hchars
+    let basename_start = scratch
+        .hchars
         .iter()
         .rposition(|&c| c == '/')
         .map_or(0, |idx| idx + 1);
-    let depth = hchars.iter().filter(|&&c| c == '/').count() as i32;
-    let pos_scores: Vec<i32> = (0..hchars.len())
-        .map(|j| {
-            let mut s = BASE_MATCH;
-            if j == 0 || hchars[j - 1] == '/' {
-                s += SEGMENT_BOUNDARY;
-            } else if matches!(hchars[j - 1], '_' | '-' | '.' | ' ') {
-                s += SUBWORD_BOUNDARY;
-            }
-            if j >= basename_start {
-                s += BASENAME_BONUS;
-            }
-            s
-        })
-        .collect();
+    let depth = scratch.hchars.iter().filter(|&&c| c == '/').count() as i32;
+    scratch.pos_scores.clear();
+    for j in 0..hlen {
+        let mut s = BASE_MATCH;
+        if j == 0 || scratch.hchars[j - 1] == '/' {
+            s += SEGMENT_BOUNDARY;
+        } else if matches!(scratch.hchars[j - 1], '_' | '-' | '.' | ' ') {
+            s += SUBWORD_BOUNDARY;
+        }
+        if j >= basename_start {
+            s += BASENAME_BONUS;
+        }
+        scratch.pos_scores.push(s);
+    }
 
-    let mut prev = vec![NEG_INF; hchars.len()];
-    let mut curr = vec![NEG_INF; hchars.len()];
-    for (j, &hc) in hchars.iter().enumerate() {
-        if hc == nchars[0] {
-            prev[j] = pos_scores[j];
+    scratch.prev.clear();
+    scratch.prev.resize(hlen, NEG_INF);
+    scratch.curr.clear();
+    scratch.curr.resize(hlen, NEG_INF);
+    let n0 = scratch.nchars[0];
+    for (j, &hc) in scratch.hchars.iter().enumerate() {
+        if hc == n0 {
+            scratch.prev[j] = scratch.pos_scores[j];
         }
     }
 
-    for &nc in &nchars[1..] {
-        curr.fill(NEG_INF);
+    for ni in 1..scratch.nchars.len() {
+        let nc = scratch.nchars[ni];
+        scratch.curr.fill(NEG_INF);
         let mut best_before = NEG_INF;
-        for (j, &hc) in hchars.iter().enumerate() {
+        for j in 0..hlen {
+            let hc = scratch.hchars[j];
             if hc == nc {
-                let from_contig = if j > 0 && prev[j - 1] > NEG_INF {
-                    prev[j - 1] + CONTIGUOUS_BONUS
+                let from_contig = if j > 0 && scratch.prev[j - 1] > NEG_INF {
+                    scratch.prev[j - 1] + CONTIGUOUS_BONUS
                 } else {
                     NEG_INF
                 };
                 let from_gap = best_before;
                 let best_prev = from_contig.max(from_gap);
                 if best_prev > NEG_INF {
-                    curr[j] = best_prev + pos_scores[j];
+                    scratch.curr[j] = best_prev + scratch.pos_scores[j];
                 }
             }
             let decayed = if best_before > NEG_INF {
@@ -205,12 +246,17 @@ fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
             } else {
                 NEG_INF
             };
-            best_before = decayed.max(prev[j]);
+            best_before = decayed.max(scratch.prev[j]);
         }
-        std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(&mut scratch.prev, &mut scratch.curr);
     }
 
-    let best = prev.into_iter().max().filter(|&s| s > NEG_INF)?;
+    let best = scratch
+        .prev
+        .iter()
+        .copied()
+        .max()
+        .filter(|&s| s > NEG_INF)?;
     let basename = hay.rsplit('/').next().unwrap_or(hay);
     let stem = basename.split('.').next().unwrap_or(basename);
     let q_tail = needle.rsplit('/').next().unwrap_or(needle);
@@ -231,7 +277,7 @@ fn fuzzy_score(needle: &str, hay: &str) -> Option<i32> {
             10
         };
     }
-    Some(best + bonus - depth * 3 - (hchars.len() as i32 / 6))
+    Some(best + bonus - depth * 3 - (hlen as i32 / 6))
 }
 
 pub(crate) fn clamp(picks: &[usize], selected: usize) -> usize {
@@ -569,6 +615,31 @@ pub(crate) fn completion_visible(anchor: Rect, area: Rect, shown: usize) -> bool
     completion_rect(anchor, area, shown).is_some()
 }
 
+fn truncate_width(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = max_width - 1;
+    for ch in s.chars() {
+        let w = ch.width().unwrap_or(1).max(1);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
 /// Slash and `@` completion list, drawn just above the composer.
 pub(crate) fn draw_completion(
     f: &mut Frame,
@@ -577,6 +648,18 @@ pub(crate) fn draw_completion(
     picks: &[usize],
     selected: usize,
 ) {
+    draw_completion_with_hint(f, anchor, rows, picks, selected, None);
+}
+
+/// Slash and `@` completion list with an optional border hint (e.g. file-index cap).
+pub(crate) fn draw_completion_with_hint(
+    f: &mut Frame,
+    anchor: Rect,
+    rows: &[Row],
+    picks: &[usize],
+    selected: usize,
+    hint: Option<&str>,
+) {
     if picks.is_empty() {
         return;
     }
@@ -584,14 +667,41 @@ pub(crate) fn draw_completion(
     let Some(rect) = completion_rect(anchor, f.area(), shown) else {
         return;
     };
+    let mut block = block("Complete");
+    if let Some(h) = hint.filter(|s| !s.is_empty())
+        && rect.width >= 20
+    {
+        let label = truncate_width(h, rect.width.saturating_sub(4) as usize);
+        block =
+            block.title_bottom(Line::styled(format!(" {label} "), style::dim()).right_aligned());
+    }
+    let inner = block.inner(rect);
+    let max_w = inner.width as usize;
     let lines: Vec<Line> = picks
         .iter()
         .take(shown)
-        .map(|&i| Line::from(rows[i].display.clone()))
+        .map(|&i| {
+            let row = &rows[i];
+            if row.detail.is_empty() || max_w == 0 {
+                return Line::from(truncate_width(&row.display, max_w));
+            }
+            let disp = truncate_width(&row.display, max_w);
+            let disp_w = UnicodeWidthStr::width(disp.as_str());
+            let rem = max_w.saturating_sub(disp_w + 2);
+            if rem < 4 {
+                Line::from(disp)
+            } else {
+                Line::from(vec![
+                    Span::raw(disp),
+                    Span::styled(
+                        format!("  {}", truncate_width(&row.detail, rem)),
+                        style::dim(),
+                    ),
+                ])
+            }
+        })
         .collect();
     f.render_widget(Clear, rect);
-    let block = block("Complete");
-    let inner = block.inner(rect);
     f.render_widget(block, rect);
     draw_rows(f, inner, &lines, clamp(picks, selected));
 }
@@ -1149,5 +1259,67 @@ mod tests {
         assert_eq!(dollar_token("echo $$", 7), None);
         assert_eq!(dollar_token("echo $(pwd)", 11), None);
         assert_eq!(dollar_token("echo ${FOO}", 11), None);
+    }
+
+    #[test]
+    fn draw_completion_renders_row_detail_and_index_cap_hint() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        let rows = vec![
+            detailed_row(
+                "openai/gpt-5.4",
+                "openai/gpt-5.4",
+                "GPT 5.4 · mid · 400K",
+                "openai/gpt-5.4",
+            ),
+            detailed_row(
+                "workspace-write",
+                "workspace-write",
+                "write inside workspace only",
+                "workspace-write",
+            ),
+        ];
+        let picks = vec![0, 1];
+        terminal
+            .draw(|f| {
+                let anchor = Rect::new(0, 14, 90, 3);
+                draw_completion_with_hint(
+                    f,
+                    anchor,
+                    &rows,
+                    &picks,
+                    0,
+                    Some("capped at 10,000 files"),
+                );
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("GPT 5.4 · mid · 400K"), "{text}");
+        assert!(text.contains("write inside workspace only"), "{text}");
+        assert!(text.contains("10,000"), "{text}");
+    }
+
+    #[test]
+    fn rank_with_scratch_matches_rank_across_repeated_calls() {
+        let rows = vec![
+            row("Crates/Freedas-Tui/src/View.rs", "View.rs", "View.rs"),
+            row("crates/freedas-core/src/lib.rs", "lib.rs", "lib.rs"),
+            row("README.md", "README.md", "README.md"),
+        ];
+        let mut scratch = RankScratch::default();
+        let p1 = rank_with_scratch("ftv", &rows, 8, &mut scratch);
+        let p2 = rank_with_scratch("corelib", &rows, 8, &mut scratch);
+        assert_eq!(p1, rank("ftv", &rows, 8));
+        assert_eq!(p2, rank("corelib", &rows, 8));
+        assert_eq!(p1, vec![0]);
+        assert_eq!(p2, vec![1]);
     }
 }
