@@ -640,7 +640,7 @@ pub(crate) fn resolve_path_as(ctx: &ToolContext, input: &str, action: &str) -> R
 /// nearest existing ancestor and re-append the missing tail. This makes a
 /// non-existent `../x` land where it will actually be created instead of
 /// falling back to the raw path and passing `starts_with(project_root)`.
-fn resolve_abs(cwd: &Path, input: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_abs(cwd: &Path, input: &str) -> Result<PathBuf> {
     let p = Path::new(input);
     let joined = if p.is_absolute() {
         p.to_path_buf()
@@ -663,7 +663,7 @@ fn resolve_abs(cwd: &Path, input: &str) -> Result<PathBuf> {
     Ok(canon)
 }
 
-fn canonical_root(ctx: &ToolContext) -> PathBuf {
+pub(crate) fn canonical_root(ctx: &ToolContext) -> PathBuf {
     ctx.project_root
         .canonicalize()
         .unwrap_or_else(|_| ctx.project_root.clone())
@@ -682,7 +682,7 @@ fn resolve_writable_root(ctx: &ToolContext, extra: &str) -> PathBuf {
 
 /// Canonical project root plus any operator-granted `sandbox.writable_roots`
 /// (`--add-dir`). Paths under these roots do not trigger `external_directory`.
-fn allowed_roots(ctx: &ToolContext) -> Vec<PathBuf> {
+pub(crate) fn allowed_roots(ctx: &ToolContext) -> Vec<PathBuf> {
     let mut roots = vec![canonical_root(ctx)];
     for extra in &ctx.config.sandbox.writable_roots {
         let canon = resolve_writable_root(ctx, extra);
@@ -807,8 +807,11 @@ pub(crate) fn reverify_abs(ctx: &ToolContext, abs: &Path, display: &str) -> Resu
 /// Re-resolve raw diff/patch targets against the post-apply filesystem and
 /// verify each still lands inside allowed roots.
 pub(crate) fn verify_targets_contained(ctx: &ToolContext, targets: &[String]) -> Result<()> {
+    if bypassed(ctx, "edit") {
+        return Ok(());
+    }
     for t in targets {
-        let abs = resolve_abs(&ctx.project_root, t)?;
+        let abs = resolve_abs(&ctx.cwd, t)?;
         let canon = canonicalize_lenient(&abs);
         if !in_allowed_roots(ctx, &canon) {
             return Err(FreedasError::PermissionDenied {
@@ -858,7 +861,7 @@ pub(crate) fn require_inside_project(ctx: &ToolContext, abs: &Path, display: &st
 
 /// `bypass` is set by the plan-agent plans-dir exception. Only file tools may
 /// use it; `bash` (and anything else) still runs the full permission check.
-fn bypassed(ctx: &ToolContext, action: &str) -> bool {
+pub(crate) fn bypassed(ctx: &ToolContext, action: &str) -> bool {
     ctx.bypass && matches!(action, "read" | "edit" | "write")
 }
 

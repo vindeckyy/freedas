@@ -12,9 +12,8 @@ use freedas_core::{FreedasError, Result};
 use serde_json::{Value, json};
 
 use crate::{Tool, ToolContext, ToolOutput, resolve_path_as};
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
 
 /// `patch`: apply a unified diff. Input: `{diff}` (required) or `{path, diff}`
 /// to pin a single file. `-p1` strips `a/`/`b/` prefixes; `-d` scopes to the
@@ -47,18 +46,33 @@ impl Tool for PatchTool {
             .as_str()
             .ok_or_else(|| FreedasError::Tool("diff required".into()))?;
         let pinned = input["path"].as_str();
-        // Permission is checked for every path the diff touches, plus the
-        // pinned path. `edit` on the diff text would match nothing useful, so
-        // extract the targets first.
-        let mut targets = diff_targets(diff);
-        if let Some(p) = pinned
-            && !targets.iter().any(|t| t == p)
-        {
-            targets.insert(0, p.to_string());
-        }
-        if targets.is_empty() {
-            return Err(FreedasError::Tool("diff names no target files".into()));
-        }
+        // Permission is checked for every path the diff touches, or the pinned
+        // single-file target when `path` is supplied.
+        let targets = if let Some(p) = pinned {
+            if p.trim().is_empty() {
+                return Err(FreedasError::Tool(
+                    "patch target path must not be empty".into(),
+                ));
+            }
+            if p.starts_with('-') {
+                return Err(FreedasError::Tool(format!(
+                    "patch target must not start with '-': {p}"
+                )));
+            }
+            let headers = scan_diff_headers(diff);
+            if diff_section_count(&headers) > 1 || has_rename_headers(&headers) {
+                return Err(FreedasError::Tool(
+                    "path parameter only supports single-file unified diffs".into(),
+                ));
+            }
+            vec![p.to_string()]
+        } else {
+            let t = diff_targets(diff);
+            if t.is_empty() {
+                return Err(FreedasError::Tool("diff names no target files".into()));
+            }
+            t
+        };
         // A target starting with `-` would be parsed as a flag by the `patch`
         // binary; reject it before it reaches `apply_via_patch_bin`.
         for t in &targets {
@@ -70,16 +84,20 @@ impl Tool for PatchTool {
         }
         let preview = crate::preview_cap(diff);
         // Resolve once and hash each existing target: the stale-read guard
-        // write/edit enforce applies here too — a file changed since the last
+        // write/edit enforce applies here too -- a file changed since the last
         // `read` fails instead of being silently clobbered.
         let mut target_hashes: Vec<(PathBuf, String)> = Vec::new();
+        let mut pinned_abs: Option<PathBuf> = None;
         for t in &targets {
             let abs = resolve_path_as(ctx, t, "edit")?;
-            // The target must land inside the project: `patch -p1` honours
+            // The target must land inside an allowed root: `patch -p1` honours
             // `../` in a header, so an escaping diff would write outside the
             // tree. Containment is checked before the write, not after it.
             crate::require_inside_project(ctx, &abs, t)?;
             crate::check_perm_path(ctx, "edit", t, &abs, Some(&preview))?;
+            if pinned == Some(t.as_str()) && pinned_abs.is_none() {
+                pinned_abs = Some(abs.clone());
+            }
             if let Ok(bytes) = tokio::fs::read(&abs).await {
                 let h = crate::hash_bytes(&bytes);
                 if crate::is_stale(ctx, &abs, &h) {
@@ -101,7 +119,7 @@ impl Tool for PatchTool {
                 }
             }
         }
-        let out = apply_via_patch_bin(ctx, diff, pinned).await?;
+        let out = apply_via_patch_bin(ctx, diff, pinned_abs.as_deref()).await?;
         for (abs, _) in &target_hashes {
             if let Ok(bytes) = tokio::fs::read(abs).await {
                 crate::record_hash(ctx, abs, crate::hash_bytes(&bytes));
@@ -393,27 +411,28 @@ impl Tool for ApplyPatchTool {
 async fn apply_via_patch_bin(
     ctx: &ToolContext,
     diff: &str,
-    pinned_path: Option<&str>,
+    pinned_abs: Option<&Path>,
 ) -> Result<ToolOutput> {
+    let inv = prepare_patch_invocation(ctx, diff, pinned_abs)?;
     let mut base = vec![
         "patch".to_string(),
         "--forward".to_string(),
         "-p1".to_string(),
         "-d".to_string(),
-        ctx.project_root.to_string_lossy().to_string(),
+        inv.work_dir.to_string_lossy().to_string(),
     ];
-    if let Some(p) = pinned_path {
+    if let Some(p) = &inv.pinned_rel {
         if p.starts_with('-') {
             return Err(FreedasError::Tool(format!(
                 "patch target must not start with '-': {p}"
             )));
         }
         base.push("--".to_string());
-        base.push(p.to_string());
+        base.push(p.clone());
     }
-    // Confine `patch` to the project with network denied; the permission gate
-    // already refused to upgrade `ask` when no backend exists, so the direct
-    // fallback below runs only after an explicit approval.
+    // Confine `patch` to allowed writable roots with network denied; the
+    // permission gate already refused to upgrade `ask` when no backend exists,
+    // so the direct fallback below runs only after an explicit approval.
     let wrap = |args: &[String]| -> Result<Vec<String>> {
         let opted_out = freedas_sandbox::opted_out();
         let full_access = matches!(
@@ -435,8 +454,7 @@ async fn apply_via_patch_bin(
             }
             return Ok(args.to_vec());
         }
-        let policy =
-            crate::build_sandbox_policy(ctx, &ctx.project_root, "deny", 60_000, false, &[]);
+        let policy = crate::build_sandbox_policy(ctx, &inv.work_dir, "deny", 60_000, false, &[]);
         let prog = args[0].clone();
         let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
         match freedas_sandbox::wrap_command(&policy, &prog, &rest) {
@@ -457,14 +475,14 @@ async fn apply_via_patch_bin(
     let mut dry = base.clone();
     dry.insert(1, "--dry-run".to_string());
     let dry = wrap(&dry)?;
-    let (ok, stdout, stderr) = run_patch(ctx, &dry, diff).await?;
+    let (ok, stdout, stderr) = run_patch(ctx, &dry, inv.diff.as_ref()).await?;
     if !ok {
         return Err(FreedasError::Tool(format!(
             "patch rejected (dry-run):\n{stdout}{stderr}"
         )));
     }
     let base = wrap(&base)?;
-    let (ok, stdout, stderr) = run_patch(ctx, &base, diff).await?;
+    let (ok, stdout, stderr) = run_patch(ctx, &base, inv.diff.as_ref()).await?;
     if !ok {
         return Err(FreedasError::Tool(format!(
             "patch failed:\n{stdout}{stderr}"
@@ -478,6 +496,568 @@ async fn apply_via_patch_bin(
         },
         metadata: json!({"diff": crate::cap_lines(diff, 200)}),
         truncated: false,
+    })
+}
+
+struct PatchInvocation<'a> {
+    work_dir: PathBuf,
+    pinned_rel: Option<String>,
+    diff: Cow<'a, str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    GitDiff,
+    Minus,
+    Plus,
+    RenameFrom,
+    RenameTo,
+    Index,
+}
+
+#[derive(Debug, Clone)]
+struct DiffHeader<'a> {
+    line_idx: usize,
+    kind: HeaderKind,
+    raw: &'a str,
+}
+
+/// Parse unified diff hunk line counts `@@ -a[,b] +c[,d] @@`. Bare `@@`
+/// returns `(0, 0)` so following header detection still works on synthetic diffs.
+fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@")?;
+    let trimmed = rest.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with("@@") {
+        return Some((0, 0));
+    }
+    let body = trimmed.split("@@").next()?.trim();
+    let mut old_count = 1usize;
+    let mut new_count = 1usize;
+    for part in body.split_whitespace() {
+        if let Some(spec) = part.strip_prefix('-') {
+            old_count = spec
+                .split_once(',')
+                .and_then(|(_, c)| c.parse::<usize>().ok())
+                .unwrap_or(1);
+        } else if let Some(spec) = part.strip_prefix('+') {
+            new_count = spec
+                .split_once(',')
+                .and_then(|(_, c)| c.parse::<usize>().ok())
+                .unwrap_or(1);
+        }
+    }
+    Some((old_count, new_count))
+}
+
+/// Scan unified diff header lines while skipping lines inside hunk bodies so
+/// literal `--- ` / `+++ ` payload lines in hunks are never treated as headers.
+fn scan_diff_headers(diff: &str) -> Vec<DiffHeader<'_>> {
+    let mut headers = Vec::new();
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
+    for (line_idx, raw_line) in diff.split_inclusive('\n').enumerate() {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with(' ') || line.is_empty() {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            } else if line.starts_with('-') {
+                old_rem = old_rem.saturating_sub(1);
+                continue;
+            } else if line.starts_with('+') {
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            } else if line.starts_with('\\') {
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+        if let Some((o, n)) = parse_hunk_counts(line) {
+            old_rem = o;
+            new_rem = n;
+            continue;
+        }
+        if let Some(raw) = line.strip_prefix("diff --git ") {
+            headers.push(DiffHeader {
+                line_idx,
+                kind: HeaderKind::GitDiff,
+                raw,
+            });
+        } else if let Some(raw) = line.strip_prefix("--- ") {
+            headers.push(DiffHeader {
+                line_idx,
+                kind: HeaderKind::Minus,
+                raw,
+            });
+        } else if let Some(raw) = line.strip_prefix("+++ ") {
+            headers.push(DiffHeader {
+                line_idx,
+                kind: HeaderKind::Plus,
+                raw,
+            });
+        } else if let Some(raw) = line.strip_prefix("rename from ") {
+            headers.push(DiffHeader {
+                line_idx,
+                kind: HeaderKind::RenameFrom,
+                raw,
+            });
+        } else if let Some(raw) = line.strip_prefix("rename to ") {
+            headers.push(DiffHeader {
+                line_idx,
+                kind: HeaderKind::RenameTo,
+                raw,
+            });
+        } else if let Some(raw) = line.strip_prefix("Index: ") {
+            headers.push(DiffHeader {
+                line_idx,
+                kind: HeaderKind::Index,
+                raw,
+            });
+        }
+    }
+    headers
+}
+
+fn diff_section_count(headers: &[DiffHeader<'_>]) -> usize {
+    let mut sections = 0usize;
+    let mut i = 0usize;
+    while i < headers.len() {
+        match headers[i].kind {
+            HeaderKind::GitDiff => {
+                sections += 1;
+                i += 1;
+                let mut saw_minus = false;
+                let mut saw_plus = false;
+                while i < headers.len() {
+                    match headers[i].kind {
+                        HeaderKind::Index | HeaderKind::RenameFrom | HeaderKind::RenameTo => {
+                            i += 1;
+                        }
+                        HeaderKind::Minus if !saw_minus && !saw_plus => {
+                            saw_minus = true;
+                            i += 1;
+                        }
+                        HeaderKind::Plus if !saw_plus => {
+                            saw_plus = true;
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            HeaderKind::Index => {
+                sections += 1;
+                i += 1;
+                if i < headers.len() && headers[i].kind == HeaderKind::Minus {
+                    i += 1;
+                }
+                if i < headers.len() && headers[i].kind == HeaderKind::Plus {
+                    i += 1;
+                }
+            }
+            HeaderKind::Minus => {
+                sections += 1;
+                if i + 1 < headers.len()
+                    && headers[i + 1].kind == HeaderKind::Plus
+                    && headers[i + 1].line_idx == headers[i].line_idx + 1
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            HeaderKind::Plus => {
+                sections += 1;
+                i += 1;
+            }
+            HeaderKind::RenameFrom | HeaderKind::RenameTo => {
+                i += 1;
+            }
+        }
+    }
+    sections
+}
+
+fn has_rename_headers(headers: &[DiffHeader<'_>]) -> bool {
+    headers
+        .iter()
+        .any(|h| matches!(h.kind, HeaderKind::RenameFrom | HeaderKind::RenameTo))
+}
+
+fn take_diff_token(s: &str) -> Option<(&str, &str)> {
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('"') {
+        let mut escaped = false;
+        for (idx, ch) in s.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                let end = idx + ch.len_utf8();
+                return Some((&s[..end], &s[end..]));
+            }
+        }
+        return None;
+    }
+    let end = s
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_whitespace())
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    Some((&s[..end], &s[end..]))
+}
+
+fn parse_git_diff_header(raw: &str) -> Option<(&str, &str)> {
+    let (left, after_left) = take_diff_token(raw.trim_start())?;
+    let (right, trailing) = take_diff_token(after_left.trim_start())?;
+    if !trailing.trim().is_empty() {
+        return None;
+    }
+    Some((left, right))
+}
+
+fn p1_stripped_path(unescaped: &str) -> Option<&str> {
+    if unescaped.is_empty() || unescaped == "/dev/null" {
+        return None;
+    }
+    if let Some((_, rest)) = unescaped.split_once('/') {
+        if rest.is_empty() || rest == "dev/null" {
+            None
+        } else {
+            Some(rest)
+        }
+    } else {
+        Some(unescaped)
+    }
+}
+
+fn has_parent_traversal(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .any(|c| c == Component::ParentDir)
+}
+
+fn token_needs_rebase(kind: HeaderKind, raw: &str) -> bool {
+    let Some((unescaped, _)) = unescape_diff_path(raw) else {
+        return false;
+    };
+    if unescaped == "/dev/null" {
+        return false;
+    }
+    if unescaped.starts_with('/') || has_parent_traversal(&unescaped) {
+        return true;
+    }
+    if matches!(
+        kind,
+        HeaderKind::Minus | HeaderKind::Plus | HeaderKind::GitDiff | HeaderKind::Index
+    ) && let Some(stripped) = p1_stripped_path(&unescaped)
+    {
+        return stripped.starts_with('/') || has_parent_traversal(stripped);
+    }
+    false
+}
+
+fn header_has_unsafe_path(h: &DiffHeader<'_>) -> bool {
+    if h.kind == HeaderKind::GitDiff {
+        if let Some((left, right)) = parse_git_diff_header(h.raw) {
+            return token_needs_rebase(h.kind, left) || token_needs_rebase(h.kind, right);
+        }
+        return false;
+    }
+    token_needs_rebase(h.kind, h.raw)
+}
+
+fn resolve_header_token(ctx: &ToolContext, kind: HeaderKind, raw: &str) -> Result<Option<PathBuf>> {
+    let Some((unescaped, _)) = unescape_diff_path(raw) else {
+        return Ok(None);
+    };
+    if unescaped == "/dev/null" {
+        return Ok(None);
+    }
+    let abs = match kind {
+        HeaderKind::RenameFrom | HeaderKind::RenameTo => crate::resolve_abs(&ctx.cwd, &unescaped)?,
+        HeaderKind::Minus | HeaderKind::Plus | HeaderKind::GitDiff | HeaderKind::Index => {
+            if unescaped.starts_with('/') {
+                let direct = crate::resolve_abs(&ctx.cwd, &unescaped)?;
+                if crate::allowed_roots(ctx)
+                    .iter()
+                    .any(|r| direct.starts_with(r))
+                {
+                    direct
+                } else if let Some(stripped) = p1_stripped_path(&unescaped) {
+                    crate::resolve_abs(&ctx.cwd, stripped)?
+                } else {
+                    direct
+                }
+            } else if let Some(stripped) = p1_stripped_path(&unescaped) {
+                crate::resolve_abs(&ctx.cwd, stripped)?
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    Ok(Some(abs))
+}
+
+fn path_to_slash_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn format_diff_path(prefix: &str, rel: &Path) -> String {
+    let full = format!("{prefix}{}", path_to_slash_string(rel));
+    if full
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        let mut out = String::with_capacity(full.len() + 4);
+        out.push('"');
+        for c in full.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        full
+    }
+}
+
+fn resolve_work_dir_and_rel(ctx: &ToolContext, abs: &Path) -> Result<(PathBuf, PathBuf)> {
+    if abs.is_dir() {
+        return Err(FreedasError::Tool(
+            "patch target must be a file, not a directory".into(),
+        ));
+    }
+    let allowed = crate::allowed_roots(ctx);
+    if let Some(root) = allowed
+        .iter()
+        .filter(|r| r.is_dir() && abs.starts_with(r) && abs != r.as_path())
+        .max_by_key(|r| r.as_os_str().len())
+    {
+        let rel = abs
+            .strip_prefix(root)
+            .map_err(|_| FreedasError::Tool("invalid patch target".into()))?
+            .to_path_buf();
+        return Ok((root.clone(), rel));
+    }
+    if crate::bypassed(ctx, "edit")
+        && let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+        && parent.is_dir()
+    {
+        return Ok((parent.to_path_buf(), PathBuf::from(name)));
+    }
+    Err(FreedasError::Tool(
+        "patch target must be a file inside an allowed writable directory".into(),
+    ))
+}
+
+fn rewrite_diff_headers(diff: &str, replacements: &[(usize, String)]) -> String {
+    let mut by_line: std::collections::HashMap<usize, &str> = std::collections::HashMap::new();
+    for (idx, text) in replacements {
+        by_line.insert(*idx, text.as_str());
+    }
+    let mut out = String::with_capacity(diff.len());
+    for (idx, raw_line) in diff.split_inclusive('\n').enumerate() {
+        if let Some(new_line) = by_line.get(&idx) {
+            let (nl, cr) = if raw_line.ends_with("\r\n") {
+                ("\n", "\r")
+            } else if raw_line.ends_with('\n') {
+                ("\n", "")
+            } else {
+                ("", "")
+            };
+            out.push_str(new_line);
+            out.push_str(cr);
+            out.push_str(nl);
+        } else {
+            out.push_str(raw_line);
+        }
+    }
+    out
+}
+
+fn format_header_with_rel(
+    prefix: &str,
+    diff_prefix: &str,
+    raw: &str,
+    rel: &Path,
+) -> Option<String> {
+    let (unescaped, suffix) = unescape_diff_path(raw)?;
+    if unescaped == "/dev/null" {
+        return Some(format!("{prefix}{raw}"));
+    }
+    Some(format!(
+        "{prefix}{}{suffix}",
+        format_diff_path(diff_prefix, rel)
+    ))
+}
+
+fn format_header_replacement(h: &DiffHeader<'_>, rels: &[&Path]) -> Option<String> {
+    match h.kind {
+        HeaderKind::GitDiff => {
+            let left = rels.first()?;
+            let right = rels.get(1).copied().unwrap_or(*left);
+            Some(format!(
+                "diff --git {} {}",
+                format_diff_path("a/", left),
+                format_diff_path("b/", right)
+            ))
+        }
+        HeaderKind::Minus => format_header_with_rel("--- ", "a/", h.raw, rels.first()?),
+        HeaderKind::Plus => format_header_with_rel("+++ ", "b/", h.raw, rels.first()?),
+        HeaderKind::RenameFrom => Some(format!(
+            "rename from {}",
+            format_diff_path("", rels.first()?)
+        )),
+        HeaderKind::RenameTo => Some(format!("rename to {}", format_diff_path("", rels.first()?))),
+        HeaderKind::Index => Some(format!("Index: {}", format_diff_path("", rels.first()?))),
+    }
+}
+
+/// Resolve the `-d` working directory, optional pinned relative path, and
+/// GNU/BSD `patch`-safe diff text (no `..` or absolute header paths when targets
+/// land inside an allowed root).
+fn prepare_patch_invocation<'a>(
+    ctx: &ToolContext,
+    diff: &'a str,
+    pinned_abs: Option<&Path>,
+) -> Result<PatchInvocation<'a>> {
+    let headers = scan_diff_headers(diff);
+
+    if let Some(abs) = pinned_abs {
+        let (work_dir, rel) = resolve_work_dir_and_rel(ctx, abs)?;
+        let rel_str = path_to_slash_string(&rel);
+        if rel_str.is_empty() {
+            return Err(FreedasError::Tool(
+                "patch target must be a file, not a directory".into(),
+            ));
+        }
+        let needs_rewrite = headers.iter().any(header_has_unsafe_path);
+        let effective_diff = if needs_rewrite {
+            let replacements: Vec<(usize, String)> = headers
+                .iter()
+                .filter(|h| !matches!(h.kind, HeaderKind::RenameFrom | HeaderKind::RenameTo))
+                .filter_map(|h| {
+                    format_header_replacement(h, &[rel.as_path()]).map(|line| (h.line_idx, line))
+                })
+                .collect();
+            Cow::Owned(rewrite_diff_headers(diff, &replacements))
+        } else {
+            Cow::Borrowed(diff)
+        };
+        return Ok(PatchInvocation {
+            work_dir,
+            pinned_rel: Some(rel_str),
+            diff: effective_diff,
+        });
+    }
+
+    let proj_canon = crate::canonical_root(ctx);
+    let mut needs_rebase = ctx.cwd != ctx.project_root;
+    let mut any_unsafe = false;
+    let mut resolved_per_header: Vec<(&DiffHeader<'_>, Vec<PathBuf>)> =
+        Vec::with_capacity(headers.len());
+
+    for h in &headers {
+        if header_has_unsafe_path(h) {
+            needs_rebase = true;
+            any_unsafe = true;
+        }
+        let mut paths = Vec::new();
+        if h.kind == HeaderKind::GitDiff {
+            if let Some((left, right)) = parse_git_diff_header(h.raw) {
+                for tok in [left, right] {
+                    if let Some(p) = resolve_header_token(ctx, h.kind, tok)? {
+                        if !p.starts_with(&proj_canon) {
+                            needs_rebase = true;
+                        }
+                        paths.push(p);
+                    }
+                }
+            }
+        } else if let Some(p) = resolve_header_token(ctx, h.kind, h.raw)? {
+            if !p.starts_with(&proj_canon) {
+                needs_rebase = true;
+            }
+            paths.push(p);
+        }
+        resolved_per_header.push((h, paths));
+    }
+
+    if !needs_rebase {
+        return Ok(PatchInvocation {
+            work_dir: ctx.project_root.clone(),
+            pinned_rel: None,
+            diff: Cow::Borrowed(diff),
+        });
+    }
+
+    let all_abs: Vec<&Path> = resolved_per_header
+        .iter()
+        .flat_map(|(_, ps)| ps.iter().map(PathBuf::as_path))
+        .collect();
+    if all_abs.iter().any(|p| p.is_dir()) {
+        return Err(FreedasError::Tool(
+            "patch target must be a file, not a directory".into(),
+        ));
+    }
+    let allowed = crate::allowed_roots(ctx);
+    let Some(work_dir) = allowed
+        .iter()
+        .filter(|r| {
+            r.is_dir()
+                && all_abs
+                    .iter()
+                    .all(|p| p.starts_with(r) && *p != r.as_path())
+        })
+        .max_by_key(|r| r.as_os_str().len())
+        .cloned()
+    else {
+        if !any_unsafe && ctx.cwd == ctx.project_root {
+            return Ok(PatchInvocation {
+                work_dir: ctx.project_root.clone(),
+                pinned_rel: None,
+                diff: Cow::Borrowed(diff),
+            });
+        }
+        return Err(FreedasError::Tool(
+            "unified diff spans multiple writable roots with parent or absolute paths; apply separate diffs per root or use apply_patch / path".into(),
+        ));
+    };
+
+    let replacements: Vec<(usize, String)> = resolved_per_header
+        .iter()
+        .filter_map(|(h, paths)| {
+            let rels: Vec<&Path> = paths
+                .iter()
+                .filter_map(|p| p.strip_prefix(&work_dir).ok())
+                .collect();
+            if rels.len() != paths.len() || rels.is_empty() {
+                return None;
+            }
+            format_header_replacement(h, &rels).map(|line| (h.line_idx, line))
+        })
+        .collect();
+
+    Ok(PatchInvocation {
+        work_dir,
+        pinned_rel: None,
+        diff: Cow::Owned(rewrite_diff_headers(diff, &replacements)),
     })
 }
 
@@ -618,21 +1198,24 @@ fn target_variants(raw: &str) -> Vec<String> {
     out
 }
 
-/// One header path: cut git/timestamp suffixes, drop `/dev/null`, unquote one
-/// surrounding `"..."` pair (GNU patch unquotes), strip exactly one `a/` or
-/// `b/` prefix.
-fn strip_diff_path(raw: &str) -> Option<String> {
-    let p = raw.split('\t').next().unwrap_or(raw).trim();
-    if p.is_empty() || p == "/dev/null" {
+/// Split a diff header path from any trailing `\t<timestamp>` suffix and
+/// unquote/unescape GNU `patch`'s `"..."` quoting.
+fn unescape_diff_path(raw: &str) -> Option<(String, &str)> {
+    let (head, suffix) = match raw.split_once('\t') {
+        Some((h, _)) => (h, &raw[h.len()..]),
+        None => (raw, ""),
+    };
+    let p = head.trim();
+    if p.is_empty() {
         return None;
     }
     // GNU patch strips one surrounding quote pair and unescapes `\\`/`\"`.
-    let p = p
+    let inner = p
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(p);
-    let mut unescaped = String::with_capacity(p.len());
-    let mut chars = p.chars();
+    let mut unescaped = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
@@ -647,6 +1230,21 @@ fn strip_diff_path(raw: &str) -> Option<String> {
         } else {
             unescaped.push(c);
         }
+    }
+    if unescaped.is_empty() {
+        None
+    } else {
+        Some((unescaped, suffix))
+    }
+}
+
+/// One header path: cut git/timestamp suffixes, drop `/dev/null`, unquote one
+/// surrounding `"..."` pair (GNU patch unquotes), strip exactly one `a/` or
+/// `b/` prefix.
+fn strip_diff_path(raw: &str) -> Option<String> {
+    let (unescaped, _) = unescape_diff_path(raw)?;
+    if unescaped == "/dev/null" {
+        return None;
     }
     let p = unescaped
         .strip_prefix("b/")
@@ -1698,27 +2296,159 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let proj = root.join("proj");
         let extra = root.join("extra");
+        let nested = proj.join("nested");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
 
         let mut c = ctx(&proj);
-        c.config.sandbox.writable_roots = vec!["../extra".into()];
+        c.config.sandbox.writable_roots = vec!["../extra".into(), "./nested".into()];
         let pol = crate::build_sandbox_policy(&c, &proj, "deny", 60_000, false, &[]);
         assert!(pol.write.contains(&proj), "{:?}", pol.write);
         assert!(pol.write.contains(&extra), "{:?}", pol.write);
+        assert!(pol.write.contains(&nested), "{:?}", pol.write);
 
-        // `PatchTool` honors `writable_roots` when targeting `../extra/file.txt` if auto=true.
+        // 1. Explicit `path` inside `../extra` runs `-d <extra> -- f.txt` cleanly
+        // on both GNU and BSD `patch`, leaving any same-named `proj/f.txt` intact.
         c.auto = true;
+        std::fs::write(proj.join("f.txt"), "keep-proj\n").unwrap();
         std::fs::write(extra.join("f.txt"), "old\n").unwrap();
-        let diff = "--- a/../extra/f.txt\n+++ b/../extra/f.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        let clean_diff = "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+via-path\n";
         let out = PatchTool
-            .execute(&json!({ "diff": diff }), &c)
+            .execute(
+                &json!({ "path": extra.join("f.txt"), "diff": clean_diff }),
+                &c,
+            )
             .await
             .unwrap();
         assert!(out.content.contains("patch") || !out.content.is_empty());
         assert_eq!(
             std::fs::read_to_string(extra.join("f.txt")).unwrap(),
-            "new\n"
+            "via-path\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("f.txt")).unwrap(),
+            "keep-proj\n"
+        );
+
+        // 2. Unified diff using `../extra/f.txt` headers is rebased to `-d <extra>`
+        // without `..` segments so GNU `patch` accepts it on Linux as well as macOS.
+        let rel_diff =
+            "--- a/../extra/f.txt\n+++ b/../extra/f.txt\n@@ -1 +1 @@\n-via-path\n+rebased\n";
+        let inv = prepare_patch_invocation(&c, rel_diff, None).unwrap();
+        assert_eq!(inv.work_dir, extra);
+        assert!(!inv.diff.contains(".."), "{}", inv.diff);
+        PatchTool
+            .execute(&json!({ "diff": rel_diff }), &c)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(extra.join("f.txt")).unwrap(),
+            "rebased\n"
+        );
+
+        // 3. Relative `./nested` writable root works via `PatchTool` (both diff
+        // and pinned `path`) and via `ApplyPatchTool` alongside `../extra`.
+        std::fs::write(nested.join("n.txt"), "n1\n").unwrap();
+        let nested_diff = "--- a/nested/n.txt\n+++ b/nested/n.txt\n@@ -1 +1 @@\n-n1\n+n2\n";
+        PatchTool
+            .execute(&json!({ "diff": nested_diff }), &c)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(nested.join("n.txt")).unwrap(),
+            "n2\n"
+        );
+
+        let codex_patch = "*** Begin Patch\n\
+*** Update File: ../extra/f.txt\n\
+@@\n\
+-rebased\n\
++codex-extra\n\
+*** Update File: nested/n.txt\n\
+@@\n\
+-n2\n\
++n3\n\
+*** End Patch\n";
+        ApplyPatchTool
+            .execute(&json!({ "patch": codex_patch }), &c)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(extra.join("f.txt")).unwrap(),
+            "codex-extra\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(nested.join("n.txt")).unwrap(),
+            "n3\n"
+        );
+
+        // 4. Verify real OS sandbox execution when available.
+        if freedas_sandbox::available() {
+            let mut sc = c.clone();
+            sc.sandbox = true;
+            sc.config.sandbox.mode = "on".into();
+            sc.config.sandbox.policy = "workspace-write".into();
+            let sbx_diff = "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-codex-extra\n+sandboxed\n";
+            PatchTool
+                .execute(
+                    &json!({ "path": extra.join("f.txt"), "diff": sbx_diff }),
+                    &sc,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(extra.join("f.txt")).unwrap(),
+                "sandboxed\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_invocation_rebases_headers_and_preserves_hunk_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let proj = root.join("proj");
+        let extra = root.join("extra");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
+        let mut c = ctx(&proj);
+        c.config.sandbox.writable_roots = vec!["../extra".into()];
+
+        let diff = "--- a/../extra/notes.md\n\
++++ b/../extra/notes.md\n\
+@@ -1,2 +1,2 @@\n\
+--- a/../keep_literal\n\
++++ b/../keep_literal\n\
+ context\n";
+        let inv = prepare_patch_invocation(&c, diff, None).unwrap();
+        assert_eq!(inv.work_dir, extra);
+        assert!(inv.diff.starts_with("--- a/notes.md\n+++ b/notes.md\n"));
+        assert!(
+            inv.diff
+                .contains("--- a/../keep_literal\n+++ b/../keep_literal\n")
+        );
+
+        // Reject combining `path` with a multi-file diff.
+        std::fs::write(proj.join("a.txt"), "a\n").unwrap();
+        std::fs::write(proj.join("b.txt"), "b\n").unwrap();
+        let multi = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n\
+--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-b\n+B\n";
+        let err = PatchTool
+            .execute(&json!({ "path": "a.txt", "diff": multi }), &c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("single-file"), "{err}");
+
+        // Reject a single diff whose `..` traversal spans two distinct writable roots.
+        let cross_root = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n\
+--- a/../extra/f.txt\n+++ b/../extra/f.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        std::fs::write(extra.join("f.txt"), "old\n").unwrap();
+        let err = PatchTool
+            .execute(&json!({ "diff": cross_root }), &c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("multiple writable roots"), "{err}");
     }
 }
