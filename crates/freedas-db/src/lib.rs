@@ -11,6 +11,7 @@ use freedas_core::Result;
 
 pub struct Db {
     conn: Mutex<Connection>,
+    data_dir: Option<std::path::PathBuf>,
     prompt_history_ready: AtomicBool,
     memories_fts_ready: AtomicBool,
 }
@@ -319,6 +320,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "cache_size", -512)?;
+        conn.set_prepared_statement_cache_capacity(64);
         migrate(&mut conn)?;
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
         #[cfg(unix)]
@@ -340,8 +342,13 @@ impl Db {
                 }
             }
         }
+        let data_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
         Ok(Self {
             conn: Mutex::new(conn),
+            data_dir,
             prompt_history_ready: AtomicBool::new(false),
             memories_fts_ready: AtomicBool::new(false),
         })
@@ -353,10 +360,12 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "cache_size", -512)?;
+        conn.set_prepared_statement_cache_capacity(64);
         migrate(&mut conn)?;
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
         Ok(Self {
             conn: Mutex::new(conn),
+            data_dir: None,
             prompt_history_ready: AtomicBool::new(false),
             memories_fts_ready: AtomicBool::new(false),
         })
@@ -411,26 +420,21 @@ impl Db {
         // Fast read-only hit for an already-registered project: avoids a
         // SQLite WAL write transaction on every CLI/TUI startup.
         if let Some(id) = conn
-            .query_row(
-                "SELECT id FROM projects WHERE canonical = ?1",
-                params![canonical],
-                |r| r.get::<_, String>(0),
-            )
+            .prepare_cached("SELECT id FROM projects WHERE canonical = ?1")?
+            .query_row(params![canonical], |r| r.get::<_, String>(0))
             .optional()?
         {
             return Ok(id);
         }
         // `canonical` is UNIQUE, so a losing cross-process insert is a no-op and
         // the re-select returns the winner's id.
-        conn.execute(
+        conn.prepare_cached(
             "INSERT OR IGNORE INTO projects (id, root, canonical, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![format!("prj_{}", ulid::Ulid::new()), root_str, canonical, now],
-        )?;
-        Ok(conn.query_row(
-            "SELECT id FROM projects WHERE canonical = ?1",
-            params![canonical],
-            |r| r.get(0),
-        )?)
+        )?
+        .execute(params![format!("prj_{}", ulid::Ulid::new()), root_str, canonical, now])?;
+        Ok(conn
+            .prepare_cached("SELECT id FROM projects WHERE canonical = ?1")?
+            .query_row(params![canonical], |r| r.get(0))?)
     }
 
     pub fn create_session(
@@ -442,18 +446,19 @@ impl Db {
     ) -> Result<String> {
         let id = format!("ses_{}", ulid::Ulid::new());
         let now = freedas_core::paths::now_ms();
-        self.lock().execute(
-            "INSERT INTO sessions (id, project_id, title, agent, workspace_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'idle', ?6, ?6)",
-            params![id, project_id, title, agent, workspace, now])?;
+        self.lock()
+            .prepare_cached(
+                "INSERT INTO sessions (id, project_id, title, agent, workspace_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'idle', ?6, ?6)",
+            )?
+            .execute(params![id, project_id, title, agent, workspace, now])?;
         Ok(id)
     }
 
     /// Record the parent of a subagent session (no-op when the id is unknown).
     pub fn set_session_parent(&self, id: &str, parent_id: &str) -> Result<()> {
-        self.lock().execute(
-            "UPDATE sessions SET parent_id = ?1 WHERE id = ?2",
-            params![parent_id, id],
-        )?;
+        self.lock()
+            .prepare_cached("UPDATE sessions SET parent_id = ?1 WHERE id = ?2")?
+            .execute(params![parent_id, id])?;
         Ok(())
     }
 
@@ -461,11 +466,10 @@ impl Db {
     pub fn session_context(&self, id: &str) -> Result<Option<(String, String)>> {
         let conn = self.lock();
         Ok(conn
-            .query_row(
+            .prepare_cached(
                 "SELECT p.root, s.agent FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?)
     }
 
@@ -473,11 +477,10 @@ impl Db {
     /// carry `parent_id` and must not win `--continue` over their parent.
     pub fn latest_root_session(&self, project_id: &str) -> Result<Option<SessionRow>> {
         let conn = self.lock();
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT id, title, agent, status, parent_id, created_at, updated_at, archived FROM sessions WHERE project_id = ?1 AND parent_id IS NULL AND archived = 0 ORDER BY updated_at DESC LIMIT 1",
-            params![project_id],
-            Self::row_to_session,
-        )
+        )?
+        .query_row(params![project_id], Self::row_to_session)
         .optional()
         .map_err(Into::into)
     }
@@ -514,7 +517,7 @@ impl Db {
         } else {
             "SELECT id, title, agent, status, parent_id, created_at, updated_at, archived FROM sessions WHERE project_id = ?1 AND archived = 0 ORDER BY updated_at DESC LIMIT ?2"
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt
             .query_map(params![project_id, limit_i64(limit)], Self::row_to_session)?
             .collect::<std::result::Result<Vec<_>, SqlError>>()?;
@@ -534,7 +537,7 @@ impl Db {
         } else {
             "SELECT s.id, s.title, s.agent, s.status, s.parent_id, s.created_at, s.updated_at, s.archived, p.root FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.archived = 0 ORDER BY s.updated_at DESC LIMIT ?1"
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt
             .query_map(params![limit_i64(limit)], |r| {
                 Ok((Self::row_to_session(r)?, r.get::<_, String>(8)?))
@@ -645,10 +648,9 @@ impl Db {
         message_id: &str,
         model: &serde_json::Value,
     ) -> Result<()> {
-        self.lock().execute(
-            "UPDATE messages SET model = ?3 WHERE id = ?2 AND session_id = ?1",
-            params![session_id, message_id, model.to_string()],
-        )?;
+        self.lock()
+            .prepare_cached("UPDATE messages SET model = ?3 WHERE id = ?2 AND session_id = ?1")?
+            .execute(params![session_id, message_id, model.to_string()])?;
         Ok(())
     }
 
@@ -658,10 +660,9 @@ impl Db {
         message_id: &str,
         usage: &serde_json::Value,
     ) -> Result<()> {
-        self.lock().execute(
-            "UPDATE messages SET usage = ?3 WHERE id = ?2 AND session_id = ?1",
-            params![session_id, message_id, usage.to_string()],
-        )?;
+        self.lock()
+            .prepare_cached("UPDATE messages SET usage = ?3 WHERE id = ?2 AND session_id = ?1")?
+            .execute(params![session_id, message_id, usage.to_string()])?;
         Ok(())
     }
 
@@ -674,16 +675,17 @@ impl Db {
         model_id: &str,
         variant: Option<&str>,
     ) -> Result<()> {
-        self.lock().execute(
-            "UPDATE sessions SET model_provider = ?2, model_id = ?3, model_variant = ?4, updated_at = ?5 WHERE id = ?1",
-            params![
+        self.lock()
+            .prepare_cached(
+                "UPDATE sessions SET model_provider = ?2, model_id = ?3, model_variant = ?4, updated_at = ?5 WHERE id = ?1",
+            )?
+            .execute(params![
                 session_id,
                 provider,
                 model_id,
                 variant,
                 freedas_core::paths::now_ms()
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
@@ -737,11 +739,11 @@ impl Db {
     /// Token and cost totals for one session.
     pub fn session_usage(&self, session_id: &str) -> Result<(i64, i64, f64)> {
         let conn = self.lock();
-        let row = conn.query_row(
-            "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) FROM usage WHERE session_id = ?1",
-            params![session_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let row = conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) FROM usage WHERE session_id = ?1",
+            )?
+            .query_row(params![session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(row)
     }
 
@@ -768,7 +770,7 @@ impl Db {
              GROUP BY s.id \
              ORDER BY s.updated_at DESC"
         );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(params![project_id, limit_i64(limit)], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -782,11 +784,10 @@ impl Db {
     pub fn last_router_decision(&self, project_id: &str) -> Result<Option<String>> {
         let conn = self.lock();
         let row: Option<String> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT m.metadata FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.project_id = ?1 AND m.role = 'assistant' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
-                params![project_id],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![project_id], |r| r.get(0))
             .optional()?;
         Ok(row)
     }
@@ -795,11 +796,10 @@ impl Db {
     pub fn latest_compaction(&self, session_id: &str) -> Result<Option<(i64, String)>> {
         let conn = self.lock();
         let row: Option<(i64, String)> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT created_at, data FROM parts WHERE session_id = ?1 AND kind = 'compaction' ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![session_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(row.and_then(|(ts, data)| {
             serde_json::from_str::<serde_json::Value>(&data)
@@ -808,27 +808,31 @@ impl Db {
         }))
     }
 
+    fn is_valid_snapshot_project_id(project_id: &str) -> bool {
+        !project_id.is_empty()
+            && project_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
     /// Move a session to another project. Snapshot rows follow the session
     /// (they are keyed by `session_id`), but the shadow-git repo lives under
     /// `snapshots/<project_id>/`; copy it so undo/redo keep working after `/move`.
     pub fn move_session(&self, id: &str, project_id: &str) -> Result<bool> {
-        let old_project: Option<String> = self
-            .lock()
-            .query_row(
-                "SELECT project_id FROM sessions WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
+        let conn = self.lock();
+        let old_project: Option<String> = conn
+            .prepare_cached("SELECT project_id FROM sessions WHERE id = ?1")?
+            .query_row(params![id], |r| r.get(0))
             .optional()?;
-        let n = self.lock().execute(
-            "UPDATE sessions SET project_id = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, project_id, freedas_core::paths::now_ms()],
-        )?;
+        let n = conn
+            .prepare_cached("UPDATE sessions SET project_id = ?2, updated_at = ?3 WHERE id = ?1")?
+            .execute(params![id, project_id, freedas_core::paths::now_ms()])?;
+        drop(conn);
         if n > 0
             && let Some(old) = old_project
             && old != project_id
         {
-            Self::carry_snapshot_dir(&old, project_id);
+            self.carry_snapshot_dir(&old, project_id);
         }
         Ok(n > 0)
     }
@@ -836,14 +840,18 @@ impl Db {
     /// Best-effort copy (fallback: symlink) of the shadow-git store to the new
     /// project id dir. Failures are ignored: the DB move already succeeded and
     /// a missing repo only disables undo/redo, it must not fail `/move`.
-    fn carry_snapshot_dir(old_project: &str, new_project: &str) {
-        let data_dir = freedas_core::paths::Paths::resolve(
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-        )
-        .data_dir;
+    fn carry_snapshot_dir(&self, old_project: &str, new_project: &str) {
+        let Some(data_dir) = self.data_dir.as_deref() else {
+            return;
+        };
+        if !Self::is_valid_snapshot_project_id(old_project)
+            || !Self::is_valid_snapshot_project_id(new_project)
+        {
+            return;
+        }
         let src = data_dir.join("snapshots").join(old_project);
         let dst = data_dir.join("snapshots").join(new_project);
-        if src == dst || !src.exists() || dst.exists() {
+        if src == dst || !src.exists() || dst.symlink_metadata().is_ok() {
             return;
         }
         if Self::copy_dir_recursive(&src, &dst).is_err() {
@@ -857,9 +865,13 @@ impl Db {
         std::fs::create_dir_all(dst)?;
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
             let from = entry.path();
             let to = dst.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
+            if ft.is_dir() {
                 Self::copy_dir_recursive(&from, &to)?;
             } else {
                 std::fs::copy(&from, &to)?;
@@ -869,63 +881,47 @@ impl Db {
     }
 
     pub fn delete_session(&self, id: &str) -> Result<bool> {
-        let project_id: Option<String> = self
-            .lock()
-            .query_row(
-                "SELECT project_id FROM sessions WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?;
         let mut conn = self.lock();
+        let project_id: Option<String> = conn
+            .prepare_cached("SELECT project_id FROM sessions WHERE id = ?1")?
+            .query_row(params![id], |r| r.get(0))
+            .optional()?;
         // usage/tool_usage keep rows with session_id NULL on delete, which
         // would keep billing and stats counts for a deleted session.
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM usage WHERE session_id = ?1", params![id])?;
-        tx.execute("DELETE FROM tool_usage WHERE session_id = ?1", params![id])?;
-        tx.execute("DELETE FROM redo_stack WHERE session_id = ?1", params![id])?;
-        let n = tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        tx.prepare_cached("DELETE FROM usage WHERE session_id = ?1")?
+            .execute(params![id])?;
+        tx.prepare_cached("DELETE FROM tool_usage WHERE session_id = ?1")?
+            .execute(params![id])?;
+        tx.prepare_cached("DELETE FROM redo_stack WHERE session_id = ?1")?
+            .execute(params![id])?;
+        let n = tx
+            .prepare_cached("DELETE FROM sessions WHERE id = ?1")?
+            .execute(params![id])?;
         tx.commit()?;
         let deleted = n > 0;
-        // Release the connection before pruning: the prune takes the same
-        // mutex, and holding it here deadlocked every session delete.
+        let should_prune = if deleted
+            && let Some(pid) = project_id.as_deref()
+            && Self::is_valid_snapshot_project_id(pid)
+        {
+            let remaining: i64 = conn
+                .prepare_cached("SELECT COUNT(*) FROM sessions WHERE project_id = ?1")?
+                .query_row(params![pid], |r| r.get(0))
+                .unwrap_or(1);
+            remaining == 0
+        } else {
+            false
+        };
+        // Release the connection before touching the filesystem so another
+        // thread cannot block behind disk cleanup.
         drop(conn);
-        if deleted && let Some(pid) = project_id.as_deref() {
-            self.prune_snapshot_repo_if_empty(pid);
+        if should_prune
+            && let Some(pid) = project_id.as_deref()
+            && let Some(data_dir) = self.data_dir.as_deref()
+        {
+            let _ = std::fs::remove_dir_all(data_dir.join("snapshots").join(pid));
         }
         Ok(deleted)
-    }
-
-    /// Best-effort removal of the shadow-git store (`snapshots/<pid>/repo.git`)
-    /// once no sessions reference the project anymore. The repo is shared by
-    /// all sessions of the project, so a still-referenced project is left
-    /// alone. Failures are ignored: the DB delete already succeeded and a
-    /// leftover directory only costs disk.
-    fn prune_snapshot_repo_if_empty(&self, project_id: &str) {
-        if project_id.is_empty()
-            || !project_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return;
-        }
-        let remaining: i64 = self
-            .lock()
-            .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE project_id = ?1",
-                params![project_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
-        if remaining > 0 {
-            return;
-        }
-        let data_dir = freedas_core::paths::Paths::resolve(
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-        )
-        .data_dir;
-        let _ =
-            std::fs::remove_dir_all(data_dir.join("snapshots").join(project_id).join("repo.git"));
     }
 
     pub fn add_message(
@@ -936,8 +932,9 @@ impl Db {
     ) -> Result<String> {
         let id = format!("msg_{}", ulid::Ulid::new());
         let now = freedas_core::paths::now_ms();
-        self.lock().execute("INSERT INTO messages (id, session_id, role, metadata, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, session_id, role, metadata.to_string(), now])?;
+        self.lock()
+            .prepare_cached("INSERT INTO messages (id, session_id, role, metadata, created_at) VALUES (?1, ?2, ?3, ?4, ?5)")?
+            .execute(params![id, session_id, role, metadata.to_string(), now])?;
         Ok(id)
     }
 
@@ -951,14 +948,15 @@ impl Db {
     ) -> Result<String> {
         let id = format!("prt_{}", ulid::Ulid::new());
         let now = freedas_core::paths::now_ms();
-        self.lock().execute("INSERT INTO parts (id, session_id, message_id, idx, kind, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, session_id, message_id, idx, kind, data.to_string(), now])?;
+        self.lock()
+            .prepare_cached("INSERT INTO parts (id, session_id, message_id, idx, kind, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+            .execute(params![id, session_id, message_id, idx, kind, data.to_string(), now])?;
         Ok(id)
     }
 
     pub fn list_messages(&self, session_id: &str) -> Result<Vec<MessageRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, role, model, usage, error, metadata, created_at FROM messages WHERE session_id = ?1 ORDER BY created_at, rowid",
         )?;
         let rows = stmt
@@ -992,7 +990,7 @@ impl Db {
 
     pub fn list_parts(&self, session_id: &str, message_id: &str) -> Result<Vec<PartRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, idx, kind, data, created_at FROM parts WHERE message_id = ?2 AND session_id = ?1 ORDER BY idx",
         )?;
         let rows = stmt
@@ -1044,7 +1042,7 @@ impl Db {
         session_id: &str,
     ) -> Result<std::collections::HashMap<String, Vec<PartRow>>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT message_id, id, idx, kind, data, created_at \
              FROM parts WHERE session_id = ?1 ORDER BY message_id, idx",
         )?;
@@ -1074,18 +1072,18 @@ impl Db {
     ) -> Result<()> {
         let id = format!("usg_{}", ulid::Ulid::new());
         let now = freedas_core::paths::now_ms();
-        self.lock().execute(
-            "INSERT INTO usage (id, session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![id, session_id, provider, model, input as i64, output as i64, cache_read as i64, cache_write as i64, cost, kind, now])?;
+        self.lock()
+            .prepare_cached("INSERT INTO usage (id, session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?
+            .execute(params![id, session_id, provider, model, input as i64, output as i64, cache_read as i64, cache_write as i64, cost, kind, now])?;
         Ok(())
     }
 
     pub fn record_tool_usage(&self, session_id: &str, tool: &str, duration_ms: i64) -> Result<()> {
         let id = format!("tls_{}", ulid::Ulid::new());
         let now = freedas_core::paths::now_ms();
-        self.lock().execute(
-            "INSERT INTO tool_usage (id, session_id, tool, calls, duration_ms, created_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
-            params![id, session_id, tool, duration_ms, now])?;
+        self.lock()
+            .prepare_cached("INSERT INTO tool_usage (id, session_id, tool, calls, duration_ms, created_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)")?
+            .execute(params![id, session_id, tool, duration_ms, now])?;
         Ok(())
     }
 
@@ -1096,7 +1094,7 @@ impl Db {
         model_filter: Option<&str>,
     ) -> Result<Vec<UsageTotal>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT provider, model, COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
                     COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cost_usd),0), COUNT(*) \
              FROM usage WHERE created_at >= ?1 \
@@ -1124,12 +1122,12 @@ impl Db {
     /// using the `usage_session` index.
     pub fn session_usage_totals(&self, session_id: &str) -> Result<(i64, i64, f64)> {
         let conn = self.lock();
-        let row = conn.query_row(
-            "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) \
-             FROM usage WHERE session_id = ?1",
-            params![session_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let row = conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) \
+                 FROM usage WHERE session_id = ?1",
+            )?
+            .query_row(params![session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(row)
     }
 
@@ -1141,7 +1139,7 @@ impl Db {
         project_id: Option<&str>,
     ) -> Result<Vec<ToolUsageTotal>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT tool, COALESCE(SUM(calls),0), COALESCE(SUM(duration_ms),0) FROM tool_usage \
              WHERE created_at >= ?1 \
                AND (?2 IS NULL OR session_id IN (SELECT id FROM sessions WHERE project_id = ?2)) \
@@ -1171,8 +1169,8 @@ impl Db {
         let now = freedas_core::paths::now_ms();
         let conn = self.lock();
         self.ensure_memories_fts_schema(&conn)?;
-        conn.execute("INSERT INTO memories (id, scope, project_id, kind, text, confidence, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, scope, project_id, kind, text, confidence, now])?;
+        conn.prepare_cached("INSERT INTO memories (id, scope, project_id, kind, text, confidence, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+            .execute(params![id, scope, project_id, kind, text, confidence, now])?;
         Ok(id)
     }
 
@@ -1180,10 +1178,9 @@ impl Db {
     pub fn set_memory_created_at(&self, id: &str, created_at: i64) -> Result<bool> {
         let conn = self.lock();
         self.ensure_memories_fts_schema(&conn)?;
-        let n = conn.execute(
-            "UPDATE memories SET created_at = ?1 WHERE id = ?2",
-            params![created_at, id],
-        )?;
+        let n = conn
+            .prepare_cached("UPDATE memories SET created_at = ?1 WHERE id = ?2")?
+            .execute(params![created_at, id])?;
         Ok(n > 0)
     }
 
@@ -1196,11 +1193,11 @@ impl Db {
     ) -> Result<Vec<(String, String, String)>> {
         let conn = self.lock();
         let mut stmt = match project_id {
-            Some(_pid) => conn.prepare(
+            Some(_pid) => conn.prepare_cached(
                 "SELECT id, kind, text FROM memories WHERE project_id = ?1 OR scope = 'user' \
                  ORDER BY confidence DESC, created_at DESC LIMIT ?2",
             )?,
-            None => conn.prepare(
+            None => conn.prepare_cached(
                 "SELECT id, kind, text FROM memories ORDER BY confidence DESC, created_at DESC LIMIT ?1",
             )?,
         };
@@ -1222,11 +1219,11 @@ impl Db {
     pub fn recall_memory(&self, project_id: Option<&str>, limit: usize) -> Result<Vec<String>> {
         let conn = self.lock();
         let rows = if let Some(pid) = project_id {
-            let mut stmt = conn.prepare("SELECT text FROM memories WHERE project_id = ?1 OR scope = 'user' ORDER BY confidence DESC, created_at DESC LIMIT ?2")?;
+            let mut stmt = conn.prepare_cached("SELECT text FROM memories WHERE project_id = ?1 OR scope = 'user' ORDER BY confidence DESC, created_at DESC LIMIT ?2")?;
             stmt.query_map(params![pid, limit_i64(limit)], |r| r.get::<_, String>(0))?
                 .collect::<std::result::Result<Vec<_>, SqlError>>()?
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT text FROM memories ORDER BY confidence DESC, created_at DESC LIMIT ?1",
             )?;
             stmt.query_map(params![limit_i64(limit)], |r| r.get::<_, String>(0))?
@@ -1246,6 +1243,24 @@ impl Db {
         self.recall_memory_fts_with(project_id, query, limit, true)
     }
 
+    fn build_fts_query(query: &str) -> String {
+        let mut out = String::new();
+        for (idx, tok) in query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.len() > 2)
+            .take(8)
+            .enumerate()
+        {
+            if idx > 0 {
+                out.push_str(" OR ");
+            }
+            out.push('"');
+            out.push_str(tok);
+            out.push('"');
+        }
+        out
+    }
+
     /// Relevance-ranked recall. With `fallback` the most confident records
     /// stand in when the query matches nothing; a search wants the strict
     /// answer, because records that do not match are not results.
@@ -1260,45 +1275,38 @@ impl Db {
             return Ok(Vec::new());
         }
         let conn = self.lock();
-        let has_memories: bool =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)", [], |r| {
-                r.get(0)
-            })?;
+        let has_memories: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)")?
+            .query_row([], |r| r.get(0))?;
         if !has_memories {
             return Ok(Vec::new());
         }
         self.ensure_memories_fts_schema(&conn)?;
-        let (scope_clause, limit_param) = match project_id {
-            Some(_) => ("AND (m.project_id = ?2 OR m.scope = 'user')", "?3"),
-            None => ("", "?2"),
-        };
-        let tokens: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| t.len() > 2)
-            .take(8)
-            .map(|t| {
-                let esc = t.replace('"', "");
-                ["\"", &esc, "\""].concat()
-            })
-            .collect();
-        let fts = tokens.join(" OR ");
+        let lim = limit_i64(limit);
+        let map = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+        let fts = Self::build_fts_query(query);
         if !fts.is_empty() {
-            let sql = format!(
-                "SELECT m.kind, m.text FROM memories m \
-                 JOIN memories_fts f ON f.rowid = m.rowid \
-                 WHERE memories_fts MATCH ?1 {scope_clause} \
-                 ORDER BY bm25(memories_fts) - m.confidence * 2.0 \
-                   - MAX(0.0, 1.0 - (strftime('%s', 'now') * 1000.0 - m.created_at) / 2592000000.0) \
-                 LIMIT {limit_param}"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let lim = limit_i64(limit);
-            let map = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
             let rows = match project_id {
-                Some(pid) => stmt
+                Some(pid) => conn
+                    .prepare_cached(
+                        "SELECT m.kind, m.text FROM memories m \
+                         JOIN memories_fts f ON f.rowid = m.rowid \
+                         WHERE memories_fts MATCH ?1 AND (m.project_id = ?2 OR m.scope = 'user') \
+                         ORDER BY bm25(memories_fts) - m.confidence * 2.0 \
+                           - MAX(0.0, 1.0 - (strftime('%s', 'now') * 1000.0 - m.created_at) / 2592000000.0) \
+                         LIMIT ?3",
+                    )?
                     .query_map(params![fts, pid, lim], map)?
                     .collect::<std::result::Result<Vec<_>, SqlError>>()?,
-                None => stmt
+                None => conn
+                    .prepare_cached(
+                        "SELECT m.kind, m.text FROM memories m \
+                         JOIN memories_fts f ON f.rowid = m.rowid \
+                         WHERE memories_fts MATCH ?1 \
+                         ORDER BY bm25(memories_fts) - m.confidence * 2.0 \
+                           - MAX(0.0, 1.0 - (strftime('%s', 'now') * 1000.0 - m.created_at) / 2592000000.0) \
+                         LIMIT ?2",
+                    )?
                     .query_map(params![fts, lim], map)?
                     .collect::<std::result::Result<Vec<_>, SqlError>>()?,
             };
@@ -1310,10 +1318,8 @@ impl Db {
             }
         }
         // Fallback: most confident recent records.
-        let lim = limit_i64(limit);
-        let map = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
         let rows = if let Some(pid) = project_id {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT kind, text FROM memories m \
                  WHERE m.project_id = ?1 OR m.scope = 'user' \
                  ORDER BY confidence DESC, created_at DESC LIMIT ?2",
@@ -1321,7 +1327,7 @@ impl Db {
             stmt.query_map(params![pid, lim], map)?
                 .collect::<std::result::Result<Vec<_>, SqlError>>()?
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT kind, text FROM memories m \
                  ORDER BY confidence DESC, created_at DESC LIMIT ?1",
             )?;
@@ -1334,8 +1340,8 @@ impl Db {
     /// Top user-scope records for the standing profile block.
     pub fn memory_profile(&self, limit: usize) -> Result<Vec<(String, String)>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT kind, text FROM memories WHERE scope = 'user'              ORDER BY confidence DESC, created_at DESC LIMIT ?1",
+        let mut stmt = conn.prepare_cached(
+            "SELECT kind, text FROM memories WHERE scope = 'user' ORDER BY confidence DESC, created_at DESC LIMIT ?1",
         )?;
         let rows = stmt
             .query_map(params![limit_i64(limit)], |r| {
@@ -1348,7 +1354,7 @@ impl Db {
     /// (scope, kind, text, confidence, project_id) for one memory row.
     pub fn get_memory(&self, id: &str) -> Result<Option<MemoryRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT scope, kind, text, confidence, project_id FROM memories WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], |r| {
@@ -1402,12 +1408,13 @@ impl Db {
 
     /// A forgotten text is permanently suppressed from distill/import.
     pub fn memory_tombstoned(&self, text: &str) -> bool {
-        self.lock()
-            .query_row(
-                "SELECT 1 FROM memory_tombstones WHERE text_hash = ?1",
-                params![Self::memory_hash(text)],
-                |_| Ok(true),
-            )
+        let conn = self.lock();
+        let Ok(mut stmt) =
+            conn.prepare_cached("SELECT 1 FROM memory_tombstones WHERE text_hash = ?1")
+        else {
+            return false;
+        };
+        stmt.query_row(params![Self::memory_hash(text)], |_| Ok(true))
             .optional()
             .ok()
             .flatten()
@@ -1418,25 +1425,29 @@ impl Db {
     /// Forgetting does not scrub existing transcripts or exports.
     pub fn delete_memory(&self, id: &str) -> Result<bool> {
         let conn = self.lock();
-        let has_memories: bool =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)", [], |r| {
-                r.get(0)
-            })?;
+        let has_memories: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)")?
+            .query_row([], |r| r.get(0))?;
         if !has_memories {
             return Ok(false);
         }
         self.ensure_memories_fts_schema(&conn)?;
-        if let Ok(text) = conn.query_row(
-            "SELECT text FROM memories WHERE id = ?1",
-            params![id],
-            |r| r.get::<_, String>(0),
-        ) {
-            conn.execute(
+        if let Ok(text) = conn
+            .prepare_cached("SELECT text FROM memories WHERE id = ?1")?
+            .query_row(params![id], |r| r.get::<_, String>(0))
+        {
+            conn.prepare_cached(
                 "INSERT OR IGNORE INTO memory_tombstones (text_hash, created_at) VALUES (?1, ?2)",
-                params![Self::memory_hash(&text), freedas_core::paths::now_ms()],
-            )?;
+            )?
+            .execute(params![
+                Self::memory_hash(&text),
+                freedas_core::paths::now_ms()
+            ])?;
         }
-        Ok(conn.execute("DELETE FROM memories WHERE id = ?1", params![id])? > 0)
+        Ok(conn
+            .prepare_cached("DELETE FROM memories WHERE id = ?1")?
+            .execute(params![id])?
+            > 0)
     }
 
     pub fn export_memory(&self) -> Result<String> {
@@ -3030,6 +3041,51 @@ mod tests {
         let done = rx.recv_timeout(std::time::Duration::from_secs(5));
         assert!(done.is_ok(), "delete_session hung");
         assert!(done.unwrap().unwrap());
+    }
+
+    #[test]
+    fn file_backed_db_move_and_delete_use_own_data_dir_for_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("custom_data");
+        let db = Db::open(&data_dir.join("freedas.db")).unwrap();
+
+        let p1_dir = dir.path().join("proj_a");
+        let p2_dir = dir.path().join("proj_b");
+        std::fs::create_dir_all(&p1_dir).unwrap();
+        std::fs::create_dir_all(&p2_dir).unwrap();
+        let pid1 = db.ensure_project(&p1_dir).unwrap();
+        let pid2 = db.ensure_project(&p2_dir).unwrap();
+
+        let snap1 = data_dir.join("snapshots").join(&pid1);
+        std::fs::create_dir_all(snap1.join("repo.git")).unwrap();
+        std::fs::write(snap1.join("repo.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(snap1.join("index"), "idx").unwrap();
+
+        let sid = db.create_session(&pid1, "build", "move me", None).unwrap();
+        assert!(db.move_session(&sid, &pid2).unwrap());
+        let snap2 = data_dir.join("snapshots").join(&pid2);
+        assert!(snap2.join("repo.git/HEAD").is_file());
+        assert!(snap2.join("index").is_file());
+
+        assert!(db.delete_session(&sid).unwrap());
+        assert!(
+            !snap2.exists(),
+            "empty destination snapshot directory should be pruned on delete"
+        );
+    }
+
+    #[test]
+    fn build_fts_query_formats_alnum_tokens_with_cap() {
+        assert_eq!(Db::build_fts_query("  !! "), "");
+        assert_eq!(Db::build_fts_query("a bb"), "");
+        assert_eq!(
+            Db::build_fts_query("pnpm/installs \"cargo\" x1 y"),
+            "\"pnpm\" OR \"installs\" OR \"cargo\""
+        );
+        let many = "one two three four five six seven eight nine ten";
+        let q = Db::build_fts_query(many);
+        assert_eq!(q.matches(" OR ").count(), 7);
+        assert!(!q.contains("nine"));
     }
 
     #[test]
