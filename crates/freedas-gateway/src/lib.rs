@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -25,8 +25,21 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_UPSTREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UPSTREAM_ERROR_BYTES: usize = 1024 * 1024;
+
 type ApiError = (StatusCode, Json<Value>);
 type ApiResult<T = Json<Value>> = Result<T, ApiError>;
+
+fn build_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .timeout(UPSTREAM_REQUEST_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 /// Upstream credential per provider. The inbound workspace token is never
 /// forwarded upstream.
@@ -42,7 +55,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(upstream: String, pool: Option<PgPool>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_client(),
             upstream: upstream.trim_end_matches('/').to_string(),
             pool,
             keys: Arc::new(BTreeMap::new()),
@@ -301,6 +314,59 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> ApiResult 
     Ok(Json(json!({ "object": "list", "data": data })))
 }
 
+fn parse_model_request(body: &[u8]) -> Result<(Value, String), ApiError> {
+    let request: Value =
+        serde_json::from_slice(body).map_err(|_| bad_request("request body must be JSON"))?;
+    if !request.is_object() {
+        return Err(bad_request("request body must be a JSON object"));
+    }
+    let model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if model.is_empty() {
+        return Err(bad_request("model is required"));
+    }
+    Ok((request, model))
+}
+
+async fn read_upstream_bytes(
+    mut upstream: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ApiError> {
+    if let Some(len) = upstream.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(gateway_error("upstream response exceeds size limit"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = upstream
+        .chunk()
+        .await
+        .map_err(|_| gateway_error("upstream request failed"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(gateway_error("upstream response exceeds size limit"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn finish_upstream_error(
+    mut guard: ReservationGuard,
+    status: StatusCode,
+    content_type: Option<axum::http::HeaderValue>,
+    upstream: reqwest::Response,
+) -> Response {
+    let bytes = read_upstream_bytes(upstream, MAX_UPSTREAM_ERROR_BYTES)
+        .await
+        .unwrap_or_default();
+    guard.release_now().await;
+    raw_response(status, content_type, Body::from(bytes), None)
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -308,19 +374,7 @@ async fn chat_completions(
 ) -> ApiResult<Response> {
     let auth = authenticate(&state, &headers).await?;
     ensure_model_access(&auth, &headers)?;
-    let mut request: Value =
-        serde_json::from_slice(&body).map_err(|_| bad_request("request body must be JSON"))?;
-    if !request.is_object() {
-        return Err(bad_request("request body must be a JSON object"));
-    }
-    let requested = request
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if requested.is_empty() {
-        return Err(bad_request("model is required"));
-    }
+    let (mut request, requested) = parse_model_request(&body)?;
     let stream = request
         .get("stream")
         .and_then(Value::as_bool)
@@ -398,12 +452,15 @@ async fn chat_completions(
         }
     }
     let estimated_cost = estimate_cost(&info, input_tokens, request_max_tokens(&request));
-    let reservation = reserve_for(&state, &auth, estimated_cost).await?;
+    let mut reservation = ReservationGuard::new(
+        state.pool.clone(),
+        reserve_for(&state, &auth, estimated_cost).await?,
+    );
     let forward_body = serde_json::to_vec(&request).map_err(|_| bad_request("invalid body"))?;
     let upstream = match send(&state, &info.provider, forward_body, "/chat/completions").await {
         Ok(upstream) => upstream,
         Err(e) => {
-            release_reservation(state.pool.as_ref(), reservation).await;
+            reservation.release_now().await;
             return Err(e);
         }
     };
@@ -412,22 +469,19 @@ async fn chat_completions(
     let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
 
     if !status.is_success() {
-        let bytes = upstream.bytes().await.unwrap_or_default();
-        release_reservation(state.pool.as_ref(), reservation).await;
-        return Ok(raw_response(status, content_type, Body::from(bytes), None));
+        return Ok(finish_upstream_error(reservation, status, content_type, upstream).await);
     }
 
-    let meter = meter_for(
-        &state,
-        &auth,
-        session,
-        Pricing::Model(info),
-        &concrete,
-        input_tokens,
-        reservation,
-    );
-
     if stream {
+        let meter = meter_for(
+            &state,
+            &auth,
+            session,
+            Pricing::Model(info),
+            &concrete,
+            input_tokens,
+            reservation.take(),
+        );
         let body = match meter {
             Some(meter) => metered_body(upstream, meter),
             None => Body::from_stream(upstream.bytes_stream()),
@@ -435,11 +489,22 @@ async fn chat_completions(
         return Ok(raw_response(status, content_type, body, routed.as_deref()));
     }
 
-    let bytes = upstream
-        .bytes()
-        .await
-        .map_err(|_| gateway_error("upstream request failed"))?;
-    if let Some(meter) = meter {
+    let bytes = match read_upstream_bytes(upstream, MAX_UPSTREAM_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            reservation.release_now().await;
+            return Err(e);
+        }
+    };
+    if let Some(meter) = meter_for(
+        &state,
+        &auth,
+        session,
+        Pricing::Model(info),
+        &concrete,
+        input_tokens,
+        reservation.take(),
+    ) {
         let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
         let usage = usage_from_body(&value, meter.estimated_input);
         record_meter(meter, usage).await;
@@ -478,19 +543,7 @@ async fn embeddings(
     let auth = authenticate(&state, &headers).await?;
     ensure_model_access(&auth, &headers)?;
 
-    let request: Value =
-        serde_json::from_slice(&body).map_err(|_| bad_request("request body must be JSON"))?;
-    if !request.is_object() {
-        return Err(bad_request("request body must be a JSON object"));
-    }
-    let model = request
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if model.is_empty() {
-        return Err(bad_request("model is required"));
-    }
+    let (request, model) = parse_model_request(&body)?;
     // Embeddings is priced from a fixed table, so it cannot meter arbitrary
     // model names the way catalog-priced chat can; only known models pass.
     if embedding_price(&model).is_none() {
@@ -504,12 +557,15 @@ async fn embeddings(
     }
     let input_tokens = estimate_embedding_tokens(&request);
     let estimated_cost = embedding_cost(&model, input_tokens);
-    let reservation = reserve_for(&state, &auth, estimated_cost).await?;
+    let mut reservation = ReservationGuard::new(
+        state.pool.clone(),
+        reserve_for(&state, &auth, estimated_cost).await?,
+    );
     let forward_body = serde_json::to_vec(&request).map_err(|_| bad_request("invalid body"))?;
     let upstream = match send(&state, &provider, forward_body, "/embeddings").await {
         Ok(upstream) => upstream,
         Err(e) => {
-            release_reservation(state.pool.as_ref(), reservation).await;
+            reservation.release_now().await;
             return Err(e);
         }
     };
@@ -518,15 +574,16 @@ async fn embeddings(
     let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
 
     if !status.is_success() {
-        let bytes = upstream.bytes().await.unwrap_or_default();
-        release_reservation(state.pool.as_ref(), reservation).await;
-        return Ok(raw_response(status, content_type, Body::from(bytes), None));
+        return Ok(finish_upstream_error(reservation, status, content_type, upstream).await);
     }
 
-    let bytes = upstream
-        .bytes()
-        .await
-        .map_err(|_| gateway_error("upstream request failed"))?;
+    let bytes = match read_upstream_bytes(upstream, MAX_UPSTREAM_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            reservation.release_now().await;
+            return Err(e);
+        }
+    };
     if let Some(meter) = meter_for(
         &state,
         &auth,
@@ -534,7 +591,7 @@ async fn embeddings(
         Pricing::Embedding(model.clone()),
         &model,
         input_tokens,
-        reservation,
+        reservation.take(),
     ) {
         let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
         let usage = parse_usage(&value).unwrap_or(Usage {
@@ -667,9 +724,35 @@ pub fn estimate_input_tokens(request: &Value) -> u64 {
     }
     chars += content_chars(request.get("system"));
     if let Some(tools) = request.get("tools") {
-        chars += tools.to_string().chars().count();
+        chars += json_char_count(tools, 0);
     }
     (chars / 4).max(1) as u64
+}
+
+fn json_char_count(value: &Value, depth: u8) -> usize {
+    if depth >= 32 {
+        return 2;
+    }
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 6,
+        Value::String(s) => s.chars().count() + 2,
+        Value::Array(items) => {
+            items
+                .iter()
+                .map(|item| json_char_count(item, depth + 1) + 1)
+                .sum::<usize>()
+                + 2
+        }
+        Value::Object(map) => {
+            map.iter()
+                .map(|(k, v)| k.chars().count() + json_char_count(v, depth + 1) + 4)
+                .sum::<usize>()
+                + 2
+        }
+    }
 }
 
 fn estimate_embedding_tokens(request: &Value) -> u64 {
@@ -859,9 +942,21 @@ struct SseTap {
 impl SseTap {
     fn observe(&mut self, chunk: &[u8]) {
         self.buffer.extend_from_slice(chunk);
-        while let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=pos).collect();
-            self.observe_line(&line);
+        let mut start = 0usize;
+        while let Some(rel) = self.buffer[start..].iter().position(|b| *b == b'\n') {
+            let end = start + rel;
+            let line = &self.buffer[start..end];
+            // Decode & parse without shifting `self.buffer` per line.
+            if let Ok(text) = std::str::from_utf8(line) {
+                Self::observe_str(&mut self.usage, &mut self.output_chars, text);
+            } else {
+                let text = String::from_utf8_lossy(line);
+                Self::observe_str(&mut self.usage, &mut self.output_chars, &text);
+            }
+            start = end + 1;
+        }
+        if start > 0 {
+            self.buffer.drain(..start);
         }
         // Never retain more than one unterminated line.
         if self.buffer.len() > 1 << 20 {
@@ -870,8 +965,7 @@ impl SseTap {
         }
     }
 
-    fn observe_line(&mut self, line: &[u8]) {
-        let text = String::from_utf8_lossy(line);
+    fn observe_str(usage: &mut Option<Usage>, output_chars: &mut usize, text: &str) {
         let Some(data) = text.trim_end().strip_prefix("data:") else {
             return;
         };
@@ -882,10 +976,10 @@ impl SseTap {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return;
         };
-        if let Some(usage) = parse_usage(&value) {
-            self.usage = Some(usage);
+        if let Some(parsed) = parse_usage(&value) {
+            *usage = Some(parsed);
         }
-        self.output_chars += delta_content_chars(&value);
+        *output_chars += delta_content_chars(&value);
     }
 
     fn usage(&self, estimated_input: u64) -> Usage {
@@ -1077,6 +1171,38 @@ async fn record_usage(
             .await?;
     }
     Ok(())
+}
+
+struct ReservationGuard {
+    pool: Option<PgPool>,
+    reservation: Option<Reservation>,
+}
+
+impl ReservationGuard {
+    fn new(pool: Option<PgPool>, reservation: Option<Reservation>) -> Self {
+        Self { pool, reservation }
+    }
+
+    fn take(&mut self) -> Option<Reservation> {
+        self.reservation.take()
+    }
+
+    async fn release_now(&mut self) {
+        let pool = self.pool.as_ref();
+        release_reservation(pool, self.reservation.take()).await;
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(reservation)) = (self.pool.take(), self.reservation.take())
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                release_reservation(Some(&pool), Some(reservation)).await;
+            });
+        }
+    }
 }
 
 async fn release_reservation(pool: Option<&PgPool>, reservation: Option<Reservation>) {
@@ -2080,5 +2206,70 @@ mod tests {
         assert_eq!(large, 0.13);
         assert_eq!(ada, 0.10);
         assert_eq!(embedding_cost("no-such-model", 1_000_000), 0.0);
+    }
+
+    #[tokio::test]
+    async fn oversized_upstream_response_fails_with_bad_gateway_instead_of_oom() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![
+                b'a';
+                MAX_UPSTREAM_BODY_BYTES
+                    + 1
+            ]))
+            .mount(&server)
+            .await;
+
+        let resp = app_with_upstream(format!("{}/v1", server.uri()))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", "Bearer sk-test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"openai/gpt-4o-mini","messages":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+        Mock::given(method("GET"))
+            .and(path("/chunk-limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'b'; 128]))
+            .mount(&server)
+            .await;
+        let small = reqwest::get(format!("{}/chunk-limit", server.uri()))
+            .await
+            .unwrap();
+        let (status, _) = read_upstream_bytes(small, 64).await.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn parse_model_request_rejects_non_objects_and_missing_model() {
+        assert!(parse_model_request(b"[]").is_err());
+        assert!(parse_model_request(b"{\"messages\":[]}").is_err());
+        let (_, model) =
+            parse_model_request(br#"{"model":"openai/gpt-4o-mini","messages":[]}"#).unwrap();
+        assert_eq!(model, "openai/gpt-4o-mini");
+    }
+
+    #[test]
+    fn sse_tap_handles_multi_line_chunks_and_caps_unterminated_lines() {
+        let mut tap = SseTap::default();
+        tap.observe(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ab\"}}]}\n\
+              data: {\"choices\":[{\"delta\":{\"content\":\"cd\"}}]}\n\
+              data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n",
+        );
+        assert_eq!(tap.usage(1).output_tokens, 2);
+        assert_eq!(tap.output_chars, 4);
+
+        tap.observe(&vec![b'x'; (1 << 20) + 128]);
+        assert!(tap.buffer.len() <= 4096);
     }
 }
