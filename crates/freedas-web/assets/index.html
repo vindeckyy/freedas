@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-DLeRW3VIWVXkMj9vr8SEiCpRkxyaki4AVaL0KbbZdTg='; script-src 'self' 'sha256-WVaj04cpa3JiOARg8XUE9TNndxIAtHbnR44JVRpTxs8='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-DLeRW3VIWVXkMj9vr8SEiCpRkxyaki4AVaL0KbbZdTg='; script-src 'self' 'sha256-cyUdML9SSQ7LG7RN6BSLLdatufSWmPoH7KPKn4zvCBU='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -3394,6 +3394,69 @@ async function sendPrompt(event) {
   await submitPrompt(text);
 }
 
+async function handleLocalSlashCommand(slash, text, isRunning) {
+  switch (slash.name) {
+    case "stop":
+      $("prompt").value = "";
+      if (isRunning) await stopRun();
+      else banner("note", "No active run to stop.");
+      return true;
+    case "diff":
+      $("prompt").value = "";
+      await loadDiff();
+      return true;
+    case "model":
+    case "models":
+      handleModelCommand(text, isRunning);
+      return true;
+    case "fork":
+      $("prompt").value = "";
+      await forkSession(state.current, slash.args || undefined);
+      return true;
+    case "rename":
+    case "title":
+      $("prompt").value = "";
+      if (slash.args) await renameSession(state.current, slash.args);
+      else openRenameDialog();
+      return true;
+    case "export":
+      $("prompt").value = "";
+      await handleExportCommand(slash.args);
+      return true;
+    case "undo":
+    case "redo":
+    case "compact":
+    case "summarize":
+    case "delete":
+    case "new":
+    case "clear":
+    case "plan":
+    case "default":
+      if (isRunning) {
+        banner("note", "Wait for or stop the active run before running /" + slash.name + ".");
+        return true;
+      }
+      $("prompt").value = "";
+      if (slash.name === "plan" || slash.name === "default") {
+        setSessionMode(state.current, slash.name);
+        banner("note", slash.name === "plan" ? "Switched to Plan mode." : "Switched to Default mode.");
+      } else if (slash.name === "undo") {
+        await revertLastTurn();
+      } else if (slash.name === "redo") {
+        await redoLastTurn();
+      } else if (slash.name === "new" || slash.name === "clear") {
+        openNewDialog();
+      } else if (slash.name === "compact" || slash.name === "summarize") {
+        await compactSession(state.current, slash.args);
+      } else if (slash.name === "delete") {
+        await deleteSession(slash.args || state.current);
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
 async function submitPrompt(text) {
   state.lastPrompt = text;
   if (!state.current) {
@@ -3406,44 +3469,12 @@ async function submitPrompt(text) {
     media_type: img.media_type,
     data_base64: img.data_base64,
   }));
+  const isRunning = state.sessionStatus === "running";
+  if (slash && await handleLocalSlashCommand(slash, text, isRunning)) {
+    return;
+  }
   // Active runs accept mid-turn steering from the same composer.
-  if (state.sessionStatus === "running") {
-    if (slash) {
-      if (slash.name === "stop") {
-        $("prompt").value = "";
-        await stopRun();
-        return;
-      }
-      if (slash.name === "diff") {
-        $("prompt").value = "";
-        await loadDiff();
-        return;
-      }
-      if (slash.name === "model" || slash.name === "models") {
-        handleModelCommand(text, true);
-        return;
-      }
-      if (slash.name === "fork") {
-        $("prompt").value = "";
-        await forkSession(state.current, slash.args || undefined);
-        return;
-      }
-      if (slash.name === "rename") {
-        $("prompt").value = "";
-        if (slash.args) await renameSession(state.current, slash.args);
-        else openRenameDialog();
-        return;
-      }
-      if (slash.name === "export") {
-        $("prompt").value = "";
-        await handleExportCommand(slash.args);
-        return;
-      }
-      if (["undo", "redo", "compact", "summarize", "delete", "new", "plan", "default"].includes(slash.name)) {
-        banner("note", "Wait for or stop the active run before running /" + slash.name + ".");
-        return;
-      }
-    }
+  if (isRunning) {
     $("send").disabled = true;
     try {
       await api(`/session/${state.current}/steer`, {
@@ -3464,71 +3495,6 @@ async function submitPrompt(text) {
       }
     }
     return;
-  }
-  // Handle workspace-local slash actions before hitting custom /command.
-  if (slash) {
-    if (slash.name === "plan") {
-      $("prompt").value = "";
-      setSessionMode(state.current, "plan");
-      banner("note", "Switched to Plan mode.");
-      return;
-    }
-    if (slash.name === "default") {
-      $("prompt").value = "";
-      setSessionMode(state.current, "default");
-      banner("note", "Switched to Default mode.");
-      return;
-    }
-    if (slash.name === "diff") {
-      $("prompt").value = "";
-      await loadDiff();
-      return;
-    }
-    if (slash.name === "undo") {
-      $("prompt").value = "";
-      await revertLastTurn();
-      return;
-    }
-    if (slash.name === "redo") {
-      $("prompt").value = "";
-      await redoLastTurn();
-      return;
-    }
-    if (slash.name === "new") {
-      $("prompt").value = "";
-      openNewDialog();
-      return;
-    }
-    if (slash.name === "compact" || slash.name === "summarize") {
-      $("prompt").value = "";
-      await compactSession(state.current, slash.args);
-      return;
-    }
-    if (slash.name === "fork") {
-      $("prompt").value = "";
-      await forkSession(state.current, slash.args || undefined);
-      return;
-    }
-    if (slash.name === "rename") {
-      $("prompt").value = "";
-      if (slash.args) await renameSession(state.current, slash.args);
-      else openRenameDialog();
-      return;
-    }
-    if (slash.name === "delete") {
-      $("prompt").value = "";
-      await deleteSession(slash.args || state.current);
-      return;
-    }
-    if (slash.name === "export") {
-      $("prompt").value = "";
-      await handleExportCommand(slash.args);
-      return;
-    }
-    if (slash.name === "model" || slash.name === "models") {
-      handleModelCommand(text, false);
-      return;
-    }
   }
   const activeSession = state.current;
   delete state.pendingPlanBySession[activeSession];
@@ -4459,9 +4425,11 @@ const BUILTIN_SLASH_HINTS = [
   { name: "compact", desc: "summarize older turns", arg: "[focus]" },
   { name: "fork", desc: "fork current session", arg: "" },
   { name: "rename", desc: "rename current session", arg: "<title>" },
+  { name: "title", desc: "rename current session", arg: "<title>" },
   { name: "export", desc: "export markdown or json", arg: "[md|json]" },
   { name: "delete", desc: "delete current session", arg: "" },
   { name: "new", desc: "start a new session", arg: "" },
+  { name: "clear", desc: "start a new session", arg: "" },
   { name: "plan", desc: "switch to Plan mode", arg: "" },
   { name: "default", desc: "switch to Default mode", arg: "" },
   { name: "model", desc: "switch model", arg: "<provider/model>" },
@@ -4777,13 +4745,15 @@ if ($("plan-stay")) {
 }
 $("prompt").addEventListener("keydown", (e) => {
   if (!$("slash-hints").hidden && slashMatches.length) {
-    if (e.key === "ArrowDown") {
+    const ctrlOnly = e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
+    const keyLower = String(e.key || "").toLowerCase();
+    if (e.key === "ArrowDown" || (ctrlOnly && keyLower === "n")) {
       e.preventDefault();
       slashActiveIndex = (slashActiveIndex + 1) % slashMatches.length;
       updateSlashHintSelection();
       return;
     }
-    if (e.key === "ArrowUp") {
+    if (e.key === "ArrowUp" || (ctrlOnly && keyLower === "p")) {
       e.preventDefault();
       slashActiveIndex = slashActiveIndex <= 0 ? slashMatches.length - 1 : slashActiveIndex - 1;
       updateSlashHintSelection();

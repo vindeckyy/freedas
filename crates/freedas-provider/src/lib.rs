@@ -3511,6 +3511,13 @@ pub(crate) mod test_env {
     use std::sync::Mutex;
 
     pub(crate) static LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) const PROVIDER_BASE_VARS: &[&str] = &[
+        "ANTHROPIC_BASE_URL",
+        "GEMINI_BASE_URL",
+        "OPENAI_BASE_URL",
+        "OPENAI_CODEX_BASE_URL",
+        "FREEDAS_OPENAI_WIRE_API",
+    ];
 
     pub(crate) struct EnvGuard(Vec<(&'static str, Option<String>)>);
 
@@ -4445,6 +4452,10 @@ mod tests {
 
     #[test]
     fn every_builtin_catalog_and_core_provider_dispatches_without_missing_provider() {
+        let _lock = crate::test_env::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_env::EnvGuard::clear(crate::test_env::PROVIDER_BASE_VARS);
         let mut providers_seen = std::collections::BTreeSet::new();
         for m in freedas_catalog::builtin() {
             providers_seen.insert(m.provider.as_ref());
@@ -4562,15 +4573,27 @@ mod tests {
 
     #[tokio::test]
     async fn missing_key_and_401_errors_include_env_and_login_remediation() {
-        for (provider_id, expected_env) in [
-            ("anthropic", "ANTHROPIC_API_KEY"),
-            ("google", "GEMINI_API_KEY"),
-            ("openai", "OPENAI_API_KEY"),
-            ("openrouter", "OPENROUTER_API_KEY"),
-            ("opencode-zen", "OPENCODE_API_KEY"),
-        ] {
-            let p =
-                provider_for_config(provider_id, None, "http://127.0.0.1:8081/v1", None).unwrap();
+        let providers: Vec<_> = {
+            let _lock = crate::test_env::LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _env = crate::test_env::EnvGuard::clear(crate::test_env::PROVIDER_BASE_VARS);
+            [
+                ("anthropic", "ANTHROPIC_API_KEY"),
+                ("google", "GEMINI_API_KEY"),
+                ("openai", "OPENAI_API_KEY"),
+                ("openrouter", "OPENROUTER_API_KEY"),
+                ("opencode-zen", "OPENCODE_API_KEY"),
+            ]
+            .into_iter()
+            .map(|(provider_id, expected_env)| {
+                let p = provider_for_config(provider_id, None, "http://127.0.0.1:8081/v1", None)
+                    .unwrap();
+                (provider_id, expected_env, p)
+            })
+            .collect()
+        };
+        for (provider_id, expected_env, p) in providers {
             let err = match p
                 .stream(request(provider_id, "m"), CancellationToken::new())
                 .await

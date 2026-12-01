@@ -692,6 +692,10 @@ function runSpa() {
   assert(hintsEl.children[1].getAttribute("aria-selected") === "true", "expected second option selected");
   promptEl.dispatchEvent("keydown", { key: "ArrowUp", preventDefault() {} });
   assert(promptEl.getAttribute("aria-activedescendant") === "slash-hint-0", "expected ArrowUp to return to top");
+  promptEl.dispatchEvent("keydown", { key: "n", ctrlKey: true, preventDefault() {} });
+  assert(promptEl.getAttribute("aria-activedescendant") === "slash-hint-1", "expected Ctrl+N to move activedescendant");
+  promptEl.dispatchEvent("keydown", { key: "p", ctrlKey: true, preventDefault() {} });
+  assert(promptEl.getAttribute("aria-activedescendant") === "slash-hint-0", "expected Ctrl+P to return to top");
   promptEl.dispatchEvent("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault() {} });
   assert(promptEl.value === "/model ", "expected Enter to complete '/model ', got " + promptEl.value);
   assert(hintsEl.hidden === true, "expected slash-hints hidden after Enter completion");
@@ -1583,6 +1587,44 @@ function runSpa() {
   const scopeSelect = element("page").querySelector("#mcp-scope");
   assert(Boolean(scopeSelect), "expected #mcp-scope selector on the MCP add form");
   assert(collectAllText(scopeSelect).includes("global") && collectAllText(scopeSelect).includes("project"), "expected project and global scope options");
+
+  // 37. Shared local slash dispatcher supports /title, /clear, and idle /stop without spurious /command or /steer.
+  promptEl.value = "/tit";
+  promptEl.dispatchEvent("input", {});
+  assert(hintsEl.hidden === false && collectAllText(hintsEl).includes("/title"), "expected /title autocomplete hint");
+  promptEl.value = "/cl";
+  promptEl.dispatchEvent("input", {});
+  assert(hintsEl.hidden === false && collectAllText(hintsEl).includes("/clear"), "expected /clear autocomplete hint");
+  promptEl.value = "";
+  promptEl.dispatchEvent("input", {});
+
+  const slashCalls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    const method = options.method || "GET";
+    slashCalls.push({ u, method, body: options.body });
+    if (u === "/session") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => [{ id: "ses_1", title: "Updated Title", agent: "build", status: "idle" }] };
+    }
+    return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({}) };
+  };
+  reloaded.state.current = "ses_1";
+  reloaded.state.sessions = [{ id: "ses_1", title: "One", agent: "build", status: "idle" }];
+  reloaded.setStatus("idle");
+  await reloaded.submitPrompt("/title Updated Title");
+  assert(slashCalls.some((c) => c.u === "/session/ses_1" && c.method === "PATCH" && JSON.parse(c.body).title === "Updated Title"), "expected /title to PATCH session title");
+  element("new-dialog").close();
+  await reloaded.submitPrompt("/clear");
+  assert(element("new-dialog").open === true, "expected /clear to open #new-dialog");
+  element("new-dialog").close();
+  await reloaded.submitPrompt("/stop");
+  assert(collectAllText(element("banners")).includes("No active run to stop."), "expected idle /stop note banner");
+  assert(!slashCalls.some((c) => c.u.includes("/command")), "local /title, /clear, and idle /stop must not hit /command");
+  reloaded.setStatus("running");
+  await reloaded.submitPrompt("/clear");
+  assert(!slashCalls.some((c) => c.u.includes("/steer")), "running /clear must not steer");
+  assert(collectAllText(element("banners")).includes("Wait for or stop the active run before running /clear."), "expected busy guard for /clear while running");
+  reloaded.setStatus("idle");
 
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
   else delete globalThis.navigator;
