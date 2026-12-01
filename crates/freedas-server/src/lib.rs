@@ -471,24 +471,56 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// True when `host` names a literal loopback interface address (`127.0.0.1`,
+/// `::1`, or case-insensitive `localhost`).
 fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.trim_start_matches('[').trim_end_matches(']'),
-        "127.0.0.1" | "localhost" | "::1"
-    )
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare == "127.0.0.1" || bare == "::1" || bare.eq_ignore_ascii_case("localhost")
+}
+
+/// Extract the hostname from an HTTP `Host` header (`host`, `host:port`,
+/// `[::1]`, or `[::1]:port`), rejecting malformed syntax or non-`u16` ports.
+fn parse_host_header(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        if let Some(port) = tail.strip_prefix(':') {
+            port.parse::<u16>().ok()?;
+        } else if !tail.is_empty() {
+            return None;
+        }
+        return Some(addr);
+    }
+    if raw == "::1" {
+        return Some(raw);
+    }
+    if let Some((host, port)) = raw.split_once(':') {
+        if host.contains(':') || port.parse::<u16>().is_err() {
+            return None;
+        }
+        return Some(host);
+    }
+    Some(raw)
 }
 
 /// Reject a `Host` header that does not name loopback while the server is
-/// bound to loopback. A missing header is suspect too (the rebinding defense
-/// only exists for browser-shaped requests, and browsers always send Host);
+/// bound to loopback. Duplicate `Host` headers are always rejected, and a
+/// missing header is suspect too (the rebinding defense only exists for
+/// browser-shaped requests, and browsers always send Host);
 /// `FREEDAS_SERVER_ALLOW_MISSING_HOST=1` restores the old behavior for
 /// HTTP/1.0 clients that cannot send one.
 fn host_allowed(headers: &HeaderMap) -> bool {
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(first) = hosts.next() else {
         return std::env::var("FREEDAS_SERVER_ALLOW_MISSING_HOST").is_ok_and(|v| v == "1");
     };
-    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    is_loopback_host(host)
+    if hosts.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    parse_host_header(raw).is_some_and(is_loopback_host)
 }
 
 fn is_public_spa_route(method: &axum::http::Method, path: &str) -> bool {
@@ -2476,7 +2508,9 @@ fn patch_jsonc_body_segments<'a>(
 /// Atomically write a config file with `0600` permissions (and `0700` parent
 /// when creating or tightening directories).
 async fn write_private_config(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         tokio::fs::create_dir_all(parent).await?;
         #[cfg(unix)]
         {
@@ -2489,38 +2523,11 @@ async fn write_private_config(path: &std::path::Path, content: &str) -> std::io:
             }
         }
     }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("freedas.jsonc");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{stamp}", std::process::id()));
-    let write = async {
-        use tokio::io::AsyncWriteExt;
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp).await?;
-        file.write_all(content.as_bytes()).await?;
-        file.sync_all().await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
-        }
-        tokio::fs::rename(&tmp, path).await
-    };
-    if let Err(err) = write.await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(err);
-    }
-    Ok(())
+    let owned_path = path.to_path_buf();
+    let owned_bytes = content.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || freedas_core::write_atomic_0600(&owned_path, &owned_bytes))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 async fn read_jsonc_object(path: &std::path::Path) -> Result<(String, Value), ApiError> {
@@ -3258,10 +3265,12 @@ async fn sse_events(
             sent = sent.max(event.get("id").and_then(Value::as_u64).unwrap_or(0));
             yield Ok(sse_event(&event));
         }
+        let mut yielded_parked = std::collections::HashSet::new();
         // A parked permission or question ask this client never saw would leave
         // the run waiting out the ten-minute timeout: hand it over now. The
         // replay above already covered the asks inside the retained window, so
-        // only the ones it missed are sent again.
+        // only the ones it missed are sent again, and we track those ids so a
+        // matching live frame already queued in `rx` is not emitted twice.
         let parked_perms: Vec<(u64, Value)> = s
             .pending_perms
             .lock()
@@ -3269,12 +3278,6 @@ async fn sse_events(
             .iter()
             .map(|(id, perm)| (perm.event_id, perm.event_json(id)))
             .collect();
-        for (event_id, payload) in parked_perms {
-            if event_id <= sent || replayed.contains(&event_id) {
-                continue;
-            }
-            yield Ok(sse_event(&payload));
-        }
         let parked_questions: Vec<(u64, Value)> = s
             .pending_questions
             .lock()
@@ -3282,8 +3285,9 @@ async fn sse_events(
             .iter()
             .map(|(id, q)| (q.event_id, q.event_json(id)))
             .collect();
-        for (event_id, payload) in parked_questions {
-            if event_id <= sent || replayed.contains(&event_id) {
+        for (event_id, payload) in parked_perms.into_iter().chain(parked_questions) {
+            if event_id <= sent || replayed.contains(&event_id) || !yielded_parked.insert(event_id)
+            {
                 continue;
             }
             yield Ok(sse_event(&payload));
@@ -3295,7 +3299,7 @@ async fn sse_events(
                 msg = rx.recv() => match msg {
                     Ok(event) => {
                         let id = event.get("id").and_then(Value::as_u64).unwrap_or(0);
-                        if id <= sent {
+                        if id <= sent || yielded_parked.remove(&id) {
                             continue;
                         }
                         sent = id;
@@ -3632,6 +3636,41 @@ mod tests {
         assert!(!text.contains("permission.asked"), "{text}");
     }
 
+    /// A parked ask broadcast between `bus.subscribe()` and locking
+    /// `pending_perms` must still be emitted only once to the connecting client.
+    #[tokio::test]
+    async fn parked_permission_emitted_via_bus_is_not_sent_twice_on_connect() {
+        let (_dir, db, paths) = setup();
+        let state = AppState::new(db, paths);
+        let response = sse_events(State(state.clone()), HeaderMap::new())
+            .await
+            .into_response();
+        let emitted = state.events.push(json!({
+            "type": "permission.asked",
+            "properties": {"id": "perm_1"},
+        }));
+        let id = emitted["id"].as_u64().expect("event id");
+        park_permission(&state, id);
+        let _ = state.bus.send(emitted);
+        state.emit(json!({"type": "message.part.delta", "text": "after_park"}));
+
+        let mut stream = response.into_body().into_data_stream();
+        let mut text = String::new();
+        for _ in 0..5 {
+            match tokio::time::timeout(std::time::Duration::from_millis(300), stream.next()).await {
+                Ok(Some(Ok(bytes))) => text.push_str(&String::from_utf8_lossy(&bytes)),
+                _ => break,
+            }
+        }
+        assert!(text.contains("server.connected"), "{text}");
+        assert_eq!(
+            text.matches("permission.asked").count(),
+            1,
+            "expected parked ask exactly once: {text}"
+        );
+        assert!(text.contains("after_park"), "{text}");
+    }
+
     fn setup() -> (tempfile::TempDir, Arc<Db>, Paths) {
         let dir = tempfile::tempdir().expect("tempdir");
         let project_root = dir.path().join("project");
@@ -3889,6 +3928,70 @@ mod tests {
             .0,
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn host_header_allows_ipv6_bare_loopback_and_rejects_duplicates_or_bad_ports() {
+        let (_dir, db, paths) = setup();
+        let server = app_with_auth(db, paths, Auth::default().loopback_only());
+        for (host, expected) in [
+            ("[::1]", StatusCode::OK),
+            ("[::1]:4096", StatusCode::OK),
+            ("LOCALHOST:4096", StatusCode::OK),
+            ("127.0.0.1:notaport", StatusCode::FORBIDDEN),
+            ("[::1]:99999", StatusCode::FORBIDDEN),
+            ("[::1]extra", StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                send(&server, "GET", "/session", None, &[("host", host)])
+                    .await
+                    .0,
+                expected,
+                "host={host}"
+            );
+        }
+
+        let mut dup_headers = HeaderMap::new();
+        dup_headers.append(header::HOST, "127.0.0.1:4096".parse().expect("host1"));
+        dup_headers.append(header::HOST, "evil.example".parse().expect("host2"));
+        assert!(!host_allowed(&dup_headers));
+    }
+
+    #[tokio::test]
+    async fn write_private_config_tightens_parent_and_enforces_0600() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("cfg");
+        std::fs::create_dir_all(&parent).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        let target = parent.join("freedas.jsonc");
+        write_private_config(&target, r#"{"model":"freedas/auto"}"#)
+            .await
+            .expect("write private config");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read config"),
+            r#"{"model":"freedas/auto"}"#
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let pmode = std::fs::metadata(&parent)
+                .expect("parent meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let fmode = std::fs::metadata(&target)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(pmode, 0o700);
+            assert_eq!(fmode, 0o600);
+        }
     }
 
     #[tokio::test]
