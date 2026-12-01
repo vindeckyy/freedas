@@ -12,24 +12,41 @@ fn canonical_str(path: &str) -> Option<String> {
 }
 
 fn snippet_from_text(text: &str) -> Option<String> {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.is_empty() {
-        return None;
-    }
     const MAX_CHARS: usize = 160;
-    if flat.chars().count() <= MAX_CHARS {
-        Some(flat)
-    } else {
-        let mut out: String = flat.chars().take(MAX_CHARS - 1).collect();
-        out.push('…');
-        Some(out)
+    let mut out = String::new();
+    let mut count = 0usize;
+    for word in text.split_whitespace() {
+        if count > 0 {
+            if count >= MAX_CHARS - 1 {
+                while count > MAX_CHARS - 1 {
+                    out.pop();
+                    count -= 1;
+                }
+                out.push('…');
+                return Some(out);
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= MAX_CHARS {
+                out.pop();
+                out.push('…');
+                return Some(out);
+            }
+            out.push(ch);
+            count += 1;
+        }
     }
+    (!out.is_empty()).then_some(out)
 }
 
 fn format_model_label(provider: Option<&str>, model_id: Option<&str>) -> Option<String> {
     let id = model_id.map(str::trim).filter(|s| !s.is_empty())?;
     match provider.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) if !id.starts_with(&format!("{p}/")) => Some(format!("{p}/{id}")),
+        Some(p) if !id.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')) => {
+            Some(format!("{p}/{id}"))
+        }
         _ => Some(id.to_string()),
     }
 }
@@ -188,10 +205,15 @@ fn enrich_session_summary(conn: &Connection, raw: RawSessionMeta) -> Result<Sess
 }
 
 fn sql_placeholders(count: usize) -> String {
-    (1..=count)
-        .map(|i| format!("?{i}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    use std::fmt::Write;
+    let mut out = String::with_capacity(count.saturating_mul(5));
+    for i in 1..=count {
+        if i > 1 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "?{i}");
+    }
+    out
 }
 
 fn enrich_session_summaries(
@@ -1097,4 +1119,64 @@ fn fork_insert(
         )?;
     }
     Ok(new_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippet_from_text_collapses_whitespace_and_caps_at_boundary() {
+        assert_eq!(snippet_from_text("   \n\t  "), None);
+        assert_eq!(
+            snippet_from_text("  hello\n\t  world  ").as_deref(),
+            Some("hello world")
+        );
+        let exact = "a".repeat(160);
+        assert_eq!(snippet_from_text(&exact).as_deref(), Some(exact.as_str()));
+
+        let one_over = "a".repeat(161);
+        let expected = format!("{}…", "a".repeat(159));
+        assert_eq!(snippet_from_text(&one_over), Some(expected.clone()));
+
+        let space_over = format!("{} x", "a".repeat(159));
+        assert_eq!(snippet_from_text(&space_over), Some(expected.clone()));
+
+        let exact_then_word = format!("{} x", "a".repeat(160));
+        assert_eq!(snippet_from_text(&exact_then_word), Some(expected));
+
+        let unicode_over = "あ".repeat(161);
+        assert_eq!(
+            snippet_from_text(&unicode_over),
+            Some(format!("{}…", "あ".repeat(159)))
+        );
+    }
+
+    #[test]
+    fn format_model_label_handles_prefixed_and_unprefixed_ids() {
+        assert_eq!(
+            format_model_label(Some("openai"), Some("gpt-5")).as_deref(),
+            Some("openai/gpt-5")
+        );
+        assert_eq!(
+            format_model_label(Some("openai"), Some("openai/gpt-5")).as_deref(),
+            Some("openai/gpt-5")
+        );
+        assert_eq!(
+            format_model_label(Some("openai"), Some("open/gpt-5")).as_deref(),
+            Some("openai/open/gpt-5")
+        );
+        assert_eq!(
+            format_model_label(None, Some("claude-4")).as_deref(),
+            Some("claude-4")
+        );
+        assert_eq!(format_model_label(Some("openai"), Some("  ")), None);
+    }
+
+    #[test]
+    fn sql_placeholders_formats_sequence() {
+        assert_eq!(sql_placeholders(0), "");
+        assert_eq!(sql_placeholders(1), "?1");
+        assert_eq!(sql_placeholders(3), "?1, ?2, ?3");
+    }
 }
