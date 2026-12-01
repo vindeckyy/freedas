@@ -780,9 +780,9 @@ fn dispatch_sync_db_command(
             *check,
             *three_way,
         ),
-        Commands::Archive { id } => archive_session_cmd(d, id, true),
-        Commands::Unarchive { id } => archive_session_cmd(d, id, false),
-        Commands::Delete { id, yes: _ } => delete_session_cmd(p, d, id),
+        Commands::Archive { id } => archive_session_cmd(d, project_root, id, true),
+        Commands::Unarchive { id } => archive_session_cmd(d, project_root, id, false),
+        Commands::Delete { id, yes: _ } => delete_session_cmd(p, d, project_root, id),
         Commands::Session { command } => match command {
             crate::SessionCommands::List {
                 all,
@@ -803,29 +803,49 @@ fn dispatch_sync_db_command(
                 }
                 Ok(0)
             }
-            crate::SessionCommands::Archive { id } => archive_session_cmd(d, id, true),
-            crate::SessionCommands::Unarchive { id } => archive_session_cmd(d, id, false),
-            crate::SessionCommands::Delete { id } => delete_session_cmd(p, d, id),
+            crate::SessionCommands::Archive { id } => {
+                archive_session_cmd(d, project_root, id, true)
+            }
+            crate::SessionCommands::Unarchive { id } => {
+                archive_session_cmd(d, project_root, id, false)
+            }
+            crate::SessionCommands::Delete { id } => delete_session_cmd(p, d, project_root, id),
             crate::SessionCommands::Fork { id, at } => {
                 let pid = d.ensure_project(project_root)?;
                 // Cross-project fork is allowed: it copies the source into the
                 // current project. Only existence is required.
-                if let Some(msg) = check_session(d, id, None)? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                let new_id = d.fork_session(&pid, id, at.as_deref())?;
+                let summary =
+                    match resolve_session_summary_with(d, &pid, id, true, true, true, false)? {
+                        Ok(s) => s,
+                        Err((code, msg)) => {
+                            eprintln!("{msg}");
+                            return Ok(code);
+                        }
+                    };
+                safe_id(&summary.id)?;
+                let new_id = d.fork_session(&pid, &summary.id, at.as_deref())?;
                 println!("{new_id}");
                 Ok(0)
             }
             crate::SessionCommands::Rename { id, title } => {
                 let pid = d.ensure_project(project_root)?;
-                if let Some(msg) = check_session(d, id, Some(&pid))? {
-                    eprintln!("{msg}");
-                    return Ok(2);
-                }
-                d.rename_session(id, title)?;
-                println!("renamed {id}");
+                let target_id = if d.session_full(id)?.is_some() {
+                    if let Some(msg) = check_session(d, id, Some(&pid))? {
+                        eprintln!("{msg}");
+                        return Ok(2);
+                    }
+                    id.clone()
+                } else {
+                    match resolve_session_summary_with(d, &pid, id, false, true, true, false)? {
+                        Ok(s) => s.id,
+                        Err((code, msg)) => {
+                            eprintln!("{msg}");
+                            return Ok(code);
+                        }
+                    }
+                };
+                d.rename_session(&target_id, title)?;
+                println!("renamed {target_id}");
                 Ok(0)
             }
         },
@@ -834,11 +854,23 @@ fn dispatch_sync_db_command(
             unsanitized,
             output,
         } => {
+            let resolved_id = if let Some(raw) = id {
+                let pid = d.ensure_project(project_root)?;
+                match resolve_session_summary_with(d, &pid, raw, true, true, true, false)? {
+                    Ok(s) => Some(s.id),
+                    Err((code, msg)) => {
+                        eprintln!("{msg}");
+                        return Ok(code);
+                    }
+                }
+            } else {
+                None
+            };
             let text = freedas_db::export_session(
                 d,
                 p,
                 project_root,
-                id.as_deref(),
+                resolved_id.as_deref(),
                 !*unsanitized,
                 "json",
             )?;
@@ -1747,12 +1779,23 @@ pub async fn run(
                     session_id = d.latest_root_session(&pid)?.map(|s| s.id);
                 }
                 if let Some(sid) = &cli.session {
-                    // Same project-scope guard as `run --session`.
-                    if let Some(msg) = check_session(&d, sid, Some(&pid))? {
-                        eprintln!("{msg}");
-                        return Ok(2);
+                    if d.session_full(sid)?.is_some() {
+                        // Same project-scope guard as `run --session`.
+                        if let Some(msg) = check_session(&d, sid, Some(&pid))? {
+                            eprintln!("{msg}");
+                            return Ok(2);
+                        }
+                        session_id = Some(sid.clone());
+                    } else {
+                        match resolve_session_summary_with(&d, &pid, sid, false, true, true, false)?
+                        {
+                            Ok(s) => session_id = Some(s.id),
+                            Err((code, msg)) => {
+                                eprintln!("{msg}");
+                                return Ok(code);
+                            }
+                        }
                     }
-                    session_id = Some(sid.clone());
                 }
                 if cli.fork
                     && let Some(sid) = &session_id
@@ -3060,34 +3103,64 @@ fn resolve_session_summary(
     all: bool,
     include_non_interactive: bool,
 ) -> Result<Result<SessionSummary, (i32, String)>, Box<dyn std::error::Error>> {
+    resolve_session_summary_with(d, pid, query, all, include_non_interactive, false, false)
+}
+
+fn resolve_session_summary_with(
+    d: &Db,
+    pid: &str,
+    query: &str,
+    all: bool,
+    include_non_interactive: bool,
+    include_archived: bool,
+    only_archived: bool,
+) -> Result<Result<SessionSummary, (i32, String)>, Box<dyn std::error::Error>> {
     if let Some(summary) = d.get_session_any_project(query)? {
+        if only_archived && !summary.archived {
+            return Ok(Err((
+                2,
+                format!("freedas: session {} is not archived", summary.id),
+            )));
+        }
         return Ok(Ok(summary));
     }
-    let rows = d.query_sessions(&SessionListFilter {
-        scope: if all {
-            SessionScope::All
-        } else {
-            SessionScope::Project(pid.to_string())
-        },
-        include_archived: false,
-        only_archived: false,
-        include_non_interactive,
-        search: Some(query.to_string()),
-        limit: 500,
-        offset: 0,
-    })?;
-    let mut exact: Vec<SessionSummary> = rows.into_iter().filter(|s| s.title == query).collect();
-    if exact.len() == 1 {
-        return Ok(Ok(exact.pop().expect("len == 1")));
+    let query_rows = |scope| {
+        d.query_sessions(&SessionListFilter {
+            scope,
+            include_archived: include_archived || only_archived,
+            only_archived,
+            include_non_interactive,
+            search: Some(query.to_string()),
+            limit: 500,
+            offset: 0,
+        })
+    };
+    let mut rows = query_rows(SessionScope::Project(pid.to_string()))?;
+    if rows.is_empty() && all {
+        rows = query_rows(SessionScope::All)?;
     }
-    if exact.len() > 1 {
-        return Ok(Err((
-            2,
-            format!(
-                "freedas: ambiguous session title `{query}` ({} matches); specify session ID",
-                exact.len()
-            ),
-        )));
+    let pick_unique =
+        |mut matches: Vec<SessionSummary>| -> Option<Result<SessionSummary, (i32, String)>> {
+            match matches.len() {
+                0 => None,
+                1 => Some(Ok(matches.pop().expect("len == 1"))),
+                n => Some(Err((
+                    2,
+                    format!(
+                        "freedas: ambiguous session title `{query}` ({n} matches); specify session ID"
+                    ),
+                ))),
+            }
+        };
+    if let Some(res) = pick_unique(rows.iter().filter(|s| s.title == query).cloned().collect()) {
+        return Ok(res);
+    }
+    if let Some(res) = pick_unique(
+        rows.into_iter()
+            .filter(|s| s.title.eq_ignore_ascii_case(query))
+            .collect(),
+    ) {
+        return Ok(res);
     }
     Ok(Err((2, format!("freedas: session {query} not found"))))
 }
@@ -3390,16 +3463,25 @@ async fn handle_resume_or_fork(
     Ok(0)
 }
 
-fn archive_session_cmd(d: &Db, id: &str, archive: bool) -> Result<i32, Box<dyn std::error::Error>> {
-    safe_id(id)?;
-    let Some(_) = d.get_session_any_project(id)? else {
-        eprintln!("freedas: session {id} not found");
-        return Ok(2);
+fn archive_session_cmd(
+    d: &Db,
+    project_root: &Path,
+    id: &str,
+    archive: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let pid = d.ensure_project(project_root)?;
+    let summary = match resolve_session_summary_with(d, &pid, id, true, true, !archive, !archive)? {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return Ok(code);
+        }
     };
+    safe_id(&summary.id)?;
     let ok = if archive {
-        d.archive_session(id)?
+        d.archive_session(&summary.id)?
     } else {
-        d.unarchive_session(id)?
+        d.unarchive_session(&summary.id)?
     };
     if archive {
         println!("archived={ok}");
@@ -3409,16 +3491,25 @@ fn archive_session_cmd(d: &Db, id: &str, archive: bool) -> Result<i32, Box<dyn s
     Ok(0)
 }
 
-fn delete_session_cmd(p: &Paths, d: &Db, id: &str) -> Result<i32, Box<dyn std::error::Error>> {
-    safe_id(id)?;
-    let Some(summary) = d.get_session_any_project(id)? else {
-        eprintln!("freedas: session {id} not found");
-        return Ok(2);
+fn delete_session_cmd(
+    p: &Paths,
+    d: &Db,
+    project_root: &Path,
+    id: &str,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let pid = d.ensure_project(project_root)?;
+    let summary = match resolve_session_summary_with(d, &pid, id, true, true, true, false)? {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return Ok(code);
+        }
     };
-    println!("deleted={}", d.delete_session(id)?);
+    safe_id(&summary.id)?;
+    println!("deleted={}", d.delete_session(&summary.id)?);
     for dir in [
-        p.snapshot_dir(&summary.project_id).join(id),
-        p.snapshot_dir(id),
+        p.snapshot_dir(&summary.project_id).join(&summary.id),
+        p.snapshot_dir(&summary.id),
     ] {
         if dir.exists() {
             let _ = std::fs::remove_dir_all(&dir);
@@ -6719,11 +6810,11 @@ mod tests {
         let pid1 = d.ensure_project(&p1).unwrap();
         let s1 = d.create_session(&pid1, "build", "work", None).unwrap();
 
-        assert_eq!(archive_session_cmd(&d, &s1, true).unwrap(), 0);
+        assert_eq!(archive_session_cmd(&d, &p2, &s1, true).unwrap(), 0);
         assert!(d.get_session_any_project(&s1).unwrap().unwrap().archived);
-        assert_eq!(archive_session_cmd(&d, &s1, false).unwrap(), 0);
+        assert_eq!(archive_session_cmd(&d, &p2, &s1, false).unwrap(), 0);
         assert!(!d.get_session_any_project(&s1).unwrap().unwrap().archived);
-        assert_eq!(delete_session_cmd(&paths_obj, &d, &s1).unwrap(), 0);
+        assert_eq!(delete_session_cmd(&paths_obj, &d, &p2, &s1).unwrap(), 0);
         assert!(d.get_session_any_project(&s1).unwrap().is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8890,8 +8981,44 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let code = rt.block_on(run(cli, root, None)).unwrap();
+        let code = rt.block_on(run(cli, root.clone(), None)).unwrap();
         assert_eq!(code, 2);
+
+        // Session subcommands accept unique session titles in addition to IDs.
+        let p = test_paths(&dir, &root);
+        p.ensure_dirs().unwrap();
+        let d = Db::open(&p.db_path()).unwrap();
+        let pid = d.ensure_project(&root).unwrap();
+        let s1 = d
+            .create_session(&pid, "build", "Unique Wave24 Title", None)
+            .unwrap();
+        let _dup1 = d
+            .create_session(&pid, "build", "Shared Title", None)
+            .unwrap();
+        let _dup2 = d
+            .create_session(&pid, "build", "Shared Title", None)
+            .unwrap();
+
+        assert_eq!(
+            archive_session_cmd(&d, &root, "Shared Title", true).unwrap(),
+            2
+        );
+        assert_eq!(
+            archive_session_cmd(&d, &root, "Unique Wave24 Title", true).unwrap(),
+            0
+        );
+        assert!(d.get_session_any_project(&s1).unwrap().unwrap().archived);
+        assert_eq!(
+            archive_session_cmd(&d, &root, "Unique Wave24 Title", false).unwrap(),
+            0
+        );
+        assert!(!d.get_session_any_project(&s1).unwrap().unwrap().archived);
+        assert_eq!(
+            delete_session_cmd(&p, &d, &root, "Unique Wave24 Title").unwrap(),
+            0
+        );
+        assert!(d.get_session_any_project(&s1).unwrap().is_none());
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

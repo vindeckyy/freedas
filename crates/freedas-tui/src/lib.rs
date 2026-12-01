@@ -9222,6 +9222,7 @@ fn event_loop(
                                         current_session = Some(id.clone());
                                         last_message =
                                             load_session(&db, &mut transcript, &id, show_thinking);
+                                        usage = usage_of(&db, Some(&id));
                                         context_pct = context_used_pct_with_config(
                                             &db,
                                             Some(id.as_str()),
@@ -9265,6 +9266,7 @@ fn event_loop(
                                         current_session = Some(id.clone());
                                         last_message =
                                             load_session(&db, &mut transcript, &id, show_thinking);
+                                        usage = usage_of(&db, Some(&id));
                                         context_pct = context_used_pct_with_config(
                                             &db,
                                             Some(id.as_str()),
@@ -9544,6 +9546,7 @@ fn event_loop(
                                     transcript.clear();
                                     last_message = None;
                                     context_pct = None;
+                                    usage = (0, 0, 0.0);
                                     let _ = drop_queued_for_session(&mut queue, None);
                                 }
                                 transcript.push(format!("deleted {id}"));
@@ -9559,6 +9562,7 @@ fn event_loop(
                                     transcript.clear();
                                     last_message = None;
                                     context_pct = None;
+                                    usage = (0, 0, 0.0);
                                     let _ = drop_queued_for_session(&mut queue, None);
                                 }
                                 transcript.push(format!(
@@ -9586,6 +9590,7 @@ fn event_loop(
                                     current_session = Some(id.clone());
                                     last_message =
                                         load_session(&db, &mut transcript, &id, show_thinking);
+                                    usage = usage_of(&db, Some(&id));
                                     context_pct = context_used_pct_with_config(
                                         &db,
                                         Some(id.as_str()),
@@ -9631,6 +9636,7 @@ fn event_loop(
                                                 &new_id,
                                                 show_thinking,
                                             );
+                                            usage = usage_of(&db, Some(&new_id));
                                             context_pct = context_used_pct_with_config(
                                                 &db,
                                                 Some(new_id.as_str()),
@@ -10990,6 +10996,7 @@ fn event_loop(
                                                     &sid,
                                                     show_thinking,
                                                 );
+                                                usage = usage_of(&db, Some(&sid));
                                                 context_pct = context_used_pct_with_config(
                                                     &db,
                                                     Some(&sid),
@@ -11347,6 +11354,7 @@ fn event_loop(
                                                         &id,
                                                         show_thinking,
                                                     );
+                                                    usage = usage_of(&db, Some(&id));
                                                     context_pct = context_used_pct_with_config(
                                                         &db,
                                                         Some(id.as_str()),
@@ -13029,6 +13037,7 @@ fn event_loop(
                                                         transcript.clear();
                                                         last_message = None;
                                                         context_pct = None;
+                                                        usage = (0, 0, 0.0);
                                                         steer_queue.lock().unwrap().clear();
                                                         let _ = drop_queued_for_session(
                                                             &mut queue, None,
@@ -13089,6 +13098,7 @@ fn event_loop(
                                                         transcript.clear();
                                                         last_message = None;
                                                         context_pct = None;
+                                                        usage = (0, 0, 0.0);
                                                         steer_queue.lock().unwrap().clear();
                                                         let _ = drop_queued_for_session(
                                                             &mut queue, None,
