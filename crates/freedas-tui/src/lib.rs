@@ -2025,7 +2025,22 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("ps", "list running background shell processes"),
         ("stop", "stop all background shell processes (alias: clean)"),
         ("hooks", "list active lifecycle hooks"),
+        (
+            "memories",
+            "list, filter, or forget saved memories (alias: memory)",
+        ),
+        ("memory", "alias for /memories"),
+        (
+            "plugins",
+            "list configured and installed plugins (alias: plugin)",
+        ),
+        ("plugin", "alias for /plugins"),
         ("skills", "browse and insert available skills ($)"),
+        (
+            "keymap",
+            "show keyboard shortcuts overlay (alias: shortcuts)",
+        ),
+        ("shortcuts", "alias for /keymap"),
         ("changelog", "open the changelog"),
         ("help", "commands, keys, version, and paths"),
         ("config", "open the settings browser"),
@@ -5064,6 +5079,9 @@ fn canonical_slash_arg_cmd(cmd: &str) -> &str {
         "variant" | "variants" => "variants",
         "agent" | "agents" => "agent",
         "mcp" | "mcps" => "mcp",
+        "memory" | "memories" => "memories",
+        "plugin" | "plugins" => "plugins",
+        "keymap" | "shortcuts" => "keymap",
         "permissions" | "approvals" => "permissions",
         "sessions" | "resume" | "fork" | "archive" | "delete" => "sessions",
         other => other,
@@ -5416,6 +5434,34 @@ fn slash_arg_rows_for_model_with_extras(
             ));
             rows
         }
+        "memories" => {
+            let mut rows = vec![popup::detailed_row(
+                "forget",
+                "forget",
+                "forget a saved memory by id (/memories forget <id>)",
+                "forget ",
+            )];
+            for (id, kind, text) in db.list_memories(Some(project_id), 25).unwrap_or_default() {
+                rows.push(popup::detailed_row(
+                    format!("{id} {kind} {text}"),
+                    id.clone(),
+                    format!("[{kind}] {}", one_line(&text, 56)),
+                    id,
+                ));
+            }
+            rows
+        }
+        "plugins" => collect_plugins_summary(paths, root, cfg)
+            .into_iter()
+            .map(|(name, source, detail)| {
+                popup::detailed_row(
+                    format!("{name} {source} {detail}"),
+                    name.clone(),
+                    format!("{source} | {detail}"),
+                    name,
+                )
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -6737,6 +6783,12 @@ fn is_safe_mid_run_slash(draft: &str) -> bool {
                     | "cost"
                     | "pwd"
                     | "hooks"
+                    | "memories"
+                    | "memory"
+                    | "plugins"
+                    | "plugin"
+                    | "keymap"
+                    | "shortcuts"
                     | "debug"
                     | "debug-config"
                     | "copy"
@@ -6824,6 +6876,194 @@ fn push_mcps_info(
         && let Some(name) = filter
     {
         transcript.push(format!("unknown mcp server: {name}"));
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn scan_plugin_dir_entries(
+    dir: &std::path::Path,
+    source: &str,
+    out: &mut Vec<(String, String, String)>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let kind = if path.is_dir() {
+            if path.join("freedas-plugin.json").exists() {
+                "manifest"
+            } else {
+                "installed"
+            }
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("wasm" | "js" | "ts")
+        ) {
+            path.extension().and_then(|e| e.to_str()).unwrap_or("file")
+        } else {
+            continue;
+        };
+        entries.push((name, format!("{kind} ({})", path.display())));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, detail) in entries {
+        out.push((name, source.to_string(), detail));
+    }
+}
+
+fn collect_plugins_summary(
+    paths: &Paths,
+    root: &std::path::Path,
+    cfg: &Config,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for spec in &cfg.plugin {
+        let (pkg, detail) = match spec {
+            freedas_core::config::PluginSpec::Simple(p) => (p.clone(), "default options".into()),
+            freedas_core::config::PluginSpec::WithOptions { package, options } => {
+                let note = if options.is_null() || options == &serde_json::json!({}) {
+                    "default options".into()
+                } else {
+                    "custom options".into()
+                };
+                (package.clone(), note)
+            }
+        };
+        if seen.insert(pkg.clone()) {
+            out.push((pkg, "configured".into(), detail));
+        }
+    }
+    let dirs = [
+        (root.join(".freedas").join("plugins"), "project"),
+        (paths.config_dir.join("plugins"), "global"),
+        (paths.data_dir.join("plugins"), "data"),
+    ];
+    for (dir, source) in dirs {
+        let mut found = Vec::new();
+        scan_plugin_dir_entries(&dir, source, &mut found);
+        for (name, src, detail) in found {
+            if seen.insert(name.clone()) {
+                out.push((name, src, detail));
+            }
+        }
+    }
+    out
+}
+
+/// Inspect saved memories, filter by text, or forget a record by id.
+fn push_memories_info(db: &Db, project_id: &str, raw_arg: &str, transcript: &mut Transcript) {
+    let arg = raw_arg.trim();
+    if arg.eq_ignore_ascii_case("forget") {
+        transcript.push("usage: /memories forget <id> (list ids with /memories)".into());
+        return;
+    }
+    if let Some(id) = arg
+        .strip_prefix("forget ")
+        .or_else(|| arg.strip_prefix("FORGET "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match db.get_memory(id) {
+            Ok(Some((scope, _, _, _, mem_pid))) => {
+                if scope != "user" && mem_pid.as_deref() != Some(project_id) {
+                    transcript.push(format!(
+                        "memory {id} belongs to another project (run `freedas memory forget {id} --global`)"
+                    ));
+                    return;
+                }
+                match db.delete_memory(id) {
+                    Ok(true) => transcript.push(format!("forgot memory {id}")),
+                    Ok(false) => transcript.push(format!("memory not found: {id}")),
+                    Err(e) => transcript.push_error(format!("memory forget failed: {e}")),
+                }
+            }
+            Ok(None) => transcript.push(format!("memory not found: {id}")),
+            Err(e) => transcript.push_error(format!("memory lookup failed: {e}")),
+        }
+        return;
+    }
+    let rows = match db.list_memories(Some(project_id), 25) {
+        Ok(rows) => rows,
+        Err(e) => {
+            transcript.push_error(format!("memory list failed: {e}"));
+            return;
+        }
+    };
+    if rows.is_empty() {
+        transcript.push(
+            "no memories recorded yet (saved across sessions or via `freedas memory import <file>`)"
+                .into(),
+        );
+        return;
+    }
+    let mut matched = 0usize;
+    for (id, kind, text) in rows {
+        if !arg.is_empty()
+            && !contains_ascii_ci(&id, arg)
+            && !contains_ascii_ci(&kind, arg)
+            && !contains_ascii_ci(&text, arg)
+        {
+            continue;
+        }
+        matched += 1;
+        transcript.push(format!("· {id} [{kind}] {}", one_line(&text, 96)));
+    }
+    if matched == 0 {
+        transcript.push(format!("no memories matching `{arg}`"));
+    } else {
+        transcript
+            .push("hint: /memories <query> to filter · /memories forget <id> to delete".into());
+    }
+}
+
+/// List configured and locally discovered plugins for the active workspace.
+fn push_plugins_info(
+    paths: &Paths,
+    root: &std::path::Path,
+    cfg: &Config,
+    raw_arg: &str,
+    transcript: &mut Transcript,
+) {
+    let filter = raw_arg.trim();
+    let plugins = collect_plugins_summary(paths, root, cfg);
+    if plugins.is_empty() {
+        transcript.push(
+            "no plugins configured or installed (install with `freedas plugin install <spec>`)"
+                .into(),
+        );
+        return;
+    }
+    let mut matched = 0usize;
+    for (name, source, detail) in plugins {
+        if !filter.is_empty()
+            && !contains_ascii_ci(&name, filter)
+            && !contains_ascii_ci(&source, filter)
+        {
+            continue;
+        }
+        matched += 1;
+        transcript.push(format!("plugin {name} [{source}] | {detail}"));
+    }
+    if matched == 0 {
+        transcript.push(format!("no plugins matching `{filter}`"));
     }
 }
 
@@ -11155,6 +11395,10 @@ fn event_loop(
                                         help_open = true;
                                         help_scroll = 0;
                                     }
+                                    "keymap" | "shortcuts" => {
+                                        shortcuts_open = true;
+                                        shortcuts_scroll = 0;
+                                    }
                                     "config" => {
                                         settings = Some(config_panel::Panel::new(&cfg));
                                     }
@@ -13072,6 +13316,18 @@ fn event_loop(
                                             }
                                         }
                                     }
+                                    "memories" | "memory" => {
+                                        push_memories_info(&db, &project_id, args, &mut transcript);
+                                    }
+                                    "plugins" | "plugin" => {
+                                        push_plugins_info(
+                                            &paths,
+                                            &project_root,
+                                            &cfg,
+                                            args,
+                                            &mut transcript,
+                                        );
+                                    }
                                     "skills" | "skill" => {
                                         let cmds = ensure_commands(
                                             &mut commands,
@@ -14264,6 +14520,10 @@ mod keymap_tests {
             "ps",
             "stop",
             "hooks",
+            "memories",
+            "plugins",
+            "keymap",
+            "shortcuts",
             "cd",
             "pwd",
             "archive",
@@ -17688,11 +17948,90 @@ mod keymap_tests {
         assert!(is_safe_mid_run_slash("/diff"));
         assert!(is_safe_mid_run_slash("/usage"));
         assert!(is_safe_mid_run_slash("/cost"));
+        assert!(is_safe_mid_run_slash("/memories"));
+        assert!(is_safe_mid_run_slash("/plugins"));
+        assert!(is_safe_mid_run_slash("/keymap"));
+        assert!(is_safe_mid_run_slash("/shortcuts"));
         assert!(!is_safe_mid_run_slash("/rename"));
         assert!(!is_safe_mid_run_slash("/model"));
         assert!(!is_safe_mid_run_slash("plain steering prompt"));
         assert!(builtin_commands().iter().any(|(n, _)| *n == "title"));
         assert!(builtin_commands().iter().any(|(n, _)| *n == "cost"));
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn memories_and_plugins_slash_helpers_list_filter_and_forget() {
+        let paths = temp_paths("memories-plugins");
+        std::fs::create_dir_all(paths.project_root.join(".freedas/plugins")).unwrap();
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let mut t = Transcript::new();
+
+        push_memories_info(&db, &pid, "", &mut t);
+        assert!(
+            t.text().contains("no memories recorded yet"),
+            "{}",
+            t.text()
+        );
+
+        let other_root = paths.project_root.join("other");
+        std::fs::create_dir_all(&other_root).unwrap();
+        let other_pid = db.ensure_project(&other_root).unwrap();
+        let mid_rust = db
+            .add_memory("preference", Some(&pid), "fact", "Prefer Rust crates", 0.9)
+            .unwrap();
+        let mid_other_proj = db
+            .add_memory("project", Some(&other_pid), "fact", "Secret other", 0.9)
+            .unwrap();
+        let mut t_filter = Transcript::new();
+        push_memories_info(&db, &pid, "rust", &mut t_filter);
+        assert!(t_filter.text().contains(&mid_rust), "{}", t_filter.text());
+        assert!(!t_filter.text().contains("Secret other"));
+
+        // Forget protects foreign-project records and forgets current/user records.
+        let mut t_foreign = Transcript::new();
+        push_memories_info(
+            &db,
+            &pid,
+            &format!("forget {mid_other_proj}"),
+            &mut t_foreign,
+        );
+        assert!(t_foreign.text().contains("belongs to another project"));
+        let mut t_forget = Transcript::new();
+        push_memories_info(&db, &pid, &format!("forget {mid_rust}"), &mut t_forget);
+        assert!(
+            t_forget
+                .text()
+                .contains(&format!("forgot memory {mid_rust}"))
+        );
+
+        let mut cfg = Config::default();
+        cfg.plugin.push(freedas_core::config::PluginSpec::Simple(
+            "@acme/audit-plugin".into(),
+        ));
+        std::fs::write(paths.project_root.join(".freedas/plugins/local.js"), "").unwrap();
+        let mut t_plugins = Transcript::new();
+        push_plugins_info(&paths, &paths.project_root, &cfg, "", &mut t_plugins);
+        let plugin_out = t_plugins.text();
+        assert!(
+            plugin_out.contains("@acme/audit-plugin [configured]"),
+            "{plugin_out}"
+        );
+        assert!(plugin_out.contains("local.js [project]"), "{plugin_out}");
+
+        let mem_rows = slash_arg_rows("memory", &paths, &paths.project_root, &cfg, &db, &pid, None);
+        assert!(mem_rows.iter().any(|r| r.value == "forget "));
+        let plugin_rows = slash_arg_rows(
+            "plugins",
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &db,
+            &pid,
+            None,
+        );
+        assert!(plugin_rows.iter().any(|r| r.value == "@acme/audit-plugin"));
         std::fs::remove_dir_all(&paths.project_root).ok();
     }
 
