@@ -51,15 +51,21 @@ pub(crate) fn detailed_row(
     }
 }
 
+#[derive(Default)]
+struct DpBuffers {
+    pos_scores: Vec<i32>,
+    prev: Vec<i32>,
+    curr: Vec<i32>,
+}
+
 /// Reusable DP and sort scratch buffers for [`rank_with_scratch`].
 #[derive(Default)]
 pub(crate) struct RankScratch {
     nchars: Vec<char>,
     hchars: Vec<char>,
-    pos_scores: Vec<i32>,
-    prev: Vec<i32>,
-    curr: Vec<i32>,
+    dp: DpBuffers,
     prefix: Vec<(bool, bool, usize, usize, usize)>,
+    fuzzy_candidates: Vec<usize>,
     fuzzy: Vec<(i32, usize, usize, usize)>,
 }
 
@@ -69,6 +75,31 @@ pub(crate) struct RankScratch {
 pub(crate) fn rank(query: &str, rows: &[Row], limit: usize) -> Vec<usize> {
     let mut scratch = RankScratch::default();
     rank_with_scratch(query, rows, limit, &mut scratch)
+}
+
+#[inline]
+fn char_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
+}
+
+#[inline]
+fn take_top_sorted<T, F>(items: &mut Vec<T>, limit: usize, cmp: F)
+where
+    F: Fn(&T, &T) -> std::cmp::Ordering + Copy,
+{
+    if limit == 0 || items.is_empty() {
+        items.clear();
+        return;
+    }
+    if items.len() > limit {
+        items.select_nth_unstable_by(limit - 1, cmp);
+        items.truncate(limit);
+    }
+    items.sort_by(cmp);
 }
 
 pub(crate) fn rank_with_scratch(
@@ -92,52 +123,60 @@ pub(crate) fn rank_with_scratch(
     }
 
     scratch.prefix.clear();
+    scratch.fuzzy_candidates.clear();
     scratch.fuzzy.clear();
     scratch.nchars.clear();
-    scratch.nchars.extend(query.chars());
 
     for (i, row) in rows.iter().enumerate() {
         let key = row.key_lower.as_str();
-        let depth = key.bytes().filter(|&b| b == b'/').count();
-        let len = key.chars().count();
-        let basename = key.rsplit('/').next().unwrap_or(key);
-        let stem = basename.split('.').next().unwrap_or(basename);
-
         if key.starts_with(query) {
+            let depth = key.bytes().filter(|&b| b == b'/').count();
+            let len = char_len(key);
+            let basename = key.rsplit('/').next().unwrap_or(key);
+            let stem = basename.split('.').next().unwrap_or(basename);
             let exact_key = key == query;
             let exact_stem = basename == query || stem == query;
             scratch.prefix.push((exact_key, exact_stem, depth, len, i));
-        } else if is_subsequence(query, key)
-            && let Some(score) = fuzzy_score_with_scratch(query, key, scratch)
-        {
-            scratch.fuzzy.push((score, depth, len, i));
+        } else if scratch.prefix.len() < limit && is_subsequence(query, key) {
+            // Once `limit` prefix hits are collected, no fuzzy match can make the cut.
+            scratch.fuzzy_candidates.push(i);
         }
     }
 
-    scratch.prefix.sort_by(|a, b| {
+    let prefix_cmp = |a: &(bool, bool, usize, usize, usize),
+                      b: &(bool, bool, usize, usize, usize)| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.4.cmp(&b.4))
-    });
+    };
 
-    let mut out: Vec<usize> = scratch
-        .prefix
-        .iter()
-        .map(|&(_, _, _, _, i)| i)
-        .take(limit)
-        .collect();
+    if scratch.prefix.len() >= limit {
+        take_top_sorted(&mut scratch.prefix, limit, prefix_cmp);
+        return scratch.prefix.iter().map(|&(_, _, _, _, i)| i).collect();
+    }
 
-    if out.len() < limit && !scratch.fuzzy.is_empty() {
-        scratch.fuzzy.sort_by(|a, b| {
+    scratch.prefix.sort_by(prefix_cmp);
+    let mut out: Vec<usize> = scratch.prefix.iter().map(|&(_, _, _, _, i)| i).collect();
+
+    let remaining = limit - out.len();
+    if remaining > 0 && !scratch.fuzzy_candidates.is_empty() {
+        for idx in 0..scratch.fuzzy_candidates.len() {
+            let row_idx = scratch.fuzzy_candidates[idx];
+            let key = rows[row_idx].key_lower.as_str();
+            if let Some((score, depth, len)) = fuzzy_score_with_scratch(query, key, scratch) {
+                scratch.fuzzy.push((score, depth, len, row_idx));
+            }
+        }
+        let fuzzy_cmp = |a: &(i32, usize, usize, usize), b: &(i32, usize, usize, usize)| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.3.cmp(&b.3))
-        });
-        let remaining = limit - out.len();
-        out.extend(scratch.fuzzy.iter().take(remaining).map(|&(_, _, _, i)| i));
+        };
+        take_top_sorted(&mut scratch.fuzzy, remaining, fuzzy_cmp);
+        out.extend(scratch.fuzzy.iter().map(|&(_, _, _, i)| i));
     }
     out
 }
@@ -161,6 +200,16 @@ fn has_boundary_match(key: &str, needle: &str) -> bool {
 }
 
 fn is_subsequence(needle: &str, hay: &str) -> bool {
+    if needle.is_ascii() && hay.is_ascii() {
+        let mut h = hay.as_bytes();
+        for &nb in needle.as_bytes() {
+            let Some(pos) = h.iter().position(|&hb| hb == nb) else {
+                return false;
+            };
+            h = &h[pos + 1..];
+        }
+        return true;
+    }
     let mut hchars = hay.chars();
     for nc in needle.chars() {
         if !hchars.any(|hc| hc == nc) {
@@ -170,9 +219,15 @@ fn is_subsequence(needle: &str, hay: &str) -> bool {
     true
 }
 
-/// Optimal DP subsequence matcher rewarding contiguous runs, path-segment and
-/// basename boundaries, shallower depth, and shorter paths.
-fn fuzzy_score_with_scratch(needle: &str, hay: &str, scratch: &mut RankScratch) -> Option<i32> {
+/// Core DP subsequence scorer operating over `&[u8]` (ASCII fast path) or `&[char]`,
+/// returning `(dp_score, depth, hay_char_len)`.
+fn fuzzy_dp_score<T: Copy + Eq>(
+    needle: &[T],
+    hay: &[T],
+    slash: T,
+    is_subword: impl Fn(T) -> bool,
+    dp: &mut DpBuffers,
+) -> Option<(i32, usize, usize)> {
     const NEG_INF: i32 = i32::MIN / 4;
     const BASE_MATCH: i32 = 10;
     const CONTIGUOUS_BONUS: i32 = 24;
@@ -181,63 +236,58 @@ fn fuzzy_score_with_scratch(needle: &str, hay: &str, scratch: &mut RankScratch) 
     const BASENAME_BONUS: i32 = 10;
     const GAP_PENALTY: i32 = 4;
 
-    if scratch.nchars.is_empty() {
-        return Some(0);
+    if needle.is_empty() {
+        let depth = hay.iter().filter(|&&c| c == slash).count();
+        return Some((0, depth, hay.len()));
     }
-    scratch.hchars.clear();
-    scratch.hchars.extend(hay.chars());
-    let hlen = scratch.hchars.len();
-    if scratch.nchars.len() > hlen {
+    let hlen = hay.len();
+    if needle.len() > hlen {
         return None;
     }
 
-    let basename_start = scratch
-        .hchars
+    let basename_start = hay
         .iter()
-        .rposition(|&c| c == '/')
+        .rposition(|&c| c == slash)
         .map_or(0, |idx| idx + 1);
-    let depth = scratch.hchars.iter().filter(|&&c| c == '/').count() as i32;
-    scratch.pos_scores.clear();
+    let depth = hay.iter().filter(|&&c| c == slash).count();
+    dp.pos_scores.clear();
     for j in 0..hlen {
         let mut s = BASE_MATCH;
-        if j == 0 || scratch.hchars[j - 1] == '/' {
+        if j == 0 || hay[j - 1] == slash {
             s += SEGMENT_BOUNDARY;
-        } else if matches!(scratch.hchars[j - 1], '_' | '-' | '.' | ' ') {
+        } else if is_subword(hay[j - 1]) {
             s += SUBWORD_BOUNDARY;
         }
         if j >= basename_start {
             s += BASENAME_BONUS;
         }
-        scratch.pos_scores.push(s);
+        dp.pos_scores.push(s);
     }
 
-    scratch.prev.clear();
-    scratch.prev.resize(hlen, NEG_INF);
-    scratch.curr.clear();
-    scratch.curr.resize(hlen, NEG_INF);
-    let n0 = scratch.nchars[0];
-    for (j, &hc) in scratch.hchars.iter().enumerate() {
+    dp.prev.clear();
+    dp.prev.resize(hlen, NEG_INF);
+    dp.curr.clear();
+    dp.curr.resize(hlen, NEG_INF);
+    let n0 = needle[0];
+    for (j, &hc) in hay.iter().enumerate() {
         if hc == n0 {
-            scratch.prev[j] = scratch.pos_scores[j];
+            dp.prev[j] = dp.pos_scores[j];
         }
     }
 
-    for ni in 1..scratch.nchars.len() {
-        let nc = scratch.nchars[ni];
-        scratch.curr.fill(NEG_INF);
+    for &nc in &needle[1..] {
+        dp.curr.fill(NEG_INF);
         let mut best_before = NEG_INF;
-        for j in 0..hlen {
-            let hc = scratch.hchars[j];
+        for (j, &hc) in hay.iter().enumerate() {
             if hc == nc {
-                let from_contig = if j > 0 && scratch.prev[j - 1] > NEG_INF {
-                    scratch.prev[j - 1] + CONTIGUOUS_BONUS
+                let from_contig = if j > 0 && dp.prev[j - 1] > NEG_INF {
+                    dp.prev[j - 1] + CONTIGUOUS_BONUS
                 } else {
                     NEG_INF
                 };
-                let from_gap = best_before;
-                let best_prev = from_contig.max(from_gap);
+                let best_prev = from_contig.max(best_before);
                 if best_prev > NEG_INF {
-                    scratch.curr[j] = best_prev + scratch.pos_scores[j];
+                    dp.curr[j] = best_prev + dp.pos_scores[j];
                 }
             }
             let decayed = if best_before > NEG_INF {
@@ -245,17 +295,45 @@ fn fuzzy_score_with_scratch(needle: &str, hay: &str, scratch: &mut RankScratch) 
             } else {
                 NEG_INF
             };
-            best_before = decayed.max(scratch.prev[j]);
+            best_before = decayed.max(dp.prev[j]);
         }
-        std::mem::swap(&mut scratch.prev, &mut scratch.curr);
+        std::mem::swap(&mut dp.prev, &mut dp.curr);
     }
 
-    let best = scratch
-        .prev
-        .iter()
-        .copied()
-        .max()
-        .filter(|&s| s > NEG_INF)?;
+    let best = dp.prev.iter().copied().max().filter(|&s| s > NEG_INF)?;
+    Some((best, depth, hlen))
+}
+
+/// Optimal DP subsequence matcher rewarding contiguous runs, path-segment and
+/// basename boundaries, shallower depth, and shorter paths.
+fn fuzzy_score_with_scratch(
+    needle: &str,
+    hay: &str,
+    scratch: &mut RankScratch,
+) -> Option<(i32, usize, usize)> {
+    let (best, depth, hlen) = if needle.is_ascii() && hay.is_ascii() {
+        fuzzy_dp_score(
+            needle.as_bytes(),
+            hay.as_bytes(),
+            b'/',
+            |b| matches!(b, b'_' | b'-' | b'.' | b' '),
+            &mut scratch.dp,
+        )?
+    } else {
+        if scratch.nchars.is_empty() && !needle.is_empty() {
+            scratch.nchars.extend(needle.chars());
+        }
+        scratch.hchars.clear();
+        scratch.hchars.extend(hay.chars());
+        fuzzy_dp_score(
+            &scratch.nchars,
+            &scratch.hchars,
+            '/',
+            |c| matches!(c, '_' | '-' | '.' | ' '),
+            &mut scratch.dp,
+        )?
+    };
+
     let basename = hay.rsplit('/').next().unwrap_or(hay);
     let stem = basename.split('.').next().unwrap_or(basename);
     let q_tail = needle.rsplit('/').next().unwrap_or(needle);
@@ -276,7 +354,11 @@ fn fuzzy_score_with_scratch(needle: &str, hay: &str, scratch: &mut RankScratch) 
             10
         };
     }
-    Some(best + bonus - depth * 3 - (hlen as i32 / 6))
+    Some((
+        best + bonus - (depth as i32) * 3 - (hlen as i32 / 6),
+        depth,
+        hlen,
+    ))
 }
 
 pub(crate) fn clamp(picks: &[usize], selected: usize) -> usize {
@@ -1729,5 +1811,47 @@ mod tests {
             "overflowing detail must truncate with ellipsis: {screen}"
         );
         assert!(!screen.contains("40-column modal list"), "{screen}");
+    }
+
+    #[test]
+    fn rank_with_scratch_handles_prefix_saturation_unicode_and_partial_top_k() {
+        // When prefix hits fill `limit`, fuzzy hits are skipped without changing top-K order.
+        let mut rows = vec![
+            row("src/alpha_deep/z/file.rs", "deep", "deep"),
+            row("deep/alpha_fuzzy.rs", "fuzzy", "fuzzy"),
+        ];
+        for i in (0..12).rev() {
+            rows.push(row(
+                format!("src/{}/alpha_{i:02}.rs", "nested/".repeat(i % 3)),
+                format!("p{i}"),
+                format!("p{i}"),
+            ));
+        }
+        rows.push(row("src/alpha.rs", "exact", "exact"));
+        let mut scratch = RankScratch::default();
+        let top5 = rank_with_scratch("src/alpha", &rows, 5, &mut scratch);
+        assert_eq!(top5.len(), 5);
+        assert_eq!(rows[top5[0]].key_lower, "src/alpha.rs");
+        assert!(
+            !top5
+                .iter()
+                .any(|&i| rows[i].key_lower == "deep/alpha_fuzzy.rs")
+        );
+
+        // Non-saturated `limit` includes fuzzy matches scored identically across scratch reuse.
+        let all = rank_with_scratch("alpha", &rows, rows.len(), &mut scratch);
+        assert_eq!(all.len(), rows.len());
+        assert_eq!(all, rank("alpha", &rows, rows.len()));
+
+        // Mixed ASCII and Unicode paths rank consistently across repeated scratch queries.
+        let unicode_rows = vec![
+            row("docs/notes_plain.rs", "plain", "plain"),
+            row("café/naïve_lib.rs", "naive", "naive"),
+            row("docs/über_view.rs", "uber", "uber"),
+        ];
+        let u1 = rank_with_scratch("ÜBer", &unicode_rows, 8, &mut scratch);
+        let u2 = rank_with_scratch("café/naïve", &unicode_rows, 8, &mut scratch);
+        assert_eq!(u1, vec![2]);
+        assert_eq!(u2, vec![1]);
     }
 }

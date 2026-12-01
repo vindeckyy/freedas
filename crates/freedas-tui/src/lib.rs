@@ -6106,13 +6106,14 @@ where
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn handle_completion_key_with_skills<F>(
     key: crossterm::event::KeyEvent,
     composer: &mut Composer,
     slash_items: &mut Option<Vec<popup::Row>>,
     commands: &[SlashCommand],
-    mut arg_rows_for: F,
+    arg_rows_for: F,
     file_items: &[popup::Row],
     skill_items: &[popup::Row],
     slash_selected: &mut usize,
@@ -6130,6 +6131,73 @@ fn handle_completion_key_with_skills<F>(
 where
     F: FnMut(&str, &str) -> Vec<popup::Row>,
 {
+    let mut rank_cache = PopupRankCache::default();
+    let mut arg_cache = SlashArgCache::default();
+    handle_completion_key_cached(
+        key,
+        composer,
+        slash_items,
+        commands,
+        arg_rows_for,
+        file_items,
+        skill_items,
+        slash_selected,
+        file_selected,
+        skill_selected,
+        slash_arg_navigated,
+        last_completion_draft,
+        slash_dismissed,
+        file_dismissed,
+        skill_dismissed,
+        shell_mode,
+        file_loading,
+        completion_visible,
+        &mut rank_cache,
+        &mut arg_cache,
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_completion_key_cached<F>(
+    key: crossterm::event::KeyEvent,
+    composer: &mut Composer,
+    slash_items: &mut Option<Vec<popup::Row>>,
+    commands: &[SlashCommand],
+    arg_rows_for: F,
+    file_items: &[popup::Row],
+    skill_items: &[popup::Row],
+    slash_selected: &mut usize,
+    file_selected: &mut usize,
+    skill_selected: &mut usize,
+    slash_arg_navigated: &mut bool,
+    last_completion_draft: &mut String,
+    slash_dismissed: &mut Option<String>,
+    file_dismissed: &mut Option<String>,
+    skill_dismissed: &mut Option<String>,
+    shell_mode: bool,
+    file_loading: bool,
+    completion_visible: bool,
+    rank_cache: &mut PopupRankCache,
+    arg_cache: &mut SlashArgCache,
+    file_index_rev: u64,
+) -> CompletionKeyAction
+where
+    F: FnMut(&str, &str) -> Vec<popup::Row>,
+{
+    enum ActiveTarget {
+        Slash,
+        SlashArg {
+            cmd: String,
+            arg: String,
+            start: usize,
+            end: usize,
+        },
+        File,
+        Skill,
+        None,
+    }
+
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -6155,46 +6223,70 @@ where
     {
         return CompletionKeyAction::NotHandled;
     }
-    let slash = popup::slash_query(&draft)
+
+    let catalog_rev = arg_cache.rev;
+    let cursor = composer.cursor();
+    let target = if let Some(query) =
+        popup::slash_query(&draft).filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
+    {
+        let items = ensure_slash_rows(slash_items, commands);
+        if !rank_cache
+            .ensure(PopupKind::Command, query, catalog_rev, "", items)
+            .is_empty()
+        {
+            ActiveTarget::Slash
+        } else {
+            ActiveTarget::None
+        }
+    } else if let Some((cmd, arg, start, end)) = popup::slash_arg_query(&draft)
         .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
-        .and_then(|query| {
-            let items = ensure_slash_rows(slash_items, commands);
-            let picks = popup::rank(query, items, items.len());
-            (!picks.is_empty()).then_some(picks)
-        });
-    let slash_arg = popup::slash_arg_query(&draft)
-        .filter(|_| slash_dismissed.as_deref() != Some(draft.as_str()))
-        .and_then(|(cmd, arg, start, end)| {
-            let rows = arg_rows_for(cmd, arg);
-            if rows.is_empty() {
-                None
-            } else {
-                let picks = popup::rank(arg, &rows, rows.len());
-                if picks.is_empty() {
-                    None
-                } else {
-                    Some((cmd.to_string(), arg.to_string(), rows, picks, start, end))
-                }
+    {
+        let (rows, picks) = arg_cache.rank_for_arg(cmd, arg, arg_rows_for);
+        if !rows.is_empty() && !picks.is_empty() {
+            ActiveTarget::SlashArg {
+                cmd: cmd.to_string(),
+                arg: arg.to_string(),
+                start,
+                end,
             }
-        });
-    let file = popup::at_token(&draft, composer.cursor())
+        } else {
+            ActiveTarget::None
+        }
+    } else if let Some((_, _, query)) = popup::at_token(&draft, cursor)
         .filter(|_| file_dismissed.as_deref() != Some(draft.as_str()))
-        .map(|(_, _, query)| popup::rank(&query, file_items, file_items.len()))
-        .filter(|picks| !picks.is_empty());
-    let skill = (!shell_mode && !draft.trim_start().starts_with('/'))
-        .then(|| popup::dollar_token(&draft, composer.cursor()))
+    {
+        if !rank_cache
+            .ensure(PopupKind::File, &query, file_index_rev, "", file_items)
+            .is_empty()
+        {
+            ActiveTarget::File
+        } else {
+            ActiveTarget::None
+        }
+    } else if let Some((_, _, query)) = (!shell_mode && !draft.trim_start().starts_with('/'))
+        .then(|| popup::dollar_token(&draft, cursor))
         .flatten()
         .filter(|_| !skill_items.is_empty() && skill_dismissed.as_deref() != Some(draft.as_str()))
-        .map(|(_, _, query)| popup::rank(&query, skill_items, skill_items.len()))
-        .filter(|picks| !picks.is_empty());
+    {
+        if !rank_cache
+            .ensure(PopupKind::Skill, &query, catalog_rev, "", skill_items)
+            .is_empty()
+        {
+            ActiveTarget::Skill
+        } else {
+            ActiveTarget::None
+        }
+    } else {
+        ActiveTarget::None
+    };
 
-    let loading_only =
-        !(slash.is_some() || slash_arg.is_some() || file.is_some() || skill.is_some())
-            && file_loading
-            && popup::at_token(&draft, composer.cursor()).is_some()
+    if matches!(target, ActiveTarget::None) {
+        let loading_only = file_loading
+            && popup::at_token(&draft, cursor).is_some()
             && file_dismissed.as_deref() != Some(draft.as_str());
-
-    if loading_only {
+        if !loading_only {
+            return CompletionKeyAction::NotHandled;
+        }
         return match (key.code, ctrl) {
             (KeyCode::Esc, _) => {
                 *file_dismissed = Some(draft);
@@ -6213,113 +6305,98 @@ where
         };
     }
 
-    if !(slash.is_some() || slash_arg.is_some() || file.is_some() || skill.is_some()) {
-        return CompletionKeyAction::NotHandled;
-    }
-
     match (key.code, ctrl) {
         (KeyCode::Esc, _) => {
-            *slash_dismissed = Some(draft);
-            *file_dismissed = Some(composer.text().to_string());
-            *skill_dismissed = Some(composer.text().to_string());
+            *slash_dismissed = Some(draft.clone());
+            *file_dismissed = Some(draft.clone());
+            *skill_dismissed = Some(draft);
             CompletionKeyAction::Consumed
         }
-        (KeyCode::Up, false) | (KeyCode::Char('p'), true) if !alt => {
-            if slash.is_some() {
-                *slash_selected = slash_selected.saturating_sub(1);
-            } else if slash_arg.is_some() {
-                *slash_selected = slash_selected.saturating_sub(1);
-                *slash_arg_navigated = true;
-            } else if file.is_some() {
-                *file_selected = file_selected.saturating_sub(1);
+        (KeyCode::Up, false)
+        | (KeyCode::Down, false)
+        | (KeyCode::PageUp, false)
+        | (KeyCode::PageDown, false)
+        | (KeyCode::Char('n' | 'p'), true)
+            if !alt =>
+        {
+            let (sel, len): (&mut usize, usize) = match target {
+                ActiveTarget::Slash => (slash_selected, rank_cache.ranked.len()),
+                ActiveTarget::SlashArg { .. } => {
+                    *slash_arg_navigated = true;
+                    (slash_selected, arg_cache.picks.len())
+                }
+                ActiveTarget::File => (file_selected, rank_cache.ranked.len()),
+                ActiveTarget::Skill => (skill_selected, rank_cache.ranked.len()),
+                ActiveTarget::None => unreachable!(),
+            };
+            let step = match key.code {
+                KeyCode::PageUp | KeyCode::PageDown => popup::MENU_ROWS,
+                _ => 1,
+            };
+            if matches!(key.code, KeyCode::Up | KeyCode::PageUp | KeyCode::Char('p')) {
+                *sel = sel.saturating_sub(step);
             } else {
-                *skill_selected = skill_selected.saturating_sub(1);
-            }
-            CompletionKeyAction::Consumed
-        }
-        (KeyCode::Down, false) | (KeyCode::Char('n'), true) if !alt => {
-            if let Some(picks) = &slash {
-                *slash_selected = (*slash_selected + 1).min(picks.len().saturating_sub(1));
-            } else if let Some((_, _, _, picks, _, _)) = &slash_arg {
-                *slash_selected = (*slash_selected + 1).min(picks.len().saturating_sub(1));
-                *slash_arg_navigated = true;
-            } else if let Some(picks) = &file {
-                *file_selected = (*file_selected + 1).min(picks.len().saturating_sub(1));
-            } else if let Some(picks) = &skill {
-                *skill_selected = (*skill_selected + 1).min(picks.len().saturating_sub(1));
-            }
-            CompletionKeyAction::Consumed
-        }
-        (KeyCode::PageUp, false) if !alt => {
-            if slash.is_some() {
-                *slash_selected = slash_selected.saturating_sub(popup::MENU_ROWS);
-            } else if slash_arg.is_some() {
-                *slash_selected = slash_selected.saturating_sub(popup::MENU_ROWS);
-                *slash_arg_navigated = true;
-            } else if file.is_some() {
-                *file_selected = file_selected.saturating_sub(popup::MENU_ROWS);
-            } else {
-                *skill_selected = skill_selected.saturating_sub(popup::MENU_ROWS);
-            }
-            CompletionKeyAction::Consumed
-        }
-        (KeyCode::PageDown, false) if !alt => {
-            if let Some(picks) = &slash {
-                *slash_selected =
-                    (*slash_selected + popup::MENU_ROWS).min(picks.len().saturating_sub(1));
-            } else if let Some((_, _, _, picks, _, _)) = &slash_arg {
-                *slash_selected =
-                    (*slash_selected + popup::MENU_ROWS).min(picks.len().saturating_sub(1));
-                *slash_arg_navigated = true;
-            } else if let Some(picks) = &file {
-                *file_selected =
-                    (*file_selected + popup::MENU_ROWS).min(picks.len().saturating_sub(1));
-            } else if let Some(picks) = &skill {
-                *skill_selected =
-                    (*skill_selected + popup::MENU_ROWS).min(picks.len().saturating_sub(1));
+                *sel = (*sel + step).min(len.saturating_sub(1));
             }
             CompletionKeyAction::Consumed
         }
         (KeyCode::Tab, false) if !alt => {
-            if let Some(picks) = slash {
-                let items = ensure_slash_rows(slash_items, commands);
-                let pick = picks[popup::clamp(&picks, *slash_selected)];
-                composer.set(format!("/{} ", items[pick].value));
-            } else if let Some((_, arg, rows, picks, start, end)) = slash_arg {
-                let cur_idx = popup::clamp(&picks, *slash_selected);
-                let pick = if picks.len() > 1 && arg == rows[picks[cur_idx]].value {
-                    *slash_selected = (cur_idx + 1) % picks.len();
-                    picks[*slash_selected]
-                } else if picks.len() == 1 && arg == rows[picks[cur_idx]].value && rows.len() > 1 {
-                    // After Tab fills an exact single match, advance to the next
-                    // candidate in `rows` instead of getting stuck on `picks.len() == 1`.
-                    *slash_selected = 0;
-                    (picks[cur_idx] + 1) % rows.len()
-                } else {
-                    picks[cur_idx]
-                };
-                composer.replace_range(start, end, &rows[pick].value);
-            } else if let Some(picks) = file {
-                let pick = picks[popup::clamp(&picks, *file_selected)];
-                if let Some((start, end, _)) = popup::at_token(&draft, composer.cursor()) {
-                    composer.replace_range(
-                        start,
-                        end,
-                        &format!("{} ", popup::format_at_mention(&file_items[pick].value)),
-                    );
+            match target {
+                ActiveTarget::Slash => {
+                    let items = ensure_slash_rows(slash_items, commands);
+                    let pick = rank_cache.ranked[popup::clamp(&rank_cache.ranked, *slash_selected)];
+                    composer.set(format!("/{} ", items[pick].value));
                 }
-            } else if let Some(picks) = skill {
-                let pick = picks[popup::clamp(&picks, *skill_selected)];
-                if let Some((start, end, _)) = popup::dollar_token(&draft, composer.cursor()) {
-                    composer.replace_range(start, end, &format!("${} ", skill_items[pick].value));
+                ActiveTarget::SlashArg {
+                    arg, start, end, ..
+                } => {
+                    let cur_idx = popup::clamp(&arg_cache.picks, *slash_selected);
+                    let pick = if arg_cache.picks.len() > 1
+                        && arg == arg_cache.rows[arg_cache.picks[cur_idx]].value
+                    {
+                        *slash_selected = (cur_idx + 1) % arg_cache.picks.len();
+                        arg_cache.picks[*slash_selected]
+                    } else if arg_cache.picks.len() == 1
+                        && arg == arg_cache.rows[arg_cache.picks[cur_idx]].value
+                        && arg_cache.rows.len() > 1
+                    {
+                        // After Tab fills an exact single match, advance to the next
+                        // candidate in `rows` instead of getting stuck on `picks.len() == 1`.
+                        *slash_selected = 0;
+                        (arg_cache.picks[cur_idx] + 1) % arg_cache.rows.len()
+                    } else {
+                        arg_cache.picks[cur_idx]
+                    };
+                    composer.replace_range(start, end, &arg_cache.rows[pick].value);
                 }
+                ActiveTarget::File => {
+                    let pick = rank_cache.ranked[popup::clamp(&rank_cache.ranked, *file_selected)];
+                    if let Some((start, end, _)) = popup::at_token(&draft, cursor) {
+                        composer.replace_range(
+                            start,
+                            end,
+                            &format!("{} ", popup::format_at_mention(&file_items[pick].value)),
+                        );
+                    }
+                }
+                ActiveTarget::Skill => {
+                    let pick = rank_cache.ranked[popup::clamp(&rank_cache.ranked, *skill_selected)];
+                    if let Some((start, end, _)) = popup::dollar_token(&draft, cursor) {
+                        composer.replace_range(
+                            start,
+                            end,
+                            &format!("${} ", skill_items[pick].value),
+                        );
+                    }
+                }
+                ActiveTarget::None => unreachable!(),
             }
             CompletionKeyAction::Consumed
         }
-        (KeyCode::Enter, false) if !alt && !shift => {
-            if let Some(picks) = slash {
+        (KeyCode::Enter, false) if !alt && !shift => match target {
+            ActiveTarget::Slash => {
                 let items = ensure_slash_rows(slash_items, commands);
-                let pick = picks[popup::clamp(&picks, *slash_selected)];
+                let pick = rank_cache.ranked[popup::clamp(&rank_cache.ranked, *slash_selected)];
                 let cmd = &items[pick].value;
                 if requires_inline_arg(cmd) {
                     composer.set(format!("/{cmd} "));
@@ -6329,17 +6406,24 @@ where
                     *slash_dismissed = None;
                     CompletionKeyAction::ExecuteSlash
                 }
-            } else if let Some((cmd, arg, rows, picks, start, end)) = slash_arg {
+            }
+            ActiveTarget::SlashArg {
+                cmd,
+                arg,
+                start,
+                end,
+            } => {
                 let skip_cd_replace = cmd == "cd" && arg.ends_with('/') && !*slash_arg_navigated;
                 if (!arg.is_empty() || *slash_arg_navigated) && !skip_cd_replace {
-                    let pick = picks[popup::clamp(&picks, *slash_selected)];
-                    composer.replace_range(start, end, &rows[pick].value);
+                    let pick = arg_cache.picks[popup::clamp(&arg_cache.picks, *slash_selected)];
+                    composer.replace_range(start, end, &arg_cache.rows[pick].value);
                 }
                 *slash_dismissed = None;
                 CompletionKeyAction::ExecuteSlash
-            } else if let Some(picks) = file {
-                let pick = picks[popup::clamp(&picks, *file_selected)];
-                if let Some((start, end, _)) = popup::at_token(&draft, composer.cursor()) {
+            }
+            ActiveTarget::File => {
+                let pick = rank_cache.ranked[popup::clamp(&rank_cache.ranked, *file_selected)];
+                if let Some((start, end, _)) = popup::at_token(&draft, cursor) {
                     composer.replace_range(
                         start,
                         end,
@@ -6347,16 +6431,16 @@ where
                     );
                 }
                 CompletionKeyAction::Consumed
-            } else if let Some(picks) = skill {
-                let pick = picks[popup::clamp(&picks, *skill_selected)];
-                if let Some((start, end, _)) = popup::dollar_token(&draft, composer.cursor()) {
+            }
+            ActiveTarget::Skill => {
+                let pick = rank_cache.ranked[popup::clamp(&rank_cache.ranked, *skill_selected)];
+                if let Some((start, end, _)) = popup::dollar_token(&draft, cursor) {
                     composer.replace_range(start, end, &format!("${} ", skill_items[pick].value));
                 }
                 CompletionKeyAction::Consumed
-            } else {
-                CompletionKeyAction::NotHandled
             }
-        }
+            ActiveTarget::None => unreachable!(),
+        },
         _ => CompletionKeyAction::NotHandled,
     }
 }
@@ -8586,143 +8670,149 @@ fn event_loop(
                     && cwd_mismatch.is_none()
                     && login_picker.is_none()
                     && sessions_picker.is_none();
-                let slash_arg_active = popup::slash_arg_query(draft)
-                    .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
-                    .and_then(|(cmd, arg, _, _)| {
-                        let (rows, picks) = slash_arg_cache.rank_for_arg(cmd, arg, |c, a| {
-                            slash_arg_rows_for_query(
-                                c,
-                                a,
-                                &paths,
-                                &project_root,
-                                &cfg,
-                                &db,
-                                &project_id,
-                                Some(&auth_snapshot),
-                                model.as_deref(),
-                                &seen_custom_models,
-                            )
-                        });
-                        (!rows.is_empty() && !picks.is_empty()).then_some(())
-                    })
-                    .is_some();
+                enum DrawPopup {
+                    Command,
+                    Arg,
+                    File,
+                    Skill,
+                    None,
+                }
                 let catalog_rev = slash_arg_cache.rev;
-                let slash_picks: Option<Vec<usize>> = popup::slash_query(draft)
-                    .filter(|_| completions && slash_dismissed.as_deref() != Some(draft))
-                    .and_then(|query| {
-                        let items = ensure_slash_rows(&mut slash_items, cmds_slice);
-                        let ranked = popup_rank_cache.ensure(
-                            PopupKind::Command,
-                            query,
-                            catalog_rev,
-                            "",
-                            items,
-                        );
-                        (!ranked.is_empty()).then(|| ranked.to_vec())
-                    });
-                let file_picks: Option<Vec<usize>> = popup::at_token(draft, composer.cursor())
-                    .filter(|_| completions && file_dismissed.as_deref() != Some(draft))
-                    .map(|(_, _, query)| {
-                        popup_rank_cache
-                            .ensure(PopupKind::File, &query, file_index_rev, "", &file_items)
-                            .to_vec()
-                    })
-                    .filter(|picks| !picks.is_empty());
-                let skill_picks: Option<Vec<usize>> = (completions
-                    && !shell_mode
-                    && !draft.trim_start().starts_with('/')
-                    && skill_dismissed.as_deref() != Some(draft))
-                .then(|| popup::dollar_token(draft, composer.cursor()))
-                .flatten()
-                .and_then(|(_, _, query)| {
-                    let items = ensure_skill_rows(&mut skill_items, cmds_slice);
-                    if items.is_empty() {
-                        None
+                let mut draw_popup = if completions
+                    && slash_dismissed.as_deref() != Some(draft)
+                    && let Some(query) = popup::slash_query(draft)
+                {
+                    let items = ensure_slash_rows(&mut slash_items, cmds_slice);
+                    if !popup_rank_cache
+                        .ensure(PopupKind::Command, query, catalog_rev, "", items)
+                        .is_empty()
+                    {
+                        DrawPopup::Command
                     } else {
-                        let ranked = popup_rank_cache.ensure(
-                            PopupKind::Skill,
-                            &query,
-                            catalog_rev,
-                            "",
-                            items,
-                        );
-                        (!ranked.is_empty()).then(|| ranked.to_vec())
+                        DrawPopup::None
                     }
-                });
-                let file_loading = completions
-                    && slash_picks.is_none()
-                    && !slash_arg_active
-                    && file_picks.is_none()
+                } else if completions
+                    && slash_dismissed.as_deref() != Some(draft)
+                    && let Some((cmd, arg, _, _)) = popup::slash_arg_query(draft)
+                {
+                    let (rows, picks) = slash_arg_cache.rank_for_arg(cmd, arg, |c, a| {
+                        slash_arg_rows_for_query(
+                            c,
+                            a,
+                            &paths,
+                            &project_root,
+                            &cfg,
+                            &db,
+                            &project_id,
+                            Some(&auth_snapshot),
+                            model.as_deref(),
+                            &seen_custom_models,
+                        )
+                    });
+                    if !rows.is_empty() && !picks.is_empty() {
+                        DrawPopup::Arg
+                    } else {
+                        DrawPopup::None
+                    }
+                } else {
+                    DrawPopup::None
+                };
+                if matches!(draw_popup, DrawPopup::None)
+                    && completions
+                    && file_dismissed.as_deref() != Some(draft)
+                    && let Some((_, _, query)) = popup::at_token(draft, composer.cursor())
+                    && !popup_rank_cache
+                        .ensure(PopupKind::File, &query, file_index_rev, "", &file_items)
+                        .is_empty()
+                {
+                    draw_popup = DrawPopup::File;
+                }
+                let file_loading = matches!(draw_popup, DrawPopup::None)
+                    && completions
                     && file_index_rx.is_some()
                     && file_dismissed.as_deref() != Some(draft)
                     && popup::at_token(draft, composer.cursor()).is_some();
+                if matches!(draw_popup, DrawPopup::None)
+                    && completions
+                    && !shell_mode
+                    && !draft.trim_start().starts_with('/')
+                    && skill_dismissed.as_deref() != Some(draft)
+                    && let Some((_, _, query)) = popup::dollar_token(draft, composer.cursor())
+                {
+                    let items = ensure_skill_rows(&mut skill_items, cmds_slice);
+                    if !items.is_empty()
+                        && !popup_rank_cache
+                            .ensure(PopupKind::Skill, &query, catalog_rev, "", items)
+                            .is_empty()
+                    {
+                        draw_popup = DrawPopup::Skill;
+                    }
+                }
                 // The key handler and the renderer must agree on whether the
                 // list exists: an invisible list must not swallow Enter.
+                let visible_count = match draw_popup {
+                    DrawPopup::Command | DrawPopup::File | DrawPopup::Skill => {
+                        popup_rank_cache.ranked.len()
+                    }
+                    DrawPopup::Arg => slash_arg_cache.picks.len(),
+                    DrawPopup::None if file_loading => 1,
+                    DrawPopup::None => 0,
+                };
                 completion_visible =
-                    match (&slash_picks, slash_arg_active, &file_picks, &skill_picks) {
-                        (Some(picks), _, _, _) => {
-                            popup::completion_visible(chunks[4], area, picks.len())
-                        }
-                        (None, true, _, _) => {
-                            popup::completion_visible(chunks[4], area, slash_arg_cache.picks.len())
-                        }
-                        (None, false, Some(picks), _) => {
-                            popup::completion_visible(chunks[4], area, picks.len())
-                        }
-                        (None, false, None, Some(picks)) => {
-                            popup::completion_visible(chunks[4], area, picks.len())
-                        }
-                        (None, false, None, None) if file_loading => {
-                            popup::completion_visible(chunks[4], area, 1)
-                        }
-                        _ => false,
-                    };
+                    visible_count > 0 && popup::completion_visible(chunks[4], area, visible_count);
                 file_loading_visible = file_loading && completion_visible;
-                if let Some(picks) = &slash_picks {
-                    let items = ensure_slash_rows(&mut slash_items, cmds_slice);
-                    popup::draw_completion_scrollable(
-                        f,
-                        chunks[4],
-                        items,
-                        picks,
-                        slash_selected,
-                        &mut slash_scroll,
-                        None,
-                    );
-                } else if slash_arg_active {
-                    popup::draw_completion_scrollable(
-                        f,
-                        chunks[4],
-                        &slash_arg_cache.rows,
-                        &slash_arg_cache.picks,
-                        slash_selected,
-                        &mut slash_scroll,
-                        None,
-                    );
-                } else if let Some(picks) = &file_picks {
-                    let hint = file_truncated.then_some("capped at 10,000 files");
-                    popup::draw_completion_scrollable(
-                        f,
-                        chunks[4],
-                        &file_items,
-                        picks,
-                        file_selected,
-                        &mut file_scroll,
-                        hint,
-                    );
-                } else if let Some(picks) = &skill_picks {
-                    let items = ensure_skill_rows(&mut skill_items, cmds_slice);
-                    popup::draw_completion_scrollable(
-                        f,
-                        chunks[4],
-                        items,
-                        picks,
-                        skill_selected,
-                        &mut skill_scroll,
-                        None,
-                    );
-                } else if file_loading {
-                    popup::draw_completion_loading(f, chunks[4]);
+                match draw_popup {
+                    DrawPopup::Command => {
+                        let items = ensure_slash_rows(&mut slash_items, cmds_slice);
+                        popup::draw_completion_scrollable(
+                            f,
+                            chunks[4],
+                            items,
+                            &popup_rank_cache.ranked,
+                            slash_selected,
+                            &mut slash_scroll,
+                            None,
+                        );
+                    }
+                    DrawPopup::Arg => {
+                        popup::draw_completion_scrollable(
+                            f,
+                            chunks[4],
+                            &slash_arg_cache.rows,
+                            &slash_arg_cache.picks,
+                            slash_selected,
+                            &mut slash_scroll,
+                            None,
+                        );
+                    }
+                    DrawPopup::File => {
+                        let hint = file_truncated.then_some("capped at 10,000 files");
+                        popup::draw_completion_scrollable(
+                            f,
+                            chunks[4],
+                            &file_items,
+                            &popup_rank_cache.ranked,
+                            file_selected,
+                            &mut file_scroll,
+                            hint,
+                        );
+                    }
+                    DrawPopup::Skill => {
+                        let items = ensure_skill_rows(&mut skill_items, cmds_slice);
+                        popup::draw_completion_scrollable(
+                            f,
+                            chunks[4],
+                            items,
+                            &popup_rank_cache.ranked,
+                            skill_selected,
+                            &mut skill_scroll,
+                            None,
+                        );
+                    }
+                    DrawPopup::None if file_loading => {
+                        popup::draw_completion_loading(f, chunks[4]);
+                    }
+                    DrawPopup::None => {}
                 }
                 if let Some(active) = &picker {
                     popup::draw_picker(f, area, active);
@@ -8758,8 +8848,9 @@ fn event_loop(
                     picker_models: picker
                         .as_ref()
                         .is_some_and(|p| p.kind == popup::Kind::Models),
-                    slash: slash_picks.is_some() || slash_arg_active,
-                    file: file_picks.is_some() || file_loading_visible || skill_picks.is_some(),
+                    slash: matches!(draw_popup, DrawPopup::Command | DrawPopup::Arg),
+                    file: matches!(draw_popup, DrawPopup::File | DrawPopup::Skill)
+                        || file_loading_visible,
                     quit_armed: quit_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
                     esc_armed: esc_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
                     draft: !composer.is_empty(),
@@ -11261,28 +11352,24 @@ fn event_loop(
                                 let cmds_slice = commands.as_deref().unwrap_or(&[]);
                                 let _ = ensure_skill_rows(&mut skill_items, cmds_slice);
                                 let skills_slice = skill_items.as_deref().unwrap_or(&[]);
-                                let action = handle_completion_key_with_skills(
+                                let action = handle_completion_key_cached(
                                     key,
                                     &mut composer,
                                     &mut slash_items,
                                     cmds_slice,
-                                    |cmd, arg| {
-                                        slash_arg_cache
-                                            .rows_for_arg(cmd, arg, |c, a| {
-                                                slash_arg_rows_for_query(
-                                                    c,
-                                                    a,
-                                                    &paths,
-                                                    &project_root,
-                                                    &cfg,
-                                                    &db,
-                                                    &project_id,
-                                                    Some(&auth_snapshot),
-                                                    model.as_deref(),
-                                                    &seen_custom_models,
-                                                )
-                                            })
-                                            .to_vec()
+                                    |c, a| {
+                                        slash_arg_rows_for_query(
+                                            c,
+                                            a,
+                                            &paths,
+                                            &project_root,
+                                            &cfg,
+                                            &db,
+                                            &project_id,
+                                            Some(&auth_snapshot),
+                                            model.as_deref(),
+                                            &seen_custom_models,
+                                        )
                                     },
                                     &file_items,
                                     skills_slice,
@@ -11297,6 +11384,9 @@ fn event_loop(
                                     shell_mode,
                                     file_loading_visible,
                                     completion_visible,
+                                    &mut popup_rank_cache,
+                                    &mut slash_arg_cache,
+                                    file_index_rev,
                                 );
                                 if action == CompletionKeyAction::Consumed
                                     && had_at_token
@@ -20763,5 +20853,103 @@ mod keymap_tests {
         assert!(md.contains("tool calls: read, grep"), "{md}");
         assert!(!md.contains("ignored raw tool blob"), "{md}");
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn completion_key_cached_reuses_popup_rank_and_slash_arg_caches() {
+        let mut composer = Composer::default();
+        composer.set("@view");
+        let files = vec![
+            popup::row("src/main.rs", "src/main.rs", "src/main.rs"),
+            popup::row("src/view.rs", "src/view.rs", "src/view.rs"),
+            popup::row(
+                "src/view_helper.rs",
+                "src/view_helper.rs",
+                "src/view_helper.rs",
+            ),
+        ];
+        let mut rank_cache = PopupRankCache::default();
+        let mut arg_cache = SlashArgCache::default();
+        let _ = rank_cache.ensure(PopupKind::File, "view", 7, "", &files);
+        assert_eq!(rank_cache.rank_count, 1);
+
+        let mut slash_items = None;
+        let mut slash_sel = 0;
+        let mut file_sel = 0;
+        let mut skill_sel = 0;
+        let mut arg_nav = false;
+        let mut last_draft = composer.text().to_string();
+        let mut slash_dismissed = None;
+        let mut file_dismissed = None;
+        let mut skill_dismissed = None;
+
+        for code in [KeyCode::Down, KeyCode::Up, KeyCode::Down, KeyCode::Tab] {
+            let act = handle_completion_key_cached(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &mut composer,
+                &mut slash_items,
+                &[],
+                |_, _| Vec::new(),
+                &files,
+                &[],
+                &mut slash_sel,
+                &mut file_sel,
+                &mut skill_sel,
+                &mut arg_nav,
+                &mut last_draft,
+                &mut slash_dismissed,
+                &mut file_dismissed,
+                &mut skill_dismissed,
+                false,
+                false,
+                true,
+                &mut rank_cache,
+                &mut arg_cache,
+                7,
+            );
+            assert_eq!(act, CompletionKeyAction::Consumed);
+        }
+        assert_eq!(rank_cache.rank_count, 1);
+        assert_eq!(composer.text(), "@src/view_helper.rs ");
+
+        // Navigation + Tab on `/model ` hits SlashArgCache without rebuilding rows.
+        composer.set("/model ");
+        last_draft = composer.text().to_string();
+        slash_sel = 0;
+        let mut builds = 0usize;
+        for code in [KeyCode::Down, KeyCode::Tab] {
+            let act = handle_completion_key_cached(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &mut composer,
+                &mut slash_items,
+                &[],
+                |_, _| {
+                    builds += 1;
+                    vec![
+                        popup::row("gpt-5", "gpt-5", "gpt-5"),
+                        popup::row("gpt-5-mini", "gpt-5-mini", "gpt-5-mini"),
+                    ]
+                },
+                &[],
+                &[],
+                &mut slash_sel,
+                &mut file_sel,
+                &mut skill_sel,
+                &mut arg_nav,
+                &mut last_draft,
+                &mut slash_dismissed,
+                &mut file_dismissed,
+                &mut skill_dismissed,
+                false,
+                false,
+                true,
+                &mut rank_cache,
+                &mut arg_cache,
+                7,
+            );
+            assert_eq!(act, CompletionKeyAction::Consumed);
+        }
+        assert_eq!(builds, 1);
+        assert_eq!(composer.text(), "/model gpt-5-mini");
     }
 }
