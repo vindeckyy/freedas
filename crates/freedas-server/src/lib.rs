@@ -2530,8 +2530,18 @@ async fn write_private_config(path: &std::path::Path, content: &str) -> std::io:
         .map_err(std::io::Error::other)?
 }
 
+const MAX_SERVER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SERVER_COMMAND_BYTES: usize = 1024 * 1024;
+const MAX_AGENTS_MD_BYTES: usize = 2 * 1024 * 1024;
+
 async fn read_jsonc_object(path: &std::path::Path) -> Result<(String, Value), ApiError> {
-    match tokio::fs::read_to_string(path).await {
+    let owned = path.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || {
+        freedas_core::read_capped_utf8(&owned, MAX_SERVER_CONFIG_BYTES, true)
+    })
+    .await
+    .map_err(internal)?;
+    match read {
         Ok(text) => {
             let root =
                 freedas_core::config::parse_jsonc_object_or_empty(&text).map_err(|error| {
@@ -2545,6 +2555,14 @@ async fn read_jsonc_object(path: &std::path::Path) -> Result<(String, Value), Ap
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok((String::new(), json!({})))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            Err(bad_request(error.to_string()))
         }
         Err(error) => Err(internal(error)),
     }
@@ -2600,33 +2618,75 @@ async fn list_agents(State(s): State<AppState>) -> Json<Value> {
     ))
 }
 
-async fn list_commands(State(s): State<AppState>) -> Json<Value> {
-    let cfg = s.load_config().unwrap_or_default();
-    let mut out = Vec::new();
-    let trusted = project_content_trusted(&s);
+struct CustomCommandFile {
+    name: String,
+    front: Value,
+    body: String,
+}
+
+/// Discover non-symlink `.md` custom command files across trusted project and
+/// global directories, bounding reads cleanly to `MAX_SERVER_COMMAND_BYTES`.
+fn load_custom_command_files(paths: &Paths, trusted: bool) -> Vec<CustomCommandFile> {
+    let mut commands = Vec::new();
     let dirs = [
-        trusted.then(|| s.paths.project_root.join(".freedas").join("commands")),
-        Some(s.paths.config_dir.join("commands")),
+        trusted.then(|| paths.project_root.join(".freedas").join("commands")),
+        Some(paths.config_dir.join("commands")),
     ]
     .into_iter()
     .flatten();
     for dir in dirs {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().map(|x| x == "md").unwrap_or(false) {
-                    let text = std::fs::read_to_string(&p).unwrap_or_default();
-                    let (front, body) = freedas_agent::parse_frontmatter(&text)
-                        .unwrap_or((json!({}), text.clone()));
-                    out.push(json!({
-                        "name": p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
-                        "description": front["description"].as_str().unwrap_or(""),
-                        "agent": front["agent"].as_str(),
-                        "body": body,
-                    }));
-                }
-            }
+        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            continue;
         }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut md_paths: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if ft.is_symlink() || !ft.is_file() {
+                    return None;
+                }
+                let p = e.path();
+                p.extension().is_some_and(|x| x == "md").then_some(p)
+            })
+            .collect();
+        md_paths.sort();
+        for p in md_paths {
+            let Ok(text) = freedas_core::read_capped_utf8(&p, MAX_SERVER_COMMAND_BYTES, true)
+            else {
+                continue;
+            };
+            let Some(name) = p
+                .file_stem()
+                .map(|x| x.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+            else {
+                continue;
+            };
+            let (front, body) =
+                freedas_agent::parse_frontmatter(&text).unwrap_or((json!({}), text));
+            commands.push(CustomCommandFile { name, front, body });
+        }
+    }
+    commands
+}
+
+async fn list_commands(State(s): State<AppState>) -> Json<Value> {
+    let cfg = s.load_config().unwrap_or_default();
+    let mut out = Vec::new();
+    let trusted = project_content_trusted(&s);
+    for cmd in load_custom_command_files(&s.paths, trusted) {
+        out.push(json!({
+            "name": cmd.name,
+            "description": cmd.front["description"].as_str().unwrap_or(""),
+            "agent": cmd.front["agent"].as_str(),
+            "body": cmd.body,
+        }));
     }
     for skill in
         freedas_skill::discover_with(&s.paths.project_root, &cfg.skills, cfg.trust_project_code)
@@ -2692,44 +2752,28 @@ async fn post_command(
     let mut expand_with_args = true;
     let trusted = project_content_trusted(&s);
     let cfg = s.load_config().unwrap_or_default();
-    for dir in [
-        trusted.then(|| s.paths.project_root.join(".freedas").join("commands")),
-        Some(s.paths.config_dir.join("commands")),
-    ]
-    .into_iter()
-    .flatten()
+    if let Some(cmd) = load_custom_command_files(&s.paths, trusted)
+        .into_iter()
+        .find(|c| c.name == body.name)
     {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().map(|x| x == "md").unwrap_or(false)
-                    && p.file_stem()
-                        .map(|x| x.to_string_lossy() == body.name)
-                        .unwrap_or(false)
-                {
-                    let text = std::fs::read_to_string(&p).unwrap_or_default();
-                    let (front, cmd_body) =
-                        freedas_agent::parse_frontmatter(&text).unwrap_or((json!({}), text));
-                    let field = |key| {
-                        front
-                            .get(key)
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|v| !v.is_empty())
-                            .map(str::to_string)
-                    };
-                    resolved = Some(ResolvedCommand {
-                        body: cmd_body,
-                        agent: field("agent"),
-                        model: field("model"),
-                        subtask: front
-                            .get("subtask")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                    });
-                }
-            }
-        }
+        let field = |key| {
+            cmd.front
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        resolved = Some(ResolvedCommand {
+            body: cmd.body,
+            agent: field("agent"),
+            model: field("model"),
+            subtask: cmd
+                .front
+                .get("subtask")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
     }
     if resolved.is_none()
         && let Some(skill) =
@@ -2867,7 +2911,8 @@ fn mcp_project_names(s: &AppState) -> std::collections::HashSet<String> {
         return names;
     }
     for candidate in project_config_candidates(&s.paths.project_root) {
-        let Ok(text) = std::fs::read_to_string(&candidate) else {
+        let Ok(text) = freedas_core::read_capped_utf8(&candidate, MAX_SERVER_CONFIG_BYTES, true)
+        else {
             continue;
         };
         let Ok(Value::Object(obj)) = freedas_core::config::parse_jsonc_value(&text) else {
@@ -5549,6 +5594,109 @@ for line in sys.stdin:
         .await;
         assert_eq!(st, StatusCode::OK, "{resp}");
         assert!(jsonc_path.exists());
+
+        // Bracketed IPv6 private/loopback literals and URL userinfo must be refused.
+        for blocked in [
+            r#"{"name":"u1","config":{"type":"remote","url":"https://user:pass@93.184.216.34/mcp"}}"#,
+            r#"{"name":"u2","config":{"type":"remote","url":"http://user@127.0.0.1:4321/mcp"}}"#,
+            r#"{"name":"v6loop","config":{"type":"remote","url":"https://[::1]/mcp"}}"#,
+            r#"{"name":"v6mapped","config":{"type":"remote","url":"https://[::ffff:127.0.0.1]/mcp"}}"#,
+            r#"{"name":"v6ula","config":{"type":"remote","url":"https://[fc00::1]/mcp"}}"#,
+            r#"{"name":"v6ll","config":{"type":"remote","url":"https://[fe80::1]/mcp"}}"#,
+        ] {
+            let (st, resp) = send(&server, "POST", "/mcp", Some(blocked), &hdr).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "blocked={blocked} resp={resp}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_rejects_symlinks_on_config_agents_md_and_commands() {
+        let (dir, db, paths) = setup();
+        let pid = db.ensure_project(&paths.project_root).expect("project");
+        let sid = db
+            .create_session(&pid, "build", "symlink defense", None)
+            .expect("session");
+
+        // Outside targets that must remain intact.
+        let outside_cfg = dir.path().join("outside-cfg.json");
+        std::fs::write(&outside_cfg, r#"{"keep":true}"#).unwrap();
+        let outside_agents = dir.path().join("outside-agents.md");
+        std::fs::write(&outside_agents, "DO NOT OVERWRITE\n").unwrap();
+        let outside_cmd = dir.path().join("outside-cmd.md");
+        std::fs::write(&outside_cmd, "---\ndescription: secret\n---\nsecret").unwrap();
+
+        // Symlinked project .freedas/freedas.jsonc
+        let proj_cfg_dir = paths.project_root.join(".freedas");
+        std::fs::create_dir_all(&proj_cfg_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_cfg, proj_cfg_dir.join("freedas.jsonc")).unwrap();
+
+        // Symlinked global command
+        let cmd_dir = paths.config_dir.join("commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_cmd, cmd_dir.join("evilcmd.md")).unwrap();
+
+        // Symlinked AGENTS.md and pre-planted AGENTS.md.tmp
+        let agents_path = paths.project_root.join("AGENTS.md");
+        std::os::unix::fs::symlink(&outside_agents, &agents_path).unwrap();
+        std::os::unix::fs::symlink(&outside_agents, paths.project_root.join("AGENTS.md.tmp"))
+            .unwrap();
+
+        let server = app_with_auth(db, paths.clone(), Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        let (mcp_st, mcp_resp) = send(
+            &server,
+            "POST",
+            "/mcp",
+            Some(r#"{"name":"symtest","config":{"type":"local","command":["echo"]}}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(mcp_st, StatusCode::BAD_REQUEST, "{mcp_resp}");
+        assert_eq!(
+            std::fs::read_to_string(&outside_cfg).unwrap(),
+            r#"{"keep":true}"#
+        );
+
+        let (init_st, init_resp) =
+            send(&server, "POST", &format!("/session/{sid}/init"), None, &hdr).await;
+        assert_eq!(init_st, StatusCode::BAD_REQUEST, "{init_resp}");
+        assert_eq!(
+            std::fs::read_to_string(&outside_agents).unwrap(),
+            "DO NOT OVERWRITE\n"
+        );
+
+        // Even with real AGENTS.md, pre-planted AGENTS.md.tmp symlink must stay untouched.
+        std::fs::remove_file(&agents_path).unwrap();
+        let (ok_init, ok_resp) =
+            send(&server, "POST", &format!("/session/{sid}/init"), None, &hdr).await;
+        assert_eq!(ok_init, StatusCode::OK, "{ok_resp}");
+        assert_eq!(
+            std::fs::read_to_string(&outside_agents).unwrap(),
+            "DO NOT OVERWRITE\n"
+        );
+
+        // Symlinked command file must neither appear in /command nor run via POST /command.
+        let (cmd_list_st, cmd_list) = send(&server, "GET", "/command", None, &[]).await;
+        assert_eq!(cmd_list_st, StatusCode::OK);
+        assert!(
+            !cmd_list
+                .as_array()
+                .expect("command list")
+                .iter()
+                .any(|c| c["name"] == "evilcmd"),
+            "{cmd_list}"
+        );
+        let (cmd_run_st, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/command"),
+            Some(r#"{"name":"evilcmd","args":""}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(cmd_run_st, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -6677,22 +6825,80 @@ async fn summarize_session(
     Ok(Json(json!({"sessionID": id, "summary": summary})))
 }
 
+fn write_atomic_project_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(std::borrow::Cow::Borrowed("tmp"));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let existing_perms = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file() && !m.file_type().is_symlink())
+        .map(|m| m.permissions());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = options.open(&tmp)?;
+    let write_outcome = (|| -> std::io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_outcome {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&tmp, perms);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 async fn init_agents_md(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
     if session_for(&s, &id)?.is_none() {
         return Err(missing(format!("session {id} not found")));
     }
     let path = s.paths.project_root.join("AGENTS.md");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(bad_request("refusing symlink or non-regular AGENTS.md"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(internal(error)),
+    }
     let section = agents_md_section(&s.paths.project_root);
-    let existing = match std::fs::read_to_string(&path) {
+    let existing = match freedas_core::read_capped_utf8(&path, MAX_AGENTS_MD_BYTES, true) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Err(bad_request(error.to_string()));
+        }
         Err(error) => return Err(internal(error)),
     };
     let merged = merge_init_section(&existing, &section).map_err(bad_request)?;
-    // Never write in place: a failed write must not truncate the user's file.
-    let tmp = path.with_extension("md.tmp");
-    std::fs::write(&tmp, &merged).map_err(internal)?;
-    std::fs::rename(&tmp, &path).map_err(internal)?;
+    // Stage with O_EXCL beside the target so pre-planted temp symlinks cannot
+    // be clobbered or followed.
+    write_atomic_project_file(&path, &merged).map_err(internal)?;
     Ok(Json(json!({
         "ok": true,
         "sessionID": id,
@@ -6877,14 +7083,19 @@ async fn find_text(State(s): State<AppState>, Query(q): Query<FindQuery>) -> Jso
         let mut hits = Vec::new();
         let mut bytes = Vec::with_capacity(64 * 1024);
         walk_files_visit(&root, 5000, |canon_root, path| {
-            let Ok(mut file) = std::fs::File::open(path) else {
+            let Ok(file) = std::fs::File::open(path) else {
                 return std::ops::ControlFlow::Continue(());
             };
-            if !file.metadata().is_ok_and(|m| m.len() <= 1024 * 1024) {
+            if !file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+            {
                 return std::ops::ControlFlow::Continue(());
             }
             bytes.clear();
-            if file.read_to_end(&mut bytes).is_err() || bytes.len() > 1024 * 1024 {
+            if file.take(1024 * 1024 + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() > 1024 * 1024
+            {
                 return std::ops::ControlFlow::Continue(());
             }
             if bytes[..bytes.len().min(8192)].contains(&0) {
@@ -7008,14 +7219,8 @@ async fn list_files(
         .map(|e| {
             let is_dir = e
                 .file_type()
-                .map(|ft| {
-                    if ft.is_symlink() {
-                        e.path().is_dir()
-                    } else {
-                        ft.is_dir()
-                    }
-                })
-                .unwrap_or_else(|_| e.path().is_dir());
+                .map(|ft| !ft.is_symlink() && ft.is_dir())
+                .unwrap_or(false);
             json!({
                 "name": e.file_name().to_string_lossy(),
                 "isDir": is_dir,
@@ -7035,12 +7240,19 @@ async fn file_content(
     else {
         return not_found("path outside project");
     };
-    let Ok(mut file) = std::fs::File::open(&path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return not_found("file not found");
     };
     let Ok(meta) = file.metadata() else {
         return not_found("file not found");
     };
+    if !meta.is_file() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "not a regular file"})),
+        )
+            .into_response();
+    }
     if meta.len() > 1024 * 1024 {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -7049,9 +7261,23 @@ async fn file_content(
             .into_response();
     }
     use std::io::Read as _;
-    let mut content = String::new();
-    match file.read_to_string(&mut content) {
-        Ok(_) => Json(json!({
+    let mut raw = Vec::new();
+    if let Err(e) = file.take(1024 * 1024 + 1).read_to_end(&mut raw) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+    if raw.len() > 1024 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error": "file exceeds 1 MiB"})),
+        )
+            .into_response();
+    }
+    match String::from_utf8(raw) {
+        Ok(content) => Json(json!({
             "path": relative(&canon_root, &path),
             "content": content,
         }))
@@ -7277,13 +7503,42 @@ async fn set_auth(
 /// Plain http is allowed only for literal loopback hosts.
 async fn mcp_url_allowed(url: &str) -> Result<(), String> {
     let u = reqwest::Url::parse(url).map_err(|e| format!("mcp url: {e}"))?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("mcp url cannot contain embedded userinfo".into());
+    }
     let host = u.host_str().ok_or("mcp url has no host")?;
+    let bare = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if bare.is_empty() {
+        return Err("mcp url has no host".into());
+    }
+    let port = u.port_or_known_default().unwrap_or(443);
     match u.scheme() {
         "https" => {}
-        "http" if is_loopback_host(host) => return Ok(()),
+        "http" => {
+            if bare == "127.0.0.1" || bare == "::1" {
+                return Ok(());
+            }
+            if bare.eq_ignore_ascii_case("localhost") {
+                let addrs = tokio::net::lookup_host((bare, port))
+                    .await
+                    .map_err(|e| format!("mcp url host does not resolve: {e}"))?;
+                let mut any = false;
+                for addr in addrs {
+                    if !addr.ip().is_loopback() {
+                        return Err(format!("mcp url localhost resolves to {}", addr.ip()));
+                    }
+                    any = true;
+                }
+                if !any {
+                    return Err("mcp url localhost has no addresses".into());
+                }
+                return Ok(());
+            }
+            return Err("mcp url scheme \"http\" is only allowed for loopback hosts".into());
+        }
         scheme => return Err(format!("mcp url scheme {scheme:?} is not https")),
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         if !ip_is_public(&ip) {
             return Err(format!("mcp url host {ip} is not a public address"));
         }
@@ -7291,8 +7546,7 @@ async fn mcp_url_allowed(url: &str) -> Result<(), String> {
     }
     // Resolve and require every answer to be public so DNS cannot split the
     // check from the dial.
-    let port = u.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::net::lookup_host((host, port))
+    let addrs = tokio::net::lookup_host((bare, port))
         .await
         .map_err(|e| format!("mcp url host does not resolve: {e}"))?;
     let mut any = false;
@@ -7309,25 +7563,19 @@ async fn mcp_url_allowed(url: &str) -> Result<(), String> {
 }
 
 fn ip_is_public(ip: &std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
+    if freedas_tools::is_ssrf_ip(*ip) {
+        return false;
+    }
     match ip {
-        IpAddr::V4(v4) => {
+        std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
-            !(v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || o[0] == 0
-                || (o[0] == 169 && o[1] == 254) // link-local + cloud metadata
-                || (o[0] == 100 && (64..=127).contains(&o[1]))) // CGNAT
+            o[0] != 0 && !(o[0] == 100 && (64..=127).contains(&o[1]))
         }
-        IpAddr::V6(v6) => {
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (v6.segments()[0] & 0xffc0) == 0xfe80) // fe80::/10 link-local
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_multicast()
+                && v6
+                    .to_ipv4_mapped()
+                    .is_none_or(|v4| ip_is_public(&std::net::IpAddr::V4(v4)))
         }
     }
 }
@@ -7483,7 +7731,7 @@ async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResu
         };
     let path = candidates
         .iter()
-        .find(|p| p.exists())
+        .find(|p| std::fs::symlink_metadata(p).is_ok())
         .cloned()
         .unwrap_or(default_path);
     let (source, existing_root) = read_jsonc_object(&path).await?;
@@ -7534,7 +7782,13 @@ fn agents_md_section(root: &std::path::Path) -> String {
             if name.starts_with('.') {
                 continue;
             }
-            let suffix = if entry.path().is_dir() { "/" } else { "" };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let suffix = if ft.is_dir() { "/" } else { "" };
             layout.push(format!("{name}{suffix}"));
         }
     }

@@ -171,7 +171,13 @@
   non-blocking parked permissions and questions with deduplicated SSE replay,
   `server.lagged`/`server.gap` notifications, `409` on transcript mutations
   during live runs, run cancellation on session deletion, project scoping across
-  session endpoints, `32 MiB` body limits on prompt/steer routes, and added
+  session endpoints, `32 MiB` body limits on prompt/steer routes, symlink-safe
+  `4 MiB` config reads and atomic `0600` config updates (`freedas-core` and
+  `read_jsonc_object`), symlink-safe bounded `AGENTS.md` initialization (`2 MiB`
+  read with `create_new` staging), deduplicated symlink-safe `1 MiB` custom
+  command discovery, strict no-userinfo and IPv6-mapped/bracketed SSRF checks
+  for remote MCP URLs, regular-file bounded reads on `/find` and `/file/content`,
+  and added
   `/session/usage`, `DELETE /mcp/{name}`, `/skill`, `/plugin`, `/memory`,
   `/memory/{id}`, `/session/{id}/archive|unarchive|steer`, and
   `/session/{id}/questions/{qid}`.

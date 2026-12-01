@@ -2516,13 +2516,8 @@ pub fn remove_config_segments_from_file(target: &Path, segments: &[&str]) -> std
     let Some(previous) = read_existing_config_bytes(target)? else {
         return Ok(false);
     };
-    let source = String::from_utf8(previous).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{}: invalid UTF-8: {e}", target.display()),
-        )
-    })?;
-    let (updated, removed) = remove_jsonc_segments(&source, segments).map_err(|e| {
+    let source = decode_config_utf8(target, &previous)?;
+    let (updated, removed) = remove_jsonc_segments(source, segments).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{}: {e}", target.display()),
@@ -2663,12 +2658,46 @@ pub fn patch_jsonc_object(source: &str, patch: &serde_json::Value) -> Result<Str
     Ok(current)
 }
 
+const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 fn read_existing_config_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
+    match crate::read_capped_bytes(path, MAX_CONFIG_FILE_BYTES, true) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn decode_config_utf8<'a>(target: &Path, bytes: &'a [u8]) -> std::io::Result<&'a str> {
+    std::str::from_utf8(bytes).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: invalid UTF-8: {e}", target.display()),
+        )
+    })
+}
+
+fn save_config_with<F>(target: &Path, patch_fn: F) -> std::io::Result<Option<Vec<u8>>>
+where
+    F: FnOnce(&str) -> Result<String, FreedasError>,
+{
+    ensure_private_parent(target)?;
+    let previous = read_existing_config_bytes(target)?;
+    let source = match previous.as_deref() {
+        None => "",
+        Some(bytes) => decode_config_utf8(target, bytes)?,
+    };
+    let updated = patch_fn(source).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {e}", target.display()),
+        )
+    })?;
+    if previous.is_none() && updated.trim().is_empty() {
+        return Ok(None);
+    }
+    write_atomic(target, updated.as_bytes())?;
+    Ok(previous)
 }
 
 fn ensure_private_parent(path: &Path) -> std::io::Result<()> {
@@ -2694,28 +2723,9 @@ pub fn save_config_segments_to_file(
     segments: &[&str],
     value: &serde_json::Value,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    ensure_private_parent(target)?;
-    let previous = read_existing_config_bytes(target)?;
-    let source = match previous.as_deref() {
-        None => String::new(),
-        Some(bytes) => String::from_utf8(bytes.to_vec()).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{}: invalid UTF-8: {e}", target.display()),
-            )
-        })?,
-    };
-    let updated = patch_jsonc_segments(&source, segments, value).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{}: {e}", target.display()),
-        )
-    })?;
-    if previous.is_none() && updated.trim().is_empty() {
-        return Ok(None);
-    }
-    write_atomic(target, updated.as_bytes())?;
-    Ok(previous)
+    save_config_with(target, |source| {
+        patch_jsonc_segments(source, segments, value)
+    })
 }
 
 /// Comment-preserving atomic `0600` update of one literal segment path in the
@@ -2765,28 +2775,7 @@ pub fn save_config_patch_to_file(
     target: &Path,
     patch: &serde_json::Value,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    ensure_private_parent(target)?;
-    let previous = read_existing_config_bytes(target)?;
-    let source = match previous.as_deref() {
-        None => String::new(),
-        Some(bytes) => String::from_utf8(bytes.to_vec()).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{}: invalid UTF-8: {e}", target.display()),
-            )
-        })?,
-    };
-    let updated = patch_jsonc_object(&source, patch).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{}: {e}", target.display()),
-        )
-    })?;
-    if previous.is_none() && updated.trim().is_empty() {
-        return Ok(None);
-    }
-    write_atomic(target, updated.as_bytes())?;
-    Ok(previous)
+    save_config_with(target, |source| patch_jsonc_object(source, patch))
 }
 
 /// Comment-preserving atomic `0600` merge-patch of a JSON object into the
@@ -2847,7 +2836,7 @@ fn load_trusted_projects_map(
         }
         Err(e) => return Err(e),
     }
-    let text = std::fs::read_to_string(file)?;
+    let text = crate::read_capped_utf8(file, MAX_CONFIG_FILE_BYTES, true)?;
     if text.trim().is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
@@ -4047,6 +4036,30 @@ mod tests {
         assert_eq!(
             parse_trust_entry(&serde_json::json!("UNTRUSTED")),
             Some(false)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_writers_and_removers_refuse_symlink_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.json");
+        let original = r#"{"mcp":{"keep":{"type":"local","command":["echo"]}}}"#;
+        std::fs::write(&target, original).unwrap();
+        let link = dir.path().join("freedas.jsonc");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err =
+            save_config_patch_to_file(&link, &serde_json::json!({"vim_mode": true})).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err = remove_config_segments_from_file(&link, &["mcp", "keep"]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
 }
