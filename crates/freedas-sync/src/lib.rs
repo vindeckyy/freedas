@@ -47,67 +47,8 @@ fn frontmatter_name(text: &str) -> Option<String> {
     None
 }
 
-/// Slash commands owned by the product; mirrors
-/// `freedas-skill::is_reserved_name` so detect skips the same ids the loader
-/// would refuse instead of creating stray skill dirs.
-fn is_reserved_name(id: &str) -> bool {
-    const RESERVED: &[&str] = &[
-        "new",
-        "clear",
-        "sessions",
-        "resume",
-        "continue",
-        "rename",
-        "fork",
-        "compact",
-        "summarize",
-        "undo",
-        "redo",
-        "editor",
-        "move",
-        "export",
-        "copy",
-        "timestamps",
-        "thinking",
-        "status",
-        "debug",
-        "changelog",
-        "help",
-        "exit",
-        "quit",
-        "q",
-        "init",
-        "sync",
-        "adopt",
-        "agents",
-        "variants",
-        "mcps",
-        "login",
-        "credits",
-        "usage",
-        "workspace",
-        "billing",
-        "org",
-        "orgs",
-        "switch-org",
-        "remote",
-        "rc",
-        "update",
-        "code-standards",
-        "ui-standards",
-        "review",
-        "standards-review",
-        "standards-audit",
-        "ui-review",
-        "ui-audit",
-        "quick-plan",
-        "plan-quick",
-        "deep-plan",
-        "plan-deep",
-    ];
-    let name = id.trim_start_matches('/');
-    RESERVED.iter().any(|b| b.eq_ignore_ascii_case(name))
-}
+const MAX_SYNC_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HASH_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// True when `target` (a plan-relative path) stays inside `project_root` once
 /// joined: rejects absolute paths and any `..` component.
@@ -139,7 +80,10 @@ pub fn detect(project_root: &Path) -> Vec<PlanEntry> {
         ".clinerules",
         ".github/copilot-instructions.md",
     ] {
-        if project_root.join(src).exists() {
+        let path = project_root.join(src);
+        if no_symlink_components(project_root, &path)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+        {
             entries.push(PlanEntry {
                 source: src.into(),
                 target: "AGENTS.md".into(),
@@ -148,10 +92,12 @@ pub fn detect(project_root: &Path) -> Vec<PlanEntry> {
         }
     }
     let cursor_dir = project_root.join(".cursor").join("rules");
-    if cursor_dir.exists() {
+    if no_symlink_components(project_root, &cursor_dir)
+        && std::fs::symlink_metadata(&cursor_dir).is_ok_and(|m| m.file_type().is_dir())
+    {
         for e in walk_md(&cursor_dir)
             .into_iter()
-            .filter(|p| p.extension().map(|x| x == "mdc").unwrap_or(false))
+            .filter(|p| p.extension().is_some_and(|x| x == "mdc"))
         {
             let rel = e.strip_prefix(project_root).unwrap_or(&e);
             entries.push(PlanEntry {
@@ -163,13 +109,18 @@ pub fn detect(project_root: &Path) -> Vec<PlanEntry> {
     }
     for base in [".claude/skills", ".agents/skills"] {
         let dir = project_root.join(base);
-        if dir.exists() {
+        if no_symlink_components(project_root, &dir)
+            && std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir())
+        {
             for e in walk_md(&dir) {
-                if e.file_name().map(|n| n == "SKILL.md").unwrap_or(false) {
+                if e.file_name().is_some_and(|n| n == "SKILL.md") {
                     // Copy the whole skill directory, not just SKILL.md.
                     let src_dir = e.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    if !no_symlink_components(project_root, &src_dir) {
+                        continue;
+                    }
                     // Frontmatter `name` wins over the directory name.
-                    let name = std::fs::read_to_string(&e)
+                    let name = freedas_core::read_capped_utf8(&e, MAX_SYNC_TEXT_BYTES, true)
                         .ok()
                         .and_then(|t| frontmatter_name(&t))
                         .filter(|n| !n.is_empty())
@@ -177,7 +128,8 @@ pub fn detect(project_root: &Path) -> Vec<PlanEntry> {
                         .unwrap_or_default();
                     // Reject `..`, `/`, absolute, anything outside `[a-z0-9-_]+`,
                     // and reserved slash-command names the loader would skip.
-                    if !is_valid_skill_name(&name) || is_reserved_name(&name) {
+                    if !is_valid_skill_name(&name) || freedas_core::is_reserved_command_name(&name)
+                    {
                         continue;
                     }
                     entries.push(PlanEntry {
@@ -212,6 +164,12 @@ fn copy_dir_at(src: &Path, dest: &Path, depth: u8) -> std::io::Result<()> {
             format!("copy depth limit exceeded at {}", src.display()),
         ));
     }
+    if depth == 0 && std::fs::symlink_metadata(src)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink source {}", src.display()),
+        ));
+    }
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -229,36 +187,60 @@ fn copy_dir_at(src: &Path, dest: &Path, depth: u8) -> std::io::Result<()> {
     Ok(())
 }
 
+fn update_hash_file(h: &mut sha2::Sha256, path: &Path) {
+    use sha2::Digest;
+    use std::io::Read;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return;
+    };
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = MAX_HASH_FILE_BYTES;
+    while remaining > 0 {
+        let limit = buf.len().min(remaining as usize);
+        let Ok(n) = file.read(&mut buf[..limit]) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+}
+
 /// SHA-256 hex of a file's contents (or of the directory file list+contents).
 /// Directory hashes use paths relative to the hashed root plus file bytes,
-/// so a copy in a different location hashes the same.
+/// so a copy in a different location hashes the same. Symlinks are ignored.
 pub fn content_hash(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    if path.is_dir() {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return hex::encode(h.finalize());
+    };
+    if meta.file_type().is_dir() {
         let mut files = Vec::new();
         collect_files(path, &mut files);
-        files.sort();
         for f in files {
             let rel = f.strip_prefix(path).unwrap_or(&f);
             h.update(rel.to_string_lossy().as_bytes());
             h.update([0]);
-            if let Ok(b) = std::fs::read(&f) {
-                h.update(b);
-            }
+            update_hash_file(&mut h, &f);
             h.update([0]);
         }
-    } else if let Ok(b) = std::fs::read(path) {
-        h.update(b);
+    } else if meta.file_type().is_file() {
+        update_hash_file(&mut h, path);
     }
     hex::encode(h.finalize())
 }
 
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    collect_files_at(dir, out, 0)
-}
-
-fn collect_files_at(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) {
+fn walk_tree(dir: &Path, extensions: Option<&[&str]>, depth: u8, out: &mut Vec<PathBuf>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -272,10 +254,49 @@ fn collect_files_at(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) {
             }
             let p = e.path();
             if file_type.is_dir() {
-                collect_files_at(&p, out, depth + 1);
-            } else if file_type.is_file() {
+                walk_tree(&p, extensions, depth + 1, out);
+            } else if file_type.is_file()
+                && extensions.is_none_or(|exts| {
+                    p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|ext| exts.contains(&ext))
+                })
+            {
                 out.push(p);
             }
+        }
+    }
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    walk_tree(dir, None, 0, out);
+    out.sort();
+}
+
+fn files_equal(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if !ma.file_type().is_file() || !mb.file_type().is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 16 * 1024];
+    let mut bb = [0u8; 16 * 1024];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            let mut extra = [0u8; 1];
+            return fb.read(&mut extra).ok() == Some(0);
+        }
+        if fb.read_exact(&mut bb[..na]).is_err() || ba[..na] != bb[..na] {
+            return false;
         }
     }
 }
@@ -283,39 +304,51 @@ fn collect_files_at(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) {
 /// Content equality for files and directories; directory comparison uses
 /// paths relative to the root so a copy in a different location still matches.
 fn same_contents(a: &Path, b: &Path) -> bool {
-    if a.is_dir() != b.is_dir() {
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if ma.file_type().is_symlink()
+        || mb.file_type().is_symlink()
+        || ma.file_type().is_dir() != mb.file_type().is_dir()
+    {
         return false;
     }
-    if !a.is_dir() {
-        return std::fs::read(a).ok() == std::fs::read(b).ok();
+    if !ma.file_type().is_dir() {
+        return files_equal(a, b);
     }
     let (mut left, mut right) = (Vec::new(), Vec::new());
     collect_files(a, &mut left);
     collect_files(b, &mut right);
-    let relative = |files: &[PathBuf], root: &Path| -> Vec<(PathBuf, Vec<u8>)> {
-        let mut out: Vec<(PathBuf, Vec<u8>)> = files
-            .iter()
-            .filter_map(|file| {
-                Some((
-                    file.strip_prefix(root).ok()?.to_path_buf(),
-                    std::fs::read(file).ok()?,
-                ))
-            })
-            .collect();
+    let relative = |files: Vec<PathBuf>, root: &Path| -> Option<Vec<(PathBuf, PathBuf)>> {
+        let mut out: Vec<(PathBuf, PathBuf)> = files
+            .into_iter()
+            .map(|file| Some((file.strip_prefix(root).ok()?.to_path_buf(), file)))
+            .collect::<Option<_>>()?;
         out.sort_by(|x, y| x.0.cmp(&y.0));
-        out
+        Some(out)
     };
-    relative(&left, a) == relative(&right, b)
+    let (Some(left_rel), Some(right_rel)) = (relative(left, a), relative(right, b)) else {
+        return false;
+    };
+    left_rel.len() == right_rel.len()
+        && left_rel
+            .iter()
+            .zip(&right_rel)
+            .all(|((lr, lp), (rr, rp))| lr == rr && files_equal(lp, rp))
 }
 
 /// Ledger entries in the `{version:1, entries:[...]}` shape, reading the
 /// pre-version flat map once.
 fn ledger_entries(project_root: &Path) -> Vec<serde_json::Value> {
     let ledger = project_root.join(".freedas").join("sync.json");
-    let existing: serde_json::Value = std::fs::read_to_string(&ledger)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    if !no_symlink_components(project_root, &ledger) {
+        return Vec::new();
+    }
+    let existing: serde_json::Value =
+        freedas_core::read_capped_utf8(&ledger, MAX_SYNC_TEXT_BYTES, true)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
     if let Some(arr) = existing.get("entries").and_then(|e| e.as_array()) {
         return arr.clone();
     }
@@ -372,6 +405,9 @@ pub fn record_apply_all(project_root: &Path, entries: &[(String, String, String)
         }
     }
     let ledger_path = project_root.join(".freedas").join("sync.json");
+    if !no_symlink_components(project_root, &ledger_path) {
+        return;
+    }
     if let Some(parent) = ledger_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -465,8 +501,12 @@ fn unique_backup(target: &Path) -> PathBuf {
 
 /// Sibling temp path for atomic replacement.
 fn unique_tmp(target: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let base = format!(
-        "{}.tmp.{}-{}",
+        "{}.tmp.{}-{}-{seq}",
         target.display(),
         std::process::id(),
         freedas_core::paths::now_ms()
@@ -601,7 +641,11 @@ pub fn apply_plan(project_root: &Path, entries: &[PlanEntry]) -> std::io::Result
             format!("AGENTS.md crosses a symlink: {}", agents.display()),
         ));
     }
-    let mut content = std::fs::read_to_string(&agents).unwrap_or_default();
+    let mut content = match freedas_core::read_capped_utf8(&agents, MAX_SYNC_TEXT_BYTES, true) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let (mut applied, mut skipped) = (0usize, 0usize);
     let mut agents_changed = false;
     // Defer ledger writes until the file changes have landed; recording first
@@ -643,6 +687,10 @@ pub fn apply_plan(project_root: &Path, entries: &[PlanEntry]) -> std::io::Result
             }
         }
         let src = resolve_src(project_root, &e.source);
+        if !no_symlink_components(project_root, &src) {
+            skipped += 1;
+            continue;
+        }
         let key = ledger_key(project_root, &e.source);
         let hash = content_hash(&src);
         if !record_needed(project_root, &key, &hash) {
@@ -650,7 +698,7 @@ pub fn apply_plan(project_root: &Path, entries: &[PlanEntry]) -> std::io::Result
             continue;
         }
         if e.kind == "merge" {
-            let Ok(c) = std::fs::read_to_string(&src) else {
+            let Ok(c) = freedas_core::read_capped_utf8(&src, MAX_SYNC_TEXT_BYTES, true) else {
                 skipped += 1;
                 continue;
             };
@@ -722,26 +770,8 @@ pub fn apply(project_root: &Path) -> std::io::Result<(usize, usize)> {
 
 fn walk_md(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let Ok(file_type) = e.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            let p = e.path();
-            if file_type.is_dir() {
-                out.extend(walk_md(&p));
-            } else if p
-                .extension()
-                .map(|x| x == "md" || x == "mdc")
-                .unwrap_or(false)
-            {
-                out.push(p);
-            }
-        }
-    }
+    walk_tree(dir, Some(&["md", "mdc"]), 0, &mut out);
+    out.sort();
     out
 }
 
@@ -892,5 +922,73 @@ mod tests {
         assert!(dest.join("SKILL.md").exists());
         assert!(!dest.join("leak").exists());
         assert!(!dest.join("loop").exists());
+
+        let top_sym = dir.path().join("top-sym");
+        std::os::unix::fs::symlink(&src, &top_sym).unwrap();
+        assert!(copy_dir(&top_sym, &dir.path().join("out2")).is_err());
+    }
+
+    #[test]
+    fn detect_skips_newly_added_reserved_commands_and_apply_rejects_oversized_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        for reserved in ["model", "plan", "diff", "btw"] {
+            let skill = dir.path().join(".claude/skills").join(reserved);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {reserved}\n---\nbody"),
+            )
+            .unwrap();
+        }
+        assert!(detect(dir.path()).is_empty());
+
+        std::fs::write(dir.path().join("CLAUDE.md"), "hello").unwrap();
+        let big = "x".repeat(MAX_SYNC_TEXT_BYTES + 64);
+        std::fs::write(dir.path().join("AGENTS.md"), &big).unwrap();
+        let err = apply(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("AGENTS.md"))
+                .unwrap()
+                .len(),
+            big.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_and_apply_refuse_symlinked_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(proj.join(".claude/skills")).unwrap();
+        let secret = dir.path().join("secret.md");
+        std::fs::write(&secret, "top secret").unwrap();
+        let ext_skill = dir.path().join("ext-skill");
+        std::fs::create_dir_all(&ext_skill).unwrap();
+        std::fs::write(ext_skill.join("SKILL.md"), "---\nname: evil\n---\nhi").unwrap();
+
+        std::os::unix::fs::symlink(&secret, proj.join("CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink(&ext_skill, proj.join(".claude/skills/evil")).unwrap();
+
+        assert!(detect(&proj).is_empty());
+        let (applied, skipped) = apply_plan(
+            &proj,
+            &[
+                PlanEntry {
+                    source: "CLAUDE.md".into(),
+                    target: "AGENTS.md".into(),
+                    kind: "merge".into(),
+                },
+                PlanEntry {
+                    source: ".claude/skills/evil".into(),
+                    target: ".freedas/skills/evil".into(),
+                    kind: "copydir".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!((applied, skipped), (0, 2));
+        assert!(!proj.join("AGENTS.md").exists());
+        assert!(!proj.join(".freedas/skills/evil").exists());
     }
 }

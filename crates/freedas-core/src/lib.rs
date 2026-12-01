@@ -63,6 +63,152 @@ pub fn eq_any_ascii_ci(s: &str, candidates: &[&str]) -> bool {
     candidates.iter().any(|c| s.eq_ignore_ascii_case(c))
 }
 
+/// Slash commands owned by the product; skills, commands, and sync imports may not shadow these.
+pub const BUILTIN_COMMANDS: &[&str] = &[
+    "new",
+    "clear",
+    "sessions",
+    "resume",
+    "continue",
+    "rename",
+    "fork",
+    "archive",
+    "unarchive",
+    "delete",
+    "compact",
+    "summarize",
+    "recap",
+    "btw",
+    "side",
+    "goal",
+    "undo",
+    "redo",
+    "diff",
+    "search",
+    "editor",
+    "move",
+    "cd",
+    "pwd",
+    "worktree",
+    "export",
+    "copy",
+    "timestamps",
+    "thinking",
+    "theme",
+    "vim",
+    "raw",
+    "status",
+    "statusline",
+    "presets",
+    "preset",
+    "debug",
+    "debug-config",
+    "changelog",
+    "help",
+    "exit",
+    "quit",
+    "q",
+    "init",
+    "sync",
+    "adopt",
+    "config",
+    "agents",
+    "plan",
+    "model",
+    "models",
+    "variants",
+    "permissions",
+    "approvals",
+    "sandbox",
+    "mcps",
+    "hooks",
+    "ps",
+    "stop",
+    "clean",
+    "login",
+    "logout",
+    "credits",
+    "usage",
+    "workspace",
+    "billing",
+    "org",
+    "orgs",
+    "switch-org",
+    "remote",
+    "rc",
+    "update",
+    "code-standards",
+    "ui-standards",
+    "review",
+    "standards-review",
+    "standards-audit",
+    "ui-review",
+    "ui-audit",
+    "quick-plan",
+    "plan-quick",
+    "deep-plan",
+    "plan-deep",
+];
+
+/// True when `id` (with or without a leading `/`) matches a built-in product command.
+pub fn is_reserved_command_name(id: &str) -> bool {
+    let name = id.trim_start_matches('/');
+    BUILTIN_COMMANDS
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(name))
+}
+
+/// Read at most `max_bytes` from a regular file, optionally refusing symlinks on
+/// the leaf path, and decode the bytes as UTF-8.
+pub fn read_capped_bytes(
+    path: &std::path::Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    if reject_symlink && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink file {}", path.display()),
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file {} exceeds {max_bytes} byte limit", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file {} exceeds {max_bytes} byte limit", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read at most `max_bytes` from a regular file, optionally refusing symlinks on
+/// the leaf path, and decode as UTF-8.
+pub fn read_capped_utf8(
+    path: &std::path::Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> std::io::Result<String> {
+    let bytes = read_capped_bytes(path, max_bytes, reject_symlink)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Atomically write `bytes` to `path` via an owner-only (`0600` on Unix)
 /// temporary file and `rename`, syncing file and parent directory metadata so
 /// concurrent readers never observe empty or partially written files.
@@ -160,5 +306,26 @@ mod ascii_ci_tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn read_capped_and_reserved_command_helpers_work() {
+        assert!(is_reserved_command_name("model"));
+        assert!(is_reserved_command_name("/Diff"));
+        assert!(!is_reserved_command_name("my-custom-skill"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+        assert_eq!(read_capped_utf8(&file, 5, true).unwrap(), "hello");
+        assert!(read_capped_utf8(&file, 4, true).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(read_capped_utf8(&link, 16, true).is_err());
+            assert_eq!(read_capped_utf8(&link, 16, false).unwrap(), "hello");
+        }
     }
 }

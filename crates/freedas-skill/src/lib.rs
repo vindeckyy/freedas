@@ -29,28 +29,24 @@ pub struct Skill {
     pub shadowed: bool,
 }
 
-const MAX_SKILL_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_SKILL_FILE_BYTES: usize = 1024 * 1024;
 
 fn read_capped_utf8(path: &Path) -> Option<String> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok().is_some_and(|m| m.is_file()) {
-        return None;
+    match freedas_core::read_capped_utf8(path, MAX_SKILL_FILE_BYTES, false) {
+        Ok(text) => Some(text),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::InvalidData
+                && err.to_string().contains("byte limit") =>
+        {
+            eprintln!(
+                "warning: {}: file exceeds {} bytes; ignoring",
+                path.display(),
+                MAX_SKILL_FILE_BYTES
+            );
+            None
+        }
+        Err(_) => None,
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_SKILL_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_SKILL_FILE_BYTES {
-        eprintln!(
-            "warning: {}: file exceeds {} bytes; ignoring",
-            path.display(),
-            MAX_SKILL_FILE_BYTES
-        );
-        return None;
-    }
-    String::from_utf8(bytes).ok()
 }
 
 impl Skill {
@@ -184,97 +180,10 @@ pub fn discover(project_root: &Path) -> Vec<Skill> {
 }
 
 /// Slash commands owned by the product; a skill or custom command may not take these names.
-pub const BUILTIN_COMMANDS: &[&str] = &[
-    "new",
-    "clear",
-    "sessions",
-    "resume",
-    "continue",
-    "rename",
-    "fork",
-    "archive",
-    "unarchive",
-    "delete",
-    "compact",
-    "summarize",
-    "recap",
-    "btw",
-    "side",
-    "goal",
-    "undo",
-    "redo",
-    "diff",
-    "search",
-    "editor",
-    "move",
-    "cd",
-    "pwd",
-    "worktree",
-    "export",
-    "copy",
-    "timestamps",
-    "thinking",
-    "theme",
-    "vim",
-    "raw",
-    "status",
-    "statusline",
-    "presets",
-    "preset",
-    "debug",
-    "debug-config",
-    "changelog",
-    "help",
-    "exit",
-    "quit",
-    "q",
-    "init",
-    "sync",
-    "adopt",
-    "config",
-    "agents",
-    "plan",
-    "model",
-    "models",
-    "variants",
-    "permissions",
-    "approvals",
-    "sandbox",
-    "mcps",
-    "hooks",
-    "ps",
-    "stop",
-    "clean",
-    "login",
-    "logout",
-    "credits",
-    "usage",
-    "workspace",
-    "billing",
-    "org",
-    "orgs",
-    "switch-org",
-    "remote",
-    "rc",
-    "update",
-    "code-standards",
-    "ui-standards",
-    "review",
-    "standards-review",
-    "standards-audit",
-    "ui-review",
-    "ui-audit",
-    "quick-plan",
-    "plan-quick",
-    "deep-plan",
-    "plan-deep",
-];
+pub use freedas_core::BUILTIN_COMMANDS;
 
 pub fn is_reserved_name(id: &str) -> bool {
-    let name = id.trim_start_matches('/');
-    BUILTIN_COMMANDS
-        .iter()
-        .any(|b| b.eq_ignore_ascii_case(name))
+    freedas_core::is_reserved_command_name(id)
 }
 
 /// Project root down to the current directory, so nested `.claude`/`.agents`
@@ -1397,7 +1306,7 @@ mod tests {
         let big_dir = skills_dir.join("huge");
         std::fs::create_dir_all(&big_dir).unwrap();
         let mut huge = String::from("---\ndescription: huge\n---\n");
-        huge.extend(std::iter::repeat_n('x', MAX_SKILL_FILE_BYTES as usize + 64));
+        huge.extend(std::iter::repeat_n('x', MAX_SKILL_FILE_BYTES + 64));
         std::fs::write(big_dir.join("SKILL.md"), huge).unwrap();
 
         let skills = discover_with(&project, &[], true);
