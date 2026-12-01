@@ -6825,49 +6825,6 @@ async fn summarize_session(
     Ok(Json(json!({"sessionID": id, "summary": summary})))
 }
 
-fn write_atomic_project_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .filter(|n| !n.is_empty())
-        .unwrap_or(std::borrow::Cow::Borrowed("tmp"));
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    let existing_perms = std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.is_file() && !m.file_type().is_symlink())
-        .map(|m| m.permissions());
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    let mut file = options.open(&tmp)?;
-    let write_outcome = (|| -> std::io::Result<()> {
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_outcome {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Some(perms) = existing_perms {
-        let _ = std::fs::set_permissions(&tmp, perms);
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
 async fn init_agents_md(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
     if session_for(&s, &id)?.is_none() {
         return Err(missing(format!("session {id} not found")));
@@ -6896,9 +6853,7 @@ async fn init_agents_md(State(s): State<AppState>, AxumPath(id): AxumPath<String
         Err(error) => return Err(internal(error)),
     };
     let merged = merge_init_section(&existing, &section).map_err(bad_request)?;
-    // Stage with O_EXCL beside the target so pre-planted temp symlinks cannot
-    // be clobbered or followed.
-    write_atomic_project_file(&path, &merged).map_err(internal)?;
+    freedas_core::write_atomic_file(&path, merged.as_bytes()).map_err(internal)?;
     Ok(Json(json!({
         "ok": true,
         "sessionID": id,

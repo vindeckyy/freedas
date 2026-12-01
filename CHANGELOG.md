@@ -55,7 +55,9 @@
   `/skills` (`/skill`), `/mention`, `/image`, `/keymap` (`/shortcuts`),
   `/rename` (`/title`), `/usage` (`/cost`), `/variants` (`/variant`), `/mcp`
   (`/mcps`), `/models` (`/model`), and `/agents` (`/agent`), symlink-safe `1 MiB`
-  custom command discovery, plus `Ctrl+N`/`P`
+  custom command discovery, bounded symlink-safe `.git`/`HEAD` (`64 KiB`),
+  `relay.json` (`256 KiB`), `AGENTS.md` (`2 MiB`, atomic write), and
+  onboarding config (`4 MiB`) reads, plus `Ctrl+N`/`P`
   modal navigation, `$` skill completion, `@` fuzzy file completion, and `Ctrl+T`
   transcript / `Ctrl+F` find / `Ctrl+R` history / `/diff` overlays.
 - Updated the static Web SPA (`freedas-web`, gzip-compressed): 15 hash routes
@@ -119,8 +121,9 @@
   process-group kill on cancel/timeout, and fail-closed headless enforcement
   when no working backend is installed.
 - Replaced `html2md` with a pure-Rust `html_md` converter, hardened `webfetch`
-  trailing-dot/IPv4-mapped IPv6/redirect SSRF checks, unified `write_atomic_0600`
-  and `credentials.json` mode `0600` repair on read, centralized `read_capped_*`
+  trailing-dot/IPv4-mapped IPv6/redirect SSRF checks, unified
+  `write_atomic_0600` / `write_atomic_file` and `credentials.json` mode `0600`
+  repair on read, centralized `read_capped_*`
   and `BUILTIN_COMMANDS` in `freedas-core`, isolated `freedas-git` environment
   variables and worktree/untracked paths with bounded `120s` shadow-git calls,
   and closed background-shell, CDP, and multi-op patch conflicts in
@@ -131,8 +134,9 @@
 - Added prepared-statement caching (`64`) and DB-scoped snapshot directories in
   `freedas-db`, bounded `O(1)` part queries for session history/compaction/
   backtrack/resume/picker/export, overflow and single-turn compaction with
-  tail retention, non-mutating `/undo`/`/redo` snapshots, and unknown-agent
-  rejection on subagent spawns.
+  tail retention, non-mutating `/undo`/`/redo` snapshots, unknown-agent
+  rejection on subagent spawns, and symlink-safe atomic `hooks.json` /
+  learned-skill handling in `freedas-session`.
 - Enforced `freedas memory forget` tombstones across recall, distillation,
   import, and the agent `memory` tool, alongside secret-redacted writes.
 - Hardened `freedas-sync` and `freedas-skill`: shared `globset`/`ignore`
@@ -213,7 +217,8 @@
   `1 MiB` OIDC HTTP & `128 KiB` non-symlink key PEM caps, shared client timeouts,
   and monetary limit / sandbox repo-and-branch validation.
 - `freedas-gateway`: per-model embedding pricing, `10s` connect / `300s` request
-  timeouts, `16 MiB` upstream body / `1 MiB` error caps, `ReservationGuard`
+  timeouts, disabled upstream HTTP redirects, `16 MiB` upstream body / `1 MiB`
+  error caps, `ReservationGuard`
   wallet release on upstream error or drop, recursive JSON schema char
   counting, and in-place SSE line scanning.
 - `freedas-review`: symlink rejection, bounded HTTP/subprocess reads (`2 MiB`

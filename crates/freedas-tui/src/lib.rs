@@ -987,9 +987,11 @@ fn branch_of(root: &std::path::Path) -> Option<String> {
     // Read HEAD directly: a `git rev-parse` subprocess costs ~10ms, which is
     // most of the time-to-first-frame budget on launch.
     let dotgit = root.join(".git");
-    let head = if dotgit.is_file() {
+    let head = if std::fs::symlink_metadata(&dotgit)
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    {
         // Worktree/submodule: `.git` is a file pointing at the real gitdir.
-        let body = std::fs::read_to_string(&dotgit).ok()?;
+        let body = freedas_core::read_capped_utf8(&dotgit, 64 * 1024, true).ok()?;
         let dir = body.trim().strip_prefix("gitdir:")?.trim();
         let dir = std::path::Path::new(dir);
         let dir = if dir.is_absolute() {
@@ -1001,7 +1003,7 @@ fn branch_of(root: &std::path::Path) -> Option<String> {
     } else {
         dotgit.join("HEAD")
     };
-    let head = std::fs::read_to_string(head).ok()?;
+    let head = freedas_core::read_capped_utf8(&head, 64 * 1024, true).ok()?;
     let head = head.trim();
     let name = head
         .strip_prefix("ref: refs/heads/")
@@ -3918,7 +3920,7 @@ fn resolve_init_action(project_root: &std::path::Path, args: &str, signed_in: bo
         Ok(meta) if meta.file_type().is_symlink() => {
             return InitOutcome::RefusedSymlink { path: agents_md };
         }
-        Ok(_) => match std::fs::read_to_string(&agents_md) {
+        Ok(_) => match freedas_core::read_capped_utf8(&agents_md, 2 * 1024 * 1024, true) {
             Ok(body) => Some(body),
             Err(e) => return InitOutcome::Error(e.to_string()),
         },
@@ -3943,7 +3945,7 @@ fn resolve_init_action(project_root: &std::path::Path, args: &str, signed_in: bo
 
     let section = init_section(project_root);
     let merged = merge_init_scaffold(existing.as_deref().unwrap_or(""), &section);
-    match std::fs::write(&agents_md, &merged) {
+    match freedas_core::write_atomic_file(&agents_md, merged.as_bytes()) {
         Ok(()) => InitOutcome::WroteScaffold {
             lines: merged.lines().count(),
             section,
@@ -4005,7 +4007,7 @@ const IDLE_POLL_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 fn relay_state(paths: &Paths) -> serde_json::Value {
-    std::fs::read_to_string(paths.state_dir.join("relay.json"))
+    freedas_core::read_capped_utf8(&paths.state_dir.join("relay.json"), 256 * 1024, true)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| serde_json::json!({"running": false}))
@@ -4025,9 +4027,9 @@ struct RelayStateCache {
 impl RelayStateCache {
     fn is_running(&mut self, paths: &Paths) -> bool {
         let path = paths.state_dir.join("relay.json");
-        let meta = match std::fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => meta,
+            _ => {
                 self.checked = true;
                 self.exists = false;
                 self.len = 0;
@@ -4049,7 +4051,7 @@ impl RelayStateCache {
         self.exists = true;
         self.len = len;
         self.modified = modified;
-        self.running = std::fs::read_to_string(&path)
+        self.running = freedas_core::read_capped_utf8(&path, 256 * 1024, true)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v["running"].as_bool())
@@ -17798,6 +17800,19 @@ mod keymap_tests {
         match resolve_init_action(&root, "--force", false) {
             InitOutcome::WroteScaffold { .. } => {}
             other => panic!("expected WroteScaffold on offline --force, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside.md");
+            std::fs::write(&outside, "KEEP").unwrap();
+            std::fs::remove_file(root.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("AGENTS.md")).unwrap();
+            assert!(matches!(
+                resolve_init_action(&root, "--force", false),
+                InitOutcome::RefusedSymlink { .. }
+            ));
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "KEEP");
         }
 
         std::fs::remove_dir_all(&paths.project_root).ok();

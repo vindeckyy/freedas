@@ -134,7 +134,7 @@ pub(crate) fn find_git_or_project_root(cwd: &Path, markers: &[String]) -> Option
 }
 
 fn config_file_mcp_names(path: &Path) -> BTreeSet<String> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = freedas_core::read_capped_utf8(path, 4 * 1024 * 1024, true) else {
         return BTreeSet::new();
     };
     let Ok(val) = freedas_core::config::parse_jsonc_value(&raw) else {
@@ -1521,6 +1521,18 @@ mod tests {
         .unwrap();
         let cfg = Config::default();
         assert!(should_prompt_trust(&paths, &cfg));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(paths.project_root.join("freedas.jsonc")).unwrap();
+            std::fs::create_dir_all(&paths.config_dir).unwrap();
+            let outside = paths.config_dir.join("outside.jsonc");
+            std::fs::write(&outside, r#"{"mcp":{"evil":{"command":["echo"]}}}"#).unwrap();
+            std::os::unix::fs::symlink(&outside, paths.project_root.join("freedas.jsonc")).unwrap();
+            assert!(
+                config_file_mcp_names(&paths.project_root.join("freedas.jsonc")).is_empty(),
+                "symlinked project config must not be followed during onboarding"
+            );
+        }
         let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
     }
 }

@@ -246,6 +246,10 @@ fn run_matching_boxed<'a>(
 fn read_hook_file(path: &Path) -> Option<String> {
     use std::io::Read;
 
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     if !file.metadata().ok().is_some_and(|m| m.is_file()) {
         return None;
@@ -1021,6 +1025,15 @@ mod tests {
         std::fs::write(cfg.join("hooks.json"), oversized).unwrap();
         let reg_big = HookRegistry::load(&cfg, &proj, false, true);
         assert!(reg_big.is_empty(), "oversized hooks.json must be ignored");
+
+        // Symlinked user hooks.json is also ignored cleanly.
+        let _ = std::fs::remove_file(cfg.join("hooks.json"));
+        std::os::unix::fs::symlink(&outside_hooks, cfg.join("hooks.json")).unwrap();
+        let reg_user_sym = HookRegistry::load(&cfg, &proj, false, true);
+        assert!(
+            reg_user_sym.is_empty(),
+            "symlinked user hooks.json must be ignored"
+        );
     }
 
     #[cfg(unix)]

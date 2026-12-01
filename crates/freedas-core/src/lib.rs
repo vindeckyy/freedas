@@ -213,16 +213,53 @@ pub fn read_capped_utf8(
 /// temporary file and `rename`, syncing file and parent directory metadata so
 /// concurrent readers never observe empty or partially written files.
 pub fn write_atomic_0600(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_inner(path, bytes, true, false)
+}
+
+/// Atomically write a non-secret regular file (e.g. project scaffolds),
+/// refusing leaf symlinks on `path`, preserving existing regular-file mode when
+/// present, and staging through a `create_new` temporary file before `rename`.
+pub fn write_atomic_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_inner(path, bytes, false, true)
+}
+
+fn write_atomic_inner(
+    path: &std::path::Path,
+    bytes: &[u8],
+    owner_only: bool,
+    reject_symlink: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    if reject_symlink {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular or symlink file {}", path.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
             std::fs::create_dir_all(p)?;
             p
         }
         _ => std::path::Path::new("."),
+    };
+    let existing_perms = if owner_only {
+        None
+    } else {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file() && !m.file_type().is_symlink())
+            .map(|m| m.permissions())
     };
     let name = path
         .file_name()
@@ -234,7 +271,7 @@ pub fn write_atomic_0600(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    {
+    if owner_only {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
@@ -248,6 +285,9 @@ pub fn write_atomic_0600(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
     if write_outcome.is_err() {
         let _ = std::fs::remove_file(&tmp);
         return write_outcome;
+    }
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&tmp, perms);
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -326,6 +366,9 @@ mod ascii_ci_tests {
             std::os::unix::fs::symlink(&file, &link).unwrap();
             assert!(read_capped_utf8(&link, 16, true).is_err());
             assert_eq!(read_capped_utf8(&link, 16, false).unwrap(), "hello");
+            let err = write_atomic_file(&link, b"nope").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
         }
     }
 }

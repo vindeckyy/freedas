@@ -37,8 +37,9 @@ fn build_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
         .timeout(UPSTREAM_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("gateway reqwest client")
 }
 
 /// Upstream credential per provider. The inbound workspace token is never
@@ -2271,5 +2272,41 @@ mod tests {
 
         tap.observe(&vec![b'x'; (1 << 20) + 128]);
         assert!(tap.buffer.len() <= 4096);
+    }
+
+    #[tokio::test]
+    async fn upstream_redirects_are_not_followed() {
+        let evil = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("evil-reached"))
+            .expect(0)
+            .mount(&evil)
+            .await;
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/v1/chat/completions", evil.uri())),
+            )
+            .mount(&upstream)
+            .await;
+
+        let resp = app_with_upstream(format!("{}/v1", upstream.uri()))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", "Bearer sk-test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"openai/gpt-4o-mini","messages":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
     }
 }
