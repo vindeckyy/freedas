@@ -357,6 +357,16 @@ fn effective_quality(
     }
 }
 
+/// Fail closed if a workspace budget is set to a non-finite value or exceeded.
+fn check_budget(cost: f64, remaining: Option<f64>) -> Result<(), RouterError> {
+    if let Some(remaining) = remaining
+        && (!remaining.is_finite() || cost > remaining + 1e-9)
+    {
+        return Err(RouterError::BudgetExceeded { cost, remaining });
+    }
+    Ok(())
+}
+
 fn candidate<'a>(
     ctx: &StepContext,
     model: &'a ModelInfo,
@@ -429,11 +439,7 @@ pub fn select_with(
         let tier = m.tier.to_string();
         let quality = effective_quality(m, learned, learn, class);
         let cost = candidate(ctx, m, quality, class).cost;
-        if let Some(remaining) = ctx.workspace_remaining_usd
-            && cost > remaining + 1e-9
-        {
-            return Err(RouterError::BudgetExceeded { cost, remaining });
-        }
+        check_budget(cost, ctx.workspace_remaining_usd)?;
         return Ok(Decision {
             model: pinned.clone(),
             task_class: class,
@@ -536,7 +542,7 @@ pub fn select_with(
             .expect("candidate pool is non-empty")
     });
     if let Some(remaining) = ctx.workspace_remaining_usd
-        && primary.cost > remaining + 1e-9
+        && (!remaining.is_finite() || primary.cost > remaining + 1e-9)
     {
         return Err(RouterError::BudgetExceeded {
             cost: primary.cost,
@@ -975,5 +981,23 @@ mod tests {
         let ollama_only = freedas_catalog::catalog_for_configured(&["ollama"], &[], &[]);
         let d_ollama = select(&ctx(), &ollama_only, &[], "ses_1").unwrap();
         assert!(d_ollama.model.starts_with("ollama/"));
+    }
+
+    #[test]
+    fn non_finite_workspace_budget_fails_closed() {
+        let cat = freedas_catalog::builtin_catalog();
+        for bad_budget in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            let mut c = ctx();
+            c.workspace_remaining_usd = Some(bad_budget);
+            assert!(matches!(
+                select_with(&c, &cat, &[], "s", false),
+                Err(RouterError::BudgetExceeded { .. })
+            ));
+            c.pinned_model = Some("openai/gpt-4o-mini".into());
+            assert!(matches!(
+                select_with(&c, &cat, &[], "s", false),
+                Err(RouterError::BudgetExceeded { .. })
+            ));
+        }
     }
 }

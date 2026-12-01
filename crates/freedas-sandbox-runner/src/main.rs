@@ -118,6 +118,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| std::env::temp_dir().join("freedas-sandboxes")),
     };
     tokio::fs::create_dir_all(&cfg.work_dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = tokio::fs::symlink_metadata(&cfg.work_dir).await
+            && meta.file_type().is_symlink()
+        {
+            return Err("work_dir must not be a symlink".into());
+        }
+        std::fs::set_permissions(&cfg.work_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     tracing::info!(
         backend = ?args.backend,
         concurrency = cfg.concurrency,
@@ -136,13 +146,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )));
     }
 
-    tokio::signal::ctrl_c().await?;
+    wait_for_shutdown().await?;
     cancel.cancel();
     tracing::info!("shutting down: cancelling in-flight sandboxes and tearing them down");
     for handle in workers {
         let _ = handle.await;
     }
     Ok(())
+}
+
+async fn wait_for_shutdown() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            ctrl_c = tokio::signal::ctrl_c() => ctrl_c?,
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
 }
 
 async fn worker(pool: PgPool, client: RunnerClient, cfg: RunnerConfig, cancel: CancellationToken) {

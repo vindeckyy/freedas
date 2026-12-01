@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bollard::Docker;
@@ -38,6 +39,9 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Exec output kept for failure reasons; larger output is truncated, not re-run.
 const MAX_EXEC_OUTPUT: usize = 1 << 20;
+
+/// Cap on HTTP response bodies read from GitHub or the control plane.
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 
 /// Failure reasons are bounded so a hostile tool output cannot bloat the row.
 const MAX_REASON_CHARS: usize = 300;
@@ -272,9 +276,41 @@ pub fn compute_cost(seconds: i64, rate_usd_per_second: f64) -> f64 {
     if cost.is_finite() { cost } else { 0.0 }
 }
 
+/// Strip `userinfo` (`user:token@`) from URLs so custom or non-prefixed tokens
+/// in git clone/push errors never reach database failure logs.
+fn redact_url_userinfo(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    let mut cursor = 0;
+    while let Some(rel) = reason[cursor..].find("://") {
+        let after_scheme = cursor + rel + 3;
+        let rest = &reason[after_scheme..];
+        let mut at_offset = None;
+        for (idx, ch) in rest.char_indices() {
+            if ch == '@' {
+                at_offset = Some(idx);
+                break;
+            }
+            if ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '\'' | '"') {
+                break;
+            }
+        }
+        if let Some(idx) = at_offset {
+            out.push_str(&reason[cursor..after_scheme]);
+            out.push_str("[REDACTED]");
+            cursor = after_scheme + idx;
+        } else {
+            out.push_str(&reason[cursor..after_scheme]);
+            cursor = after_scheme;
+        }
+    }
+    out.push_str(&reason[cursor..]);
+    out
+}
+
 /// Flatten, redact, and bound a failure reason so it fits the database column.
 pub fn bounded_reason(reason: &str) -> String {
-    let flat: String = redact(reason)
+    let url_redacted = redact_url_userinfo(reason);
+    let flat: String = redact(&url_redacted)
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect();
@@ -582,12 +618,24 @@ fn is_slug_component(s: &str) -> bool {
         && s != ".."
 }
 
-/// Reject a repo git would parse as an option (`-x`), not a repository.
+/// Reject repos that git treats as flags, remote helpers, or malformed input.
 pub fn check_repo(repo: &str) -> Result<(), String> {
-    if repo.starts_with('-') {
+    if repo.is_empty()
+        || repo.starts_with('-')
+        || repo.chars().any(|c| c.is_control() || c.is_whitespace())
+        || freedas_core::starts_with_ascii_ci(repo, "ext::")
+        || freedas_core::starts_with_ascii_ci(repo, "fd::")
+    {
         return Err(bounded_reason(&format!("invalid repo: {repo}")));
     }
     Ok(())
+}
+
+fn is_local_repo_spec(repo: &str) -> bool {
+    repo.starts_with('/')
+        || repo.starts_with("./")
+        || repo.starts_with("../")
+        || freedas_core::starts_with_ascii_ci(repo, "file:")
 }
 
 /// Clone/push URL for the sandbox. A GitHub repo gets the installation token in
@@ -602,9 +650,21 @@ pub fn authed_remote(repo: &str, token: Option<&str>) -> String {
     }
 }
 
-/// `git clone` argv; `--` keeps a hostile repo from being read as an option.
-fn clone_argv(source: &str, base_branch: &str) -> Vec<String> {
-    argv(&["git", "clone", "--branch", base_branch, "--", source, "."])
+/// `git clone` argv; disables symlink materialization and (for remote clones)
+/// disables `file://` transport helpers, with `--` separating options from repo.
+fn clone_argv(source: &str, base_branch: &str, allow_local: bool) -> Vec<String> {
+    let mut parts = vec!["git", "-c", "core.symlinks=false"];
+    if !allow_local {
+        parts.extend(["-c", "protocol.file.allow=never"]);
+    }
+    parts.extend(["clone", "--branch", base_branch, "--", source, "."]);
+    argv(&parts)
+}
+
+/// Reset `origin` to an unauthenticated URL so git tokens never persist in
+/// `/workspace/.git/config` while untrusted agent code runs.
+fn set_origin_url_argv(clean_remote: &str) -> Vec<String> {
+    argv(&["git", "remote", "set-url", "origin", "--", clean_remote])
 }
 
 /// `git push` argv for the result branch.
@@ -667,6 +727,48 @@ pub fn sandbox_run_env(sandbox: &Sandbox) -> Vec<(String, String)> {
     ]
 }
 
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| bounded_reason(&format!("http client: {e}")))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+async fn read_response_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    what: &str,
+) -> Result<String, String> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(bounded_reason(&format!(
+            "{what}: response exceeds {max_bytes} byte limit"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| bounded_reason(&format!("{what}: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(bounded_reason(&format!(
+                "{what}: response exceeds {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Open a draft pull request against `base` and return `(number, html_url)`.
 pub async fn create_draft_pr(
     client: &reqwest::Client,
@@ -677,8 +779,11 @@ pub async fn create_draft_pr(
     title: &str,
     body: &str,
 ) -> Result<(i64, String), String> {
+    let Some(slug) = github_repo_slug(repo) else {
+        return Err(bounded_reason(&format!("pr create: invalid repo {repo}")));
+    };
     let response = client
-        .post(format!("https://api.github.com/repos/{repo}/pulls"))
+        .post(format!("https://api.github.com/repos/{slug}/pulls"))
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "freedas")
@@ -693,10 +798,7 @@ pub async fn create_draft_pr(
         .await
         .map_err(|e| bounded_reason(&format!("pr create: {e}")))?;
     let status = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| bounded_reason(&format!("pr response: {e}")))?;
+    let body = read_response_capped(response, MAX_HTTP_BODY_BYTES, "pr response").await?;
     parse_pr_response(status, &body)
 }
 
@@ -725,9 +827,15 @@ pub async fn branch_exists(
     repo: &str,
     branch: &str,
 ) -> Result<bool, String> {
+    let Some(slug) = github_repo_slug(repo) else {
+        return Err(bounded_reason(&format!(
+            "branch check: invalid repo {repo}"
+        )));
+    };
+    check_branch(branch)?;
     let response = client
         .get(format!(
-            "https://api.github.com/repos/{repo}/branches/{branch}"
+            "https://api.github.com/repos/{slug}/branches/{branch}"
         ))
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
@@ -760,9 +868,15 @@ async fn draft_pr(
     cfg.push_remote.as_ref()?;
     let task = sandbox.task.clone().unwrap_or_default();
     let title: String = task.trim().chars().take(72).collect();
-    let client = reqwest::Client::new();
+    let client = match http_client() {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(sandbox = %sandbox.id, %error, "draft PR http client error");
+            return None;
+        }
+    };
     match create_draft_pr(
-        &client,
+        client,
         token,
         repo,
         head,
@@ -798,25 +912,21 @@ pub async fn sandbox_tokens(
     runner_token: &str,
     sandbox_id: &str,
 ) -> Result<SandboxTokens, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| bounded_reason(&format!("sandbox token: {e}")))?;
+    check_sandbox_id(sandbox_id)?;
+    let client = http_client()?;
     let response = client
         .post(format!(
             "{}/sandboxes/{sandbox_id}/token",
             control_url.trim_end_matches('/')
         ))
+        .timeout(Duration::from_secs(5))
         .header("Authorization", format!("Bearer {runner_token}"))
         .json(&serde_json::json!({}))
         .send()
         .await
         .map_err(|e| bounded_reason(&format!("sandbox token: {e}")))?;
     let status = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| bounded_reason(&format!("sandbox token: {e}")))?;
+    let body = read_response_capped(response, MAX_HTTP_BODY_BYTES, "sandbox token").await?;
     parse_token_response(status, &body)
 }
 
@@ -1145,6 +1255,37 @@ fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
+fn prepare_sandbox_workspace(work_dir: &Path, workspace: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(work_dir).map_err(|e| bounded_reason(&format!("work_dir: {e}")))?;
+    if std::fs::symlink_metadata(work_dir)
+        .map_err(|e| bounded_reason(&format!("work_dir: {e}")))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err("sandbox work_dir must not be a symlink".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(work_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| bounded_reason(&format!("work_dir permissions: {e}")))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(workspace)
+        && meta.file_type().is_symlink()
+    {
+        return Err("sandbox workspace must not be a symlink".to_string());
+    }
+    std::fs::create_dir_all(workspace).map_err(|e| bounded_reason(&format!("workspace: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The container runs as uid 1000 on a host-owned bind mount inside the
+        // 0o700 parent `work_dir`, so other local users cannot traverse into it.
+        let _ = std::fs::set_permissions(workspace, std::fs::Permissions::from_mode(0o777));
+    }
+    Ok(())
+}
+
 async fn docker_run(
     client: &Docker,
     pool: &PgPool,
@@ -1160,19 +1301,14 @@ async fn docker_run(
     check_branch(&sandbox.base_branch)?;
     let env = sandbox_env(tokens, &sandbox.id);
     let git_token = git_token(cfg, tokens);
+    let local = local_repo_path(&sandbox.repo, cfg.fixture_root.as_deref());
+    if local.is_none() && is_local_repo_spec(&sandbox.repo) {
+        return Err("local repository path requires --fixture-root".to_string());
+    }
     let name = container_name(&sandbox.id);
     let workspace = cfg.work_dir.join(&sandbox.id);
-    tokio::fs::create_dir_all(&workspace)
-        .await
-        .map_err(|e| bounded_reason(&format!("workspace: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // The container runs as uid 1000 on a host-owned bind mount.
-        let _ = std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o777));
-    }
+    prepare_sandbox_workspace(&cfg.work_dir, &workspace)?;
 
-    let local = local_repo_path(&sandbox.repo, cfg.fixture_root.as_deref());
     // The agent needs the gateway and GitHub. Docker has no per-destination
     // allowlist, so the deployment's egress proxy/firewall is the boundary here;
     // bridge (not host) networking is the isolation this runner can guarantee.
@@ -1201,12 +1337,27 @@ async fn docker_run(
         exec_ok(
             client,
             &name,
-            &clone_argv(&source, &sandbox.base_branch),
+            &clone_argv(&source, &sandbox.base_branch, local.is_some()),
             &env,
             SETUP_TIMEOUT,
             cancel,
         )
         .await?;
+        if local.is_none()
+            && git_token.is_some()
+            && let Some(slug) = github_repo_slug(&sandbox.repo)
+        {
+            let clean_remote = format!("https://github.com/{slug}.git");
+            exec_ok(
+                client,
+                &name,
+                &set_origin_url_argv(&clean_remote),
+                &env,
+                SETUP_TIMEOUT,
+                cancel,
+            )
+            .await?;
+        }
 
         let branch = result_branch(sandbox);
         check_branch(&branch)?;
@@ -1545,6 +1696,32 @@ pub async fn k8s_create(
         .map_err(|e| e.to_string())
 }
 
+async fn k8s_cleanup(client: &kube::Client, namespace: &str, sandbox_id: &str) {
+    let api = k8s_api(client, namespace);
+    if let Err(error) = api
+        .delete(&job_name(sandbox_id), &DeleteParams::default())
+        .await
+    {
+        tracing::warn!(sandbox = %sandbox_id, %error, "job delete failed during teardown");
+    }
+    if let Err(error) = k8s_secret_api(client, namespace)
+        .delete(&k8s_secret_name(sandbox_id), &DeleteParams::default())
+        .await
+    {
+        // An orphaned Secret holds short-lived model/GitHub tokens.
+        tracing::warn!(sandbox = %sandbox_id, %error, "secret delete failed during teardown");
+    }
+    if let Err(error) = k8s_network_policy_api(client, namespace)
+        .delete(
+            &k8s_network_policy_name(sandbox_id),
+            &DeleteParams::default(),
+        )
+        .await
+    {
+        tracing::warn!(sandbox = %sandbox_id, %error, "networkpolicy delete failed during teardown");
+    }
+}
+
 /// Create the Job, watch it to success/failure, then delete it.
 ///
 /// The Job image runs the checkout/push steps itself (it has the tokens and the
@@ -1563,29 +1740,32 @@ pub async fn k8s_run(
         return Err("agent command is empty".to_string());
     }
     check_repo(&sandbox.repo)?;
+    if is_local_repo_spec(&sandbox.repo) {
+        return Err("k8s backend cannot mount local repository paths".to_string());
+    }
     check_branch(&sandbox.base_branch)?;
     check_branch(&result_branch(sandbox))?;
     let git_token = git_token(cfg, tokens);
     let mut env = sandbox_env(tokens, &sandbox.id);
     env.extend(sandbox_run_env(sandbox));
     let task = sandbox.task.clone().unwrap_or_default();
-    k8s_create(
-        client.clone(),
-        &sandbox.id,
-        &cfg.image,
-        &cfg.namespace,
-        &env,
-        &cfg.agent_cmd,
-        &task,
-        cfg.session_limit.as_secs(),
-    )
-    .await?;
-    mark_running(pool, &sandbox.id).await?;
     let api = k8s_api(client, &cfg.namespace);
     let name = job_name(&sandbox.id);
     let limit_ms = cfg.session_limit.as_millis() as i64;
 
     let run = async {
+        k8s_create(
+            client.clone(),
+            &sandbox.id,
+            &cfg.image,
+            &cfg.namespace,
+            &env,
+            &cfg.agent_cmd,
+            &task,
+            cfg.session_limit.as_secs(),
+        )
+        .await?;
+        mark_running(pool, &sandbox.id).await?;
         loop {
             tokio::select! {
                 biased;
@@ -1617,25 +1797,7 @@ pub async fn k8s_run(
     }
     .await;
 
-    if let Err(error) = api.delete(&name, &DeleteParams::default()).await {
-        tracing::warn!(sandbox = %sandbox.id, %error, "job delete failed during teardown");
-    }
-    if let Err(error) = k8s_secret_api(client, &cfg.namespace)
-        .delete(&k8s_secret_name(&sandbox.id), &DeleteParams::default())
-        .await
-    {
-        // An orphaned Secret holds short-lived model/GitHub tokens.
-        tracing::warn!(sandbox = %sandbox.id, %error, "secret delete failed during teardown");
-    }
-    if let Err(error) = k8s_network_policy_api(client, &cfg.namespace)
-        .delete(
-            &k8s_network_policy_name(&sandbox.id),
-            &DeleteParams::default(),
-        )
-        .await
-    {
-        tracing::warn!(sandbox = %sandbox.id, %error, "networkpolicy delete failed during teardown");
-    }
+    k8s_cleanup(client, &cfg.namespace, &sandbox.id).await;
     match run {
         // The Job image pushes the branch itself (§26.3); open the draft PR here.
         Ok(()) => {
@@ -1643,8 +1805,8 @@ pub async fn k8s_run(
             if cfg.push_remote.is_some()
                 && let (Some(token), Some(slug)) = (git_token, github_repo_slug(&sandbox.repo))
             {
-                let http = reqwest::Client::new();
-                match branch_exists(&http, token, slug, &branch).await {
+                let http = http_client()?;
+                match branch_exists(http, token, slug, &branch).await {
                     Ok(true) => {}
                     Ok(false) => return Err("result branch not produced".to_string()),
                     Err(error) => {
@@ -1819,11 +1981,17 @@ mod tests {
 
     #[test]
     fn git_argv_and_remote_auth() {
-        // `--` keeps a repo named like a flag from being read as an option.
+        // `--` keeps a repo named like a flag from being read as an option,
+        // `core.symlinks=false` stops symlink materialization on host mounts,
+        // and remote clones disable `file://` transport helpers.
         assert_eq!(
-            clone_argv("https://github.com/acme/repo.git", "main"),
+            clone_argv("https://github.com/acme/repo.git", "main", false),
             argv(&[
                 "git",
+                "-c",
+                "core.symlinks=false",
+                "-c",
+                "protocol.file.allow=never",
                 "clone",
                 "--branch",
                 "main",
@@ -1833,12 +2001,44 @@ mod tests {
             ])
         );
         assert_eq!(
+            clone_argv("/src", "main", true),
+            argv(&[
+                "git",
+                "-c",
+                "core.symlinks=false",
+                "clone",
+                "--branch",
+                "main",
+                "--",
+                "/src",
+                "."
+            ])
+        );
+        assert_eq!(
+            set_origin_url_argv("https://github.com/acme/repo.git"),
+            argv(&[
+                "git",
+                "remote",
+                "set-url",
+                "origin",
+                "--",
+                "https://github.com/acme/repo.git"
+            ])
+        );
+        assert_eq!(
             push_argv("origin", "freedas/sandbox-1"),
             argv(&["git", "push", "--", "origin", "HEAD:freedas/sandbox-1"])
         );
 
         assert_eq!(check_repo("acme/repo"), Ok(()));
         assert!(check_repo("-oProxyCommand=id").is_err());
+        assert!(check_repo("").is_err());
+        assert!(check_repo("ext::sh -c id").is_err());
+        assert!(check_repo("FD::1").is_err());
+        assert!(check_repo("acme/repo\n-o").is_err());
+        assert!(is_local_repo_spec("/tmp/fixture"));
+        assert!(is_local_repo_spec("FILE:///etc/passwd"));
+        assert!(!is_local_repo_spec("https://github.com/acme/repo.git"));
 
         assert_eq!(authed_remote("acme/repo", None), "acme/repo");
         assert_eq!(
@@ -1849,6 +2049,13 @@ mod tests {
             authed_remote("/tmp/fixture", Some("ghs_tok")),
             "/tmp/fixture"
         );
+
+        // Non-prefixed URL credentials are still redacted from failure logs.
+        let secret_url = bounded_reason(
+            "fatal: could not read from https://x-access-token:custom_tok_value@github.com/a/b",
+        );
+        assert!(!secret_url.contains("custom_tok_value"), "{secret_url}");
+        assert!(secret_url.contains("[REDACTED]@github.com"), "{secret_url}");
     }
 
     #[test]
@@ -2643,5 +2850,78 @@ mod tests {
             )
             .await;
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn http_validation_and_response_caps_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let client = http_client().unwrap();
+        assert!(
+            branch_exists(client, "tok", "../other", "main")
+                .await
+                .is_err()
+        );
+        assert!(
+            branch_exists(client, "tok", "acme/repo", "main?evil=1")
+                .await
+                .is_err()
+        );
+        assert!(
+            create_draft_pr(client, "tok", "acme/repo?x=1", "head", "main", "t", "b")
+                .await
+                .is_err()
+        );
+        assert!(
+            sandbox_tokens("http://127.0.0.1:1", "tok", "../evil")
+                .await
+                .is_err()
+        );
+
+        // Oversized response from control plane is rejected at the byte cap.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let len = MAX_HTTP_BODY_BYTES + 128;
+            let header =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(header.as_bytes()).await;
+        });
+        let err = sandbox_tokens(&format!("http://{addr}"), "runner-tok", "sbx_01")
+            .await
+            .unwrap_err();
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_sandbox_workspace_restricts_parent_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TestDir(PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir =
+            TestDir(std::env::temp_dir().join(format!("freedas-sbx-test-{}", ulid::Ulid::new())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let work_dir = dir.0.join("work");
+        let workspace = work_dir.join("sbx_01");
+        prepare_sandbox_workspace(&work_dir, &workspace).unwrap();
+        let mode = std::fs::metadata(&work_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(workspace.is_dir());
+
+        let evil_target = dir.0.join("outside");
+        std::fs::create_dir_all(&evil_target).unwrap();
+        let sym_ws = work_dir.join("sbx_sym");
+        std::os::unix::fs::symlink(&evil_target, &sym_ws).unwrap();
+        assert!(prepare_sandbox_workspace(&work_dir, &sym_ws).is_err());
     }
 }
