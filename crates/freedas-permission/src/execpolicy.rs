@@ -289,6 +289,10 @@ pub fn extract_shell_c_payload(tokens: &[String]) -> Option<&str> {
         if arg == "--" {
             break;
         }
+        if matches!(arg, "-o" | "+o") {
+            j += 2;
+            continue;
+        }
         if arg == "-c"
             || (arg.starts_with('-')
                 && !arg.starts_with("--")
@@ -309,7 +313,7 @@ pub fn extract_shell_c_payload(tokens: &[String]) -> Option<&str> {
     None
 }
 
-fn is_env_assignment(tok: &str) -> bool {
+pub(crate) fn is_env_assignment(tok: &str) -> bool {
     if let Some((name, _)) = tok.split_once('=') {
         !name.is_empty()
             && !name.starts_with('-')
@@ -968,7 +972,7 @@ pub fn is_banned_prefix_suggestion<S: AsRef<str>>(prefix: &[S]) -> bool {
     false
 }
 
-fn normalize_exec_name(raw: &str) -> String {
+pub(crate) fn normalize_exec_name(raw: &str) -> String {
     let base = base_cmd_name(raw).to_ascii_lowercase();
     for ext in [".exe", ".cmd", ".bat", ".com"] {
         if let Some(stripped) = base.strip_suffix(ext) {
@@ -1072,7 +1076,7 @@ fn is_pipe_into_shell_pair(prev: &[String], next: &[String], raw: &str) -> bool 
 
 /// Unwrap common command-prefix wrappers (`sudo`, `env`, `nice`, `timeout`, ...)
 /// to the inner command slice while consuming wrapper options and their values.
-fn unwrap_wrapper_command<'a>(prog: &str, rest: &'a [String]) -> Option<&'a [String]> {
+pub(crate) fn unwrap_wrapper_command<'a>(prog: &str, rest: &'a [String]) -> Option<&'a [String]> {
     struct WrapperSpec {
         value_flags: &'static [&'static str],
         allow_env_assignments: bool,
@@ -1080,7 +1084,22 @@ fn unwrap_wrapper_command<'a>(prog: &str, rest: &'a [String]) -> Option<&'a [Str
     }
     let spec = match prog {
         "sudo" | "doas" | "pkexec" => WrapperSpec {
-            value_flags: &["-u", "-g", "-C", "-h", "-p", "-r", "-t"],
+            value_flags: &[
+                "-u",
+                "--user",
+                "-g",
+                "--group",
+                "-C",
+                "--close-from",
+                "-h",
+                "--host",
+                "-p",
+                "--prompt",
+                "-r",
+                "--role",
+                "-t",
+                "--type",
+            ],
             allow_env_assignments: false,
             positional_before_cmd: 0,
         },
@@ -1103,15 +1122,74 @@ fn unwrap_wrapper_command<'a>(prog: &str, rest: &'a [String]) -> Option<&'a [Str
             allow_env_assignments: false,
             positional_before_cmd: 0,
         },
+        "ionice" => WrapperSpec {
+            value_flags: &[
+                "-c",
+                "--class",
+                "-n",
+                "--classdata",
+                "-p",
+                "--pid",
+                "-P",
+                "--pgid",
+                "-u",
+                "--uid",
+            ],
+            allow_env_assignments: false,
+            positional_before_cmd: 0,
+        },
+        "stdbuf" => WrapperSpec {
+            value_flags: &["-i", "--input", "-o", "--output", "-e", "--error"],
+            allow_env_assignments: false,
+            positional_before_cmd: 0,
+        },
         "timeout" => WrapperSpec {
             value_flags: &["-k", "--kill-after", "-s", "--signal"],
             allow_env_assignments: false,
             positional_before_cmd: 1,
         },
-        "nohup" | "command" | "exec" => WrapperSpec {
+        "exec" => WrapperSpec {
+            value_flags: &["-a"],
+            allow_env_assignments: false,
+            positional_before_cmd: 0,
+        },
+        "nohup" | "command" | "builtin" | "setsid" => WrapperSpec {
             value_flags: &[],
             allow_env_assignments: false,
             positional_before_cmd: 0,
+        },
+        "xargs" => WrapperSpec {
+            value_flags: &[
+                "-I",
+                "-n",
+                "-P",
+                "-s",
+                "-L",
+                "-d",
+                "-E",
+                "-e",
+                "-i",
+                "--replace",
+                "--max-args",
+                "--max-procs",
+                "--max-lines",
+                "--eof",
+                "--delimiter",
+            ],
+            allow_env_assignments: false,
+            positional_before_cmd: 0,
+        },
+        "nsenter" => WrapperSpec {
+            value_flags: &[
+                "-t", "-r", "-w", "-G", "-S", "--target", "--root", "--wd", "--setgid", "--setuid",
+            ],
+            allow_env_assignments: false,
+            positional_before_cmd: 0,
+        },
+        "chroot" => WrapperSpec {
+            value_flags: &["--userspec", "--groups"],
+            allow_env_assignments: false,
+            positional_before_cmd: 1,
         },
         _ => return None,
     };
@@ -1123,7 +1201,7 @@ fn unwrap_wrapper_command<'a>(prog: &str, rest: &'a [String]) -> Option<&'a [Str
             j += 1;
             break;
         }
-        if tok.starts_with('-') {
+        if tok.starts_with('-') && tok != "-" {
             j += 1;
             if spec.value_flags.contains(&tok) && j < rest.len() {
                 j += 1;
@@ -1595,6 +1673,22 @@ prefix_rule(pattern = ["git", "push"], decision = "prompt")
         ]));
         assert!(is_dangerous_command(&[
             "timeout", "-s", "KILL", "5", "rm", "-rf", "/tmp/x"
+        ]));
+        assert!(is_dangerous_command(&[
+            "stdbuf", "-o", "0", "rm", "-rf", "/tmp/x"
+        ]));
+        assert!(is_dangerous_command(&[
+            "ionice", "-c", "2", "-n", "7", "rm", "-rf", "/tmp/x"
+        ]));
+        assert!(is_dangerous_command(&[
+            "xargs", "-I", "{}", "rm", "-rf", "{}"
+        ]));
+        assert!(is_dangerous_command(&[
+            "bash",
+            "-o",
+            "pipefail",
+            "-c",
+            "rm -rf /tmp/x"
         ]));
         assert!(is_dangerous_command(&[
             "diskutil",

@@ -977,163 +977,46 @@ fn base_name(p: &str) -> &str {
 /// Strip command wrappers and resolve `bash -c`/`eval` payloads.
 /// Returns the remaining argv and, when nested, the inner command string.
 fn strip_wrappers(mut t: Vec<String>) -> (Vec<String>, Option<String>) {
-    loop {
-        while t
-            .first()
-            .map(|a| a.contains('=') && !a.starts_with('-'))
-            .unwrap_or(false)
-        {
-            t.remove(0);
+    let mut start = 0usize;
+    while start < t.len() {
+        while start < t.len() && execpolicy::is_env_assignment(&t[start]) {
+            start += 1;
         }
-        let Some(first) = t.first() else { break };
-        let prog = base_name(first);
-        match prog {
-            "sudo" | "doas" => {
-                t.remove(0);
-                while t.first().map(|a| a.starts_with('-')).unwrap_or(false) {
-                    let opt = t.remove(0);
-                    if matches!(opt.as_str(), "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t")
-                        && !t.is_empty()
-                    {
-                        t.remove(0);
-                    }
-                }
-            }
-            "env" => {
-                t.remove(0);
-                while t
-                    .first()
-                    .map(|a| a.starts_with('-') || a.contains('='))
-                    .unwrap_or(false)
-                {
-                    t.remove(0);
-                }
-            }
-            "nice" | "ionice" | "timeout" => {
-                t.remove(0);
-                while t.first().map(|a| a.starts_with('-')).unwrap_or(false) {
-                    t.remove(0);
-                }
-                if let Some(arg) = t.first()
-                    && arg
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || matches!(c, '.' | 's' | 'm' | 'h'))
-                {
-                    t.remove(0);
-                }
-            }
-            "nohup" | "command" | "exec" | "builtin" | "setsid" | "stdbuf" => {
-                t.remove(0);
-                while t.first().map(|a| a.starts_with('-')).unwrap_or(false) {
-                    t.remove(0);
-                }
-            }
-            "bash" | "sh" | "zsh" | "dash" | "ksh" => {
-                let script = t.iter().position(|a| {
-                    a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-                });
-                if let Some(i) = script
-                    && let Some(inner) = t.get(i + 1)
-                {
-                    return (Vec::new(), Some(inner.clone()));
-                }
-                break;
-            }
+        let rest = &t[start..];
+        let Some(first) = rest.first() else { break };
+        let prog = execpolicy::normalize_exec_name(first);
+        if let Some(inner) = execpolicy::unwrap_wrapper_command(prog.as_str(), rest) {
+            start = t.len() - inner.len();
+            continue;
+        }
+        if let Some(payload) = execpolicy::extract_shell_c_payload(rest) {
+            return (Vec::new(), Some(payload.to_string()));
+        }
+        match prog.as_str() {
             // `su root -c 'payload'` / `runuser -u user -- payload`: the
             // delegated command is what must be checked, not the wrapper.
             "su" | "runuser" => {
-                if let Some(i) = t.iter().position(|a| a == "-c")
-                    && let Some(inner) = t.get(i + 1)
+                if let Some(i) = rest.iter().position(|a| a == "-c")
+                    && let Some(inner) = rest.get(i + 1)
                 {
                     return (Vec::new(), Some(inner.clone()));
                 }
-                if let Some(i) = t.iter().position(|a| a == "--") {
-                    let rest: Vec<String> = t[i + 1..].to_vec();
-                    if !rest.is_empty() {
-                        return (rest, None);
-                    }
+                if let Some(i) = rest.iter().position(|a| a == "--")
+                    && i + 1 < rest.len()
+                {
+                    start += i + 1;
+                    continue;
                 }
                 // `su` without an inline payload is a delegation we cannot
-                // unwrap — leave it for check_tokens to flag.
+                // unwrap; leave it for check_tokens to flag.
                 break;
             }
-            // `xargs [flags] cmd...`: the delegated argv is everything after
-            // the flags; flag arguments are consumed with their option.
-            "xargs" => {
-                t.remove(0);
-                while let Some(first) = t.first() {
-                    if !first.starts_with('-') || first == "-" {
-                        break;
-                    }
-                    let opt = t.remove(0);
-                    // Options that consume a value (-I, -n, -P, -s, -L, -d,
-                    // -E, --replace=/-n/-P/--max-*).
-                    let takes_value = matches!(
-                        opt.as_str(),
-                        "-I" | "-n"
-                            | "-P"
-                            | "-s"
-                            | "-L"
-                            | "-d"
-                            | "-E"
-                            | "-e"
-                            | "-i"
-                            | "--replace"
-                            | "--max-args"
-                            | "--max-procs"
-                            | "--max-lines"
-                            | "--eof"
-                            | "--delimiter"
-                    );
-                    if takes_value && !t.is_empty() {
-                        t.remove(0);
-                    }
-                }
-                // Remaining argv is the delegated command; keep unwrapping.
-            }
-            // `nsenter -t 1 -m cmd...` / `chroot /newroot cmd...`: run the
-            // payload against the host (or named) root.
-            "nsenter" => {
-                t.remove(0);
-                while let Some(first) = t.first() {
-                    if !first.starts_with('-') {
-                        break;
-                    }
-                    let opt = t.remove(0);
-                    // nsenter flags that take a value.
-                    if matches!(
-                        opt.as_str(),
-                        "-t" | "-r"
-                            | "-w"
-                            | "-G"
-                            | "-S"
-                            | "--target"
-                            | "--root"
-                            | "--wd"
-                            | "--setgid"
-                            | "--setuid"
-                    ) && !t.is_empty()
-                    {
-                        t.remove(0);
-                    }
-                }
-            }
-            "chroot" => {
-                t.remove(0);
-                while t.first().map(|a| a.starts_with('-')).unwrap_or(false) {
-                    t.remove(0);
-                }
-                // The new root is the first positional; drop it too.
-                if !t.is_empty() {
-                    t.remove(0);
-                }
-            }
-            "eval" => return (Vec::new(), Some(t[1..].join(" "))),
+            "eval" => return (Vec::new(), Some(rest[1..].join(" "))),
             _ => break,
         }
-        if t.is_empty() {
-            break;
-        }
+    }
+    if start > 0 {
+        t.drain(..start);
     }
     (t, None)
 }
@@ -1547,9 +1430,14 @@ mod tests {
             "rm -rf /",
             "sudo rm -rf /",
             "env FOO=1 rm -rf /",
+            "env -u HOME rm -rf /",
             "nice -n 5 rm -fr /",
+            "timeout -s KILL 5 rm -rf /",
+            "stdbuf -o 0 rm -rf /",
+            "ionice -c 2 -n 7 rm -rf /",
             "bash -c \"rm -rf /\"",
             "bash -lc \"rm -rf /\"",
+            "bash -c -- \"rm -rf /\"",
             "sh -c 'rm -rf /'",
             "/bin/rm -rf /",
             "echo hi && rm -rf /",
@@ -1613,6 +1501,19 @@ mod tests {
             s.reads.iter().any(|r| r.ends_with(".env")),
             "reads: {:?}",
             s.reads
+        );
+        // Wrapper flags with separated values must still unwrap to operands.
+        let s = scan_shell("timeout -s KILL 5 cat .env");
+        assert!(
+            s.reads.iter().any(|r| r.ends_with(".env")),
+            "reads: {:?}",
+            s.reads
+        );
+        let s = scan_shell("stdbuf -o 0 rm -rf ../outside");
+        assert!(
+            s.writes.iter().any(|w| w.ends_with("outside")),
+            "writes: {:?}",
+            s.writes
         );
     }
 
