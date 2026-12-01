@@ -1102,6 +1102,19 @@ impl Db {
         Ok(rows)
     }
 
+    /// Aggregate input tokens, output tokens, and USD cost for a single session
+    /// using the `usage_session` index.
+    pub fn session_usage_totals(&self, session_id: &str) -> Result<(i64, i64, f64)> {
+        let conn = self.lock();
+        let row = conn.query_row(
+            "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) \
+             FROM usage WHERE session_id = ?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(row)
+    }
+
     /// Tool call counts and time, honoring the same `--days`/`--project`
     /// filters as `usage_totals`.
     pub fn tool_usage_totals(
@@ -3912,5 +3925,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated_top[0].id, ids[0]);
+    }
+
+    #[test]
+    fn session_usage_totals_isolates_per_session_tokens_and_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+        let s1 = db.create_session(&pid, "build", "s1", None).unwrap();
+        let s2 = db.create_session(&pid, "build", "s2", None).unwrap();
+        assert_eq!(db.session_usage_totals(&s1).unwrap(), (0, 0, 0.0));
+        db.record_usage(Some(&s1), "openai", "gpt-4o", 1200, 300, 0, 0, 0.02, "chat")
+            .unwrap();
+        assert_eq!(db.session_usage_totals(&s1).unwrap(), (1200, 300, 0.02));
+        assert_eq!(db.session_usage_totals(&s2).unwrap(), (0, 0, 0.0));
     }
 }

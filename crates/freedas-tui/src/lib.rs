@@ -996,16 +996,11 @@ fn project_name(root: &std::path::Path) -> String {
         .unwrap_or_else(|| root.display().to_string())
 }
 
-fn usage_of(db: &Db, project_id: &str) -> (i64, i64, f64) {
-    let mut totals = (0i64, 0i64, 0f64);
-    if let Ok(rows) = db.usage_totals(None, Some(project_id), None) {
-        for t in rows {
-            totals.0 += t.input;
-            totals.1 += t.output;
-            totals.2 += t.cost;
-        }
-    }
-    totals
+fn usage_of(db: &Db, session_id: Option<&str>) -> (i64, i64, f64) {
+    let Some(sid) = session_id else {
+        return (0, 0, 0.0);
+    };
+    db.session_usage_totals(sid).unwrap_or((0, 0, 0.0))
 }
 
 /// Resolve the context window for `provider/id` from the active catalog,
@@ -2021,7 +2016,8 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
             "inspect or change sandbox policy (read-only, workspace-write, full-access)",
         ),
         ("variants", "switch the model variant"),
-        ("mcps", "toggle MCP servers"),
+        ("mcp", "toggle MCP servers (alias: mcps)"),
+        ("mcps", "alias for /mcp"),
         ("login", "sign in to a provider"),
         ("logout", "remove stored credentials for a provider"),
         ("credits", "show the workspace balance"),
@@ -3979,7 +3975,7 @@ fn switch_project_context(
     *ctx.session_goal = None;
     ctx.disabled_mcps.clear();
     ctx.transcript_selection.clear();
-    *ctx.usage = usage_of(ctx.db, ctx.project_id);
+    *ctx.usage = usage_of(ctx.db, ctx.current_session.as_deref());
     Ok(())
 }
 
@@ -8031,7 +8027,7 @@ fn event_loop(
                 // Defer non-Frame-1 DB/filesystem probes and SQLite memory shrink past Frame 1.
                 let prev_usage = usage;
                 let prev_relay = relay_on;
-                let next_usage = usage_of(&db, &project_id);
+                let next_usage = usage_of(&db, current_session.as_deref());
                 let next_relay = if statusline_shows_relay(cfg.tui.statusline.as_deref()) {
                     relay_checked = Some(Instant::now());
                     relay_cache.is_running(&paths)
@@ -8407,7 +8403,7 @@ fn event_loop(
             }
             let requeued_steers =
                 requeue_unconsumed_steers(&steer_queue, &mut queue, current_session.as_deref());
-            usage = usage_of(&db, &project_id);
+            usage = usage_of(&db, current_session.as_deref());
             context_pct = context_used_pct_with_config(
                 &db,
                 current_session.as_deref(),
@@ -8766,7 +8762,7 @@ fn event_loop(
                                 }
                             }
                         }
-                        usage = usage_of(&db, &project_id);
+                        usage = usage_of(&db, current_session.as_deref());
                     }
                     Err(mpsc::TryRecvError::Empty) => {
                         idx += 1;
@@ -9191,7 +9187,7 @@ fn event_loop(
                                             }
                                             branch = branch_of(&project_root)
                                                 .unwrap_or_else(|| "no git".into());
-                                            usage = usage_of(&db, &project_id);
+                                            usage = usage_of(&db, current_session.as_deref());
                                             freedas_skill::invalidate_discovery_cache();
                                             commands = None;
                                             slash_items = None;
@@ -10921,6 +10917,7 @@ fn event_loop(
                                         current_session = None;
                                         last_message = None;
                                         context_pct = None;
+                                        usage = (0, 0, 0.0);
                                         transcript.clear();
                                         transcript_selection.clear();
                                         scroll = 0;
@@ -11587,16 +11584,9 @@ fn event_loop(
                                         );
                                     }
                                     "status" => {
-                                        let (mut input, mut output, mut cost) = (0i64, 0i64, 0f64);
-                                        if let Ok(rows) =
-                                            db.usage_totals(None, Some(&project_id), None)
-                                        {
-                                            for t in rows {
-                                                input += t.input;
-                                                output += t.output;
-                                                cost += t.cost;
-                                            }
-                                        }
+                                        let session_usage =
+                                            usage_of(&db, current_session.as_deref());
+                                        usage = session_usage;
                                         signed_in = refresh_auth_state(
                                             &paths,
                                             &cfg,
@@ -11633,7 +11623,7 @@ fn event_loop(
                                             context_pct: context_pct.or(live_ctx_pct),
                                             context_used_tokens: ctx_used_tokens,
                                             context_limit: ctx_limit,
-                                            usage: (input, output, cost),
+                                            usage: session_usage,
                                             permission_mode: perm_mode,
                                             trust_project_code: cfg.trust_project_code,
                                             cfg: &cfg,
@@ -12686,7 +12676,10 @@ fn event_loop(
                                                             .unwrap_or_else(|| {
                                                                 "no git".to_string()
                                                             });
-                                                        usage = usage_of(&db, &project_id);
+                                                        usage = usage_of(
+                                                            &db,
+                                                            current_session.as_deref(),
+                                                        );
                                                         file_items.clear();
                                                         file_index_rx = None;
                                                         file_index_started = false;
@@ -19149,6 +19142,14 @@ mod keymap_tests {
         assert_eq!(user_prompt_display("", 1), "[image]");
         assert_eq!(user_prompt_display("   ", 2), "[2 images]");
         assert_eq!(user_prompt_display("inspect ui", 1), "inspect ui");
+
+        // Per-session usage starts at 0 for new/unstarted sessions and stays isolated per session.
+        assert_eq!(usage_of(&db, None), (0, 0, 0.0));
+        db.record_usage(Some(&s1), "openai", "gpt-4o", 4000, 129, 0, 0, 0.01, "chat")
+            .unwrap();
+        assert_eq!(usage_of(&db, Some(&s1)), (4000, 129, 0.01));
+        assert_eq!(usage_of(&db, Some(&s2)), (0, 0, 0.0));
+        assert!(builtin_commands().iter().any(|(n, _)| *n == "mcp"));
 
         std::fs::remove_dir_all(&paths.project_root).ok();
     }

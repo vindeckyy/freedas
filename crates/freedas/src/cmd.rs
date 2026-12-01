@@ -1712,6 +1712,12 @@ pub async fn run(
                 eprintln!("freedas: --fork requires --continue or --session");
                 return Ok(2);
             }
+            if let Some(m) = cli.model.as_deref()
+                && let Err(e) = config::check_model(m)
+            {
+                eprintln!("freedas: invalid --model `{m}`: {e}");
+                return Ok(2);
+            }
             let (initial_prompt, used_dash) = match resolve_tui_initial_prompt(root_prompt) {
                 Ok(v) => v,
                 Err((code, msg)) => {
@@ -8871,6 +8877,21 @@ mod tests {
         };
         assert!(resolve_run_args(&ro_fa_cli, *ro_fa_run).unwrap().auto);
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tui_launch_rejects_invalid_model_flag_with_exit_2() {
+        let dir = temp_dir("wave23-bad-model");
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let cli = Cli::parse_from(["freedas", "-m", "bad-model-without-slash"]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let code = rt.block_on(run(cli, root, None)).unwrap();
+        assert_eq!(code, 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
