@@ -375,6 +375,18 @@ pub(crate) struct ApprovalResolution {
     pub outcome: Option<ResolvedSummary>,
 }
 
+/// Direction delta (`-1` up, `+1` down) shared by modal selectors and preview scroll.
+fn modal_nav_dir(code: KeyCode, ctrl: bool, alt: bool) -> Option<i8> {
+    if alt {
+        return None;
+    }
+    match (code, ctrl) {
+        (KeyCode::Up | KeyCode::Char('k'), false) | (KeyCode::Char('p'), true) => Some(-1),
+        (KeyCode::Down | KeyCode::Char('j'), false) | (KeyCode::Char('n'), true) => Some(1),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct QuestionState {
     pub prompt: QuestionPrompt,
@@ -448,15 +460,16 @@ impl QuestionState {
         }
 
         let len = self.prompt.options.len();
+        if let Some(dir) = modal_nav_dir(key.code, ctrl, alt) {
+            self.highlighted = if dir < 0 {
+                self.highlighted.saturating_sub(1)
+            } else {
+                (self.highlighted + 1).min(len - 1)
+            };
+            self.notice = None;
+            return None;
+        }
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
-                self.highlighted = self.highlighted.saturating_sub(1);
-                self.notice = None;
-            }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
-                self.highlighted = (self.highlighted + 1).min(len - 1);
-                self.notice = None;
-            }
             KeyCode::Char(c @ '1'..='9') if !ctrl && !alt => {
                 let idx = (c as usize) - ('1' as usize);
                 if idx < len {
@@ -534,6 +547,17 @@ impl ElicitationState {
 
     fn on_actions(&self) -> bool {
         !self.raw_mode && (self.fields.is_empty() || self.focus >= self.fields.len())
+    }
+
+    fn wrap_focus(&mut self, forward: bool) {
+        let total_stops = self.fields.len() + 1;
+        self.focus = if forward {
+            (self.focus + 1) % total_stops
+        } else if self.focus == 0 {
+            total_stops - 1
+        } else {
+            self.focus - 1
+        };
     }
 
     fn build_accept_response(&self) -> Result<ElicitationResponse, (String, Option<usize>)> {
@@ -615,12 +639,12 @@ impl ElicitationState {
                 }
                 KeyCode::Tab => {
                     self.editing = false;
-                    self.focus = (self.focus + 1) % (self.fields.len() + 1);
+                    self.wrap_focus(true);
                     self.notice = None;
                 }
                 KeyCode::BackTab => {
                     self.editing = false;
-                    self.focus = self.focus.saturating_sub(1);
+                    self.wrap_focus(false);
                     self.notice = None;
                 }
                 _ => {
@@ -655,29 +679,26 @@ impl ElicitationState {
         }
 
         let total_stops = self.fields.len() + 1;
+        if let Some(dir) = modal_nav_dir(key.code, ctrl, alt) {
+            self.focus = if dir < 0 {
+                self.focus.saturating_sub(1)
+            } else {
+                (self.focus + 1).min(total_stops - 1)
+            };
+            self.notice = None;
+            return None;
+        }
         match key.code {
             KeyCode::F(2) if self.is_form() => {
                 self.raw_mode = true;
                 self.notice = None;
             }
-            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
-                self.focus = self.focus.saturating_sub(1);
-                self.notice = None;
-            }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
-                self.focus = (self.focus + 1).min(total_stops - 1);
-                self.notice = None;
-            }
             KeyCode::Tab => {
-                self.focus = (self.focus + 1) % total_stops;
+                self.wrap_focus(true);
                 self.notice = None;
             }
             KeyCode::BackTab => {
-                self.focus = if self.focus == 0 {
-                    total_stops - 1
-                } else {
-                    self.focus - 1
-                };
+                self.wrap_focus(false);
                 self.notice = None;
             }
             KeyCode::Left if self.on_actions() => {
@@ -897,19 +918,19 @@ impl ApprovalState {
                 if key.code == KeyCode::Esc {
                     return Some(ApprovalResponse::Permission(ApprovalDecision::Reject));
                 }
+                if let Some(dir) = modal_nav_dir(key.code, ctrl, alt) {
+                    state.scroll = if dir < 0 {
+                        state.scroll.saturating_sub(1)
+                    } else {
+                        state
+                            .scroll
+                            .saturating_add(1)
+                            .min(state.last_max_scroll.get())
+                    };
+                    return None;
+                }
                 if !ctrl && !alt {
                     match key.code {
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            state.scroll = state.scroll.saturating_sub(1);
-                            return None;
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            state.scroll = state
-                                .scroll
-                                .saturating_add(1)
-                                .min(state.last_max_scroll.get());
-                            return None;
-                        }
                         KeyCode::PageUp => {
                             state.scroll = state.scroll.saturating_sub(8);
                             return None;
@@ -2220,8 +2241,10 @@ mod tests {
         assert!(text.contains("SQLite"), "{text}");
         assert!(text.contains("Postgres"), "{text}");
 
-        // Navigate down with 'j' and submit.
+        // Navigate with Ctrl+P / Ctrl+N / 'j' and submit.
         modal.handle_key(key(KeyCode::Char('j')));
+        modal.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        modal.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
         modal.handle_key(key(KeyCode::Enter));
         assert_eq!(
             handle.join().unwrap(),
@@ -2285,6 +2308,17 @@ mod tests {
         assert!(rendered.contains("linear"), "{rendered}");
         assert!(rendered.contains("Provide ticket metadata"), "{rendered}");
         assert!(rendered.contains("title*"), "{rendered}");
+
+        // Ctrl+N/Ctrl+P navigate stops, and BackTab while editing field 0 wraps to action bar.
+        modal.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        modal.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        modal.handle_key(key(KeyCode::Enter));
+        modal.handle_key(key(KeyCode::BackTab));
+        assert!(matches!(
+            modal.current.as_ref().map(|(_, s)| s),
+            Some(ApprovalState::Elicitation(st)) if st.focus == 2 && !st.editing
+        ));
+        modal.handle_key(key(KeyCode::Tab));
 
         // Accepting before filling required field fails validation and opens field edit.
         let early = modal.handle_key(key(KeyCode::Char('a')));
@@ -2622,6 +2656,19 @@ mod tests {
         assert!(top.contains("lines 1-"), "{top}");
 
         let past = t0 + Duration::from_millis(350);
+        modal.handle_key_at(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            past,
+        );
+        let mid = render_modal(&modal, 90, 22);
+        assert!(mid.contains("lines 2-"), "{mid}");
+        modal.handle_key_at(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            past,
+        );
+        let back_top = render_modal(&modal, 90, 22);
+        assert!(back_top.contains("lines 1-"), "{back_top}");
+
         modal.handle_key_at(key(KeyCode::End), past);
         let bottom = render_modal(&modal, 90, 22);
         assert!(bottom.contains("line-30: echo step-30"), "{bottom}");

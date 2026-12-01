@@ -1913,8 +1913,8 @@ fn one_line(text: &str, max: usize) -> String {
 /// `/help` text, shared with the Ctrl+P keybinding.
 fn help_lines(commands: &[SlashCommand]) -> Vec<String> {
     let mut out = vec![
-        "session: /new /clear /sessions /resume /rename /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /mention /search /editor /image /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /status /debug /debug-config /changelog /help /exit /quit".to_string(),
-        "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /approvals /sandbox /variant /variants /mcp /mcps /hooks /skills /ps /stop /login /logout /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
+        "session: /new /clear /sessions /resume /rename /title /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /mention /search /editor /image /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /status /debug /debug-config /changelog /help /exit /quit".to_string(),
+        "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /approvals /sandbox /variant /variants /mcp /mcps /hooks /skills /ps /stop /login /logout /credits /usage /cost /workspace /org /remote /update /code-standards /ui-standards".to_string(),
         "review: /review /standards-review /standards-audit /ui-review /ui-audit /quick-plan /deep-plan".to_string(),
         "keys: Enter submit (or steer while running) · !<cmd> shell · Shift/Alt+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down multiline or history · PgUp/PgDn scroll · Tab agent/queue/reasoning · Shift+Tab Default/Plan mode · ? shortcuts".to_string(),
         "keys: Ctrl+R/Ctrl+S history search · Ctrl+F transcript search · Ctrl+T transcript · Ctrl+G editor · Ctrl+Y copy last · Alt+R raw view · Ctrl+V/Alt+V paste image · /vim modal keys".to_string(),
@@ -1939,7 +1939,8 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
             "resume, fork, rename, or delete (aliases: resume, continue)",
         ),
         ("resume", "alias for /sessions"),
-        ("rename", "rename the current session"),
+        ("rename", "rename the current session (alias: title)"),
+        ("title", "alias for /rename"),
         ("fork", "fork the current session"),
         ("archive", "archive the current session"),
         ("unarchive", "unarchive a session"),
@@ -2028,7 +2029,8 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("login", "sign in to a provider"),
         ("logout", "remove stored credentials for a provider"),
         ("credits", "show the workspace balance"),
-        ("usage", "tokens and cost by model"),
+        ("usage", "tokens and cost by model (alias: cost)"),
+        ("cost", "alias for /usage"),
         ("workspace", "choose the billing workspace (alias: billing)"),
         ("org", "switch organization (aliases: orgs, switch-org)"),
         ("remote", "share the session for remote control (alias: rc)"),
@@ -2418,30 +2420,35 @@ impl BacktrackState {
         }
     }
 
-    fn handle_key(&mut self, code: KeyCode) -> BtChoice {
+    fn handle_key(&mut self, key: KeyEvent) -> BtChoice {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if alt {
+            return BtChoice::None;
+        }
         let can_undo = self.current_can_undo();
-        match code {
-            KeyCode::Esc | KeyCode::Char('q') => BtChoice::Cancel,
-            KeyCode::Left | KeyCode::Char('h') => {
+        match (key.code, ctrl) {
+            (KeyCode::Esc | KeyCode::Char('q'), false) => BtChoice::Cancel,
+            (KeyCode::Left | KeyCode::Char('h'), false) | (KeyCode::Char('b'), true) => {
                 self.set_turn(self.turn_idx.saturating_sub(1));
                 BtChoice::None
             }
-            KeyCode::Right | KeyCode::Char('l') => {
+            (KeyCode::Right | KeyCode::Char('l'), false) | (KeyCode::Char('f'), true) => {
                 self.set_turn(self.turn_idx + 1);
                 BtChoice::None
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            (KeyCode::Up | KeyCode::Char('k'), false) | (KeyCode::Char('p'), true) => {
                 self.selected = self.selected.saturating_sub(1);
                 BtChoice::None
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            (KeyCode::Down | KeyCode::Char('j'), false) | (KeyCode::Char('n'), true) => {
                 let max = usize::from(can_undo);
                 self.selected = (self.selected + 1).min(max);
                 BtChoice::None
             }
-            KeyCode::Char('r') | KeyCode::Char('1') => BtChoice::Recall,
-            KeyCode::Char('u') | KeyCode::Char('2') if can_undo => BtChoice::UndoAndRecall,
-            KeyCode::Enter => {
+            (KeyCode::Char('r') | KeyCode::Char('1'), false) => BtChoice::Recall,
+            (KeyCode::Char('u') | KeyCode::Char('2'), false) if can_undo => BtChoice::UndoAndRecall,
+            (KeyCode::Enter, false) => {
                 if can_undo && self.selected == 1 {
                     BtChoice::UndoAndRecall
                 } else {
@@ -6696,6 +6703,8 @@ fn is_safe_mid_run_slash(draft: &str) -> bool {
                     | "stop"
                     | "clean"
                     | "status"
+                    | "usage"
+                    | "cost"
                     | "pwd"
                     | "hooks"
                     | "debug"
@@ -9756,7 +9765,7 @@ fn event_loop(
                             quit_armed = None;
                             continue;
                         }
-                        let choice = bt.handle_key(key.code);
+                        let choice = bt.handle_key(key);
                         match choice {
                             BtChoice::None => {}
                             BtChoice::Cancel => backtrack = None,
@@ -11369,7 +11378,7 @@ fn event_loop(
                                             }
                                         }
                                     }
-                                    "rename" => {
+                                    "rename" | "title" => {
                                         if let Some(sid) = &current_session {
                                             if args.trim().is_empty() {
                                                 let sid2 = sid.clone();
@@ -12582,7 +12591,7 @@ fn event_loop(
                                         spawn_bg!("credits", rx, handle);
                                         transcript.push("checking balance…".into());
                                     }
-                                    "usage" => {
+                                    "usage" | "cost" => {
                                         match db.usage_totals(None, Some(&project_id), None) {
                                             Ok(rows) if rows.is_empty() => transcript
                                                 .push("usage: no recorded requests".into()),
@@ -17697,8 +17706,13 @@ mod keymap_tests {
         assert!(is_safe_mid_run_slash("/image /tmp/shot.png"));
         assert!(is_safe_mid_run_slash("/image clear"));
         assert!(is_safe_mid_run_slash("/diff"));
+        assert!(is_safe_mid_run_slash("/usage"));
+        assert!(is_safe_mid_run_slash("/cost"));
+        assert!(!is_safe_mid_run_slash("/rename"));
         assert!(!is_safe_mid_run_slash("/model"));
         assert!(!is_safe_mid_run_slash("plain steering prompt"));
+        assert!(builtin_commands().iter().any(|(n, _)| *n == "title"));
+        assert!(builtin_commands().iter().any(|(n, _)| *n == "cost"));
         std::fs::remove_dir_all(&paths.project_root).ok();
     }
 
@@ -19266,22 +19280,64 @@ mod keymap_tests {
         assert_eq!(bt.turn_idx, 2);
         assert_eq!(bt.current().prompt, "turn three");
 
-        // Left/Right walk turns; Esc cancels from any turn in one press.
-        assert!(matches!(bt.handle_key(KeyCode::Left), BtChoice::None));
+        // Left/Right and Ctrl+B/Ctrl+F walk turns; Ctrl+N/Ctrl+P pick recall vs undo; Esc cancels.
+        assert!(matches!(
+            bt.handle_key(KeyEvent::from(KeyCode::Left)),
+            BtChoice::None
+        ));
         assert_eq!(bt.turn_idx, 1);
         assert_eq!(bt.current().prompt, "turn two");
-        assert!(matches!(bt.handle_key(KeyCode::Right), BtChoice::None));
+        assert!(matches!(
+            bt.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            BtChoice::None
+        ));
         assert_eq!(bt.turn_idx, 2);
-        assert!(matches!(bt.handle_key(KeyCode::Esc), BtChoice::Cancel));
-        assert!(matches!(bt.handle_key(KeyCode::Left), BtChoice::None));
-        assert!(matches!(bt.handle_key(KeyCode::Left), BtChoice::None));
+        assert!(matches!(
+            bt.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            BtChoice::None
+        ));
+        assert_eq!(bt.turn_idx, 1);
+        assert!(matches!(
+            bt.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)),
+            BtChoice::None
+        ));
+        assert_eq!(bt.selected, 1);
+        assert!(matches!(
+            bt.handle_key(KeyEvent::from(KeyCode::Enter)),
+            BtChoice::UndoAndRecall
+        ));
+        assert!(matches!(
+            bt.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            BtChoice::None
+        ));
+        assert_eq!(bt.selected, 0);
+        assert!(matches!(
+            bt.handle_key(KeyEvent::from(KeyCode::Right)),
+            BtChoice::None
+        ));
+        assert_eq!(bt.turn_idx, 2);
+        assert!(matches!(
+            bt.handle_key(KeyEvent::from(KeyCode::Esc)),
+            BtChoice::Cancel
+        ));
+        assert!(matches!(
+            bt.handle_key(KeyEvent::from(KeyCode::Left)),
+            BtChoice::None
+        ));
+        assert!(matches!(
+            bt.handle_key(KeyEvent::from(KeyCode::Left)),
+            BtChoice::None
+        ));
         assert_eq!(bt.turn_idx, 0);
         assert_eq!(bt.current().prompt, "turn one");
         assert!(matches!(
-            bt.handle_key(KeyCode::Char('u')),
+            bt.handle_key(KeyEvent::from(KeyCode::Char('u'))),
             BtChoice::UndoAndRecall
         ));
-        assert!(matches!(bt.handle_key(KeyCode::Esc), BtChoice::Cancel));
+        assert!(matches!(
+            bt.handle_key(KeyEvent::from(KeyCode::Esc)),
+            BtChoice::Cancel
+        ));
 
         // Undo from selected middle turn u2 drops u2 and u3 while reloading u1 cleanly.
         let _ = db.delete_messages_from(&sid, &u2, "deadbeef").unwrap();
