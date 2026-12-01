@@ -3013,7 +3013,7 @@ fn sandbox_failure_hint(
 
 /// Kill the whole process group; killing only the shell leaves its children running.
 #[cfg(unix)]
-pub(crate) async fn kill_group(child: &mut tokio::process::Child) {
+pub async fn kill_group(child: &mut tokio::process::Child) {
     if let Some(pid) = child.id() {
         // Direct killpg syscall: no /bin/kill dependency, no extra process.
         // ESRCH (already reaped) is fine; the group is gone either way.
@@ -3028,15 +3028,26 @@ pub(crate) async fn kill_group(child: &mut tokio::process::Child) {
     }
 }
 
+/// Immediately send `SIGKILL` to process group `pid` on Unix (best-effort synchronous
+/// cleanup for `Drop` guards on cancelled futures).
+#[cfg(unix)]
+pub fn kill_process_group_now(pid: u32) {
+    unsafe { killpg(pid as i32, 9) };
+}
+
 #[cfg(unix)]
 unsafe extern "C" {
     pub(crate) fn killpg(pgrp: i32, sig: i32) -> i32;
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn kill_group(child: &mut tokio::process::Child) {
+pub async fn kill_group(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
+
+/// Windows/non-Unix no-op fallback for synchronous process-group cancellation cleanup.
+#[cfg(not(unix))]
+pub fn kill_process_group_now(_pid: u32) {}
 
 const MAX_WALK_FILES: usize = 100_000;
 const MAX_WALK_MATCHES: usize = 200;

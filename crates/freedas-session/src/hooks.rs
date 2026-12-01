@@ -31,6 +31,23 @@ pub const HOOK_EVENTS: &[&str] = &[
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const MAX_TIMEOUT_SECS: u64 = 60;
 const MAX_HOOK_OUTPUT: usize = 64 * 1024;
+const MAX_HOOK_FILE_BYTES: u64 = 1024 * 1024;
+const SAFE_HOOK_ENV_VARS: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"];
+const SAFE_NOTIFY_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+];
 
 #[derive(Debug, Clone, Deserialize)]
 struct HookFileRaw {
@@ -112,8 +129,12 @@ impl HookRegistry {
             load_file(&user_path, false, enabled, &mut entries);
         }
         let proj_path = project_root.join(".freedas").join("hooks.json");
-        if proj_path.is_file() {
-            load_file(&proj_path, true, enabled && trust_project, &mut entries);
+        if let (Ok(canon_root), Ok(canon_proj)) =
+            (project_root.canonicalize(), proj_path.canonicalize())
+            && canon_proj.starts_with(&canon_root)
+            && canon_proj.is_file()
+        {
+            load_file(&canon_proj, true, enabled && trust_project, &mut entries);
         }
         Self { entries }
     }
@@ -222,8 +243,39 @@ fn run_matching_boxed<'a>(
     })
 }
 
+fn read_hook_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok().is_some_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_HOOK_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_HOOK_FILE_BYTES {
+        eprintln!(
+            "warning: {}: hooks.json exceeds {} bytes; ignoring",
+            path.display(),
+            MAX_HOOK_FILE_BYTES
+        );
+        return None;
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            eprintln!(
+                "warning: {}: hooks.json is not valid UTF-8; ignoring",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 fn load_file(path: &Path, from_project: bool, active: bool, out: &mut Vec<HookEntry>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(text) = read_hook_file(path) else {
         return;
     };
     let Ok(raw) = serde_json::from_str::<HookFileRaw>(&text) else {
@@ -299,19 +351,18 @@ fn matcher_hits(matcher: Option<&str>, target: Option<&str>) -> bool {
     };
     pat.split('|').any(|raw| {
         let trimmed = raw.trim().trim_start_matches('^').trim_end_matches('$');
-        if trimmed.contains(".*") {
-            let alt = trimmed.replace(".*", "*");
-            wildcard_match(&alt, val)
-        } else {
-            wildcard_match(trimmed, val)
-        }
+        wildcard_match(trimmed, val)
     })
 }
 
-fn wildcard_match_elems<T: Copy + PartialEq>(p: &[T], v: &[T], star: T, qmark: T) -> bool {
+fn wildcard_match_elems<T: Copy + PartialEq>(p: &[T], v: &[T], star: T, qmark: T, dot: T) -> bool {
     let (mut pi, mut vi, mut star_p, mut star_v) = (0, 0, usize::MAX, 0);
     while vi < v.len() {
-        if pi < p.len() && (p[pi] == qmark || p[pi] == v[vi]) {
+        if pi + 1 < p.len() && p[pi] == dot && p[pi + 1] == star {
+            star_p = pi + 1;
+            star_v = vi;
+            pi += 2;
+        } else if pi < p.len() && (p[pi] == qmark || p[pi] == v[vi]) {
             pi += 1;
             vi += 1;
         } else if pi < p.len() && p[pi] == star {
@@ -326,8 +377,14 @@ fn wildcard_match_elems<T: Copy + PartialEq>(p: &[T], v: &[T], star: T, qmark: T
             return false;
         }
     }
-    while pi < p.len() && p[pi] == star {
-        pi += 1;
+    loop {
+        if pi + 1 < p.len() && p[pi] == dot && p[pi + 1] == star {
+            pi += 2;
+        } else if pi < p.len() && p[pi] == star {
+            pi += 1;
+        } else {
+            break;
+        }
     }
     pi == p.len()
 }
@@ -337,10 +394,10 @@ fn wildcard_match(pat: &str, val: &str) -> bool {
         return pat == val;
     }
     if pat.is_ascii() && val.is_ascii() {
-        return wildcard_match_elems(pat.as_bytes(), val.as_bytes(), b'*', b'?');
+        return wildcard_match_elems(pat.as_bytes(), val.as_bytes(), b'*', b'?', b'.');
     }
     let (p, v): (Vec<char>, Vec<char>) = (pat.chars().collect(), val.chars().collect());
-    wildcard_match_elems(&p, &v, '*', '?')
+    wildcard_match_elems(&p, &v, '*', '?', '.')
 }
 
 fn apply_hook_stdout(stdout: &str, out: &mut HookOutcome) {
@@ -451,6 +508,62 @@ async fn run_http(
     }
 }
 
+struct HookChildGuard {
+    pid: Option<u32>,
+    stdin_task: Option<tokio::task::AbortHandle>,
+    out_task: Option<tokio::task::AbortHandle>,
+    err_task: Option<tokio::task::AbortHandle>,
+}
+
+impl HookChildGuard {
+    fn disarm_process(&mut self) {
+        self.pid = None;
+    }
+
+    fn abort_io(&mut self) {
+        for handle in [
+            self.stdin_task.take(),
+            self.out_task.take(),
+            self.err_task.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for HookChildGuard {
+    fn drop(&mut self) {
+        self.abort_io();
+        if let Some(pid) = self.pid.take() {
+            freedas_tools::kill_process_group_now(pid);
+        }
+    }
+}
+
+fn prepare_scrubbed_command(
+    program: &str,
+    project_root: &Path,
+    allowed_env: &[&str],
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.current_dir(project_root).env_clear();
+    for key in allowed_env {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("FREEDAS_PROJECT_ROOT", project_root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
 async fn run_one(
     entry: &HookEntry,
     session_id: &str,
@@ -460,32 +573,33 @@ async fn run_one(
     if entry.kind == "http" {
         return run_http(entry, stdin_json).await;
     }
-    let mut cmd = tokio::process::Command::new("/bin/sh");
+    let mut cmd = tokio::process::Command::from(prepare_scrubbed_command(
+        "/bin/sh",
+        project_root,
+        SAFE_HOOK_ENV_VARS,
+    ));
     cmd.args(["-c", &entry.command])
-        .current_dir(project_root)
-        .env_clear()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    // Keep only safe runtime env vars; never pass provider keys into hooks.
-    for key in ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"] {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
     cmd.env("FREEDAS_HOOK_EVENT", &entry.event)
-        .env("FREEDAS_SESSION_ID", session_id)
-        .env("FREEDAS_PROJECT_ROOT", project_root);
+        .env("FREEDAS_SESSION_ID", session_id);
 
     let mut child = cmd.spawn().map_err(|e| format!("spawn hook: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = stdin_json.as_bytes().to_vec();
-        tokio::spawn(async move {
-            let _ = stdin.write_all(&bytes).await;
-            let _ = stdin.shutdown().await;
-        });
-    }
+    let mut guard = HookChildGuard {
+        pid: child.id(),
+        stdin_task: child.stdin.take().map(|mut stdin| {
+            let bytes = stdin_json.as_bytes().to_vec();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&bytes).await;
+                let _ = stdin.shutdown().await;
+            })
+            .abort_handle()
+        }),
+        out_task: None,
+        err_task: None,
+    };
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let out_task = tokio::spawn(async move {
@@ -495,6 +609,7 @@ async fn run_one(
         }
         buf
     });
+    guard.out_task = Some(out_task.abort_handle());
     let err_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(p) = err_pipe.as_mut() {
@@ -502,26 +617,40 @@ async fn run_one(
         }
         buf
     });
+    guard.err_task = Some(err_task.abort_handle());
 
     let status =
         match tokio::time::timeout(Duration::from_secs(entry.timeout_secs), child.wait()).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(format!("wait hook: {e}")),
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                out_task.abort();
-                err_task.abort();
+                guard.abort_io();
+                guard.disarm_process();
+                freedas_tools::kill_group(&mut child).await;
                 return Err(format!("hook timed out after {}s", entry.timeout_secs));
             }
         };
-    let stdout = String::from_utf8_lossy(&out_task.await.unwrap_or_default()).to_string();
-    let stderr = String::from_utf8_lossy(&err_task.await.unwrap_or_default()).to_string();
+    guard.disarm_process();
+    let pipe_grace = Duration::from_secs(1);
+    let stdout_bytes = tokio::time::timeout(pipe_grace, out_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let stderr_bytes = tokio::time::timeout(pipe_grace, err_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    guard.abort_io();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     Ok((status.code().unwrap_or(1), stdout, stderr))
 }
 
 /// Optional turn-completion notify hook (`config.notify`), spawned detached
-/// with a compact JSON summary argument (never blocks turn completion).
+/// with scrubbed env vars and a compact JSON summary argument (never blocks turn
+/// completion, and reaps the child in a bounded background thread).
 pub fn fire_notify(notify: Option<&[String]>, project_root: &Path, payload: Value) {
     let Some(argv) = notify else {
         return;
@@ -529,14 +658,32 @@ pub fn fire_notify(notify: Option<&[String]>, project_root: &Path, payload: Valu
     let Some((prog, args)) = argv.split_first() else {
         return;
     };
-    let mut cmd = std::process::Command::new(prog);
+    let mut cmd = prepare_scrubbed_command(prog, project_root, SAFE_NOTIFY_ENV_VARS);
     cmd.args(args)
         .arg(payload.to_string())
-        .current_dir(project_root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let _ = cmd.spawn();
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("freedas-notify".into())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(MAX_TIMEOUT_SECS);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        freedas_tools::kill_process_group_now(child.id());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        });
 }
 
 /// Canonical project path helper for hooks display.
@@ -833,7 +980,149 @@ mod tests {
     fn matcher_hits_handles_exact_wildcard_and_unicode() {
         assert!(matcher_hits(Some("^bash$|^read$"), Some("bash")));
         assert!(matcher_hits(Some("mcp_.*"), Some("mcp_linear_list")));
+        assert!(matcher_hits(Some("mcp_.*"), Some("mcp_")));
+        assert!(matcher_hits(Some("a.*b"), Some("ab")));
+        assert!(matcher_hits(Some(".*b"), Some("b")));
+        assert!(matcher_hits(Some("..*x"), Some(".abx")));
+        assert!(matcher_hits(Some("file.txt"), Some("file.txt")));
+        assert!(!matcher_hits(Some("file.txt"), Some("filextxt")));
         assert!(matcher_hits(Some("caf?"), Some("café")));
         assert!(!matcher_hits(Some("bash|edit"), Some("read")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_hooks_symlink_escape_and_oversized_file_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let outside = dir.path().join("outside");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(proj.join(".freedas")).unwrap();
+
+        let outside_hooks = outside.join("hooks.json");
+        std::fs::write(
+            &outside_hooks,
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"exit 2"}]}]}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_hooks, proj.join(".freedas/hooks.json")).unwrap();
+        let reg = HookRegistry::load(&cfg, &proj, true, true);
+        assert!(
+            reg.is_empty(),
+            "symlinked project hooks escaping project_root must be ignored"
+        );
+
+        // Oversized config file is also ignored cleanly.
+        let mut oversized = String::from("{\"hooks\":{},\"pad\":\"");
+        oversized.extend(std::iter::repeat_n('a', MAX_HOOK_FILE_BYTES as usize + 64));
+        oversized.push_str("\"}");
+        std::fs::write(cfg.join("hooks.json"), oversized).unwrap();
+        let reg_big = HookRegistry::load(&cfg, &proj, false, true);
+        assert!(reg_big.is_empty(), "oversized hooks.json must be ignored");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_and_timed_out_hooks_kill_process_group_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let pid_file = dir.path().join("child.pid");
+        let cfg_json = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "bash",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!(
+                            "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; wait",
+                            pid_file.display()
+                        ),
+                        "timeout": 1
+                    }]
+                }]
+            }
+        });
+        std::fs::write(cfg.join("hooks.json"), cfg_json.to_string()).unwrap();
+        let reg = HookRegistry::load(&cfg, &proj, false, true);
+        let entry = &reg.entries()[0];
+
+        // 1. Cancellation mid-flight kills the whole process group synchronously in Drop.
+        let mut fut = Box::pin(run_one(entry, "ses_cancel", &proj, "{}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !pid_file.exists() && std::time::Instant::now() < deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(20), fut.as_mut()).await;
+        }
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("pid written")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        drop(fut);
+        let assert_dead = |pid: i32| {
+            let dead_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < dead_deadline {
+                let status = std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .status();
+                if status.is_ok_and(|s| !s.success()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(!alive, "grandchild pid {pid} leaked");
+        };
+        assert_dead(child_pid);
+
+        // 2. Timeout path also reaps/kills child processes cleanly.
+        let _ = std::fs::remove_file(&pid_file);
+        let res = run_one(entry, "ses_timeout", &proj, "{}").await;
+        assert!(res.is_err(), "expected timeout error, got {res:?}");
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid2) = raw.trim().parse::<i32>()
+        {
+            assert_dead(pid2);
+        }
+    }
+
+    #[test]
+    fn notify_command_scrubs_unlisted_env_and_writes_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let cmd = prepare_scrubbed_command("/bin/sh", &proj, SAFE_NOTIFY_ENV_VARS);
+        let env_keys: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(env_keys.iter().any(|k| k == "FREEDAS_PROJECT_ROOT"));
+        assert!(!env_keys.iter().any(|k| k == "OPENAI_API_KEY"));
+        assert!(!env_keys.iter().any(|k| k == "ANTHROPIC_API_KEY"));
+
+        let out_marker = dir.path().join("notify.txt");
+        let script = format!("printf '%s' \"$1\" > '{}'", out_marker.display());
+        let notify = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            script,
+            "sh".to_string(),
+        ];
+        fire_notify(Some(&notify), &proj, json!({"type": "turn.completed"}));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !out_marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let written = std::fs::read_to_string(&out_marker).expect("notify marker written");
+        assert!(written.contains("turn.completed"), "{written}");
     }
 }
