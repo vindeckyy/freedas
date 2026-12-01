@@ -580,7 +580,10 @@ pub fn forget_skill(project_root: &Path, extra: &[String], id: &str) -> Vec<Path
     );
     let mut removed = Vec::new();
     for (root, _) in roots {
-        if !root.exists() {
+        let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
             continue;
         }
         // Folder skills: parse each SKILL.md so a frontmatter `name:` that

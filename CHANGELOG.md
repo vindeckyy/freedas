@@ -88,8 +88,10 @@
   `FREEDAS_CONFIG_ANCESTORS=1`): untrusted project layers cannot set privileged
   keys, choose profiles, widen permissions, disable hooks, or load project
   agents, skills, commands, hooks, `.rules`, plugins, or MCP servers; project
-  agents demote `primary` to `subagent` and custom non-deny rules cannot widen
-  built-in wildcard denies or downgrade catastrophic `Deny` rules.
+  agents demote `primary` to `subagent`, top-level agent frontmatter ignores
+  indented child overrides (`permission:`/`metadata:`), and custom non-deny rules
+  cannot widen wildcard-action (`*`), suffix-glob (`*.env`), or built-in denies
+  or downgrade catastrophic `Deny` rules.
 - Hardened permissions and `.rules` execpolicy: wrapper (`sudo`, `env`,
   `xargs`, `timeout`) and bare binary unwrapping for `prompt`/`forbidden`
   rules, depth-capped shell scanning (`MAX_SHELL_SCAN_DEPTH = 10`), tab/quoted
@@ -124,8 +126,11 @@
   instruction discovery with canonical symlink checks, symlink rejection and
   `2 MiB` caps in `freedas-sync`, streaming SHA-256/file equality checks,
   unified `BUILTIN_COMMANDS` collision skips, bounded `1 MiB` skill/command
-  reads, root deduplication and symlink-safe `forget` in `freedas-skill`, and
-  `FREEDAS_SKILL_SHA256_<NAME>` + archive bounds on `skill pull`.
+  reads with standalone `---` closing fences and non-overwriting nested metadata
+  flattening, root deduplication and symlink-safe `forget` in `freedas-skill`, and
+  `FREEDAS_SKILL_SHA256_<NAME>`, strict loopback/redirect-safe registry HTTP
+  with `list_skills` endpoint/size checks, `BoundedReader` gzip decompression
+  caps (`256 MiB`), and staged symlink-safe archive unpack on `skill pull`.
 - Hardened `freedas-mcp` (`rmcp 3.12`): length-capped provider-safe bridge
   names, deferred tool loading (`tool_search`), MCP resource tools and
   elicitation forms, SHA-256 project server approval, parallelized server

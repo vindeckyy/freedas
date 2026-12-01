@@ -1,6 +1,11 @@
 //! Skill registry client: push/pull skill directories as tarballs.
 
+use std::io::Read;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Percent-encode a skill name for a URL path segment (unreserved set only).
 pub fn encode_skill_name(name: &str) -> String {
@@ -44,19 +49,77 @@ fn registry_endpoint_ok(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else {
         return false;
     };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
     if u.scheme() == "https" {
         return true;
     }
-    u.scheme() == "http"
-        && u.host_str()
-            .map(|h| {
-                h == "localhost"
-                    || h == "[::1]"
-                    || h == "::1"
-                    || h == "127.0.0.1"
-                    || h.starts_with("127.")
-            })
-            .unwrap_or(false)
+    if u.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+static REGISTRY_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn registry_client() -> Result<&'static reqwest::Client, String> {
+    REGISTRY_CLIENT
+        .get_or_init(|| {
+            let policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.stop();
+                }
+                let url = attempt.url();
+                if !matches!(url.scheme(), "http" | "https") {
+                    return attempt.stop();
+                }
+                let first = attempt.previous().first();
+                if first.is_some_and(|u| u.scheme() == "https") && url.scheme() != "https" {
+                    return attempt.stop();
+                }
+                if url.host_str() != first.and_then(|u| u.host_str()) {
+                    return attempt.stop();
+                }
+                attempt.follow()
+            });
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .redirect(policy)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+async fn read_limited_response(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|len| len > max_bytes) {
+        return Err(format!("{what} exceeds {max_bytes} bytes"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| format!("{what}: {e}"))? {
+        if out.len().saturating_add(chunk.len()) as u64 > max_bytes {
+            return Err(format!("{what} exceeds {max_bytes} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn check_registry_endpoint() -> Result<String, String> {
@@ -72,8 +135,10 @@ fn check_registry_endpoint() -> Result<String, String> {
 /// Hard caps for pulled packages: guards memory on the response body and
 /// disk on unpack.
 const MAX_PULL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LIST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PULL_ENTRIES: usize = 4096;
 const MAX_PULL_UNPACKED: u64 = 256 * 1024 * 1024;
+const MAX_SKILL_MD_BYTES: usize = 1024 * 1024;
 
 /// Package a skill directory into a gzipped tarball in memory.
 pub async fn package_skill(dir: &Path) -> Result<Vec<u8>, String> {
@@ -86,6 +151,13 @@ pub async fn package_skill(dir: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn package_blocking(dir: &Path) -> Result<Vec<u8>, String> {
+    if std::fs::symlink_metadata(dir)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_symlink()
+    {
+        return Err("refusing to package symlinked skill directory".into());
+    }
     let mut buf = Vec::new();
     {
         let mut tar = tar::Builder::new(&mut buf);
@@ -127,7 +199,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn skill_description(dir: &Path) -> String {
-    let Ok(text) = std::fs::read_to_string(dir.join("SKILL.md")) else {
+    let Ok(text) = freedas_core::read_capped_utf8(&dir.join("SKILL.md"), MAX_SKILL_MD_BYTES, true)
+    else {
         return String::new();
     };
     let (front, _) =
@@ -142,7 +215,7 @@ pub async fn push_skill(name: &str, dir: &Path, token: Option<&str>) -> Result<S
     let description = skill_description(dir);
     reject_crlf(&description, "skill description")?;
     let base = check_registry_endpoint()?;
-    let client = reqwest::Client::new();
+    let client = registry_client()?;
     let url = format!("{}/skills/{}", base, encode_skill_name(name));
     let mut req = client
         .post(&url)
@@ -163,8 +236,9 @@ pub async fn push_skill(name: &str, dir: &Path, token: Option<&str>) -> Result<S
 
 /// List the skills published to the workspace registry.
 pub async fn list_skills(token: Option<&str>) -> Result<Vec<(String, String)>, String> {
-    let client = reqwest::Client::new();
-    let url = format!("{}/skills", registry_base());
+    let base = check_registry_endpoint()?;
+    let client = registry_client()?;
+    let url = format!("{base}/skills");
     let mut req = client.get(&url);
     if let Some(token) = token {
         req = req.bearer_auth(token);
@@ -173,7 +247,8 @@ pub async fn list_skills(token: Option<&str>) -> Result<Vec<(String, String)>, S
     if !resp.status().is_success() {
         return Err(format!("list failed: {}", resp.status()));
     }
-    let rows: Vec<serde_json::Value> = resp.json().await.map_err(|e| e.to_string())?;
+    let body = read_limited_response(resp, MAX_LIST_BYTES, "list response").await?;
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -185,6 +260,142 @@ pub async fn list_skills(token: Option<&str>) -> Result<Vec<(String, String)>, S
         .collect())
 }
 
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max = buf.len().min(self.remaining.saturating_add(1) as usize);
+        let n = self.inner.read(&mut buf[..max])?;
+        if n as u64 > self.remaining {
+            return Err(std::io::Error::other(format!(
+                "pull failed: unpacked size exceeds {} bytes",
+                self.limit
+            )));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StagingGuard(PathBuf);
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_staging_dir(dest: &Path) -> Result<StagingGuard, String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = parent.join(format!(
+        ".pull-skill-{}-{nanos:x}-{seq:x}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    Ok(StagingGuard(staging))
+}
+
+fn merge_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_dir() {
+            if let Ok(meta) = std::fs::symlink_metadata(&to)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "pull failed: refusing symlink destination {}",
+                    to.display()
+                ));
+            }
+            merge_dir_contents(&from, &to)?;
+        } else {
+            if let Ok(meta) = std::fs::symlink_metadata(&to)
+                && (meta.file_type().is_symlink() || meta.is_dir())
+            {
+                return Err(format!(
+                    "pull failed: conflicting destination {}",
+                    to.display()
+                ));
+            }
+            std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn install_tarball_safe(
+    bytes: &[u8],
+    dest: &Path,
+    max_unpacked: u64,
+    max_entries: usize,
+) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err("pull failed: refusing symlinked destination".into());
+    }
+    let staging = create_staging_dir(dest)?;
+    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+    let bounded = BoundedReader {
+        inner: decoder,
+        remaining: max_unpacked,
+        limit: max_unpacked,
+    };
+    let mut archive = tar::Archive::new(bounded);
+    let mut count = 0usize;
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        count += 1;
+        if count > max_entries {
+            return Err(format!("pull failed: more than {max_entries} entries"));
+        }
+        let kind = entry.header().entry_type();
+        // Only regular files and directories; reject symlinks, hard links,
+        // fifos, devices, and other special entries.
+        if !(kind.is_file() || kind.is_dir()) {
+            return Err("pull failed: refusing non-regular entry".into());
+        }
+        let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err("pull failed: refusing escaping entry".into());
+        }
+        entry.unpack_in(&staging.0).map_err(|e| e.to_string())?;
+    }
+    if !dest.exists() {
+        std::fs::rename(&staging.0, dest).map_err(|e| e.to_string())?;
+    } else {
+        merge_dir_contents(&staging.0, dest)?;
+    }
+    Ok(())
+}
+
 pub async fn pull_skill(
     name: &str,
     dest: &Path,
@@ -192,8 +403,24 @@ pub async fn pull_skill(
     force: bool,
 ) -> Result<String, String> {
     reject_crlf(name, "skill name")?;
+    if let Ok(meta) = std::fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err("pull failed: refusing symlinked destination".into());
+    }
+    if dest.exists() && !force {
+        let non_empty = std::fs::read_dir(dest)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+        if non_empty {
+            return Err(format!(
+                "{} already exists; pass --force to overwrite",
+                dest.display()
+            ));
+        }
+    }
     let base = check_registry_endpoint()?;
-    let client = reqwest::Client::new();
+    let client = registry_client()?;
     let url = format!("{}/skills/{}", base, encode_skill_name(name));
     let mut req = client.get(&url);
     if let Some(token) = token {
@@ -227,71 +454,109 @@ pub async fn pull_skill(
             .ok_or_else(|| "pull failed: missing integrity header".to_string())?
             .to_string(),
     };
-    if resp
-        .content_length()
-        .map(|n| n > MAX_PULL_BYTES)
-        .unwrap_or(false)
-    {
-        return Err(format!(
-            "pull failed: package exceeds {MAX_PULL_BYTES} bytes"
-        ));
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_PULL_BYTES {
-        return Err(format!(
-            "pull failed: package exceeds {MAX_PULL_BYTES} bytes"
-        ));
-    }
-    if expected != sha256_hex(&bytes) {
+    let bytes = read_limited_response(resp, MAX_PULL_BYTES, "pull package").await?;
+    if !expected.trim().eq_ignore_ascii_case(&sha256_hex(&bytes)) {
         return Err("pull failed: integrity check failed".into());
     }
-    if dest.exists() && !force {
-        let non_empty = std::fs::read_dir(dest)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false);
-        if non_empty {
-            return Err(format!(
-                "{} already exists; pass --force to overwrite",
-                dest.display()
-            ));
-        }
-    }
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(std::io::Cursor::new(
-        bytes.to_vec(),
-    )));
-    let mut count = 0usize;
-    let mut unpacked: u64 = 0;
-    for entry in archive.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry.map_err(|e| e.to_string())?;
-        count += 1;
-        if count > MAX_PULL_ENTRIES {
-            return Err(format!("pull failed: more than {MAX_PULL_ENTRIES} entries"));
-        }
-        unpacked = unpacked.saturating_add(entry.header().size().unwrap_or(0));
-        if unpacked > MAX_PULL_UNPACKED {
-            return Err(format!(
-                "pull failed: unpacked size exceeds {MAX_PULL_UNPACKED} bytes"
-            ));
-        }
-        let kind = entry.header().entry_type();
-        // Only regular files and directories; reject symlinks, hard links,
-        // fifos, devices, and other special entries.
-        if !(kind.is_file() || kind.is_dir()) {
-            return Err("pull failed: refusing non-regular entry".into());
-        }
-        if kind.is_symlink() || kind.is_hard_link() {
-            return Err("pull failed: refusing link entry".into());
-        }
-        let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
-        if rel.is_absolute() {
-            return Err("pull failed: refusing absolute entry".into());
-        }
-        if rel.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err("pull failed: refusing parent-dir entry".into());
-        }
-        entry.unpack_in(dest).map_err(|e| e.to_string())?;
-    }
+    install_tarball_safe(&bytes, dest, MAX_PULL_UNPACKED, MAX_PULL_ENTRIES)?;
     crate::invalidate_discovery_cache();
     Ok(format!("pulled skill {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_tgz(entries: &[(&str, &[u8], tar::EntryType, Option<&str>)]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            for (name, data, kind, link) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_entry_type(*kind);
+                if let Some(target) = link {
+                    header.set_link_name(target).unwrap();
+                }
+                header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+                header.set_cksum();
+                tar.append(&header, *data).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn registry_endpoint_ok_validates_loopback_and_userinfo_strictly() {
+        assert!(registry_endpoint_ok("https://registry.example.com"));
+        assert!(registry_endpoint_ok("http://127.0.0.1:8080/registry"));
+        assert!(registry_endpoint_ok("http://localhost:8080/registry"));
+        assert!(registry_endpoint_ok("http://[::1]:8080/registry"));
+        assert!(!registry_endpoint_ok("http://127.evil.com/registry"));
+        assert!(!registry_endpoint_ok(
+            "http://registry.example.com/registry"
+        ));
+        assert!(!registry_endpoint_ok(
+            "https://user:pass@registry.example.com"
+        ));
+        assert!(!registry_endpoint_ok("ftp://registry.example.com"));
+    }
+
+    #[test]
+    fn install_tarball_safe_stages_atomically_and_enforces_decompress_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("my-skill");
+
+        // Valid entry followed by a symlink entry: staging must abort before touching `dest`.
+        let bad_tgz = build_tgz(&[
+            ("SKILL.md", b"# Good start\n", tar::EntryType::Regular, None),
+            ("escape", b"", tar::EntryType::Symlink, Some("/etc/passwd")),
+        ]);
+        let err =
+            install_tarball_safe(&bad_tgz, &dest, MAX_PULL_UNPACKED, MAX_PULL_ENTRIES).unwrap_err();
+        assert!(err.contains("non-regular"), "{err}");
+        assert!(!dest.exists(), "partial files must not land in dest");
+
+        // Actual decompressed byte cap catches inflated streams even when limit is small.
+        let bomb_tgz = build_tgz(&[("SKILL.md", &[b'x'; 256], tar::EntryType::Regular, None)]);
+        let err = install_tarball_safe(&bomb_tgz, &dest, 100, MAX_PULL_ENTRIES).unwrap_err();
+        assert!(err.contains("unpacked size exceeds"), "{err}");
+        assert!(!dest.exists());
+
+        // Valid tarball extracts cleanly and leaves no staging dir behind.
+        let good_tgz = build_tgz(&[("SKILL.md", b"ok\n", tar::EntryType::Regular, None)]);
+        install_tarball_safe(&good_tgz, &dest, MAX_PULL_UNPACKED, MAX_PULL_ENTRIES).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "ok\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "staging dir must be cleaned up");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_skill_and_list_skills_enforce_symlink_and_endpoint_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = dir.path().join("dest-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let err = pull_skill("foo", &link, None, true).await.unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+
+        // Spoofed 127.evil.com remote HTTP registry must fail closed before sending Bearer token.
+        let prev = std::env::var_os("FREEDAS_REGISTRY");
+        unsafe { std::env::set_var("FREEDAS_REGISTRY", "http://127.evil.com/registry") };
+        let res = list_skills(Some("secret-token")).await;
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("FREEDAS_REGISTRY", v),
+                None => std::env::remove_var("FREEDAS_REGISTRY"),
+            }
+        }
+        assert!(res.unwrap_err().contains("not https"));
+    }
 }

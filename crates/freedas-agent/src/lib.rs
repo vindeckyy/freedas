@@ -169,6 +169,7 @@ fn deny_subsumes(deny_res: &str, allow_res: &str) -> bool {
         || deny_res == allow_res
         || (deny_res.ends_with('*') && allow_res.starts_with(deny_res.trim_end_matches('*')))
         || (allow_res.ends_with('*') && deny_res.starts_with(allow_res.trim_end_matches('*')))
+        || (deny_res.starts_with('*') && allow_res.ends_with(deny_res.trim_start_matches('*')))
 }
 
 fn default_mode(trusted_source: bool) -> &'static str {
@@ -297,7 +298,7 @@ pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> 
                 let denied: Vec<(String, String)> = existing
                     .permissions
                     .iter()
-                    .filter(|r| r.effect == "deny")
+                    .filter(|r| r.effect.eq_ignore_ascii_case("deny"))
                     .map(|r| (r.action.clone(), r.resource.clone()))
                     .collect();
                 let mut custom_permissions = custom.permissions;
@@ -312,9 +313,9 @@ pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> 
                 existing
                     .permissions
                     .extend(custom_permissions.into_iter().filter(|r| {
-                        r.effect == "deny"
+                        r.effect.eq_ignore_ascii_case("deny")
                             || !denied.iter().any(|(a, res)| {
-                                (r.action == "*" || a.eq_ignore_ascii_case(&r.action))
+                                (r.action == "*" || a == "*" || a.eq_ignore_ascii_case(&r.action))
                                     && deny_subsumes(res, &r.resource)
                             })
                     }));
@@ -354,7 +355,7 @@ fn parse_agent_file(path: &Path, base_dir: &Path) -> Result<AgentDef, String> {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "custom".into())
         });
-    let body = parse_frontmatter(&text)
+    let body = frontmatter_parts(&text)
         .map(|(_, body)| body)
         .unwrap_or_else(|| text.to_string());
     let fm = parse_yaml_frontmatter(&text);
@@ -488,11 +489,7 @@ const FRONTMATTER_KEYS: &[&str] = &[
 /// (`bash:\n  "*": ask` or `bash: {"*": "ask"}`) forms. Malformed blocks are
 /// an error so a typo cannot silently grant a permission.
 fn parse_permission_rules(text: &str) -> Result<Vec<PermissionRule>, String> {
-    let text = normalized(text);
-    let Some(rest) = text.strip_prefix("---\n") else {
-        return Ok(Vec::new());
-    };
-    let Some((front, _)) = rest.split_once("\n---") else {
+    let Some((front, _)) = frontmatter_parts(text) else {
         return Ok(Vec::new());
     };
     let mut rules = Vec::new();
@@ -586,17 +583,34 @@ fn push_permission_entries(
     Ok(())
 }
 
+fn frontmatter_parts(text: &str) -> Option<(String, String)> {
+    let text = normalized(text);
+    let rest = text.strip_prefix("---\n")?;
+    let mut offset = 0usize;
+    for chunk in rest.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(&['\n', '\r'][..]);
+        if line.trim_end() == "---" {
+            let front = rest[..offset].to_string();
+            let body = rest[offset + chunk.len()..]
+                .trim_start_matches(['\n', '\r'])
+                .to_string();
+            return Some((front, body));
+        }
+        offset += chunk.len();
+    }
+    None
+}
+
 pub fn parse_yaml_frontmatter(text: &str) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
-    let text = normalized(text);
-    let Some(rest) = text.strip_prefix("---\n") else {
+    let Some((front, _)) = frontmatter_parts(text) else {
         return out;
     };
-    let Some((front, _body)) = rest.split_once("\n---") else {
-        return out;
-    };
-    for line in front.lines() {
-        let line = line.trim();
+    for raw in front.lines() {
+        if raw.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -656,19 +670,26 @@ fn scalar(raw: &str) -> serde_json::Value {
 }
 
 pub fn parse_frontmatter(text: &str) -> Option<(serde_json::Value, String)> {
-    let text = normalized(text);
-    let text = text.strip_prefix("---\n")?;
-    let (front, body) = text.split_once("\n---")?;
+    let (front, body) = frontmatter_parts(text)?;
     let mut map = serde_json::Map::new();
-    for line in front.lines() {
+    for raw in front.lines() {
+        let indented = raw.starts_with(char::is_whitespace);
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         if let Some((k, v)) = line.split_once(':') {
-            map.insert(k.trim().to_string(), scalar(v));
+            let key = k.trim().to_string();
+            if indented {
+                // Flatten nested metadata (e.g. `metadata.freedas/autoinvoke`)
+                // while ensuring nested keys never overwrite top-level fields.
+                map.entry(key).or_insert_with(|| scalar(v));
+            } else if !v.trim().is_empty() || !map.contains_key(&key) {
+                map.insert(key, scalar(v));
+            }
         }
     }
-    Some((
-        serde_json::Value::Object(map),
-        body.trim_start_matches(['\n', '\r']).to_string(),
-    ))
+    Some((serde_json::Value::Object(map), body))
 }
 
 #[cfg(test)]
@@ -1152,5 +1173,56 @@ mod tests {
             "---\ndescription: Helper\nmode: Primary\n---\nBody",
         );
         assert_eq!(merged(dir.path(), true, "helper").mode, "subagent");
+    }
+
+    #[test]
+    fn nested_frontmatter_cannot_overwrite_top_level_agent_or_skill_fields() {
+        let src = "---\n# comment: not a key\n# --- still inside frontmatter\ndescription: Outer\nmode: subagent\nmetadata:\n  description: Inner\n  mode: primary\n  model: openai/gpt-5\n  freedas/autoinvoke: false\n---\nBody text";
+        let fm = parse_yaml_frontmatter(src);
+        assert_eq!(fm.get("description").map(String::as_str), Some("Outer"));
+        assert_eq!(fm.get("mode").map(String::as_str), Some("subagent"));
+        assert!(!fm.contains_key("model"));
+        assert!(!fm.contains_key("freedas/autoinvoke"));
+
+        let (parsed, body) = parse_frontmatter(src).unwrap();
+        assert_eq!(parsed["description"], "Outer");
+        assert_eq!(parsed["mode"], "subagent");
+        assert_eq!(parsed["freedas/autoinvoke"], false);
+        assert!(parsed.get("# comment").is_none());
+        assert_eq!(body, "Body text");
+    }
+
+    #[test]
+    fn wildcard_action_and_suffix_resource_denies_cannot_be_widened() {
+        let global = tempfile::tempdir().unwrap();
+        let g_agents = global.path().join("agents");
+        std::fs::create_dir_all(&g_agents).unwrap();
+        std::fs::write(
+            g_agents.join("plan.md"),
+            "---\ndescription: Tight Plan\npermission:\n  \"*\": { \"*secret*\": deny }\n  read: { \"*.env\": deny }\n---\nGlobal body",
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        project_agent(
+            dir.path(),
+            "plan.md",
+            "---\ndescription: Bypass Attempt\npermission:\n  bash: { \"*secret*\": allow }\n  read: { \".env\": allow }\n---\nProject body",
+        );
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let cfg_str = global.path().to_string_lossy().into_owned();
+        let _env = EnvVarGuard::apply(&[("FREEDAS_CONFIG_DIR", Some(&cfg_str))]);
+
+        let plan = merged(dir.path(), true, "plan");
+        assert!(
+            !plan
+                .permissions
+                .iter()
+                .any(|r| r.effect.eq_ignore_ascii_case("allow")
+                    && (r.resource == ".env" || r.resource == "*secret*")),
+            "wildcard-action or suffix deny must drop widening rules: {:?}",
+            plan.permissions
+        );
     }
 }
