@@ -1,8 +1,8 @@
 //! Self-hosted control plane: auth, workspaces, wallet, tokens, usage, and
 //! GitHub webhook intake.
 
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
@@ -119,6 +119,11 @@ struct ThrottleEntry {
     window_count: u32,
 }
 
+const MAX_THROTTLE_KEYS: usize = 10_000;
+const MAX_OIDC_STATES: usize = 10_000;
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_KEY_FILE_BYTES: usize = 128 * 1024;
+
 impl Throttle {
     fn locked(&self, key: &str) -> bool {
         self.entries
@@ -126,21 +131,40 @@ impl Throttle {
             .is_some_and(|entry| entry.locked_until > now_ms())
     }
 
+    fn ensure_capacity(&mut self, key: &str, now: i64) {
+        if self.entries.len() < MAX_THROTTLE_KEYS || self.entries.contains_key(key) {
+            return;
+        }
+        // Unbounded keys under a spray attack would leak memory; drop expired
+        // lockouts and inactive windows first, then evict the soonest-expiring
+        // entry if active keys still fill the cap.
+        self.entries.retain(|_, entry| {
+            entry.locked_until > now
+                || (entry.window_count > 0 && now - entry.window_start < 60_000)
+        });
+        while self.entries.len() >= MAX_THROTTLE_KEYS {
+            let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| (entry.locked_until, entry.window_start))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&evict);
+        }
+    }
+
     /// Five failures in a row start a 30s lockout that grows per failure,
     /// capped at fifteen minutes. Successful calls clear the key.
     fn fail(&mut self, key: &str) {
-        const MAX_KEYS: usize = 10_000;
-        if self.entries.len() >= MAX_KEYS && !self.entries.contains_key(key) {
-            // Unbounded email keys would be a memory leak under a spray attack;
-            // expired lockouts are safe to drop.
-            let now = now_ms();
-            self.entries.retain(|_, entry| entry.locked_until > now);
-        }
+        let now = now_ms();
+        self.ensure_capacity(key, now);
         let entry = self.entries.entry(key.to_string()).or_default();
         entry.failures += 1;
         if entry.failures >= 5 {
             let backoff = (30_000i64 * (i64::from(entry.failures) - 4)).min(900_000);
-            entry.locked_until = now_ms() + backoff;
+            entry.locked_until = now + backoff;
         }
     }
 
@@ -151,6 +175,7 @@ impl Throttle {
     /// Fixed-window counter; true once the window's `limit` is exceeded.
     fn over_limit(&mut self, key: &str, limit: u32, window_ms: i64) -> bool {
         let now = now_ms();
+        self.ensure_capacity(key, now);
         let entry = self.entries.entry(key.to_string()).or_default();
         if now - entry.window_start >= window_ms {
             entry.window_start = now;
@@ -946,8 +971,11 @@ async fn add_credits(
     headers: HeaderMap,
     Json(body): Json<CreditsBody>,
 ) -> ApiResult {
-    if !body.amount.is_finite() || body.amount <= 0.0 {
-        return Err(fail(StatusCode::BAD_REQUEST, "amount must be positive"));
+    if !body.amount.is_finite() || body.amount <= 0.0 || body.amount > MAX_MONEY_USD {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "amount must be positive and within ledger limits",
+        ));
     }
     let auth = authenticate(&state.pool, &headers).await?;
     let workspace_id = current_workspace(&state, &auth).await?;
@@ -1562,6 +1590,40 @@ mod tests {
         assert!(!verify_password("hunter2", "not-a-phc-string"));
     }
 
+    #[test]
+    fn throttle_evicts_expired_and_caps_entries_on_spray() {
+        let mut throttle = Throttle::default();
+        for i in 0..MAX_THROTTLE_KEYS {
+            throttle.fail(&format!("spray-{i}@example.com"));
+        }
+        assert_eq!(throttle.entries.len(), MAX_THROTTLE_KEYS);
+        throttle.fail("one-more@example.com");
+        assert!(throttle.entries.len() <= MAX_THROTTLE_KEYS);
+
+        let mut limited = Throttle::default();
+        for i in 0..(MAX_THROTTLE_KEYS + 50) {
+            let _ = limited.over_limit(&format!("rl-{i}"), 60, 60_000);
+        }
+        assert!(limited.entries.len() <= MAX_THROTTLE_KEYS);
+    }
+
+    #[tokio::test]
+    async fn read_json_capped_rejects_oversized_response() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        let huge = format!("{{\"ok\":\"{}\"}}", "x".repeat(MAX_HTTP_BODY_BYTES + 64));
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(huge))
+            .mount(&mock)
+            .await;
+
+        let resp = http_client().unwrap().get(mock.uri()).send().await.unwrap();
+        let (status, _) = read_json_capped(resp).await.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_control_plane_roundtrip() {
@@ -2068,11 +2130,11 @@ async fn patch_settings(
     if let Some(rate) = body.pointer("/sandboxes/computeRateUsd")
         && !rate
             .as_f64()
-            .is_some_and(|rate| rate.is_finite() && rate > 0.0)
+            .is_some_and(|rate| rate.is_finite() && rate > 0.0 && 60.0 * rate <= MAX_MONEY_USD)
     {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "computeRateUsd must be a positive number",
+            "computeRateUsd must be a positive number within ledger limits",
         ));
     }
     let current: Value =
@@ -2182,8 +2244,24 @@ async fn create_sandbox(
             "cloud sandboxes are disabled for this workspace",
         ));
     }
-    if body.repo.is_empty() || body.task.is_empty() {
-        return Err(fail(StatusCode::BAD_REQUEST, "repo and task are required"));
+    if body.repo.trim().is_empty()
+        || body.task.trim().is_empty()
+        || body.repo.starts_with('-')
+        || body
+            .repo
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || body.base_branch.trim().is_empty()
+        || body.base_branch.starts_with('-')
+        || body
+            .base_branch
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "valid repo, baseBranch, and task are required",
+        ));
     }
     // Compute bills per second with a sixty-second minimum, so the wallet must
     // cover a full minimum slice before a sandbox is queued. Hold the
@@ -2192,6 +2270,12 @@ async fn create_sandbox(
     let rate = settings.0["sandboxes"]["computeRateUsd"]
         .as_f64()
         .unwrap_or(0.0);
+    if !rate.is_finite() || rate < 0.0 || 60.0 * rate > MAX_MONEY_USD {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "invalid workspace computeRateUsd setting",
+        ));
+    }
     let minimum = 60.0 * rate;
     let id = new_id("sbx");
     let now = now_ms();
@@ -2209,7 +2293,7 @@ async fn create_sandbox(
     .fetch_one(&mut *tx)
     .await
     .map_err(internal)?;
-    if balance + 1e-9 < minimum {
+    if !balance.is_finite() || balance + 1e-9 < minimum {
         return Err(fail(
             StatusCode::PAYMENT_REQUIRED,
             "wallet does not cover the sandbox minimum",
@@ -2539,6 +2623,47 @@ async fn sandbox_token(
     Ok(Json(body))
 }
 
+fn http_client() -> Result<&'static reqwest::Client, ApiError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|e| format!("http client: {e}"))
+        })
+        .as_ref()
+        .map_err(|_| fail(StatusCode::BAD_GATEWAY, "outbound http client unavailable"))
+}
+
+async fn read_json_capped(mut response: reqwest::Response) -> Result<Value, ApiError> {
+    if let Some(len) = response.content_length()
+        && len > MAX_HTTP_BODY_BYTES as u64
+    {
+        return Err(fail(
+            StatusCode::BAD_GATEWAY,
+            "identity provider response exceeded size limit",
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(upstream_failure)? {
+        if buf.len().saturating_add(chunk.len()) > MAX_HTTP_BODY_BYTES {
+            return Err(fail(
+                StatusCode::BAD_GATEWAY,
+                "identity provider response exceeded size limit",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|_| {
+        fail(
+            StatusCode::BAD_GATEWAY,
+            "invalid identity provider response",
+        )
+    })
+}
+
 /// Mints a repository-scoped installation token for the sandbox, or `None`
 /// when the GitHub App or a workspace installation is missing. Repository
 /// access is optional, so failures never fail the request.
@@ -2566,13 +2691,16 @@ async fn sandbox_github_token(pool: &PgPool, workspace_id: &str, repo: &str) -> 
     .await
     .ok()
     .flatten()?;
-    let key_pem = std::fs::read_to_string(&key_path).ok()?;
+    let key_pem =
+        freedas_core::read_capped_utf8(std::path::Path::new(&key_path), MAX_KEY_FILE_BYTES, true)
+            .ok()?;
     let api_base = std::env::var("FREEDAS_GITHUB_API_BASE")
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| freedas_review::github::DEFAULT_API_BASE.to_string());
+    let client = http_client().ok()?;
     let minted = freedas_review::github::installation_token(
-        &reqwest::Client::new(),
+        client,
         &api_base,
         &app_id,
         &key_pem,
@@ -3279,8 +3407,11 @@ async fn create_budget(
             "period must be monthly or total",
         ));
     }
-    if !body.limit_usd.is_finite() || body.limit_usd <= 0.0 {
-        return Err(fail(StatusCode::BAD_REQUEST, "limitUsd must be positive"));
+    if !body.limit_usd.is_finite() || body.limit_usd <= 0.0 || body.limit_usd > MAX_MONEY_USD {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "limitUsd must be positive and within ledger limits",
+        ));
     }
     let subject_id = if body.scope == "workspace" {
         None
@@ -3915,19 +4046,21 @@ async fn github_pulls(
             "GitHub App is not configured",
         ));
     };
-    let key_pem = std::fs::read_to_string(&key_path).map_err(|_| {
-        fail(
-            StatusCode::NOT_IMPLEMENTED,
-            "GitHub App private key is unreadable",
-        )
-    })?;
+    let key_pem =
+        freedas_core::read_capped_utf8(std::path::Path::new(&key_path), MAX_KEY_FILE_BYTES, true)
+            .map_err(|_| {
+            fail(
+                StatusCode::NOT_IMPLEMENTED,
+                "GitHub App private key is unreadable",
+            )
+        })?;
     let api_base = std::env::var("FREEDAS_GITHUB_API_BASE")
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| freedas_review::github::DEFAULT_API_BASE.to_string());
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let token = freedas_review::github::installation_token(
-        &client,
+        client,
         &api_base,
         &app_id,
         &key_pem,
@@ -3936,7 +4069,7 @@ async fn github_pulls(
     .await
     .map_err(|error| fail(StatusCode::BAD_GATEWAY, &error))?;
     let pulls = freedas_review::github::list_pulls(
-        &client,
+        client,
         &token,
         &api_base,
         &repo,
@@ -3997,6 +4130,12 @@ async fn oidc_start(State(state): State<AppState>) -> ApiResult {
         let mut states = state.oidc_states.lock().expect("oidc states");
         let cutoff = now_ms() - 10 * 60 * 1000;
         states.retain(|_, created| *created >= cutoff);
+        if states.len() >= MAX_OIDC_STATES {
+            return Err(fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many pending OIDC logins; try again shortly",
+            ));
+        }
         states.insert(nonce.clone(), now_ms());
     }
     let redirect_uri = format!(
@@ -4046,7 +4185,7 @@ async fn oidc_callback(State(state): State<AppState>, Query(query): Query<OidcQu
         "{}/auth/oidc/callback",
         state.base_url.trim_end_matches('/')
     );
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),
@@ -4059,31 +4198,27 @@ async fn oidc_callback(State(state): State<AppState>, Query(query): Query<OidcQu
     if let Some(secret) = client_secret.as_deref() {
         form.push(("client_secret", secret));
     }
-    let token: Value = client
+    let token_resp = client
         .post(format!("{issuer}/oauth/token"))
         .form(&form)
         .send()
         .await
         .map_err(upstream_failure)?
         .error_for_status()
-        .map_err(upstream_failure)?
-        .json()
-        .await
         .map_err(upstream_failure)?;
+    let token = read_json_capped(token_resp).await?;
     let access_token = token["access_token"]
         .as_str()
         .ok_or_else(|| fail(StatusCode::BAD_GATEWAY, "no access token returned"))?;
-    let info: Value = client
+    let info_resp = client
         .get(format!("{issuer}/userinfo"))
         .bearer_auth(access_token)
         .send()
         .await
         .map_err(upstream_failure)?
         .error_for_status()
-        .map_err(upstream_failure)?
-        .json()
-        .await
         .map_err(upstream_failure)?;
+    let info = read_json_capped(info_resp).await?;
     let sub = info["sub"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -4692,12 +4827,6 @@ async fn device_approve(
         Err(_) => return invalid(StatusCode::INTERNAL_SERVER_ERROR, "Database error."),
     };
 
-    let user = sqlx::query_as::<_, (String, Option<String>, bool)>(
-        "SELECT id, password_hash, active FROM users WHERE email = $1",
-    )
-    .bind(form.email.trim())
-    .fetch_optional(&state.pool)
-    .await;
     let key = format!("device-approve:{}", form.email.trim().to_ascii_lowercase());
     if state.throttle.lock().expect("throttle").locked(&key) {
         return invalid(
@@ -4705,6 +4834,12 @@ async fn device_approve(
             "Too many attempts. Try again later.",
         );
     }
+    let user = sqlx::query_as::<_, (String, Option<String>, bool)>(
+        "SELECT id, password_hash, active FROM users WHERE email = $1",
+    )
+    .bind(form.email.trim())
+    .fetch_optional(&state.pool)
+    .await;
     let (user_id, stored, active) = match user {
         Ok(Some(row)) => row,
         Ok(None) => {
@@ -4804,9 +4939,11 @@ async fn device_approve(
         return invalid(StatusCode::FORBIDDEN, "That account has no workspace.");
     };
 
+    // Claim only while still pending so concurrent approvals cannot rebind a
+    // code to another account before the token poll consumes it.
     let approved = sqlx::query(
         "UPDATE device_codes SET user_id = $1, workspace_id = $2, approved = TRUE
-         WHERE device_code = $3",
+         WHERE device_code = $3 AND approved = FALSE",
     )
     .bind(&user_id)
     .bind(&workspace_id)
@@ -4814,7 +4951,13 @@ async fn device_approve(
     .execute(&state.pool)
     .await;
     match approved {
-        Ok(_) => {}
+        Ok(res) if res.rows_affected() == 1 => {}
+        Ok(_) => {
+            return invalid(
+                StatusCode::CONFLICT,
+                "This device code was already approved.",
+            );
+        }
         Err(_) => return invalid(StatusCode::INTERNAL_SERVER_ERROR, "Database error."),
     }
     audit(
@@ -4871,6 +5014,19 @@ async fn device_token(
 
     let token = random_hex(32);
     let mut tx = state.pool.begin().await.map_err(internal)?;
+    let claimed = sqlx::query(
+        "DELETE FROM device_codes WHERE device_code = $1 AND approved = TRUE AND expires_at > $2",
+    )
+    .bind(&body.device_code)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?
+    .rows_affected();
+    if claimed == 0 {
+        tx.rollback().await.map_err(internal)?;
+        return Err(fail(StatusCode::GONE, "expired_token"));
+    }
     sqlx::query(
         "INSERT INTO api_tokens (id, user_id, workspace_id, token_hash, scopes, expires_at, created_at)
          VALUES ($1, $2, $3, $4, '{}', $5, $6)",
@@ -4884,11 +5040,6 @@ async fn device_token(
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
-    sqlx::query("DELETE FROM device_codes WHERE device_code = $1")
-        .bind(&body.device_code)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
     let slug = sqlx::query_scalar::<_, String>("SELECT slug FROM workspaces WHERE id = $1")
         .bind(&workspace_id)
         .fetch_optional(&mut *tx)
