@@ -8,8 +8,8 @@ mod patch;
 use async_trait::async_trait;
 use freedas_core::config::Config;
 use freedas_core::{FreedasError, Result};
-pub use freedas_permission::execpolicy;
-use freedas_permission::{Effect, combine, scan_shell};
+use freedas_permission::{Effect, combine};
+pub use freedas_permission::{execpolicy, explicit_bash_allow, scan_shell};
 pub use patch::{ApplyPatchTool, PatchParseError, PatchTool};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1917,7 +1917,7 @@ fn normalize_command(command: &str) -> String {
 
 /// Catastrophic deny list. The shared parser handles wrappers, `mkfs.*`,
 /// `dd of=/dev/` and `bash -c`; `rm -rf ~` is the one form it still misses.
-fn catastrophic_hit(command: &str) -> Option<String> {
+pub fn catastrophic_hit(command: &str) -> Option<String> {
     if let Some(hit) = freedas_permission::catastrophic_match(command) {
         return Some(hit);
     }

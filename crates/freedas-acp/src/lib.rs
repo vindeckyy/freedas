@@ -10,8 +10,8 @@ fn project_config_disabled() -> bool {
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use freedas_core::config;
@@ -147,6 +147,8 @@ struct Terminal {
     session_id: String,
     /// Creation order; used to evict the oldest finished terminal.
     seq: u64,
+    /// Process-group leader pid cleared to 0 once `child.wait()` reaps it.
+    pgid: Arc<AtomicU32>,
     output: Arc<Mutex<Vec<u8>>>,
     readers: Vec<tokio::task::JoinHandle<()>>,
     /// Broadcast once `child.wait()` finishes; never misses a wakeup.
@@ -157,6 +159,10 @@ struct Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        let pid = self.pgid.swap(0, Ordering::AcqRel);
+        if pid != 0 {
+            freedas_tools::kill_process_group_now(pid);
+        }
         self.waiter.abort();
         for reader in &self.readers {
             reader.abort();
@@ -183,16 +189,24 @@ impl Terminal {
 /// `(request id, session id, action, resource)`.
 type RaisedRequest = (String, String, String, String);
 
+static NEXT_ACP_RUN_ID: AtomicU64 = AtomicU64::new(1);
+type CancelMap = Arc<Mutex<HashMap<String, (u64, tokio_util::sync::CancellationToken)>>>;
+
 /// Frees a prompt's cancels entry when its worker thread exits on any path;
 /// without it finished prompts accumulate toward MAX_PROMPTS forever.
 struct CancelSlot {
-    cancels: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
+    cancels: CancelMap,
     session_id: String,
+    run_id: u64,
 }
 
 impl Drop for CancelSlot {
     fn drop(&mut self) {
-        if let Ok(mut cancels) = self.cancels.lock() {
+        if let Ok(mut cancels) = self.cancels.lock()
+            && cancels
+                .get(&self.session_id)
+                .is_some_and(|(id, _)| *id == self.run_id)
+        {
             cancels.remove(&self.session_id);
         }
     }
@@ -203,7 +217,7 @@ pub struct AcpServer {
     sessions: HashMap<String, Session>,
     /// Creation counter for sessions; drives the eviction order.
     next_session: u64,
-    cancels: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
+    cancels: CancelMap,
     pending: Arc<std::sync::Mutex<Vec<String>>>,
     pending_notify: Arc<tokio::sync::Notify>,
     /// Permission requests awaiting a client answer, keyed by request ID.
@@ -215,19 +229,19 @@ pub struct AcpServer {
     next_perm: Arc<AtomicU64>,
     terminals: HashMap<String, Terminal>,
     next_terminal: u64,
-    /// Roots a `session/new` cwd may live under; the launch directory plus
-    /// anything the host opts into.
+    /// Roots a `session/new` cwd may live under; fails closed if CWD cannot resolve.
     allowed_roots: Vec<PathBuf>,
 }
 
 impl AcpServer {
     pub fn new(db: Arc<Db>) -> Self {
-        let launch = std::env::current_dir()
+        let allowed_roots = std::env::current_dir()
             .and_then(|d| d.canonicalize())
-            .unwrap_or_else(|_| PathBuf::from("/"));
+            .into_iter()
+            .collect();
         Self {
             db,
-            allowed_roots: vec![launch],
+            allowed_roots,
             sessions: HashMap::new(),
             next_session: 0,
             cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -294,7 +308,7 @@ impl AcpServer {
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if let Some(token) = self.cancels.lock().expect("cancels").remove(session_id) {
+                if let Some((_, token)) = self.cancels.lock().expect("cancels").get(session_id) {
                     token.cancel();
                 }
                 vec![response(id, json!({ "ok": true }))]
@@ -552,7 +566,7 @@ impl AcpServer {
         let response_id = id.clone();
         // Two prompts on one session would interleave in one transcript, and
         // the first run's cancel token would be overwritten.
-        let token = {
+        let (run_id, token) = {
             let mut cancels = self.cancels.lock().expect("cancels");
             if cancels.contains_key(session_id) {
                 return vec![rpc_error(
@@ -564,9 +578,10 @@ impl AcpServer {
             if cancels.len() >= MAX_PROMPTS {
                 return vec![rpc_error(id, -32000, "too many prompts in flight".into())];
             }
+            let run_id = NEXT_ACP_RUN_ID.fetch_add(1, Ordering::Relaxed);
             let token = tokio_util::sync::CancellationToken::new();
-            cancels.insert(session_id.to_string(), token.clone());
-            token
+            cancels.insert(session_id.to_string(), (run_id, token.clone()));
+            (run_id, token)
         };
         let cancels = self.cancels.clone();
         let db = self.db.clone();
@@ -585,6 +600,7 @@ impl AcpServer {
             let _slot = CancelSlot {
                 cancels,
                 session_id: session_id.clone(),
+                run_id,
             };
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -820,14 +836,14 @@ impl AcpServer {
         let Some(path) = params.get("path").and_then(Value::as_str) else {
             return vec![rpc_error(id, -32602, "missing path".into())];
         };
-        let ctx = self.permission_ctx(&session_id, &session, "read", path);
-        if let Err(error) = freedas_tools::check_perm(&ctx, "read", Some(path)) {
-            return self.perm_error(id, &session_id, error);
-        }
         let file = match rooted(&session.cwd, path) {
             Ok(file) => file,
             Err(error) => return vec![rpc_error(id, -32602, error)],
         };
+        let ctx = self.permission_ctx(&session_id, &session, "read", path);
+        if let Err(error) = freedas_tools::check_perm(&ctx, "read", Some(path)) {
+            return self.perm_error(id, &session_id, error);
+        }
         let bytes = match std::fs::File::open(&file) {
             Ok(f) => {
                 let mut buf = Vec::new();
@@ -861,14 +877,14 @@ impl AcpServer {
         if content.len() > MAX_WRITE_BYTES {
             return vec![rpc_error(id, -32000, "content too large (>5 MiB)".into())];
         }
-        let ctx = self.permission_ctx(&session_id, &session, "edit", path);
-        if let Err(error) = freedas_tools::check_perm(&ctx, "edit", Some(path)) {
-            return self.perm_error(id, &session_id, error);
-        }
         let file = match rooted(&session.cwd, path) {
             Ok(file) => file,
             Err(error) => return vec![rpc_error(id, -32602, error)],
         };
+        let ctx = self.permission_ctx(&session_id, &session, "edit", path);
+        if let Err(error) = freedas_tools::check_perm(&ctx, "edit", Some(path)) {
+            return self.perm_error(id, &session_id, error);
+        }
         if let Some(parent) = file.parent()
             && let Err(error) = std::fs::create_dir_all(parent)
         {
@@ -907,12 +923,12 @@ impl AcpServer {
             _ => return vec![rpc_error(id, -32602, "missing command".into())],
         };
         let mut ctx = self.permission_ctx(&session_id, &session, "bash", &command);
-        // Mirror the Bash tool gates (tools/lib.rs:916,993): catastrophic deny,
-        // shell-scan write/read expansion, sandboxed containment. Only the
-        // spawn stays argv-direct for the array form below.
+        // Reuse shared Bash gates: catastrophic deny, wrapper-aware shell scan,
+        // and sandboxed containment. Only the spawn stays argv-direct for array commands.
         ctx.sandbox = true;
-        if let Some(hit) = acp_catastrophic_hit(&command)
-            && !acp_explicit_bash_allow(&ctx, &command)
+        let session_rules = ctx.session_rules.lock().expect("rules").clone();
+        if let Some(hit) = freedas_tools::catastrophic_hit(&command)
+            && !freedas_tools::explicit_bash_allow(&ctx.config, &command, &session_rules)
         {
             return self.perm_error(
                 id,
@@ -923,7 +939,7 @@ impl AcpServer {
                 },
             );
         }
-        let scan = acp_scan_shell(&command);
+        let scan = freedas_tools::scan_shell(&command);
         // Dynamic constructs cannot be resolved statically; the sandbox cannot
         // vouch for them, so keep the prompt instead of absorbing the ask.
         if scan.needs_ask {
@@ -980,11 +996,13 @@ impl AcpServer {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
         {
             Ok(child) => child,
             Err(error) => return vec![rpc_error(id, -32000, error.to_string())],
         };
+        let pgid = Arc::new(AtomicU32::new(child.id().unwrap_or(0)));
         let output = Arc::new(Mutex::new(Vec::new()));
         let mut readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
@@ -997,18 +1015,25 @@ impl AcpServer {
         let terminal_id = format!("term_{}", self.next_terminal);
         let (exit_tx, exit_rx) = tokio::sync::watch::channel(None);
         let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let waiter_pgid = pgid.clone();
         let waiter = tokio::spawn(async move {
             tokio::pin!(kill_rx);
             let mut killed = false;
             let res = loop {
                 tokio::select! {
-                    status = child.wait() => break match status {
-                        Ok(s) => TerminalExit::Status(s),
-                        Err(e) => TerminalExit::Error(e.to_string()),
-                    },
+                    status = child.wait() => {
+                        waiter_pgid.store(0, Ordering::Release);
+                        break match status {
+                            Ok(s) => TerminalExit::Status(s),
+                            Err(e) => TerminalExit::Error(e.to_string()),
+                        };
+                    }
                     _ = &mut kill_rx, if !killed => {
                         killed = true;
-                        kill_group(child.id());
+                        let p = waiter_pgid.swap(0, Ordering::AcqRel);
+                        if p != 0 {
+                            freedas_tools::kill_process_group_now(p);
+                        }
                         let _ = child.start_kill();
                     }
                 }
@@ -1020,6 +1045,7 @@ impl AcpServer {
             Terminal {
                 session_id: session_id.clone(),
                 seq: self.next_terminal,
+                pgid,
                 output,
                 readers,
                 exit_rx,
@@ -1188,22 +1214,6 @@ impl AcpServer {
     }
 }
 
-/// Kill the entire process group so shells do not leave grandchild processes
-/// alive holding stdout/stderr pipes open after `terminal/kill`.
-fn kill_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        unsafe { killpg(pid as i32, 9) };
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn killpg(pgrp: i32, sig: i32) -> i32;
-}
-
 /// Drain a child pipe into the shared buffer, capped at [`OUTPUT_CAP`].
 fn pump(
     mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -1225,274 +1235,72 @@ fn pump(
     })
 }
 
-/// Project-rooted path: relative paths resolve against the session root and
-/// anything that escapes it is rejected.
+/// Project-rooted path: resolves relative paths against `root`, canonicalizes
+/// the deepest existing ancestor (supporting nested new subdirectories while
+/// catching symlink escapes), normalizes remaining segments, and rejects
+/// anything outside `root`.
 fn rooted(root: &Path, path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(format!("invalid path: {path}"));
+    }
+    let canon_root = root
+        .canonicalize()
+        .map_err(|_| format!("invalid session root: {}", root.display()))?;
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
-        root.join(path)
+        canon_root.join(path)
     };
     let normalized = match candidate.canonicalize() {
-        Ok(path) => path,
-        Err(_) => match (candidate.parent(), candidate.file_name()) {
-            (Some(parent), Some(name)) => parent
-                .canonicalize()
-                .map_err(|_| format!("invalid path: {path}"))?
-                .join(name),
-            _ => return Err(format!("invalid path: {path}")),
-        },
+        Ok(abs) => abs,
+        Err(_) => {
+            let mut cur: &Path = &candidate;
+            let mut tail: Vec<Component<'_>> = Vec::new();
+            let base = loop {
+                if let Ok(abs) = cur.canonicalize() {
+                    break abs;
+                }
+                let Some(comp) = cur.components().next_back() else {
+                    return Err(format!("invalid path: {path}"));
+                };
+                match comp {
+                    Component::Normal(_) | Component::ParentDir | Component::CurDir => {
+                        tail.push(comp);
+                    }
+                    Component::RootDir | Component::Prefix(_) => {
+                        return Err(format!("invalid path: {path}"));
+                    }
+                }
+                cur = match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => return Err(format!("invalid path: {path}")),
+                };
+            };
+            if !base.starts_with(&canon_root) {
+                return Err(format!("outside project: {path}"));
+            }
+            let mut resolved = base;
+            for comp in tail.into_iter().rev() {
+                match comp {
+                    Component::Normal(name) => resolved.push(name),
+                    Component::ParentDir => {
+                        if resolved == canon_root || !resolved.pop() {
+                            return Err(format!("outside project: {path}"));
+                        }
+                    }
+                    Component::CurDir => {}
+                    Component::RootDir | Component::Prefix(_) => {
+                        return Err(format!("outside project: {path}"));
+                    }
+                }
+            }
+            resolved
+        }
     };
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    if !normalized.starts_with(&root) {
+    if !normalized.starts_with(&canon_root) {
         return Err(format!("outside project: {path}"));
     }
     Ok(normalized)
-}
-
-/// Catastrophic deny list mirror (tools `catastrophic_hit` plus the shared
-/// parser list): `rm -rf /`, `mkfs*`, `dd of=/dev/*`, fork bombs, and the
-/// `rm -rf ~` form the shared parser misses.
-fn acp_catastrophic_hit(command: &str) -> Option<String> {
-    let compact: String = command.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains(":(){:|:&};:") {
-        return Some(":(){ :|:& };:".into());
-    }
-    for segment in command.split([';', '|', '&', '\n']) {
-        let mut words: Vec<&str> = segment.split_whitespace().collect();
-        loop {
-            match words.first().copied() {
-                Some("sudo" | "env" | "nice" | "nohup" | "command" | "time" | "exec") => {
-                    words.remove(0);
-                }
-                Some(w) if w.contains('=') && !w.starts_with('/') => {
-                    words.remove(0);
-                }
-                Some("bash" | "sh" | "zsh") if words.get(1) == Some(&"-c") => {
-                    words.drain(..2);
-                }
-                _ => break,
-            }
-        }
-        let Some(prog) = words
-            .first()
-            .copied()
-            .map(|s| s.rsplit('/').next().unwrap_or(s))
-        else {
-            continue;
-        };
-        let args = &words[1..];
-        let recursive = args.iter().any(|a| {
-            *a == "--recursive"
-                || (a.starts_with('-') && !a.starts_with("--") && a.contains(['r', 'R']))
-        });
-        let force = args
-            .iter()
-            .any(|a| *a == "--force" || (a.starts_with('-') && a.contains('f')));
-        let target_root = args.iter().any(|a| *a == "/" || *a == "/*");
-        let target_home = args.iter().any(|a| *a == "~" || *a == "~/");
-        match prog {
-            "rm" if recursive && force && (target_root || target_home) => {
-                return Some(if target_home {
-                    "rm -rf ~".into()
-                } else {
-                    "rm -rf /".into()
-                });
-            }
-            p if p.starts_with("mkfs") => return Some("mkfs".into()),
-            "dd" if args.iter().any(|a| a.starts_with("of=/dev/")) => {
-                return Some("dd of=/dev/".into());
-            }
-            "chmod"
-                if recursive
-                    && target_root
-                    && args
-                        .iter()
-                        .any(|a| !a.starts_with('-') && a.contains("777")) =>
-            {
-                return Some("chmod -R 777 /".into());
-            }
-            "shutdown" | "reboot" | "halt" | "poweroff" => return Some(prog.to_string()),
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Only an explicit non-`*` `bash` allow rule overrides a catastrophic hit.
-/// The match is literal: a convenience rule like `rm *` must not re-permit
-/// `rm -rf /`, which is what the shared permission crate requires too.
-fn acp_explicit_bash_allow(ctx: &ToolContext, command: &str) -> bool {
-    let session = ctx.session_rules.lock().expect("rules").clone();
-    ctx.config
-        .permission
-        .rules
-        .iter()
-        .chain(session.iter())
-        .any(|rule| {
-            rule.action == "bash"
-                && rule.effect.eq_ignore_ascii_case("allow")
-                && !rule.resource.contains(['*', '?'])
-                && rule.resource == command
-        })
-}
-
-struct AcpShellScan {
-    commands: Vec<String>,
-    reads: Vec<String>,
-    writes: Vec<String>,
-    needs_ask: bool,
-}
-
-/// Lightweight `scan_shell` mirror: subcommands plus read/write targets.
-/// Fails closed — dynamic constructs set `needs_ask`.
-fn acp_scan_shell(command: &str) -> AcpShellScan {
-    const DYNAMIC: &[&str] = &[
-        "$(",
-        "`",
-        "$[",
-        "<(",
-        ">(",
-        "<<<",
-        "eval ",
-        "sh -c",
-        "bash -c",
-        "env ",
-        "xargs",
-        "find -exec",
-        "git -c",
-        "rg --pre",
-        "sed -e",
-        "python -c",
-        "node -e",
-        "perl -e",
-        "ruby -e",
-    ];
-    const WRITES: &[&str] = &[
-        "tee", "cp", "mv", "rm", "mkdir", "touch", "chmod", "chown", "dd", "ln",
-    ];
-    const READS: &[&str] = &[
-        "cat", "bat", "grep", "egrep", "fgrep", "rg", "head", "tail", "less", "more", "wc", "sort",
-        "uniq", "cut", "strings", "file", "diff", "cmp",
-    ];
-    let mut scan = AcpShellScan {
-        commands: Vec::new(),
-        reads: Vec::new(),
-        writes: Vec::new(),
-        needs_ask: DYNAMIC.iter().any(|marker| command.contains(marker)),
-    };
-    for part in acp_split_commands(command) {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        scan.commands.push(trimmed.to_string());
-        let tokens = acp_shell_tokens(trimmed);
-        // `> file` / `>> file` write targets.
-        let mut index = 0;
-        while index < tokens.len() {
-            let token = tokens[index].as_str();
-            if token == ">" || token == ">>" {
-                if let Some(target) = tokens.get(index + 1) {
-                    if target.contains('$') {
-                        scan.needs_ask = true;
-                    } else {
-                        scan.writes.push(target.clone());
-                    }
-                }
-                index += 2;
-                continue;
-            }
-            if (token.starts_with('>') && token.len() > 1)
-                || (token.starts_with("2>") && token.len() > 2)
-            {
-                scan.needs_ask = true;
-                index += 1;
-                continue;
-            }
-            index += 1;
-        }
-        let Some(first) = tokens.first().map(String::as_str) else {
-            continue;
-        };
-        let operands: Vec<&String> = tokens[1..].iter().filter(|w| !w.starts_with('-')).collect();
-        if WRITES.contains(&first) {
-            for target in operands {
-                if target.contains('$') {
-                    scan.needs_ask = true;
-                } else {
-                    scan.writes.push(target.clone());
-                }
-            }
-        } else if READS.contains(&first) {
-            let mut operands = operands.into_iter();
-            if matches!(first, "grep" | "egrep" | "fgrep" | "rg") {
-                operands.next();
-            }
-            for target in operands {
-                if target.contains('$') {
-                    scan.needs_ask = true;
-                } else {
-                    scan.reads.push(target.clone());
-                }
-            }
-        }
-    }
-    scan
-}
-
-/// Split on top-level `;`, `&&`, `||`, `|`, `&`, and newlines, respecting quotes.
-fn acp_split_commands(command: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut single = false;
-    let mut double = false;
-    for ch in command.chars() {
-        match ch {
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            ';' | '\n' | '&' | '|' if !single && !double => {
-                if !current.trim().is_empty() {
-                    out.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.trim().is_empty() {
-        out.push(current);
-    }
-    out
-}
-
-/// Whitespace-split respecting single/double quotes; quotes are stripped.
-fn acp_shell_tokens(command: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut single = false;
-    let mut double = false;
-    let mut chars = command.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '\\' if !single => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-            }
-            c if c.is_whitespace() && !single && !double => {
-                if !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out
 }
 
 /// `session/request_permission` for allow-once / allow-always / reject.
@@ -1622,6 +1430,29 @@ fn update(session_id: &str, kind: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn server() -> AcpServer {
         let mut s = AcpServer::new(Arc::new(Db::memory().unwrap()));
@@ -2067,8 +1898,11 @@ mod tests {
         let ids: Vec<String> = server.sessions.keys().cloned().collect();
         {
             let mut cancels = server.cancels.lock().expect("cancels");
-            for id in ids {
-                cancels.insert(id, tokio_util::sync::CancellationToken::new());
+            for (idx, id) in ids.into_iter().enumerate() {
+                cancels.insert(
+                    id,
+                    (idx as u64 + 1, tokio_util::sync::CancellationToken::new()),
+                );
             }
         }
 
@@ -2225,5 +2059,214 @@ mod tests {
         let (answer, _meta) = answers.lock().unwrap().remove(&permission_id).unwrap();
         answer.send(PermissionReply::Always).unwrap();
         assert_eq!(handle.join().unwrap(), PermissionReply::Always);
+    }
+
+    #[tokio::test]
+    async fn session_cancel_signals_without_dropping_in_flight_guard() {
+        let mut server = server();
+        let dir = TestDir::new("freedas-acp-cancel");
+        let canon = dir.path().canonicalize().unwrap();
+        server.allowed_roots.push(canon.clone());
+        let session_id = session_in(&mut server, &canon).await;
+
+        let tok = tokio_util::sync::CancellationToken::new();
+        let run1 = 101u64;
+        server
+            .cancels
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), (run1, tok.clone()));
+        let slot1 = CancelSlot {
+            cancels: server.cancels.clone(),
+            session_id: session_id.clone(),
+            run_id: run1,
+        };
+
+        let out = call(
+            &mut server,
+            "session/cancel",
+            json!({ "sessionId": session_id }),
+        )
+        .await;
+        assert_eq!(out[0]["result"]["ok"], true);
+        assert!(tok.is_cancelled());
+
+        // While run1's thread is still unwinding, a second prompt is rejected.
+        let dup = call(
+            &mut server,
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": "overlap" }),
+        )
+        .await;
+        assert!(
+            dup[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("in flight"),
+            "{dup:?}"
+        );
+
+        // Dropping slot1 with a stale run_id when replaced cannot drop run2's slot.
+        let tok2 = tokio_util::sync::CancellationToken::new();
+        server
+            .cancels
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), (202, tok2));
+        drop(slot1);
+        assert_eq!(
+            server
+                .cancels
+                .lock()
+                .unwrap()
+                .get(&session_id)
+                .map(|(id, _)| *id),
+            Some(202)
+        );
+    }
+
+    #[tokio::test]
+    async fn rooted_handles_nested_missing_dirs_and_blocks_escapes_and_symlinks() {
+        let dir = TestDir::new("freedas-acp-rooted");
+        let root = dir.path().join("proj");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut server = server();
+        let canon_root = root.canonicalize().unwrap();
+        server.allowed_roots.push(canon_root.clone());
+        let session_id = session_in(&mut server, &canon_root).await;
+
+        let nested = call(
+            &mut server,
+            "fs/write_text_file",
+            json!({ "sessionId": session_id, "path": "a/b/c.txt", "content": "ok" }),
+        )
+        .await;
+        assert_eq!(nested[0]["result"], json!({}));
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/b/c.txt")).unwrap(),
+            "ok"
+        );
+
+        let traversal = call(
+            &mut server,
+            "fs/write_text_file",
+            json!({ "sessionId": session_id, "path": "missing/../../escape.txt", "content": "no" }),
+        )
+        .await;
+        assert!(
+            traversal[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("outside project"),
+            "{traversal:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link_out")).unwrap();
+            let sym = call(
+                &mut server,
+                "fs/write_text_file",
+                json!({ "sessionId": session_id, "path": "link_out/sub/bad.txt", "content": "no" }),
+            )
+            .await;
+            assert!(
+                sym[0]["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("outside project"),
+                "{sym:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_uses_shared_wrapper_scan_and_release_kills_group() {
+        let dir = TestDir::new("freedas-acp-term-rel");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut server = server();
+        let canon_root = root.canonicalize().unwrap();
+        server.allowed_roots.push(canon_root.clone());
+        let session_id = session_in(&mut server, &canon_root).await;
+
+        // Shared `freedas_permission::scan_shell` inspects through `timeout` wrapper.
+        let secret_out = call(
+            &mut server,
+            "terminal/create",
+            json!({ "sessionId": session_id, "command": "timeout -s KILL 5 cat .env" }),
+        )
+        .await;
+        assert_eq!(secret_out.len(), 2, "{secret_out:?}");
+        assert_eq!(secret_out[0]["result"]["status"], "permission_requested");
+        assert!(
+            secret_out[1]["params"]["toolCall"]["title"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(".env"),
+            "{secret_out:?}"
+        );
+
+        // `terminal/release` on a running terminal kills its process group immediately.
+        server.sessions[&session_id]
+            .rules
+            .lock()
+            .unwrap()
+            .push(PermissionRule::new("bash", "*", "allow"));
+        let pid_path = root.join("bg.pid");
+        let created = call(
+            &mut server,
+            "terminal/create",
+            json!({
+                "sessionId": session_id,
+                "command": format!("sleep 30 & echo $! > '{}'; wait", pid_path.display()),
+            }),
+        )
+        .await;
+        let terminal_id = created[0]["result"]["terminalId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !pid_path.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let child_pid: i32 = std::fs::read_to_string(&pid_path)
+            .expect("bg pid written")
+            .trim()
+            .parse()
+            .expect("valid bg pid");
+
+        let rel = call(
+            &mut server,
+            "terminal/release",
+            json!({ "sessionId": session_id, "terminalId": terminal_id }),
+        )
+        .await;
+        assert!(rel[0].get("result").is_some(), "{rel:?}");
+
+        let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < kill_deadline {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &child_pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let still_alive = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(
+            !still_alive,
+            "background child {child_pid} leaked after terminal/release"
+        );
     }
 }
