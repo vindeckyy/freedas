@@ -1932,10 +1932,12 @@ fn help_lines(commands: &[SlashCommand]) -> Vec<String> {
 fn builtin_commands() -> &'static [(&'static str, &'static str)] {
     &[
         ("new", "start a new session (alias: clear)"),
+        ("clear", "alias for /new"),
         (
             "sessions",
             "resume, fork, rename, or delete (aliases: resume, continue)",
         ),
+        ("resume", "alias for /sessions"),
         ("rename", "rename the current session"),
         ("fork", "fork the current session"),
         ("archive", "archive the current session"),
@@ -1958,6 +1960,7 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("undo", "revert the last message and its edits"),
         ("redo", "reapply the last undone change"),
         ("diff", "inspect git diff and untracked files"),
+        ("mention", "mention a file with @"),
         ("search", "search the current transcript"),
         ("editor", "compose the next message in $EDITOR"),
         (
@@ -1990,10 +1993,12 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("ps", "list running background shell processes"),
         ("stop", "stop all background shell processes (alias: clean)"),
         ("hooks", "list active lifecycle hooks"),
+        ("skills", "browse and insert available skills ($)"),
         ("changelog", "open the changelog"),
         ("help", "commands, keys, version, and paths"),
         ("config", "open the settings browser"),
         ("exit", "exit freedas (aliases: quit, q)"),
+        ("quit", "alias for /exit"),
         ("init", "create or update AGENTS.md"),
         ("sync", "import setup from other agents (alias: adopt)"),
         ("agents", "switch the active agent"),
@@ -2615,6 +2620,207 @@ fn sync_after_compact(
     *context_pct = context_used_pct_with_config(db, Some(sid), model, catalog, cfg);
     *scroll = 0;
     *tail_mark = transcript.len();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionRestore {
+    allow_model: bool,
+    allow_variant: bool,
+    allow_agent: bool,
+}
+
+impl SessionRestore {
+    const STARTUP_UNPINNED: Self = Self {
+        allow_model: true,
+        allow_variant: true,
+        allow_agent: false,
+    };
+
+    const INTERACTIVE: Self = Self {
+        allow_model: true,
+        allow_variant: true,
+        allow_agent: true,
+    };
+
+    fn for_startup(cli_model_set: bool, cli_variant_set: bool) -> Self {
+        Self {
+            allow_model: !cli_model_set,
+            allow_variant: !cli_variant_set,
+            allow_agent: Self::STARTUP_UNPINNED.allow_agent,
+        }
+    }
+}
+
+struct SessionSwitchCtx<'a> {
+    db: &'a Db,
+    project_root: &'a std::path::Path,
+    cfg: &'a Config,
+    catalog: &'a [freedas_catalog::ModelInfo],
+    current_session: &'a mut Option<String>,
+    transcript: &'a mut Transcript,
+    transcript_selection: &'a mut selection::TranscriptSelection,
+    last_message: &'a mut Option<String>,
+    usage: &'a mut (i64, i64, f64),
+    context_pct: &'a mut Option<u8>,
+    scroll: &'a mut u16,
+    tail_mark: &'a mut usize,
+    history_pos: &'a mut Option<usize>,
+    history_draft: &'a mut Option<String>,
+    session_goal: &'a mut Option<String>,
+    queue: &'a mut VecDeque<QueuedPrompt>,
+    steer_queue: &'a Mutex<VecDeque<freedas_session::SteerMessage>>,
+    slash_arg_cache: &'a mut SlashArgCache,
+    model: &'a mut Option<String>,
+    variant: &'a mut Option<String>,
+    seen_custom_models: &'a mut Vec<String>,
+    agent: &'a mut String,
+    last_non_plan_agent: &'a mut String,
+    collab_mode: &'a mut freedas_session::interactive::CollaborationMode,
+    show_thinking: bool,
+}
+
+fn format_session_ref(title: &str, sid: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || trimmed == sid || trimmed.eq_ignore_ascii_case("New session") {
+        sid.to_string()
+    } else {
+        format!("{} ({sid})", one_line(trimmed, 48))
+    }
+}
+
+/// Switch TUI state to `sid`, reloading transcript/usage/context and restoring
+/// saved model, variant, and agent preferences according to `restore`.
+fn activate_session_state(ctx: SessionSwitchCtx<'_>, sid: &str, restore: SessionRestore) -> String {
+    let full = ctx.db.session_full(sid).ok().flatten();
+    if let Some(meta) = full.as_ref() {
+        let mut model_changed = false;
+        if restore.allow_model
+            && let (Some(prov), Some(id)) =
+                (meta.model_provider.as_deref(), meta.model_id.as_deref())
+        {
+            let candidate = format!("{prov}/{id}");
+            if freedas_core::config::check_model(&candidate).is_ok() {
+                if let Some(prev) = ctx.model.as_deref()
+                    && !ctx.seen_custom_models.iter().any(|m| m == prev)
+                {
+                    ctx.seen_custom_models.push(prev.to_string());
+                }
+                *ctx.model = Some(candidate.clone());
+                if !ctx.seen_custom_models.iter().any(|m| m == &candidate) {
+                    ctx.seen_custom_models.push(candidate);
+                }
+                model_changed = true;
+            }
+        }
+        if restore.allow_variant {
+            let stored_variant = meta
+                .model_variant
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            if model_changed {
+                *ctx.variant = stored_variant;
+            } else if let Some(v) = stored_variant
+                && ctx
+                    .model
+                    .as_deref()
+                    .is_none_or(|m| model_supports_variant(ctx.catalog, m, &v))
+            {
+                *ctx.variant = Some(v);
+            }
+        }
+        if restore.allow_agent {
+            let next_agent = meta.agent.trim();
+            if !next_agent.is_empty()
+                && (is_plan_agent(next_agent)
+                    || primary_agents(ctx.project_root, ctx.cfg.trust_project_code)
+                        .iter()
+                        .any(|a| a.id == next_agent))
+            {
+                apply_agent_change(
+                    next_agent.to_string(),
+                    ctx.collab_mode,
+                    ctx.agent,
+                    ctx.last_non_plan_agent,
+                );
+            }
+        }
+    }
+
+    *ctx.current_session = Some(sid.to_string());
+    *ctx.last_message = load_session(ctx.db, ctx.transcript, sid, ctx.show_thinking);
+    ctx.transcript_selection.clear();
+    *ctx.usage = usage_of(ctx.db, Some(sid));
+    *ctx.context_pct = context_used_pct_with_config(
+        ctx.db,
+        Some(sid),
+        ctx.model.as_deref(),
+        ctx.catalog,
+        Some(ctx.cfg),
+    );
+    *ctx.scroll = 0;
+    *ctx.tail_mark = ctx.transcript.len();
+    *ctx.history_pos = None;
+    *ctx.history_draft = None;
+    *ctx.session_goal = None;
+    ctx.steer_queue.lock().unwrap().clear();
+    ctx.slash_arg_cache.invalidate();
+    let dropped = drop_queued_for_session(ctx.queue, Some(sid));
+    if dropped > 0 {
+        ctx.transcript.push(format!(
+            "· dropped {dropped} queued prompt(s) for previous session"
+        ));
+    }
+    full.as_ref()
+        .map(|meta| format_session_ref(&meta.title, sid))
+        .unwrap_or_else(|| sid.to_string())
+}
+
+/// Clear active session state after deletion, archival, or `/new`.
+fn clear_session_state(ctx: SessionSwitchCtx<'_>) {
+    *ctx.current_session = None;
+    ctx.transcript.clear();
+    ctx.transcript_selection.clear();
+    *ctx.last_message = None;
+    *ctx.context_pct = None;
+    *ctx.usage = (0, 0, 0.0);
+    *ctx.scroll = 0;
+    *ctx.tail_mark = 0;
+    *ctx.history_pos = None;
+    *ctx.history_draft = None;
+    *ctx.session_goal = None;
+    ctx.steer_queue.lock().unwrap().clear();
+    ctx.slash_arg_cache.invalidate();
+    let _ = drop_queued_for_session(ctx.queue, None);
+}
+
+fn prepare_mention_draft(args: &str) -> String {
+    let q = args.trim();
+    if q.is_empty() {
+        "@".to_string()
+    } else {
+        format!("@{q}")
+    }
+}
+
+fn prepare_skills_command(args: &str, rows: &[popup::Row]) -> Result<String, Vec<String>> {
+    let q = args.trim();
+    if rows.is_empty() {
+        return Err(vec![
+            "no skills found (add <name>/SKILL.md under .freedas/skills/, .agents/skills/, or ~/.config/freedas/skills/)".into(),
+        ]);
+    }
+    if q.eq_ignore_ascii_case("list") {
+        let mut lines = vec![format!("skills ({}):", rows.len())];
+        lines.extend(rows.iter().map(|r| format!("· {}", r.display)));
+        return Err(lines);
+    }
+    Ok(if q.is_empty() {
+        "$".to_string()
+    } else {
+        format!("${q}")
+    })
 }
 
 fn primary_agents(root: &std::path::Path, trust_project: bool) -> Vec<freedas_agent::AgentDef> {
@@ -6850,20 +7056,48 @@ fn event_loop(
     let mut pending_login_onboarding = !signed_in;
     let at_home = project_root == paths.home;
 
+    macro_rules! session_ctx {
+        () => {
+            SessionSwitchCtx {
+                db: &db,
+                project_root: &project_root,
+                cfg: &cfg,
+                catalog: runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
+                current_session: &mut current_session,
+                transcript: &mut transcript,
+                transcript_selection: &mut transcript_selection,
+                last_message: &mut last_message,
+                usage: &mut usage,
+                context_pct: &mut context_pct,
+                scroll: &mut scroll,
+                tail_mark: &mut tail_mark,
+                history_pos: &mut history_pos,
+                history_draft: &mut history_draft,
+                session_goal: &mut session_goal,
+                queue: &mut queue,
+                steer_queue: &steer_queue,
+                slash_arg_cache: &mut slash_arg_cache,
+                model: &mut model,
+                variant: &mut variant,
+                seen_custom_models: &mut seen_custom_models,
+                agent: &mut agent,
+                last_non_plan_agent: &mut last_non_plan_agent,
+                collab_mode: &mut collab_mode,
+                show_thinking,
+            }
+        };
+    }
+
     // `--continue`/`--session`: show the stored transcript, not an empty pane
     // (deferred when CLI resume/fork needs `CwdMismatchState` resolution first).
     if cwd_mismatch.is_none()
         && let Some(sid) = current_session.clone()
     {
-        last_message = load_session(&db, &mut transcript, &sid, show_thinking);
-        context_pct = context_used_pct_with_config(
-            &db,
-            Some(sid.as_str()),
-            model.as_deref(),
-            &[],
-            Some(&cfg),
+        let _ = activate_session_state(
+            session_ctx!(),
+            &sid,
+            SessionRestore::for_startup(opts.model.is_some(), opts.variant.is_some()),
         );
-        tail_mark = transcript.len();
     }
 
     // One background run at a time. The worker streams text deltas into
@@ -9230,26 +9464,15 @@ fn event_loop(
                                         Some(target_session.id.clone())
                                     };
                                     if let Some(id) = next_id {
-                                        current_session = Some(id.clone());
-                                        last_message =
-                                            load_session(&db, &mut transcript, &id, show_thinking);
-                                        usage = usage_of(&db, Some(&id));
-                                        context_pct = context_used_pct_with_config(
-                                            &db,
-                                            Some(id.as_str()),
-                                            model.as_deref(),
-                                            runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
-                                            Some(&cfg),
+                                        let label = activate_session_state(
+                                            session_ctx!(),
+                                            &id,
+                                            SessionRestore::INTERACTIVE,
                                         );
-                                        scroll = 0;
-                                        tail_mark = transcript.len();
-                                        history_pos = None;
-                                        history_draft = None;
-                                        let _ = drop_queued_for_session(&mut queue, Some(&id));
                                         transcript.push(if is_fork {
-                                            format!("forked -> {id}")
+                                            format!("forked -> {label}")
                                         } else {
-                                            format!("session -> {id}")
+                                            format!("session -> {label}")
                                         });
                                     }
                                 }
@@ -9274,26 +9497,15 @@ fn event_loop(
                                         Some(target_session.id.clone())
                                     };
                                     if let Some(id) = next_id {
-                                        current_session = Some(id.clone());
-                                        last_message =
-                                            load_session(&db, &mut transcript, &id, show_thinking);
-                                        usage = usage_of(&db, Some(&id));
-                                        context_pct = context_used_pct_with_config(
-                                            &db,
-                                            Some(id.as_str()),
-                                            model.as_deref(),
-                                            runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
-                                            Some(&cfg),
+                                        let label = activate_session_state(
+                                            session_ctx!(),
+                                            &id,
+                                            SessionRestore::INTERACTIVE,
                                         );
-                                        scroll = 0;
-                                        tail_mark = transcript.len();
-                                        history_pos = None;
-                                        history_draft = None;
-                                        let _ = drop_queued_for_session(&mut queue, Some(&id));
                                         transcript.push(if is_fork {
-                                            format!("forked -> {id} (cwd updated)")
+                                            format!("forked -> {label} (cwd updated)")
                                         } else {
-                                            format!("session -> {id} (cwd updated)")
+                                            format!("session -> {label} (cwd updated)")
                                         });
                                     }
                                 }
@@ -9551,14 +9763,10 @@ fn event_loop(
                                 quit_armed = None;
                             }
                             sessions_picker::SessionsPickerOutcome::Deleted(id) => {
-                                slash_arg_cache.invalidate();
                                 if current_session.as_deref() == Some(id.as_str()) {
-                                    current_session = None;
-                                    transcript.clear();
-                                    last_message = None;
-                                    context_pct = None;
-                                    usage = (0, 0, 0.0);
-                                    let _ = drop_queued_for_session(&mut queue, None);
+                                    clear_session_state(session_ctx!());
+                                } else {
+                                    slash_arg_cache.invalidate();
                                 }
                                 transcript.push(format!("deleted {id}"));
                             }
@@ -9567,14 +9775,10 @@ fn event_loop(
                                 transcript.push(format!("renamed {id} -> {title}"));
                             }
                             sessions_picker::SessionsPickerOutcome::Archived { id, archived } => {
-                                slash_arg_cache.invalidate();
                                 if archived && current_session.as_deref() == Some(id.as_str()) {
-                                    current_session = None;
-                                    transcript.clear();
-                                    last_message = None;
-                                    context_pct = None;
-                                    usage = (0, 0, 0.0);
-                                    let _ = drop_queued_for_session(&mut queue, None);
+                                    clear_session_state(session_ctx!());
+                                } else {
+                                    slash_arg_cache.invalidate();
                                 }
                                 transcript.push(format!(
                                     "{} {id}",
@@ -9597,29 +9801,12 @@ fn event_loop(
                                         PendingCwdResolution::Resume(sess),
                                     ));
                                 } else {
-                                    let id = sess.id.clone();
-                                    current_session = Some(id.clone());
-                                    last_message =
-                                        load_session(&db, &mut transcript, &id, show_thinking);
-                                    usage = usage_of(&db, Some(&id));
-                                    context_pct = context_used_pct_with_config(
-                                        &db,
-                                        Some(id.as_str()),
-                                        model.as_deref(),
-                                        runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
-                                        Some(&cfg),
+                                    let label = activate_session_state(
+                                        session_ctx!(),
+                                        &sess.id,
+                                        SessionRestore::INTERACTIVE,
                                     );
-                                    scroll = 0;
-                                    tail_mark = transcript.len();
-                                    history_pos = None;
-                                    let dropped =
-                                        drop_queued_for_session(&mut queue, Some(id.as_str()));
-                                    if dropped > 0 {
-                                        transcript.push(format!(
-                                            "· dropped {dropped} queued prompt(s) for previous session"
-                                        ));
-                                    }
-                                    transcript.push(format!("session -> {id}"));
+                                    transcript.push(format!("session -> {label}"));
                                 }
                             }
                             sessions_picker::SessionsPickerOutcome::Fork(sess) => {
@@ -9640,29 +9827,12 @@ fn event_loop(
                                 } else {
                                     match db.fork_session(&project_id, &sess.id, None) {
                                         Ok(new_id) => {
-                                            current_session = Some(new_id.clone());
-                                            last_message = load_session(
-                                                &db,
-                                                &mut transcript,
+                                            let label = activate_session_state(
+                                                session_ctx!(),
                                                 &new_id,
-                                                show_thinking,
+                                                SessionRestore::INTERACTIVE,
                                             );
-                                            usage = usage_of(&db, Some(&new_id));
-                                            context_pct = context_used_pct_with_config(
-                                                &db,
-                                                Some(new_id.as_str()),
-                                                model.as_deref(),
-                                                runner.as_ref().map(|r| r.catalog()).unwrap_or(&[]),
-                                                Some(&cfg),
-                                            );
-                                            scroll = 0;
-                                            tail_mark = transcript.len();
-                                            history_pos = None;
-                                            let _ = drop_queued_for_session(
-                                                &mut queue,
-                                                Some(new_id.as_str()),
-                                            );
-                                            transcript.push(format!("forked -> {new_id}"));
+                                            transcript.push(format!("forked -> {label}"));
                                         }
                                         Err(e) => {
                                             last_error = Some(format!("fork failed: {e}"));
@@ -9781,7 +9951,7 @@ fn event_loop(
                             }
                             continue;
                         }
-                        let mut enter_after_search = false;
+                        let mut dispatch_after_search = false;
                         if panel.searching {
                             match key.code {
                                 KeyCode::Esc => {
@@ -9789,9 +9959,9 @@ fn event_loop(
                                     panel.query.clear();
                                     panel.selected = 0;
                                 }
-                                KeyCode::Enter => {
+                                KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab => {
                                     panel.searching = false;
-                                    enter_after_search = true;
+                                    dispatch_after_search = true;
                                 }
                                 KeyCode::Up => panel.move_by(-1),
                                 KeyCode::Down => panel.move_by(1),
@@ -9805,7 +9975,7 @@ fn event_loop(
                                 }
                                 _ => {}
                             }
-                            if !enter_after_search {
+                            if !dispatch_after_search {
                                 continue;
                             }
                         }
@@ -10935,23 +11105,11 @@ fn event_loop(
                                         }.to_string());
                                     }
                                     "new" | "clear" => {
-                                        current_session = None;
-                                        last_message = None;
-                                        context_pct = None;
-                                        usage = (0, 0, 0.0);
-                                        transcript.clear();
-                                        transcript_selection.clear();
-                                        scroll = 0;
-                                        tail_mark = 0;
-                                        history_pos = None;
-                                        history_draft = None;
+                                        clear_session_state(session_ctx!());
                                         session_rules.lock().unwrap().clear();
-                                        session_goal = None;
                                         disabled_mcps.clear();
                                         show_thinking = false;
                                         thinking_flag.store(false, Ordering::Relaxed);
-                                        queue.clear();
-                                        steer_queue.lock().unwrap().clear();
                                         large_pastes.clear();
                                         attached_images.clear();
                                         last_error = None;
@@ -10989,7 +11147,6 @@ fn event_loop(
                                         } else if let Ok(sess) =
                                             resolve_tui_session(&db, &project_id, trimmed, None)
                                         {
-                                            let sid = sess.id.clone();
                                             let sess_cwd = std::path::PathBuf::from(&sess.cwd);
                                             if onboarding::cwds_differ(&sess_cwd, &project_root) {
                                                 cwd_mismatch_exit_on_cancel = false;
@@ -11004,35 +11161,12 @@ fn event_loop(
                                                     PendingCwdResolution::Resume(sess),
                                                 ));
                                             } else {
-                                                current_session = Some(sid.clone());
-                                                last_message = load_session(
-                                                    &db,
-                                                    &mut transcript,
-                                                    &sid,
-                                                    show_thinking,
+                                                let label = activate_session_state(
+                                                    session_ctx!(),
+                                                    &sess.id,
+                                                    SessionRestore::INTERACTIVE,
                                                 );
-                                                usage = usage_of(&db, Some(&sid));
-                                                context_pct = context_used_pct_with_config(
-                                                    &db,
-                                                    Some(&sid),
-                                                    model.as_deref(),
-                                                    runner
-                                                        .as_ref()
-                                                        .map(|r| r.catalog())
-                                                        .unwrap_or(&[]),
-                                                    Some(&cfg),
-                                                );
-                                                scroll = 0;
-                                                tail_mark = transcript.len();
-                                                history_pos = None;
-                                                let dropped =
-                                                    drop_queued_for_session(&mut queue, Some(&sid));
-                                                if dropped > 0 {
-                                                    transcript.push(format!(
-                                                        "· dropped {dropped} queued prompt(s) for previous session"
-                                                    ));
-                                                }
-                                                transcript.push(format!("session -> {sid}"));
+                                                transcript.push(format!("session -> {label}"));
                                             }
                                         } else if !verb_rest.is_empty()
                                             && matches!(verb, "fork" | "delete" | "export")
@@ -11071,43 +11205,14 @@ fn event_loop(
                                                                     None,
                                                                 ) {
                                                                     Ok(new) => {
-                                                                        last_message = load_session(
-                                                                            &db,
-                                                                            &mut transcript,
-                                                                            &new,
-                                                                            show_thinking,
-                                                                        );
-                                                                        context_pct =
-                                                                            context_used_pct_with_config(
-                                                                                &db,
-                                                                                Some(new.as_str()),
-                                                                                model.as_deref(),
-                                                                                runner
-                                                                                    .as_ref()
-                                                                                    .map(|r| r.catalog())
-                                                                                    .unwrap_or(&[]),
-                                                                                Some(&cfg),
+                                                                        let label =
+                                                                            activate_session_state(
+                                                                                session_ctx!(),
+                                                                                &new,
+                                                                                SessionRestore::INTERACTIVE,
                                                                             );
-                                                                        scroll = 0;
-                                                                        tail_mark =
-                                                                            transcript.len();
-                                                                        history_pos = None;
-                                                                        current_session =
-                                                                            Some(new.clone());
-                                                                        slash_arg_cache
-                                                                            .invalidate();
-                                                                        let dropped =
-                                                                            drop_queued_for_session(
-                                                                                &mut queue,
-                                                                                Some(new.as_str()),
-                                                                            );
-                                                                        if dropped > 0 {
-                                                                            transcript.push(format!(
-                                                                                "· dropped {dropped} queued prompt(s) for previous session"
-                                                                            ));
-                                                                        }
                                                                         transcript.push(format!(
-                                                                            "forked -> {new}"
+                                                                            "forked -> {label}"
                                                                         ));
                                                                     }
                                                                     Err(e) => transcript.push(
@@ -11121,21 +11226,12 @@ fn event_loop(
                                                                 if current_session.as_deref()
                                                                     == Some(sid.as_str())
                                                                 {
-                                                                    current_session = None;
-                                                                    transcript.clear();
-                                                                    last_message = None;
-                                                                    context_pct = None;
-                                                                    let dropped =
-                                                                        drop_queued_for_session(
-                                                                            &mut queue, None,
-                                                                        );
-                                                                    if dropped > 0 {
-                                                                        transcript.push(format!(
-                                                                            "· dropped {dropped} queued prompt(s) for previous session"
-                                                                        ));
-                                                                    }
+                                                                    clear_session_state(
+                                                                        session_ctx!(),
+                                                                    );
+                                                                } else {
+                                                                    slash_arg_cache.invalidate();
                                                                 }
-                                                                slash_arg_cache.invalidate();
                                                                 transcript
                                                                     .push(format!("deleted {sid}"));
                                                             }
@@ -11313,43 +11409,16 @@ fn event_loop(
                                                                 None,
                                                             ) {
                                                                 Ok(id) => {
-                                                                    last_message = load_session(
-                                                                        &db,
-                                                                        &mut transcript,
-                                                                        &id,
-                                                                        show_thinking,
-                                                                    );
-                                                                    context_pct =
-                                                                    context_used_pct_with_config(
-                                                                        &db,
-                                                                        Some(id.as_str()),
-                                                                        model.as_deref(),
-                                                                        runner
-                                                                            .as_ref()
-                                                                            .map(|r| r.catalog())
-                                                                            .unwrap_or(&[]),
-                                                                        Some(&cfg),
-                                                                    );
-                                                                    scroll = 0;
-                                                                    tail_mark = transcript.len();
-                                                                    history_pos = None;
+                                                                    let label =
+                                                                        activate_session_state(
+                                                                            session_ctx!(),
+                                                                            &id,
+                                                                            SessionRestore::INTERACTIVE,
+                                                                        );
                                                                     transcript.push(format!(
-                                                                        "forked {} -> {id}",
+                                                                        "forked {} -> {label}",
                                                                         sess.id
                                                                     ));
-                                                                    current_session =
-                                                                        Some(id.clone());
-                                                                    slash_arg_cache.invalidate();
-                                                                    let dropped =
-                                                                        drop_queued_for_session(
-                                                                            &mut queue,
-                                                                            Some(id.as_str()),
-                                                                        );
-                                                                    if dropped > 0 {
-                                                                        transcript.push(format!(
-                                                                        "· dropped {dropped} queued prompt(s) for previous session"
-                                                                    ));
-                                                                    }
                                                                 }
                                                                 Err(e) => transcript.push(format!(
                                                                     "fork failed: {e}"
@@ -11360,42 +11429,16 @@ fn event_loop(
                                                     Err(msg) => transcript.push(msg),
                                                 }
                                             }
-                                        } else if let Some(sid) = &current_session {
-                                            match db.fork_session(&project_id, sid, None) {
+                                        } else if let Some(sid) = current_session.clone() {
+                                            match db.fork_session(&project_id, &sid, None) {
                                                 Ok(id) => {
-                                                    last_message = load_session(
-                                                        &db,
-                                                        &mut transcript,
+                                                    let label = activate_session_state(
+                                                        session_ctx!(),
                                                         &id,
-                                                        show_thinking,
+                                                        SessionRestore::INTERACTIVE,
                                                     );
-                                                    usage = usage_of(&db, Some(&id));
-                                                    context_pct = context_used_pct_with_config(
-                                                        &db,
-                                                        Some(id.as_str()),
-                                                        model.as_deref(),
-                                                        runner
-                                                            .as_ref()
-                                                            .map(|r| r.catalog())
-                                                            .unwrap_or(&[]),
-                                                        Some(&cfg),
-                                                    );
-                                                    scroll = 0;
-                                                    tail_mark = transcript.len();
-                                                    history_pos = None;
                                                     transcript
-                                                        .push(format!("forked {sid} -> {id}"));
-                                                    current_session = Some(id.clone());
-                                                    slash_arg_cache.invalidate();
-                                                    let dropped = drop_queued_for_session(
-                                                        &mut queue,
-                                                        Some(id.as_str()),
-                                                    );
-                                                    if dropped > 0 {
-                                                        transcript.push(format!(
-                                                            "· dropped {dropped} queued prompt(s) for previous session"
-                                                        ));
-                                                    }
+                                                        .push(format!("forked {sid} -> {label}"));
                                                 }
                                                 Err(e) => {
                                                     transcript.push(format!("fork failed: {e}"))
@@ -12953,6 +12996,37 @@ fn event_loop(
                                             }
                                         }
                                     }
+                                    "skills" | "skill" => {
+                                        let cmds = ensure_commands(
+                                            &mut commands,
+                                            &project_root,
+                                            &paths,
+                                            &cfg.skills,
+                                            cfg.trust_project_code,
+                                        );
+                                        let rows = skill_rows(cmds);
+                                        match prepare_skills_command(args, &rows) {
+                                            Ok(next_draft) => {
+                                                composer.set(next_draft);
+                                                skill_dismissed = None;
+                                                slash_dismissed = None;
+                                                skill_selected = 0;
+                                                skill_scroll = 0;
+                                            }
+                                            Err(lines) => {
+                                                for line in lines {
+                                                    transcript.push(line);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "mention" => {
+                                        composer.set(prepare_mention_draft(args));
+                                        file_dismissed = None;
+                                        slash_dismissed = None;
+                                        file_selected = 0;
+                                        file_scroll = 0;
+                                    }
                                     "pwd" => {
                                         transcript
                                             .push(format!("{} ({branch})", project_root.display()));
@@ -13048,17 +13122,10 @@ fn event_loop(
                                                     if current_session.as_deref()
                                                         == Some(sid.as_str())
                                                     {
-                                                        current_session = None;
-                                                        transcript.clear();
-                                                        last_message = None;
-                                                        context_pct = None;
-                                                        usage = (0, 0, 0.0);
-                                                        steer_queue.lock().unwrap().clear();
-                                                        let _ = drop_queued_for_session(
-                                                            &mut queue, None,
-                                                        );
+                                                        clear_session_state(session_ctx!());
+                                                    } else {
+                                                        slash_arg_cache.invalidate();
                                                     }
-                                                    slash_arg_cache.invalidate();
                                                     transcript.push(format!(
                                                         "archived {sid} (restore with `freedas session unarchive {sid}`)"
                                                     ));
@@ -13109,17 +13176,10 @@ fn event_loop(
                                                     if current_session.as_deref()
                                                         == Some(sid.as_str())
                                                     {
-                                                        current_session = None;
-                                                        transcript.clear();
-                                                        last_message = None;
-                                                        context_pct = None;
-                                                        usage = (0, 0, 0.0);
-                                                        steer_queue.lock().unwrap().clear();
-                                                        let _ = drop_queued_for_session(
-                                                            &mut queue, None,
-                                                        );
+                                                        clear_session_state(session_ctx!());
+                                                    } else {
+                                                        slash_arg_cache.invalidate();
                                                     }
-                                                    slash_arg_cache.invalidate();
                                                     transcript.push(format!("deleted {sid}"));
                                                 }
                                                 Err(e) => transcript
@@ -14136,12 +14196,19 @@ mod keymap_tests {
             "debug-config",
             "goal",
             "search",
+            "skills",
+            "mention",
+            "resume",
+            "clear",
+            "quit",
         ] {
             assert!(
                 names.contains(&expected),
                 "missing builtin slash command /{expected}"
             );
         }
+        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len(), "duplicate builtin commands");
     }
 
     #[test]
@@ -19182,5 +19249,178 @@ mod keymap_tests {
         assert!(!model_supports_variant(&[], "openai/gpt-4o", "high"));
 
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn activate_session_state_restores_model_variant_agent_usage_and_clears_goal() {
+        let paths = temp_paths("activate-session");
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let sid = db
+            .create_session(&pid, "plan", "Sprint Roadmap", None)
+            .unwrap();
+        db.set_session_model(&sid, "openai", "o3", Some("high"))
+            .unwrap();
+        db.record_usage(Some(&sid), "openai", "o3", 1200, 340, 0, 0, 0.02, "chat")
+            .unwrap();
+
+        let cfg = Config::default();
+        let mut current_session = Some("other".to_string());
+        let mut transcript = Transcript::new();
+        let mut transcript_selection = selection::TranscriptSelection::default();
+        let mut last_message = Some("old".to_string());
+        let mut usage = (999, 999, 9.0);
+        let mut context_pct = Some(80);
+        let mut scroll = 12;
+        let mut tail_mark = 5;
+        let mut history_pos = Some(1);
+        let mut history_draft = Some("draft".to_string());
+        let mut session_goal = Some("stale goal".to_string());
+        let mut queue = VecDeque::from([QueuedPrompt {
+            text: "stale queued".into(),
+            images: Vec::new(),
+            session_id: Some("other".into()),
+        }]);
+        let steer_queue = Mutex::new(VecDeque::from([freedas_session::SteerMessage {
+            text: "stale steer".into(),
+            images: Vec::new(),
+            image_paths: Vec::new(),
+        }]));
+        let mut slash_arg_cache = SlashArgCache::default();
+        let mut model = Some("anthropic/claude-sonnet-4-5".to_string());
+        let mut variant = Some("medium".to_string());
+        let mut seen_custom_models = Vec::new();
+        let mut agent = "build".to_string();
+        let mut last_non_plan_agent = "build".to_string();
+        let mut collab_mode = freedas_session::interactive::CollaborationMode::Default;
+
+        // CLI `--model` override prevents startup restore from clobbering the pinned model.
+        let label_pinned = activate_session_state(
+            SessionSwitchCtx {
+                db: &db,
+                project_root: &paths.project_root,
+                cfg: &cfg,
+                catalog: &[],
+                current_session: &mut current_session,
+                transcript: &mut transcript,
+                transcript_selection: &mut transcript_selection,
+                last_message: &mut last_message,
+                usage: &mut usage,
+                context_pct: &mut context_pct,
+                scroll: &mut scroll,
+                tail_mark: &mut tail_mark,
+                history_pos: &mut history_pos,
+                history_draft: &mut history_draft,
+                session_goal: &mut session_goal,
+                queue: &mut queue,
+                steer_queue: &steer_queue,
+                slash_arg_cache: &mut slash_arg_cache,
+                model: &mut model,
+                variant: &mut variant,
+                seen_custom_models: &mut seen_custom_models,
+                agent: &mut agent,
+                last_non_plan_agent: &mut last_non_plan_agent,
+                collab_mode: &mut collab_mode,
+                show_thinking: false,
+            },
+            &sid,
+            SessionRestore::for_startup(true, false),
+        );
+        assert_eq!(label_pinned, format!("Sprint Roadmap ({sid})"));
+        assert_eq!(model.as_deref(), Some("anthropic/claude-sonnet-4-5"));
+        assert_eq!(usage, (1200, 340, 0.02));
+        assert_eq!(session_goal, None);
+        assert!(queue.is_empty());
+        assert!(steer_queue.lock().unwrap().is_empty());
+
+        // Interactive resume restores saved model, variant, and plan collaboration mode.
+        let label_interactive = activate_session_state(
+            SessionSwitchCtx {
+                db: &db,
+                project_root: &paths.project_root,
+                cfg: &cfg,
+                catalog: &[],
+                current_session: &mut current_session,
+                transcript: &mut transcript,
+                transcript_selection: &mut transcript_selection,
+                last_message: &mut last_message,
+                usage: &mut usage,
+                context_pct: &mut context_pct,
+                scroll: &mut scroll,
+                tail_mark: &mut tail_mark,
+                history_pos: &mut history_pos,
+                history_draft: &mut history_draft,
+                session_goal: &mut session_goal,
+                queue: &mut queue,
+                steer_queue: &steer_queue,
+                slash_arg_cache: &mut slash_arg_cache,
+                model: &mut model,
+                variant: &mut variant,
+                seen_custom_models: &mut seen_custom_models,
+                agent: &mut agent,
+                last_non_plan_agent: &mut last_non_plan_agent,
+                collab_mode: &mut collab_mode,
+                show_thinking: false,
+            },
+            &sid,
+            SessionRestore::INTERACTIVE,
+        );
+        assert_eq!(label_interactive, format!("Sprint Roadmap ({sid})"));
+        assert_eq!(model.as_deref(), Some("openai/o3"));
+        assert_eq!(variant.as_deref(), Some("high"));
+        assert_eq!(agent, "plan");
+        assert!(collab_mode.is_plan());
+        assert!(seen_custom_models.contains(&"openai/o3".to_string()));
+
+        clear_session_state(SessionSwitchCtx {
+            db: &db,
+            project_root: &paths.project_root,
+            cfg: &cfg,
+            catalog: &[],
+            current_session: &mut current_session,
+            transcript: &mut transcript,
+            transcript_selection: &mut transcript_selection,
+            last_message: &mut last_message,
+            usage: &mut usage,
+            context_pct: &mut context_pct,
+            scroll: &mut scroll,
+            tail_mark: &mut tail_mark,
+            history_pos: &mut history_pos,
+            history_draft: &mut history_draft,
+            session_goal: &mut session_goal,
+            queue: &mut queue,
+            steer_queue: &steer_queue,
+            slash_arg_cache: &mut slash_arg_cache,
+            model: &mut model,
+            variant: &mut variant,
+            seen_custom_models: &mut seen_custom_models,
+            agent: &mut agent,
+            last_non_plan_agent: &mut last_non_plan_agent,
+            collab_mode: &mut collab_mode,
+            show_thinking: false,
+        });
+        assert_eq!(current_session, None);
+        assert_eq!(usage, (0, 0, 0.0));
+        assert_eq!(session_goal, None);
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn skills_and_mention_commands_trigger_composer_popups() {
+        assert_eq!(prepare_mention_draft(""), "@");
+        assert_eq!(prepare_mention_draft(" Cargo.toml "), "@Cargo.toml");
+        assert!(popup::at_token(&prepare_mention_draft(""), 1).is_some());
+
+        let err = prepare_skills_command("", &[]).unwrap_err();
+        assert!(err[0].contains("no skills found"));
+
+        let rows = vec![popup::row("tidy", "$tidy - Clean up", "tidy")];
+        let draft = prepare_skills_command("", &rows).unwrap();
+        assert_eq!(draft, "$");
+        assert!(popup::dollar_token(&draft, draft.len()).is_some());
+        let listed = prepare_skills_command("list", &rows).unwrap_err();
+        assert_eq!(listed.len(), 2);
+        assert!(listed[1].contains("$tidy"));
     }
 }
