@@ -20,7 +20,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "tls-rustls-ring"] }
-argon2 = "0.5"
+argon2 = "0.6"
 hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"
