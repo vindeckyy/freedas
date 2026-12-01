@@ -867,9 +867,65 @@ fn top_level_known_keys() -> &'static std::collections::BTreeSet<String> {
     })
 }
 
-fn damerau_levenshtein(a: &str, b: &str) -> usize {
-    let ac: Vec<char> = a.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let bc: Vec<char> = b.chars().map(|c| c.to_ascii_lowercase()).collect();
+fn collect_lower_chars<'a>(
+    s: &str,
+    stack: &'a mut [char; 64],
+    heap: &'a mut Vec<char>,
+) -> &'a [char] {
+    let mut len = 0usize;
+    for ch in s.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if heap.is_empty() && len < stack.len() {
+            stack[len] = lower;
+            len += 1;
+        } else {
+            if heap.is_empty() {
+                heap.reserve(stack.len() + 16);
+                heap.extend_from_slice(&stack[..len]);
+            }
+            heap.push(lower);
+        }
+    }
+    if heap.is_empty() {
+        &stack[..len]
+    } else {
+        heap.as_slice()
+    }
+}
+
+fn damerau_levenshtein_rows(
+    ac: &[char],
+    bc: &[char],
+    prev2: &mut [usize],
+    prev1: &mut [usize],
+    curr: &mut [usize],
+) -> usize {
+    let m = bc.len();
+    for (j, cell) in prev1[..=m].iter_mut().enumerate() {
+        *cell = j;
+    }
+    let mut r_prev2 = prev2;
+    let mut r_prev1 = prev1;
+    let mut r_curr = curr;
+    for i in 1..=ac.len() {
+        r_curr[0] = i;
+        for j in 1..=m {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let mut best = (r_prev1[j] + 1)
+                .min(r_curr[j - 1] + 1)
+                .min(r_prev1[j - 1] + cost);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                best = best.min(r_prev2[j - 2] + 1);
+            }
+            r_curr[j] = best;
+        }
+        std::mem::swap(&mut r_prev2, &mut r_prev1);
+        std::mem::swap(&mut r_prev1, &mut r_curr);
+    }
+    r_prev1[m]
+}
+
+fn damerau_levenshtein_chars(ac: &[char], bc: &[char]) -> usize {
     let n = ac.len();
     let m = bc.len();
     if n == 0 {
@@ -878,40 +934,53 @@ fn damerau_levenshtein(a: &str, b: &str) -> usize {
     if m == 0 {
         return n;
     }
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in dp.iter_mut().enumerate() {
-        row[0] = i;
+    if m <= 64 {
+        let mut prev2 = [0usize; 65];
+        let mut prev1 = [0usize; 65];
+        let mut curr = [0usize; 65];
+        damerau_levenshtein_rows(ac, bc, &mut prev2, &mut prev1, &mut curr)
+    } else {
+        let mut prev2 = vec![0usize; m + 1];
+        let mut prev1 = vec![0usize; m + 1];
+        let mut curr = vec![0usize; m + 1];
+        damerau_levenshtein_rows(ac, bc, &mut prev2, &mut prev1, &mut curr)
     }
-    for (j, cell) in dp[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=n {
-        for j in 1..=m {
-            let cost = usize::from(ac[i - 1] != bc[j - 1]);
-            let mut best = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
-                best = best.min(dp[i - 2][j - 2] + 1);
-            }
-            dp[i][j] = best;
-        }
-    }
-    dp[n][m]
+}
+
+#[cfg(test)]
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let mut a_stack = ['\0'; 64];
+    let mut b_stack = ['\0'; 64];
+    let mut a_heap = Vec::new();
+    let mut b_heap = Vec::new();
+    let ac = collect_lower_chars(a, &mut a_stack, &mut a_heap);
+    let bc = collect_lower_chars(b, &mut b_stack, &mut b_heap);
+    damerau_levenshtein_chars(ac, bc)
 }
 
 fn closest_known_key<'a>(
     key: &str,
     known: &'a std::collections::BTreeSet<String>,
 ) -> Option<&'a str> {
-    let len = key.chars().count();
+    let mut key_stack = ['\0'; 64];
+    let mut key_heap = Vec::new();
+    let ac = collect_lower_chars(key, &mut key_stack, &mut key_heap);
+    let len = ac.len();
     if len == 0 {
         return None;
     }
     let max_dist = (len / 2).clamp(1, 3);
     let mut best: Option<(usize, &'a str)> = None;
+    let mut cand_stack = ['\0'; 64];
+    let mut cand_heap = Vec::new();
     for cand in known {
-        let dist = damerau_levenshtein(key, cand);
+        // Length difference is a tight lower bound on edit distance, so skip without DP work.
+        if cand.chars().count().abs_diff(len) > max_dist {
+            continue;
+        }
+        cand_heap.clear();
+        let bc = collect_lower_chars(cand, &mut cand_stack, &mut cand_heap);
+        let dist = damerau_levenshtein_chars(ac, bc);
         if dist <= max_dist
             && best
                 .is_none_or(|(best_dist, best_cand)| (dist, cand.as_str()) < (best_dist, best_cand))
@@ -3413,6 +3482,16 @@ mod tests {
         assert_eq!(custom.project_doc_max_bytes, 65536);
         assert_eq!(custom.project_doc_fallback_filenames, vec!["TEAM.md"]);
         assert_eq!(custom.project_root_markers, vec![".hg", ".git"]);
+    }
+
+    #[test]
+    fn damerau_levenshtein_handles_transpositions_and_long_keys() {
+        assert_eq!(damerau_levenshtein("mdoel", "model"), 1);
+        assert_eq!(damerau_levenshtein("MODEL", "model"), 0);
+        assert_eq!(damerau_levenshtein("", "abc"), 3);
+        let long_a = "x".repeat(70);
+        let long_b = format!("{}y", "x".repeat(69));
+        assert_eq!(damerau_levenshtein(&long_a, &long_b), 1);
     }
 
     #[test]

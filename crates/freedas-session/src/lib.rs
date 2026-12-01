@@ -4800,11 +4800,10 @@ fn trim_history(messages: Vec<ChatMessage>, budget: usize) -> Vec<ChatMessage> {
 const DEFAULT_HISTORY_BUDGET: usize = 200_000;
 
 fn is_mcp_reconnect_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("timed out")
-        || lower.contains("transport")
-        || lower.contains("closed")
-        || lower.contains("cancelled")
+    const NEEDLES: &[&str] = &["timed out", "transport", "closed", "cancelled"];
+    NEEDLES
+        .iter()
+        .any(|needle| freedas_core::contains_ascii_ci(err, needle))
 }
 
 async fn prompt_project_mcp_trust(

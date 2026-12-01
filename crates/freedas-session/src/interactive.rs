@@ -204,42 +204,41 @@ impl ApprovalDecision {
     /// `reject:<feedback>`, `p`/`prefix` (the request's suggested prefix), or `prefix:<words>`.
     pub fn parse(raw: &str, request: Option<&PermissionRequest>) -> Self {
         let trimmed = raw.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(rest) = lower
-            .strip_prefix("reject:")
-            .or_else(|| lower.strip_prefix("deny:"))
-        {
-            let start = trimmed.len() - rest.len();
-            let fb = trimmed[start..].trim();
-            return if fb.is_empty() {
-                Self::Reject
-            } else {
-                Self::RejectWithFeedback(fb.to_string())
-            };
+        for prefix in ["reject:", "deny:"] {
+            if freedas_core::starts_with_ascii_ci(trimmed, prefix) {
+                let fb = trimmed[prefix.len()..].trim();
+                return if fb.is_empty() {
+                    Self::Reject
+                } else {
+                    Self::RejectWithFeedback(fb.to_string())
+                };
+            }
         }
-        if let Some(rest) = lower
-            .strip_prefix("prefix:")
-            .or_else(|| lower.strip_prefix("allow_prefix:"))
-        {
-            let start = trimmed.len() - rest.len();
-            let words: Vec<String> = trimmed[start..]
-                .split_whitespace()
-                .map(str::to_string)
-                .collect();
-            return if words.is_empty() {
-                Self::Reject
-            } else {
-                Self::AllowPrefix(words)
-            };
+        for prefix in ["prefix:", "allow_prefix:"] {
+            if freedas_core::starts_with_ascii_ci(trimmed, prefix) {
+                let words: Vec<String> = trimmed[prefix.len()..]
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                return if words.is_empty() {
+                    Self::Reject
+                } else {
+                    Self::AllowPrefix(words)
+                };
+            }
         }
-        match lower.as_str() {
-            "y" | "yes" | "once" | "allow" | "allow_once" | "approve" => Self::Once,
-            "a" | "always" | "allow_always" => Self::Always,
-            "p" | "prefix" | "allow_prefix" => request
+        let eq_any = |opts: &[&str]| opts.iter().any(|o| trimmed.eq_ignore_ascii_case(o));
+        if eq_any(&["y", "yes", "once", "allow", "allow_once", "approve"]) {
+            Self::Once
+        } else if eq_any(&["a", "always", "allow_always"]) {
+            Self::Always
+        } else if eq_any(&["p", "prefix", "allow_prefix"]) {
+            request
                 .and_then(|r| r.suggested_prefix.clone())
                 .map(Self::AllowPrefix)
-                .unwrap_or(Self::Reject),
-            _ => Self::Reject,
+                .unwrap_or(Self::Reject)
+        } else {
+            Self::Reject
         }
     }
 
@@ -1071,6 +1070,22 @@ mod tests {
         assert_eq!(
             ApprovalDecision::parse("prefix: Cargo Test", None),
             ApprovalDecision::AllowPrefix(vec!["Cargo".into(), "Test".into()])
+        );
+        assert_eq!(
+            ApprovalDecision::parse("Allow_Prefix:  cargo   fmt ", None),
+            ApprovalDecision::AllowPrefix(vec!["cargo".into(), "fmt".into()])
+        );
+        assert_eq!(
+            ApprovalDecision::parse("REJECT: use cargo clippy", None),
+            ApprovalDecision::RejectWithFeedback("use cargo clippy".into())
+        );
+        assert_eq!(
+            ApprovalDecision::parse("Deny:   ", None),
+            ApprovalDecision::Reject
+        );
+        assert_eq!(
+            ApprovalDecision::parse("ALLOW_ALWAYS", None),
+            ApprovalDecision::Always
         );
         assert_eq!(ApprovalDecision::parse("p", None), ApprovalDecision::Reject);
         assert_eq!(
