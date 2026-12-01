@@ -28,13 +28,16 @@
   `session.marker`, `tool.result`, `permission.asked`/`replied`, `usage`, and
   `session.error`, while normalizing exit codes (`2` usage/non-TTY, `3` blocked
   permission, `4` budget exceeded, `5` sandbox unavailable).
-- Hardened `freedas attach` and `run --attach`: cross-project/unknown
-  `--session` preflight checks, keeping subagent child sessions out of
-  `--continue`, parked permission route hints, usage totals, `server.lagged` /
-  `server.gap` dropped-event alerts, idempotent HTTP read retries (never
-  retrying prompts), cached no-redirect timeout clients, strict HTTPS/loopback
-  endpoint and `session_id` path validation, `4 MiB` response/SSE buffer caps,
-  and control-character stripping across CLI listings.
+- Hardened `freedas attach`, `run --attach`, and `freedas upgrade`:
+  cross-project/unknown `--session` preflight checks, keeping subagent child
+  sessions out of `--continue`, parked permission route hints, usage totals,
+  `server.lagged` / `server.gap` dropped-event alerts, idempotent HTTP read
+  retries (never retrying prompts), cached no-redirect timeout clients, strict
+  HTTPS/loopback endpoint and `session_id` path validation, `4 MiB`
+  response/SSE buffer caps, validated release tags and no-downgrade/non-SSRF
+  redirect rules with `1 MiB` manifest / `128 MiB` archive bounds and
+  symlink-safe binary staging, and control-character stripping across CLI
+  listings.
 
 ### Terminal UI and Web UI
 
@@ -51,7 +54,8 @@
   `/statusline`, `/warnings`, `/memories` (`/memory`), `/plugins` (`/plugin`),
   `/skills` (`/skill`), `/mention`, `/image`, `/keymap` (`/shortcuts`),
   `/rename` (`/title`), `/usage` (`/cost`), `/variants` (`/variant`), `/mcp`
-  (`/mcps`), `/models` (`/model`), and `/agents` (`/agent`), plus `Ctrl+N`/`P`
+  (`/mcps`), `/models` (`/model`), and `/agents` (`/agent`), symlink-safe `1 MiB`
+  custom command discovery, plus `Ctrl+N`/`P`
   modal navigation, `$` skill completion, `@` fuzzy file completion, and `Ctrl+T`
   transcript / `Ctrl+F` find / `Ctrl+R` history / `/diff` overlays.
 - Updated the static Web SPA (`freedas-web`, gzip-compressed): 15 hash routes
@@ -191,8 +195,8 @@
   consume the `32`-terminal cap, concurrent prompts cap at `8` with per-session
   serialization, waits are event-driven, and terminals clean up process groups
   and sandbox mounts on drop/release.
-- Hardened `freedas-relay` and `freedas-relay-server`: strict `wss://` vs
-  verified-loopback `ws://` URL validation, `15s` connect/handshake timeout,
+- Hardened `freedas-relay` and `freedas-relay-server`: strict no-userinfo
+  `wss://` vs verified-loopback `ws://` URL validation, `15s` connect/handshake timeout,
   `1 MiB` frame cap, abort-on-drop socket tasks, validated `machine-id`,
   fail-closed `relay.json` share state and session config loading, PID-guarded
   `relay stop`, cached `poll_db` queries, run cancel IDs, server-side `seq`

@@ -2838,15 +2838,21 @@ pub async fn run(
         },
         Some(Commands::Upgrade { version }) => {
             let target = version.unwrap_or_else(|| "latest".to_string());
+            let target = validate_upgrade_target(&target)?;
             let base = std::env::var("FREEDAS_RELEASE_BASE")
                 .unwrap_or_else(|_| "https://github.com/vindeckyy/freedas/releases".to_string());
-            let manifest_url = format!("{base}/{target}/download/latest.json");
+            let manifest_url = format!(
+                "{}/{target}/download/latest.json",
+                base.trim_end_matches('/')
+            );
+            validate_upgrade_url(&manifest_url)?;
             println!("checking {manifest_url} …");
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()?;
-            let manifest: serde_json::Value =
-                client.get(&manifest_url).send().await?.json().await?;
+            let client = build_upgrade_client()?;
+            let manifest_resp = client.get(&manifest_url).send().await?.error_for_status()?;
+            let manifest_bytes =
+                read_upgrade_bytes_capped(manifest_resp, MAX_UPGRADE_MANIFEST_BYTES, "manifest")
+                    .await?;
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
             let current = env!("CARGO_PKG_VERSION");
             let latest = manifest
                 .get("version")
@@ -2875,7 +2881,11 @@ pub async fn run(
                 .get("url")
                 .and_then(|u| u.as_str())
                 .unwrap_or_default();
-            let bytes = client.get(download_url).send().await?.bytes().await?;
+            validate_upgrade_url(download_url)?;
+            let bin_resp = client.get(download_url).send().await?.error_for_status()?;
+            let bytes =
+                read_upgrade_bytes_capped(bin_resp, MAX_UPGRADE_ARCHIVE_BYTES, "release archive")
+                    .await?;
             // Require the published checksum before anything touches the
             // installed binary.
             let expected = asset
@@ -2892,9 +2902,16 @@ pub async fn run(
             let tmpdir =
                 std::env::temp_dir().join(format!("freedas-upgrade-{}", ulid::Ulid::new()));
             std::fs::create_dir_all(&tmpdir)?;
+            struct CleanupDir(PathBuf);
+            impl Drop for CleanupDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = CleanupDir(tmpdir.clone());
             let archive = tmpdir.join("freedas.tar.gz");
             std::fs::write(&archive, &bytes)?;
-            tokio::process::Command::new("tar")
+            let extract = tokio::process::Command::new("tar")
                 .args([
                     "-xzf",
                     &archive.to_string_lossy(),
@@ -2903,11 +2920,19 @@ pub async fn run(
                 ])
                 .output()
                 .await?;
+            if !extract.status.success() {
+                let stderr = String::from_utf8_lossy(&extract.stderr);
+                return Err(format!("failed to extract release archive: {stderr}").into());
+            }
             let staged = tmpdir.join("freedas");
-            if !staged.is_file() {
-                return Err("release archive does not contain `freedas`".into());
+            let staged_meta = std::fs::symlink_metadata(&staged).ok();
+            if !staged_meta.is_some_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+                return Err("release archive does not contain regular binary `freedas`".into());
             }
             let current_exe = std::env::current_exe()?;
+            if std::fs::symlink_metadata(&current_exe).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err("refusing to overwrite symlinked executable".into());
+            }
             let parent = current_exe
                 .parent()
                 .ok_or("cannot locate the installed binary")?;
@@ -5667,11 +5692,91 @@ fn server_auth() -> Option<String> {
     None
 }
 
+const MAX_UPGRADE_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_UPGRADE_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_ATTACH_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+fn validate_upgrade_target(target: &str) -> Result<&str, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid release version/tag: {target:?}"));
+    }
+    Ok(trimmed)
+}
+
+fn validate_upgrade_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("invalid upgrade URL".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("invalid upgrade URL: {e}"))?;
+    if !freedas_provider::strict_endpoint_url_ok(trimmed) {
+        return Err(format!("refusing insecure upgrade URL: {trimmed}"));
+    }
+    Ok(parsed)
+}
+
+fn build_upgrade_client() -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url().as_str();
+        let is_https = attempt.url().scheme() == "https";
+        if !is_https || !freedas_provider::strict_endpoint_url_ok(target) {
+            return attempt.error("refusing insecure or cross-scheme upgrade redirect");
+        }
+        if attempt
+            .url()
+            .host_str()
+            .is_some_and(freedas_tools::is_ssrf_host)
+        {
+            return attempt.error("refusing private upgrade redirect host");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .redirect(policy)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+async fn read_upgrade_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("{label} exceeded {max_bytes} byte limit"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label} exceeded {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Client for the local server, carrying the configured credentials.
 /// A configured-but-unencodable credential is a hard error: silently
 /// dropping the header would send the request unauthenticated.
 fn server_client() -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(auth) = server_auth() {
         let value = reqwest::header::HeaderValue::from_str(&auth)
             .map_err(|_| "server credential contains invalid characters".to_string())?;
@@ -5833,6 +5938,9 @@ async fn attach_run_inner(
     }
     let json_mode = opts.format == "json";
     let base = opts.base.trim_end_matches('/').to_string();
+    if !freedas_provider::strict_endpoint_url_ok(&base) {
+        return Err(format!("attach: insecure server url: {}", scrub_url(&base, &base)).into());
+    }
     let client = server_client().map_err(|e| format!("attach: {e}"))?;
     let mut session_id = opts.session;
     if let Some(id) = &session_id {
@@ -5985,6 +6093,9 @@ async fn attach_run_inner(
             }
         };
         buffer.push_str(&String::from_utf8_lossy(&chunk));
+        if buffer.len() > MAX_ATTACH_SSE_BUFFER_BYTES {
+            return Err("attach: SSE frame exceeded 4 MiB buffer limit".into());
+        }
         while let Some(idx) = buffer.find("\n\n") {
             let frame = buffer[..idx].to_string();
             buffer.drain(..=idx + 1);
@@ -6497,6 +6608,73 @@ mod tests {
         assert_eq!(classify_attach_event(&theirs, "ses_1"), AttachEvent::Ignore);
         assert_eq!(classify_attach_event(&lagged, "ses_1"), AttachEvent::Gap);
         assert_eq!(classify_attach_event(&gap, "ses_1"), AttachEvent::Gap);
+    }
+
+    #[tokio::test]
+    async fn upgrade_and_server_client_enforce_url_redirect_and_body_limits() {
+        assert_eq!(validate_upgrade_target("v0.2.0").unwrap(), "v0.2.0");
+        for bad_target in ["", "../v1", "a/b", "v1?x=1", "v1#frag", "v1 two"] {
+            assert!(
+                validate_upgrade_target(bad_target).is_err(),
+                "expected {bad_target:?} rejected"
+            );
+        }
+
+        assert!(validate_upgrade_url("https://github.com/vindeckyy/freedas/releases").is_ok());
+        assert!(validate_upgrade_url("http://127.0.0.1:8080/latest.json").is_ok());
+        for bad_url in [
+            "",
+            "http://example.com/latest.json",
+            "https://user:pass@github.com/latest.json",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_upgrade_url(bad_url).is_err(),
+                "expected {bad_url:?} rejected"
+            );
+        }
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = if i == 0 {
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    } else {
+                        let body = vec![b'z'; 128];
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(&body);
+                        r
+                    };
+                    let _ = sock.write_all(&resp).await;
+                }
+            }
+        });
+
+        // `server_client` must not follow HTTP redirects.
+        let sc = server_client().unwrap();
+        let redirect_resp = sc
+            .get(format!("http://{addr}/redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirect_resp.status(), reqwest::StatusCode::FOUND);
+
+        // `read_upgrade_bytes_capped` must fail closed above cap.
+        let body_resp = sc.get(format!("http://{addr}/big")).send().await.unwrap();
+        let err = read_upgrade_bytes_capped(body_resp, 64, "manifest")
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeded 64 byte limit"), "{err}");
+        srv.abort();
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

@@ -1922,30 +1922,47 @@ fn discover_commands(
     }
     dirs.push(paths.config_dir.join("commands"));
     for dir in dirs {
+        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            continue;
+        }
         if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().map(|x| x == "md").unwrap_or(false) {
-                    let name = p
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    if freedas_skill::is_reserved_name(&name) {
-                        continue;
+            let mut paths: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let ft = e.file_type().ok()?;
+                    if ft.is_symlink() || !ft.is_file() {
+                        return None;
                     }
-                    let text = std::fs::read_to_string(&p).unwrap_or_default();
-                    let (front, body) = freedas_agent::parse_frontmatter(&text)
-                        .unwrap_or((serde_json::json!({}), text.clone()));
-                    out.push(SlashCommand {
-                        name,
-                        description: front["description"].as_str().unwrap_or("").to_string(),
-                        body: Some(body),
-                        agent: front["agent"].as_str().map(|s| s.to_string()),
-                        model: front["model"].as_str().map(|s| s.to_string()),
-                        subtask: front["subtask"].as_bool().unwrap_or(false),
-                        is_skill: false,
-                    });
+                    let p = e.path();
+                    p.extension().is_some_and(|x| x == "md").then_some(p)
+                })
+                .collect();
+            paths.sort();
+            for p in paths {
+                let name = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if name.is_empty() || freedas_skill::is_reserved_name(&name) {
+                    continue;
                 }
+                let Ok(text) = freedas_core::read_capped_utf8(&p, 1024 * 1024, true) else {
+                    continue;
+                };
+                let (front, body) = freedas_agent::parse_frontmatter(&text)
+                    .unwrap_or((serde_json::json!({}), text));
+                out.push(SlashCommand {
+                    name,
+                    description: front["description"].as_str().unwrap_or("").to_string(),
+                    body: Some(body),
+                    agent: front["agent"].as_str().map(|s| s.to_string()),
+                    model: front["model"].as_str().map(|s| s.to_string()),
+                    subtask: front["subtask"].as_bool().unwrap_or(false),
+                    is_skill: false,
+                });
             }
         }
     }
@@ -18014,6 +18031,12 @@ mod keymap_tests {
         let cmd_dir = paths.config_dir.join("commands");
         std::fs::create_dir_all(&cmd_dir).unwrap();
         std::fs::write(cmd_dir.join("ping.md"), "Reply pong.\n").unwrap();
+        #[cfg(unix)]
+        {
+            let secret = paths.project_root.join("outside-secret.md");
+            std::fs::write(&secret, "Secret prompt.\n").unwrap();
+            std::os::unix::fs::symlink(&secret, cmd_dir.join("evil.md")).unwrap();
+        }
 
         let cmds = ensure_commands(
             &mut commands,
@@ -18023,6 +18046,7 @@ mod keymap_tests {
             cfg.trust_project_code,
         );
         assert!(cmds.iter().any(|c| c.name == "ping"));
+        assert!(!cmds.iter().any(|c| c.name == "evil"));
         assert!(commands.is_some());
 
         let _r = ensure_runner(&mut runner, &db, &paths, &cfg, &snapshot);

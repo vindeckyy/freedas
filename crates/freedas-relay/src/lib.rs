@@ -173,18 +173,20 @@ pub async fn connect(url: &str, token: &str, machine_id: &str) -> Result<RelayCo
     connect_scoped(url, token, machine_id, "machine").await
 }
 
-/// Reject cleartext `ws://` to non-loopback hosts. `wss://` is always allowed;
-/// `ws://` is only allowed for loopback hosts used by local tests and dev.
+/// Reject embedded userinfo, malformed authorities, and cleartext `ws://` to
+/// non-loopback hosts. `ws://` is only allowed for literal loopback hosts or
+/// `localhost` used by local tests and dev; remote relays must use `wss://`.
 fn check_url(url: &str) -> Result<(), String> {
-    if freedas_core::starts_with_ascii_ci(url, "wss://") {
-        return Ok(());
-    }
-    if !freedas_core::starts_with_ascii_ci(url, "ws://") {
+    let (is_tls, after) = if freedas_core::starts_with_ascii_ci(url, "wss://") {
+        (true, &url["wss://".len()..])
+    } else if freedas_core::starts_with_ascii_ci(url, "ws://") {
+        (false, &url["ws://".len()..])
+    } else {
         return Err("relay url must start with wss:// or ws://".to_string());
-    }
-    let after = &url["ws://".len()..];
+    };
     let authority = after.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty()
+        || authority.contains('@')
         || authority.contains('\\')
         || authority
             .chars()
@@ -192,8 +194,7 @@ fn check_url(url: &str) -> Result<(), String> {
     {
         return Err("invalid relay url".to_string());
     }
-    let hostport = authority.rsplit('@').next().unwrap_or_default();
-    let (host, port) = if let Some(inner) = hostport.strip_prefix('[') {
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
         let Some((ipv6, rest)) = inner.split_once(']') else {
             return Err("invalid relay url".to_string());
         };
@@ -203,21 +204,27 @@ fn check_url(url: &str) -> Result<(), String> {
                 .strip_prefix(':')
                 .ok_or_else(|| "invalid relay url".to_string())?,
         };
-        if !ipv6
+        let parsed = ipv6
             .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|ip| ip.is_loopback())
-        {
+            .map_err(|_| "invalid relay url".to_string())?;
+        if !is_tls && !parsed.is_loopback() {
             return Err("relay requires wss:// for non-loopback hosts".to_string());
         }
         (ipv6, port)
     } else {
-        if hostport.contains(']') {
+        if authority.contains(']') {
             return Err("invalid relay url".to_string());
         }
-        hostport.split_once(':').unwrap_or((hostport, ""))
+        authority.split_once(':').unwrap_or((authority, ""))
     };
-    if !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) {
+    if host.is_empty() {
         return Err("invalid relay url".to_string());
+    }
+    if !port.is_empty() && port.parse::<u16>().is_err() {
+        return Err("invalid relay url".to_string());
+    }
+    if is_tls {
+        return Ok(());
     }
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
@@ -458,6 +465,14 @@ mod tests {
             "ws://[::1/ws",
             "ws://localhost\\@evil.com/ws",
             "ws://127.0.0.1:abc/ws",
+            "ws://user:pass@127.0.0.1:4098/ws",
+            "ws://[::1]:99999/ws",
+            "wss:///ws",
+            "wss://user:pass@relay.example.com/ws",
+            "wss://relay.example.com\\@evil.com/ws",
+            "wss://relay.example.com\n/ws",
+            "wss://[::1/ws",
+            "wss://:8443/ws",
         ] {
             assert!(check_url(bad).is_err(), "expected {bad} to be rejected");
         }
