@@ -74,6 +74,26 @@ struct PendingPermission {
 type ApprovalAnswers =
     Arc<Mutex<HashMap<String, (std::sync::mpsc::Sender<PermissionReply>, PendingPermission)>>>;
 
+fn push_pending(
+    pending: &std::sync::Mutex<Vec<String>>,
+    notify: &tokio::sync::Notify,
+    line: String,
+) {
+    pending.lock().expect("pending").push(line);
+    notify.notify_one();
+}
+
+fn extend_pending(
+    pending: &std::sync::Mutex<Vec<String>>,
+    notify: &tokio::sync::Notify,
+    lines: Vec<String>,
+) {
+    if !lines.is_empty() {
+        pending.lock().expect("pending").extend(lines);
+        notify.notify_one();
+    }
+}
+
 /// Blocks the runner thread while the ACP client answers `session/request_permission`.
 #[derive(Debug)]
 struct AcpApprover {
@@ -81,6 +101,7 @@ struct AcpApprover {
     next_perm: Arc<AtomicU64>,
     answers: ApprovalAnswers,
     pending: Arc<std::sync::Mutex<Vec<String>>>,
+    pending_notify: Arc<tokio::sync::Notify>,
 }
 
 impl PermissionApprover for AcpApprover {
@@ -101,15 +122,11 @@ impl PermissionApprover for AcpApprover {
                 },
             ),
         );
-        self.pending
-            .lock()
-            .expect("pending")
-            .push(permission_request(
-                &permission_id,
-                &self.session_id,
-                action,
-                resource,
-            ));
+        push_pending(
+            &self.pending,
+            &self.pending_notify,
+            permission_request(&permission_id, &self.session_id, action, resource),
+        );
         match rx.recv_timeout(PERMISSION_TIMEOUT) {
             Ok(reply) => reply,
             Err(_) => {
@@ -120,31 +137,44 @@ impl PermissionApprover for AcpApprover {
     }
 }
 
+#[derive(Clone)]
+enum TerminalExit {
+    Status(std::process::ExitStatus),
+    Error(String),
+}
+
 struct Terminal {
     session_id: String,
     /// Creation order; used to evict the oldest finished terminal.
     seq: u64,
-    child: Arc<Mutex<tokio::process::Child>>,
     output: Arc<Mutex<Vec<u8>>>,
     readers: Vec<tokio::task::JoinHandle<()>>,
-    /// Set once the process has exited. `None` while it still runs.
-    exit: Arc<Mutex<Option<std::process::ExitStatus>>>,
+    /// Broadcast once `child.wait()` finishes; never misses a wakeup.
+    exit_rx: tokio::sync::watch::Receiver<Option<TerminalExit>>,
+    kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    waiter: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.waiter.abort();
+        for reader in &self.readers {
+            reader.abort();
+        }
+    }
 }
 
 impl Terminal {
-    /// Exit status of the process, learning it from the child when the
-    /// process is over but nobody waited for it yet. `try_wait` is
-    /// idempotent, so asking here never steals the status from a waiter.
+    /// Exit status of the process once `child.wait()` has completed.
     fn exit_status(&self) -> Option<std::process::ExitStatus> {
-        if let Some(status) = *self.exit.lock().expect("exit") {
-            return Some(status);
+        match self.exit_rx.borrow().as_ref()? {
+            TerminalExit::Status(status) => Some(*status),
+            TerminalExit::Error(_) => None,
         }
-        let status = {
-            let mut child = self.child.lock().expect("child");
-            child.try_wait().ok().flatten()
-        }?;
-        *self.exit.lock().expect("exit") = Some(status);
-        Some(status)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.exit_rx.borrow().is_some()
     }
 }
 
@@ -175,6 +205,7 @@ pub struct AcpServer {
     next_session: u64,
     cancels: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
     pending: Arc<std::sync::Mutex<Vec<String>>>,
+    pending_notify: Arc<tokio::sync::Notify>,
     /// Permission requests awaiting a client answer, keyed by request ID.
     permissions: HashMap<String, PendingPermission>,
     /// Requests raised inside a spawned prompt task, adopted on the next line.
@@ -201,6 +232,7 @@ impl AcpServer {
             next_session: 0,
             cancels: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_notify: Arc::new(tokio::sync::Notify::new()),
             permissions: HashMap::new(),
             raised: Arc::new(Mutex::new(Vec::new())),
             answers: Arc::new(Mutex::new(HashMap::new())),
@@ -271,8 +303,8 @@ impl AcpServer {
             "fs/write_text_file" => self.write_text_file(id, &params),
             "terminal/create" => self.terminal_create(id, &params),
             "terminal/output" => self.terminal_output(id, &params),
-            "terminal/wait_for_exit" => self.terminal_wait(id, &params).await,
-            "terminal/kill" => self.terminal_kill(id, &params).await,
+            "terminal/wait_for_exit" => self.terminal_wait(id, &params),
+            "terminal/kill" => self.terminal_kill(id, &params),
             "terminal/release" => self.terminal_release(id, &params),
             _ => vec![rpc_error(id, -32601, format!("method not found: {method}"))],
         }
@@ -539,6 +571,7 @@ impl AcpServer {
         let cancels = self.cancels.clone();
         let db = self.db.clone();
         let pending = self.pending.clone();
+        let pending_notify = self.pending_notify.clone();
         let raised = self.raised.clone();
         let answers = self.answers.clone();
         let rules = session.rules.clone();
@@ -559,11 +592,11 @@ impl AcpServer {
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    pending.lock().expect("pending").push(rpc_error(
-                        response_id,
-                        -32603,
-                        error.to_string(),
-                    ));
+                    push_pending(
+                        &pending,
+                        &pending_notify,
+                        rpc_error(response_id, -32603, error.to_string()),
+                    );
                     return;
                 }
             };
@@ -578,6 +611,7 @@ impl AcpServer {
                 next_perm: next_perm.clone(),
                 answers,
                 pending: pending.clone(),
+                pending_notify: pending_notify.clone(),
             });
             let opts = RunOpts {
                 project_root: session.cwd.clone(),
@@ -639,7 +673,7 @@ impl AcpServer {
                     vec![rpc_error(response_id.clone(), -32000, error.to_string())]
                 }
             };
-            pending.lock().expect("pending").extend(lines);
+            extend_pending(&pending, &pending_notify, lines);
         });
         Vec::new()
     }
@@ -939,6 +973,8 @@ impl AcpServer {
                 cmd
             }
         };
+        #[cfg(unix)]
+        spawn_cmd.process_group(0);
         let mut child = match spawn_cmd
             .current_dir(&session.cwd)
             .stdin(std::process::Stdio::null())
@@ -959,32 +995,86 @@ impl AcpServer {
         }
         self.next_terminal += 1;
         let terminal_id = format!("term_{}", self.next_terminal);
+        let (exit_tx, exit_rx) = tokio::sync::watch::channel(None);
+        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let waiter = tokio::spawn(async move {
+            tokio::pin!(kill_rx);
+            let mut killed = false;
+            let res = loop {
+                tokio::select! {
+                    status = child.wait() => break match status {
+                        Ok(s) => TerminalExit::Status(s),
+                        Err(e) => TerminalExit::Error(e.to_string()),
+                    },
+                    _ = &mut kill_rx, if !killed => {
+                        killed = true;
+                        kill_group(child.id());
+                        let _ = child.start_kill();
+                    }
+                }
+            };
+            let _ = exit_tx.send(Some(res));
+        });
         self.terminals.insert(
             terminal_id.clone(),
             Terminal {
                 session_id: session_id.clone(),
                 seq: self.next_terminal,
-                child: Arc::new(Mutex::new(child)),
                 output,
                 readers,
-                exit: Arc::new(Mutex::new(None)),
+                exit_rx,
+                kill_tx: Some(kill_tx),
+                waiter,
             },
         );
         vec![response(id, json!({ "terminalId": terminal_id }))]
     }
 
-    fn terminal_output(&mut self, id: Value, params: &Value) -> Vec<String> {
+    fn parse_terminal_ids<'a>(
+        id: &Value,
+        params: &'a Value,
+    ) -> Result<(&'a str, &'a str), Vec<String>> {
         let Some(terminal_id) = params.get("terminalId").and_then(Value::as_str) else {
-            return vec![rpc_error(id, -32602, "missing terminalId".into())];
+            return Err(vec![rpc_error(
+                id.clone(),
+                -32602,
+                "missing terminalId".into(),
+            )]);
         };
         let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
-            return vec![rpc_error(id, -32602, "missing sessionId".into())];
+            return Err(vec![rpc_error(
+                id.clone(),
+                -32602,
+                "missing sessionId".into(),
+            )]);
         };
-        let Some(terminal) = self.terminals.get(terminal_id) else {
-            return vec![rpc_error(id, -32602, "unknown terminal".into())];
-        };
-        if terminal.session_id != session_id {
-            return vec![rpc_error(id, -32602, "unknown terminal".into())];
+        Ok((terminal_id, session_id))
+    }
+
+    fn lookup_terminal(&self, id: &Value, params: &Value) -> Result<&Terminal, Vec<String>> {
+        let (terminal_id, session_id) = Self::parse_terminal_ids(id, params)?;
+        self.terminals
+            .get(terminal_id)
+            .filter(|terminal| terminal.session_id == session_id)
+            .ok_or_else(|| vec![rpc_error(id.clone(), -32602, "unknown terminal".into())])
+    }
+
+    fn lookup_terminal_mut(
+        &mut self,
+        id: &Value,
+        params: &Value,
+    ) -> Result<&mut Terminal, Vec<String>> {
+        let (terminal_id, session_id) = Self::parse_terminal_ids(id, params)?;
+        self.terminals
+            .get_mut(terminal_id)
+            .filter(|terminal| terminal.session_id == session_id)
+            .ok_or_else(|| vec![rpc_error(id.clone(), -32602, "unknown terminal".into())])
+    }
+
+    fn terminal_output(&mut self, id: Value, params: &Value) -> Vec<String> {
+        let terminal = match self.lookup_terminal(&id, params) {
+            Ok(terminal) => terminal,
+            Err(err) => return err,
         };
         let bytes = terminal.output.lock().expect("output").clone();
         vec![response(
@@ -997,86 +1087,64 @@ impl AcpServer {
         )]
     }
 
-    async fn terminal_wait(&mut self, id: Value, params: &Value) -> Vec<String> {
-        let Some(terminal_id) = params.get("terminalId").and_then(Value::as_str) else {
-            return vec![rpc_error(id, -32602, "missing terminalId".into())];
+    fn terminal_wait(&mut self, id: Value, params: &Value) -> Vec<String> {
+        let terminal = match self.lookup_terminal_mut(&id, params) {
+            Ok(terminal) => terminal,
+            Err(err) => return err,
         };
-        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
-            return vec![rpc_error(id, -32602, "missing sessionId".into())];
-        };
-        let Some(terminal) = self.terminals.get_mut(terminal_id) else {
-            return vec![rpc_error(id, -32602, "unknown terminal".into())];
-        };
-        if terminal.session_id != session_id {
-            return vec![rpc_error(id, -32602, "unknown terminal".into())];
-        };
-        // Poll off the stdio loop so other requests stay responsive.
-        let child = terminal.child.clone();
-        let exit = terminal.exit.clone();
+        let mut exit_rx = terminal.exit_rx.clone();
         let readers = std::mem::take(&mut terminal.readers);
         let pending = self.pending.clone();
+        let pending_notify = self.pending_notify.clone();
         let rid = id.clone();
         tokio::spawn(async move {
-            let status = loop {
-                // The exit may already be known: another terminal was created
-                // since, and the cap reaper noticed the process was over.
-                if let Some(status) = *exit.lock().expect("exit") {
-                    break Ok(status);
-                }
-                let status = {
-                    let mut child = child.lock().expect("child");
-                    child.try_wait()
-                };
-                match status {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-                    Err(error) => break Err(error),
-                }
-            };
-            for reader in readers {
-                let _ = reader.await;
-            }
+            let status = exit_rx
+                .wait_for(|v| v.is_some())
+                .await
+                .map_err(|_| "terminal released".to_string())
+                .and_then(|v| match v.as_ref().expect("exit present") {
+                    TerminalExit::Status(s) => Ok(*s),
+                    TerminalExit::Error(e) => Err(e.clone()),
+                });
             let line = match status {
                 Ok(status) => {
-                    *exit.lock().expect("exit") = Some(status);
+                    for reader in readers {
+                        let _ = reader.await;
+                    }
                     response(
                         rid,
                         json!({ "exitCode": status.code(), "signal": Value::Null }),
                     )
                 }
-                Err(error) => rpc_error(rid, -32000, error.to_string()),
+                Err(error) => {
+                    for reader in readers {
+                        reader.abort();
+                    }
+                    rpc_error(rid, -32000, error)
+                }
             };
-            pending.lock().expect("pending").push(line);
+            push_pending(&pending, &pending_notify, line);
         });
         Vec::new()
     }
 
-    async fn terminal_kill(&mut self, id: Value, params: &Value) -> Vec<String> {
-        let Some(terminal_id) = params.get("terminalId").and_then(Value::as_str) else {
-            return vec![rpc_error(id, -32602, "missing terminalId".into())];
+    fn terminal_kill(&mut self, id: Value, params: &Value) -> Vec<String> {
+        let terminal = match self.lookup_terminal_mut(&id, params) {
+            Ok(terminal) => terminal,
+            Err(err) => return err,
         };
-        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
-            return vec![rpc_error(id, -32602, "missing sessionId".into())];
-        };
-        let Some(terminal) = self.terminals.get_mut(terminal_id) else {
-            return vec![rpc_error(id, -32602, "unknown terminal".into())];
-        };
-        if terminal.session_id != session_id {
-            return vec![rpc_error(id, -32602, "unknown terminal".into())];
-        };
-        let running = terminal.exit_status().is_none();
-        if running && let Ok(mut child) = terminal.child.lock() {
-            let _ = child.start_kill();
+        if !terminal.is_finished()
+            && let Some(tx) = terminal.kill_tx.take()
+        {
+            let _ = tx.send(());
         }
         vec![response(id, json!({}))]
     }
 
     fn terminal_release(&mut self, id: Value, params: &Value) -> Vec<String> {
-        let Some(terminal_id) = params.get("terminalId").and_then(Value::as_str) else {
-            return vec![rpc_error(id, -32602, "missing terminalId".into())];
-        };
-        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
-            return vec![rpc_error(id, -32602, "missing sessionId".into())];
+        let (terminal_id, session_id) = match Self::parse_terminal_ids(&id, params) {
+            Ok(pair) => pair,
+            Err(err) => return err,
         };
         let owned = self
             .terminals
@@ -1094,7 +1162,7 @@ impl AcpServer {
     fn live_terminals(&self) -> usize {
         self.terminals
             .values()
-            .filter(|terminal| terminal.exit_status().is_none())
+            .filter(|terminal| !terminal.is_finished())
             .count()
     }
 
@@ -1106,11 +1174,8 @@ impl AcpServer {
         let mut finished: Vec<(u64, String)> = self
             .terminals
             .iter()
-            .filter_map(|(id, terminal)| {
-                terminal
-                    .exit_status()
-                    .map(|_| (terminal.seq, id.to_string()))
-            })
+            .filter(|(_, terminal)| terminal.is_finished())
+            .map(|(id, terminal)| (terminal.seq, id.to_string()))
             .collect();
         if finished.len() <= MAX_TERMINALS {
             return;
@@ -1118,13 +1183,25 @@ impl AcpServer {
         finished.sort_by_key(|(seq, _)| *seq);
         let excess = finished.len() - MAX_TERMINALS;
         for (_, id) in finished.into_iter().take(excess) {
-            if let Some(terminal) = self.terminals.remove(&id) {
-                for reader in terminal.readers {
-                    reader.abort();
-                }
-            }
+            self.terminals.remove(&id);
         }
     }
+}
+
+/// Kill the entire process group so shells do not leave grandchild processes
+/// alive holding stdout/stderr pipes open after `terminal/kill`.
+fn kill_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        unsafe { killpg(pid as i32, 9) };
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn killpg(pgrp: i32, sig: i32) -> i32;
 }
 
 /// Drain a child pipe into the shared buffer, capped at [`OUTPUT_CAP`].
@@ -1490,7 +1567,6 @@ pub async fn run_stdio() -> io::Result<()> {
             }
         }
     });
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
     loop {
         tokio::select! {
             incoming = rx.recv() => match incoming {
@@ -1502,9 +1578,9 @@ pub async fn run_stdio() -> io::Result<()> {
                 }
                 None => break,
             },
-            _ = tick.tick() => {}
+            _ = server.pending_notify.notified() => {}
         }
-        // Drain completed prompt output.
+        // Drain pending responses and updates.
         let drained = std::mem::take(&mut *server.pending.lock().expect("pending"));
         for message in drained {
             writeln!(stdout, "{message}")?;
@@ -1656,26 +1732,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Poll the pending queue until a response with `id` shows up, then drain it.
+    /// Wait on `pending_notify` until a response with `id` shows up, then drain it.
     async fn wait_for_response(server: &mut AcpServer, id: i64) -> Vec<Value> {
-        for _ in 0..200 {
-            let pending: Vec<Value> = {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let notified = server.pending_notify.notified();
+            let found = {
                 let queued = server.pending.lock().expect("pending");
-                queued
-                    .iter()
-                    .map(|line| serde_json::from_str::<Value>(line).unwrap_or_default())
-                    .collect()
+                queued.iter().any(|line| {
+                    serde_json::from_str::<Value>(line)
+                        .map(|v| v["id"] == id)
+                        .unwrap_or(false)
+                })
             };
-            if pending.iter().any(|value| value["id"] == id) {
+            if found {
                 let drained = std::mem::take(&mut *server.pending.lock().expect("pending"));
                 return drained
                     .iter()
                     .map(|line| serde_json::from_str::<Value>(line).unwrap_or_default())
                     .collect();
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                panic!("no response with id {id}");
+            }
         }
-        panic!("no response with id {id}");
     }
 
     async fn session_in(server: &mut AcpServer, cwd: &std::path::Path) -> String {
@@ -1814,6 +1894,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn terminal_kill_and_release_unblock_waiter() {
+        let dir = std::env::temp_dir().join(format!("freedas-acp-kill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut server = server();
+        let session_id = session_in(&mut server, &dir).await;
+
+        let out = call(
+            &mut server,
+            "terminal/create",
+            json!({ "sessionId": session_id, "command": "sleep 2" }),
+        )
+        .await;
+        let term_killed = out[0]["result"]["terminalId"].as_str().unwrap().to_string();
+        call(
+            &mut server,
+            "terminal/wait_for_exit",
+            json!({ "sessionId": session_id, "terminalId": term_killed }),
+        )
+        .await;
+        call(
+            &mut server,
+            "terminal/kill",
+            json!({ "sessionId": session_id, "terminalId": term_killed }),
+        )
+        .await;
+        let pending = wait_for_response(&mut server, 1).await;
+        let killed_resp = pending.iter().find(|v| v["id"] == 1).expect("kill exit");
+        assert!(killed_resp.get("result").is_some(), "{killed_resp:?}");
+
+        let out = call(
+            &mut server,
+            "terminal/create",
+            json!({ "sessionId": session_id, "command": "sleep 2" }),
+        )
+        .await;
+        let term_released = out[0]["result"]["terminalId"].as_str().unwrap().to_string();
+        call(
+            &mut server,
+            "terminal/wait_for_exit",
+            json!({ "sessionId": session_id, "terminalId": term_released }),
+        )
+        .await;
+        call(
+            &mut server,
+            "terminal/release",
+            json!({ "sessionId": session_id, "terminalId": term_released }),
+        )
+        .await;
+        let pending = wait_for_response(&mut server, 1).await;
+        let rel_resp = pending.iter().find(|v| v["id"] == 1).expect("release err");
+        assert!(rel_resp.get("error").is_some(), "{rel_resp:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A terminal whose process is over holds no resources: it must not eat a
     /// slot, or a client that never releases its terminals wedges the server.
     #[tokio::test]
@@ -1874,7 +2009,7 @@ mod tests {
         let out = call(
             &mut server,
             "terminal/create",
-            json!({ "sessionId": session_id, "command": "sleep 30" }),
+            json!({ "sessionId": session_id, "command": "sleep 2" }),
         )
         .await;
         let message = out[0]["error"]["message"].as_str().unwrap_or_default();
@@ -2067,21 +2202,24 @@ mod tests {
     async fn approver_waits_for_the_client_answer() {
         let answers: ApprovalAnswers = Arc::new(Mutex::new(HashMap::new()));
         let pending = Arc::new(Mutex::new(Vec::new()));
+        let pending_notify = Arc::new(tokio::sync::Notify::new());
         let approver = AcpApprover {
             session_id: "ses_1".into(),
             next_perm: Arc::new(AtomicU64::new(0)),
             answers: answers.clone(),
             pending: pending.clone(),
+            pending_notify: pending_notify.clone(),
         };
         let handle = std::thread::spawn(move || approver.ask("bash", "git push"));
         let mut permission_id = None;
         for _ in 0..100 {
+            let notified = pending_notify.notified();
             if let Some(line) = pending.lock().unwrap().first() {
                 let frame: Value = serde_json::from_str(line).unwrap();
                 permission_id = frame["id"].as_str().map(str::to_owned);
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), notified).await;
         }
         let permission_id = permission_id.expect("permission request emitted");
         let (answer, _meta) = answers.lock().unwrap().remove(&permission_id).unwrap();

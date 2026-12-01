@@ -315,56 +315,50 @@ impl Conn {
     /// malformed frame, or an oversize one (which means the server is
     /// unusable). Sizes are enforced before any allocation.
     async fn read(&mut self) -> Option<Value> {
-        let mut len = None;
-        let mut header_bytes = 0usize;
+        read_frame(&mut self.reader).await
+    }
+}
+
+async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option<Value> {
+    let mut len = None;
+    let mut header_bytes = 0usize;
+    loop {
+        let mut line_bytes = Vec::new();
         loop {
-            // Read one byte at a time: `read_line` would grow the buffer with
-            // the whole line before the cap could stop it, and a server that
-            // never sends a newline would allocate without bound.
-            let mut byte = [0u8; 1];
-            let n = self.reader.read(&mut byte).await.ok()?;
-            if n == 0 {
+            let buf = tokio::io::AsyncBufReadExt::fill_buf(reader).await.ok()?;
+            if buf.is_empty() {
                 return None;
             }
-            header_bytes += n;
+            let nl_pos = buf.iter().position(|&b| b == b'\n');
+            let take = nl_pos.map(|p| p + 1).unwrap_or(buf.len());
+            header_bytes = header_bytes.checked_add(take)?;
             if header_bytes > MAX_HEADER_BYTES {
                 return None;
             }
-            let mut line = String::new();
-            if byte[0] != b'\n' {
-                line.push(byte[0] as char);
-                loop {
-                    let mut byte = [0u8; 1];
-                    let n = self.reader.read(&mut byte).await.ok()?;
-                    if n == 0 {
-                        break;
-                    }
-                    header_bytes += n;
-                    if header_bytes > MAX_HEADER_BYTES {
-                        return None;
-                    }
-                    if byte[0] == b'\n' {
-                        break;
-                    }
-                    line.push(byte[0] as char);
-                }
-            }
-            let line = line.trim_end();
-            if line.is_empty() {
+            line_bytes.extend_from_slice(&buf[..take]);
+            tokio::io::AsyncBufReadExt::consume(reader, take);
+            if nl_pos.is_some() {
                 break;
             }
-            if let Some(v) = line.strip_prefix("Content-Length:") {
-                len = v.trim().parse::<usize>().ok();
-            }
         }
-        let len = len?;
-        if len > MAX_FRAME_BYTES {
-            return None;
+        let line = String::from_utf8_lossy(&line_bytes);
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
         }
-        let mut body = vec![0u8; len];
-        self.reader.read_exact(&mut body).await.ok()?;
-        serde_json::from_slice(&body).ok()
+        if let Some((key, val)) = line.split_once(':')
+            && key.trim().eq_ignore_ascii_case("content-length")
+        {
+            len = val.trim().parse::<usize>().ok();
+        }
     }
+    let len = len?;
+    if len > MAX_FRAME_BYTES {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).await.ok()?;
+    serde_json::from_slice(&body).ok()
 }
 
 async fn handshake(conn: &mut Conn, root: &Path, file: &Path, text: &str) -> Result<(), String> {
@@ -598,6 +592,19 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("not found"), "got {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_frame_accepts_case_insensitive_header_and_rejects_oversized_header() {
+        let payload =
+            b"content-length: 17\r\nContent-Type: application/json\r\n\r\n{\"jsonrpc\":\"2.0\"}";
+        let mut reader = BufReader::new(&payload[..]);
+        let parsed = read_frame(&mut reader).await.expect("valid frame");
+        assert_eq!(parsed["jsonrpc"], "2.0");
+
+        let huge_header = format!("X-Pad: {}\r\n\r\n", "a".repeat(MAX_HEADER_BYTES));
+        let mut reader = BufReader::new(huge_header.as_bytes());
+        assert!(read_frame(&mut reader).await.is_none());
     }
 
     #[test]
