@@ -674,41 +674,51 @@ pub(crate) async fn atomic_write(abs: &Path, bytes: &[u8], ctx: &ToolContext) ->
     result
 }
 
-/// All byte offsets of `needle` in `hay`.
+/// All non-overlapping byte offsets of `needle` in `hay`.
 fn find_occurrences(hay: &[u8], needle: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
     if needle.is_empty() || needle.len() > hay.len() {
         return out;
     }
+    let first = needle[0];
+    let nlen = needle.len();
+    let max_start = hay.len() - nlen;
     let mut i = 0;
-    while i + needle.len() <= hay.len() {
-        if &hay[i..i + needle.len()] == needle {
-            out.push(i);
-            i += needle.len();
+    while i <= max_start {
+        let Some(rel) = hay[i..=max_start].iter().position(|&b| b == first) else {
+            break;
+        };
+        let pos = i + rel;
+        if nlen == 1 || &hay[pos..pos + nlen] == needle {
+            out.push(pos);
+            i = pos + nlen;
         } else {
-            i += 1;
+            i = pos + 1;
         }
     }
     out
 }
 
-/// Replace `old` with `new` in raw bytes; `all` or the first occurrence only.
-fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], all: bool) -> Vec<u8> {
-    let hits = find_occurrences(hay, old);
-    let hits = if all {
-        hits
-    } else {
-        hits.into_iter().take(1).collect()
-    };
-    let mut out = Vec::with_capacity(hay.len());
+/// Replace `old_len`-byte spans at `hits` with `new`; all or first hit only.
+fn replace_at(hay: &[u8], hits: &[usize], old_len: usize, new: &[u8], all: bool) -> Vec<u8> {
+    let used = if all { hits.len() } else { hits.len().min(1) };
+    let extra = (used * new.len()).saturating_sub(used * old_len);
+    let mut out = Vec::with_capacity(hay.len() + extra);
     let mut last = 0;
-    for at in hits {
+    for &at in &hits[..used] {
         out.extend_from_slice(&hay[last..at]);
         out.extend_from_slice(new);
-        last = at + old.len();
+        last = at + old_len;
     }
     out.extend_from_slice(&hay[last..]);
     out
+}
+
+/// Replace `old` with `new` in raw bytes; `all` or the first occurrence only.
+#[cfg_attr(not(test), allow(dead_code))]
+fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], all: bool) -> Vec<u8> {
+    let hits = find_occurrences(hay, old);
+    replace_at(hay, &hits, old.len(), new, all)
 }
 
 pub fn resolve_path(ctx: &ToolContext, input: &str) -> Result<PathBuf> {
@@ -1284,11 +1294,18 @@ impl ReadPrefetch {
     }
 }
 
-fn format_line(line_num: usize, line: &str, line_numbers: bool) -> String {
+#[inline]
+fn decimal_digits(n: usize) -> usize {
+    if n == 0 { 1 } else { (n.ilog10() as usize) + 1 }
+}
+
+#[inline]
+fn push_formatted_line(out: &mut String, line_num: usize, line: &str, line_numbers: bool) {
+    use std::fmt::Write as _;
     if line_numbers {
-        format!("{line_num}: {line}")
+        let _ = write!(out, "{line_num}: {line}");
     } else {
-        line.to_string()
+        out.push_str(line);
     }
 }
 
@@ -1362,8 +1379,8 @@ async fn read_line_window_streaming(
 
     let mut raw_line = Vec::with_capacity(256);
     let mut line_idx = 0usize;
-    let mut selected: Vec<String> = Vec::new();
-    let mut selected_bytes = 0usize;
+    let mut lines_returned = 0usize;
+    let mut text = String::new();
     let mut has_more = false;
     let mut hit_byte_cap = false;
     loop {
@@ -1379,26 +1396,33 @@ async fn read_line_window_streaming(
             }
         }
         if line_idx >= start {
-            if selected.len() >= effective_limit {
+            if lines_returned >= effective_limit {
                 has_more = true;
                 break;
             }
             let line = String::from_utf8_lossy(&raw_line);
-            let formatted = format_line(line_idx + 1, &line, line_numbers);
-            let sep = usize::from(!selected.is_empty());
-            if !selected.is_empty() && selected_bytes + sep + formatted.len() > cap {
+            let line_num = line_idx + 1;
+            let formatted_len = line.len()
+                + if line_numbers {
+                    decimal_digits(line_num) + 2
+                } else {
+                    0
+                };
+            let sep = usize::from(lines_returned > 0);
+            if lines_returned > 0 && text.len() + sep + formatted_len > cap {
                 hit_byte_cap = true;
                 has_more = true;
                 break;
             }
-            selected_bytes += sep + formatted.len();
-            selected.push(formatted);
+            if lines_returned > 0 {
+                text.push('\n');
+            }
+            push_formatted_line(&mut text, line_num, &line, line_numbers);
+            lines_returned += 1;
         }
         line_idx += 1;
     }
 
-    let lines_returned = selected.len();
-    let mut text = selected.join("\n");
     let mut truncated_lines = false;
     if (limit.is_none() && has_more) || hit_byte_cap {
         truncated_lines = true;
@@ -1548,20 +1572,20 @@ impl Tool for Read {
             });
         }
         let raw_text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<&str> = raw_text.lines().collect();
-        let total_lines = lines.len();
+        let mut total_lines = 0usize;
+        let mut shown = 0usize;
+        let mut text = String::with_capacity(bytes.len().min(CAP as usize));
+        for line in raw_text.lines() {
+            total_lines += 1;
+            if shown < DEFAULT_LINE_LIMIT {
+                if shown > 0 {
+                    text.push('\n');
+                }
+                push_formatted_line(&mut text, total_lines, line, line_numbers);
+                shown += 1;
+            }
+        }
         let mut truncated_lines = false;
-        let shown = total_lines.min(DEFAULT_LINE_LIMIT);
-        let mut text = if line_numbers {
-            lines[..shown]
-                .iter()
-                .enumerate()
-                .map(|(i, l)| format_line(i + 1, l, true))
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            lines[..shown].join("\n")
-        };
         if total_lines > DEFAULT_LINE_LIMIT {
             truncated_lines = true;
             text.push_str(&format!(
@@ -1688,9 +1712,11 @@ impl Tool for Edit {
         }
         let hits = find_occurrences(&bytes, old.as_bytes());
         if hits.is_empty() {
-            return Err(FreedasError::Tool(format!(
-                "edit: pattern not found in {path}"
-            )));
+            return Err(FreedasError::Tool(if old.is_empty() {
+                "edit: old pattern must not be empty".into()
+            } else {
+                format!("edit: pattern not found in {path}")
+            }));
         }
         if hits.len() > 1 && !replace_all {
             return Err(FreedasError::Tool(format!(
@@ -1698,7 +1724,7 @@ impl Tool for Edit {
                 hits.len()
             )));
         }
-        let updated = replace_bytes(&bytes, old.as_bytes(), new.as_bytes(), replace_all);
+        let updated = replace_at(&bytes, &hits, old.len(), new.as_bytes(), replace_all);
         atomic_write(&abs, &updated, ctx).await?;
         record_hash(ctx, &abs, hash_bytes(&updated));
         let old_text = String::from_utf8_lossy(&bytes);
@@ -3204,6 +3230,30 @@ fn escape_path(path: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+fn read_grep_file(file: &mut std::fs::File, bytes: &mut Vec<u8>) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    const MAX_GREP_FILE_BYTES: u64 = 1024 * 1024;
+    const BINARY_SNIFF_BYTES: usize = 8192;
+
+    if file.metadata().map(|m| m.len()).unwrap_or(0) > MAX_GREP_FILE_BYTES {
+        return Ok(false);
+    }
+    bytes.clear();
+    let head = file
+        .by_ref()
+        .take(BINARY_SNIFF_BYTES as u64)
+        .read_to_end(bytes)?;
+    if bytes[..head].contains(&0) {
+        return Ok(false);
+    }
+    if head < BINARY_SNIFF_BYTES {
+        return Ok(true);
+    }
+    let rem = (MAX_GREP_FILE_BYTES as usize) - head + 1;
+    file.by_ref().take(rem as u64).read_to_end(bytes)?;
+    Ok(bytes.len() <= MAX_GREP_FILE_BYTES as usize)
+}
+
 pub struct Grep;
 #[async_trait]
 impl Tool for Grep {
@@ -3236,6 +3286,11 @@ impl Tool for Grep {
             .ok_or_else(|| FreedasError::Tool("pattern required".into()))?;
         let re =
             regex::Regex::new(pattern).map_err(|e| FreedasError::Tool(format!("regex: {e}")))?;
+        let has_line_anchor = pattern.contains('^')
+            || pattern.contains('$')
+            || pattern.contains("\\A")
+            || pattern.contains("\\z")
+            || pattern.contains("\\Z");
         let glob_filter = match input
             .get("glob")
             .and_then(|v| v.as_str())
@@ -3275,7 +3330,6 @@ impl Tool for Grep {
         let ctx_bg = ctx.clone();
         let (content, count, truncated) = tokio::task::spawn_blocking(move || {
             use std::fmt::Write as _;
-            use std::io::Read as _;
 
             let perm = WalkPermGuard::new(&ctx_bg);
             let mut out = String::new();
@@ -3311,39 +3365,30 @@ impl Tool for Grep {
                     if !perm.allows(&rel, &canon) {
                         continue;
                     }
-                    // Size cap before reading: skip huge files instead of loading
-                    // them fully; `read` streams slices on demand.
+                    // Size cap and 8KB binary sniff before reading up to 1MiB.
                     let Ok(mut file) = std::fs::File::open(&canon) else {
                         continue;
                     };
-                    if file.metadata().map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
+                    if !read_grep_file(&mut file, &mut bytes).unwrap_or(false) {
                         continue;
                     }
-                    bytes.clear();
-                    if file.read_to_end(&mut bytes).is_ok() {
-                        if bytes.iter().take(8192).any(|&b| b == 0) {
-                            continue;
-                        }
-                        let text = String::from_utf8_lossy(&bytes);
-                        let mut escaped_rel: Option<std::borrow::Cow<'_, str>> = None;
-                        for (i, line) in text.lines().enumerate() {
-                            if re.is_match(line) {
-                                let rel_esc = escaped_rel.get_or_insert_with(|| escape_path(&rel));
-                                if count > 0 {
-                                    out.push('\n');
-                                }
-                                let _ = write!(
-                                    &mut out,
-                                    "{}:{}: {}",
-                                    rel_esc,
-                                    i + 1,
-                                    cap_grep_line(line)
-                                );
-                                count += 1;
-                                if count >= MAX_WALK_MATCHES {
-                                    truncated = true;
-                                    break;
-                                }
+                    let text = String::from_utf8_lossy(&bytes);
+                    if !has_line_anchor && !re.is_match(&text) {
+                        continue;
+                    }
+                    let mut escaped_rel: Option<std::borrow::Cow<'_, str>> = None;
+                    for (i, line) in text.lines().enumerate() {
+                        if re.is_match(line) {
+                            let rel_esc = escaped_rel.get_or_insert_with(|| escape_path(&rel));
+                            if count > 0 {
+                                out.push('\n');
+                            }
+                            let _ =
+                                write!(&mut out, "{}:{}: {}", rel_esc, i + 1, cap_grep_line(line));
+                            count += 1;
+                            if count >= MAX_WALK_MATCHES {
+                                truncated = true;
+                                break;
                             }
                         }
                     }
@@ -6941,5 +6986,58 @@ EOF\n";
             grep_out.content
         );
         assert!(!grep_out.content.contains(".env"), "{}", grep_out.content);
+    }
+
+    #[tokio::test]
+    async fn edit_empty_old_and_grep_binary_and_anchored_paths() {
+        assert_eq!(find_occurrences(b"aaa", b"aa"), vec![0]);
+        assert_eq!(find_occurrences(b"abababa", b"aba"), vec![0, 4]);
+        assert_eq!(find_occurrences(b"abc", b"z"), Vec::<usize>::new());
+        assert_eq!(
+            replace_bytes(b"a-a-a", b"a", b"long", true),
+            b"long-long-long"
+        );
+        assert_eq!(replace_bytes(b"a-a-a", b"a", b"long", false), b"long-a-a");
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("edit.txt");
+        std::fs::write(&target, "alpha\nbeta\n").unwrap();
+        let mut c = ctx(dir.path());
+        c.auto = true;
+
+        let err = Edit
+            .execute(
+                &serde_json::json!({"path": "edit.txt", "old": "", "new": "x"}),
+                &c,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("must not be empty"), "{err}");
+
+        // Binary file with NUL header and matching payload past 8KiB is skipped cleanly.
+        let mut bin = vec![0x00u8; 64 * 1024];
+        bin.extend_from_slice(b"\nneedle_in_binary\n");
+        std::fs::write(dir.path().join("blob.bin"), &bin).unwrap();
+        std::fs::write(
+            dir.path().join("notes.txt"),
+            "intro\nstart_here = true\nend\n",
+        )
+        .unwrap();
+
+        let bin_grep = Grep
+            .execute(&serde_json::json!({"pattern": "needle_in_binary"}), &c)
+            .await
+            .unwrap();
+        assert!(bin_grep.content.is_empty(), "{}", bin_grep.content);
+
+        let anchored = Grep
+            .execute(&serde_json::json!({"pattern": "^start_here"}), &c)
+            .await
+            .unwrap();
+        assert!(
+            anchored.content.contains("notes.txt:2: start_here = true"),
+            "{}",
+            anchored.content
+        );
     }
 }
