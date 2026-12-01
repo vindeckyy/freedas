@@ -133,12 +133,88 @@ impl CdpClient {
         let text = serde_json::to_string(&payload).map_err(|e| format!("cdp encode: {e}"))?;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
+        let mut guard = PendingCallGuard {
+            pending: self.pending.clone(),
+            id,
+            active: true,
+        };
         if self.outgoing.send(text).is_err() {
+            guard.active = false;
             self.pending.lock().await.remove(&id);
             return Err("cdp connection closed".to_string());
         }
-        rx.await
-            .unwrap_or_else(|_| Err("cdp connection closed".to_string()))
+        let res = rx
+            .await
+            .unwrap_or_else(|_| Err("cdp connection closed".to_string()));
+        guard.active = false;
+        res
+    }
+}
+
+struct PendingCallGuard {
+    pending: PendingMap,
+    id: u64,
+    active: bool,
+}
+
+impl Drop for PendingCallGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.remove(&self.id);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pending = self.pending.clone();
+            let id = self.id;
+            handle.spawn(async move {
+                pending.lock().await.remove(&id);
+            });
+        }
+    }
+}
+
+/// Best-effort async CDP cleanup dispatched on drop if not explicitly disarmed.
+struct CdpCleanupCall {
+    client: Arc<CdpClient>,
+    session_id: Option<String>,
+    method: &'static str,
+    params: Option<Value>,
+}
+
+impl CdpCleanupCall {
+    fn new(
+        client: Arc<CdpClient>,
+        session_id: Option<String>,
+        method: &'static str,
+        params: Value,
+    ) -> Self {
+        Self {
+            client,
+            session_id,
+            method,
+            params: Some(params),
+        }
+    }
+
+    fn disarm(&mut self) -> Option<Value> {
+        self.params.take()
+    }
+}
+
+impl Drop for CdpCleanupCall {
+    fn drop(&mut self) {
+        let Some(params) = self.params.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client = self.client.clone();
+            let session_id = self.session_id.take();
+            let method = self.method;
+            handle.spawn(async move {
+                let _ = client.call(session_id.as_deref(), method, params).await;
+            });
+        }
     }
 }
 
@@ -254,6 +330,12 @@ impl CdpPage {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "open page: missing targetId".to_string())?
             .to_string();
+        let mut target_guard = CdpCleanupCall::new(
+            client.clone(),
+            None,
+            "Target.closeTarget",
+            json!({"targetId": &target_id}),
+        );
         let attached = client
             .call(
                 None,
@@ -272,6 +354,7 @@ impl CdpPage {
             .call(Some(&session_id), "Page.enable", json!({}))
             .await
             .map_err(|e| format!("open page: {e}"))?;
+        target_guard.disarm();
         let client_dlg = client.clone();
         let sid_dlg = session_id.clone();
         let dialog_task = tokio::spawn(async move {
@@ -319,7 +402,14 @@ impl CdpPage {
         )
         .await
         .map_err(FreedasError::Tool)?;
+        let mut fetch_guard = CdpCleanupCall::new(
+            self.client.clone(),
+            Some(self.session_id.clone()),
+            "Fetch.disable",
+            json!({}),
+        );
         let res = self.navigate_inner(url, &mut events).await;
+        fetch_guard.disarm();
         let _ = self.call("Fetch.disable", json!({})).await;
         res
     }
@@ -546,6 +636,12 @@ impl CdpPage {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing document objectId".to_string())?
             .to_string();
+        let mut release_guard = CdpCleanupCall::new(
+            self.client.clone(),
+            Some(self.session_id.clone()),
+            "Runtime.releaseObject",
+            json!({"objectId": &object_id}),
+        );
         let call_args: Vec<Value> = args.into_iter().map(|v| json!({"value": v})).collect();
         let res = self
             .call(
@@ -559,6 +655,7 @@ impl CdpPage {
                 }),
             )
             .await;
+        release_guard.disarm();
         let _ = self
             .call("Runtime.releaseObject", json!({"objectId": &object_id}))
             .await;
@@ -929,6 +1026,62 @@ pub(crate) mod tests {
                     && v["params"]["accept"].as_bool() == Some(false)
             }),
             "expected Page.handleJavaScriptDialog accept=false in {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cdp_connect_error_closes_target_and_cancelled_call_clears_pending() {
+        let (ws_url, log) = start_mock_cdp(|method, _req, _events| match method {
+            "Target.createTarget" => Ok(json!({"targetId": "tgt_orphan"})),
+            "Target.attachToTarget" => Err((-32000, "attach failed")),
+            "Target.closeTarget" => Ok(json!({})),
+            _ => Ok(json!({})),
+        })
+        .await;
+
+        let err = match CdpPage::connect_new(&ws_url).await {
+            Ok(_) => panic!("connect_new must fail when attachToTarget fails"),
+            Err(e) => e,
+        };
+        assert!(err.contains("attach failed"), "{err}");
+        for _ in 0..40 {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v["method"].as_str() == Some("Target.closeTarget"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            log.lock().unwrap().iter().any(|v| {
+                v["method"].as_str() == Some("Target.closeTarget")
+                    && v["params"]["targetId"].as_str() == Some("tgt_orphan")
+            }),
+            "expected Target.closeTarget cleanup in {:?}",
+            log.lock().unwrap()
+        );
+
+        let (hang_url, _hang_log) = start_mock_cdp(|method, _req, _events| match method {
+            "Test.hang" => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(json!({}))
+            }
+            _ => Ok(json!({})),
+        })
+        .await;
+        let client = CdpClient::connect(&hang_url).await.unwrap();
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_millis(15),
+            client.call(None, "Test.hang", json!({})),
+        )
+        .await;
+        assert!(timed.is_err());
+        assert!(
+            client.pending.lock().await.is_empty(),
+            "cancelled CdpClient::call must clear pending entry"
         );
     }
 }

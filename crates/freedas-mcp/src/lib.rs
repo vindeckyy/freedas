@@ -823,84 +823,119 @@ pub async fn discover_slash_commands_with_approval(
     discover_slash_commands_with_paths(&paths, configs, allow_project_code).await
 }
 
+async fn discover_server_prompts(
+    paths: &freedas_core::paths::Paths,
+    name: &str,
+    cfg: &freedas_core::config::McpServerConfig,
+    allow_project_code: bool,
+) -> Vec<SlashPrompt> {
+    let server =
+        match cached_connect_with_approval_in(paths, name, cfg, allow_project_code, None).await {
+            Ok(server) => server,
+            Err(e) => {
+                eprintln!("mcp {name}: {e}");
+                return Vec::new();
+            }
+        };
+    let ckey = cache_key(paths, name);
+    let (prompts, tools_res) = tokio::join!(
+        guarded_call(
+            server.as_ref(),
+            "prompts/list",
+            server.client.list_prompts(None)
+        ),
+        guarded_call(
+            server.as_ref(),
+            "tools/list",
+            server.client.list_tools(None)
+        )
+    );
+    match prompts {
+        Ok(result) => {
+            let tools = tools_res.ok().map(|t| t.tools.len());
+            if let Some(entry) = cache().lock().expect("mcp cache").get_mut(&ckey) {
+                entry.prompts = Some(result.prompts.len());
+                entry.tools = tools;
+            }
+            if let Some(entry) = runtime_statuses()
+                .lock()
+                .expect("mcp runtime statuses")
+                .get_mut(&ckey)
+            {
+                entry.prompts = Some(result.prompts.len());
+                if let Some(t) = tools {
+                    entry.tools = Some(t);
+                }
+                entry.error = None;
+            }
+            result
+                .prompts
+                .into_iter()
+                .map(|prompt| SlashPrompt {
+                    name: format!("{name}:{}", prompt.name),
+                    description: prompt.description.unwrap_or_default(),
+                    arguments: prompt
+                        .arguments
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|arg| PromptArg {
+                            name: arg.name,
+                            description: arg.description,
+                            required: arg.required.unwrap_or(false),
+                        })
+                        .collect(),
+                })
+                .collect()
+        }
+        Err(e) => {
+            // The cached connection may be dead; the next call reconnects.
+            cache().lock().expect("mcp cache").remove(&ckey);
+            record_connect_status(paths, name, cfg, Err(&e));
+            eprintln!("mcp {name}: prompts: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// [`discover_slash_commands_with_approval`] scoped to explicit `Paths`.
 pub async fn discover_slash_commands_with_paths(
     paths: &freedas_core::paths::Paths,
     configs: &std::collections::BTreeMap<String, freedas_core::config::McpServerConfig>,
     allow_project_code: bool,
 ) -> Vec<SlashPrompt> {
-    let mut out = Vec::new();
-    for (name, cfg) in configs {
-        if cfg.disabled {
-            continue;
-        }
-        let server =
-            match cached_connect_with_approval_in(paths, name, cfg, allow_project_code, None).await
-            {
-                Ok(server) => server,
-                Err(e) => {
-                    eprintln!("mcp {name}: {e}");
-                    continue;
-                }
-            };
-        let ckey = cache_key(paths, name);
-        let prompts = guarded_call(
-            server.as_ref(),
-            "prompts/list",
-            server.client.list_prompts(None),
-        )
-        .await;
-        match prompts {
-            Ok(result) => {
-                let tools = guarded_call(
-                    server.as_ref(),
-                    "tools/list",
-                    server.client.list_tools(None),
-                )
-                .await
-                .ok()
-                .map(|t| t.tools.len());
-                if let Some(entry) = cache().lock().expect("mcp cache").get_mut(&ckey) {
-                    entry.prompts = Some(result.prompts.len());
-                    entry.tools = tools;
-                }
-                if let Some(entry) = runtime_statuses()
-                    .lock()
-                    .expect("mcp runtime statuses")
-                    .get_mut(&ckey)
-                {
-                    entry.prompts = Some(result.prompts.len());
-                    if let Some(t) = tools {
-                        entry.tools = Some(t);
-                    }
-                    entry.error = None;
-                }
-                out.extend(result.prompts.into_iter().map(|prompt| {
-                    SlashPrompt {
-                        name: format!("{name}:{}", prompt.name),
-                        description: prompt.description.unwrap_or_default(),
-                        arguments: prompt
-                            .arguments
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|arg| PromptArg {
-                                name: arg.name,
-                                description: arg.description,
-                                required: arg.required.unwrap_or(false),
-                            })
-                            .collect(),
-                    }
-                }));
-            }
-            Err(e) => {
-                // The cached connection may be dead; the next call reconnects.
-                cache().lock().expect("mcp cache").remove(&ckey);
-                record_connect_status(paths, name, cfg, Err(&e));
-                eprintln!("mcp {name}: prompts: {e}");
-            }
+    let enabled: Vec<(&str, &freedas_core::config::McpServerConfig)> = configs
+        .iter()
+        .filter(|(_, cfg)| !cfg.disabled)
+        .map(|(n, c)| (n.as_str(), c))
+        .collect();
+    if enabled.is_empty() {
+        return Vec::new();
+    }
+    if enabled.len() == 1 {
+        let (name, cfg) = enabled[0];
+        return discover_server_prompts(paths, name, cfg, allow_project_code).await;
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (name, cfg)) in enabled.into_iter().enumerate() {
+        let paths = paths.clone();
+        let name = name.to_string();
+        let cfg = cfg.clone();
+        set.spawn(async move {
+            (
+                idx,
+                discover_server_prompts(&paths, &name, &cfg, allow_project_code).await,
+            )
+        });
+    }
+    let mut batches = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            batches.push(item);
         }
     }
-    out
+    batches.sort_by_key(|(idx, _)| *idx);
+    batches.into_iter().flat_map(|(_, items)| items).collect()
 }
 
 pub async fn connect_http(name: &str, url: &str) -> Result<McpServer, String> {
@@ -2162,5 +2197,73 @@ for line in sys.stdin:
         evict_cached(&paths_a, "shared-srv");
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn discover_slash_commands_runs_multiple_servers_and_preserves_order() {
+        if !have_python() {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let server_script = r#"
+import json, sys, time
+prompt_name = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, ident = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        time.sleep(0.05)
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"tools": {}, "prompts": {}},
+            "serverInfo": {"name": prompt_name, "version": "1.0"},
+        }
+    elif method == "prompts/list":
+        result = {"prompts": [{"name": prompt_name, "description": "desc"}]}
+    elif method == "tools/list":
+        result = {"tools": []}
+    else:
+        if ident is None:
+            continue
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}), flush=True)
+"#;
+        let dir = unique_dir("multi-mcp");
+        let paths = freedas_core::paths::Paths {
+            home: dir.join("home"),
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            bin_dir: dir.join("bin"),
+            project_root: dir.clone(),
+        };
+        let mut full_cfg = std::collections::BTreeMap::new();
+        for (srv, prompt) in [("zeta", "z_cmd"), ("alpha", "a_cmd")] {
+            full_cfg.insert(
+                srv.to_string(),
+                McpServerConfig {
+                    command: Some(vec![
+                        "python3".into(),
+                        "-c".into(),
+                        server_script.trim().into(),
+                        prompt.into(),
+                    ]),
+                    timeout_ms: 10_000,
+                    ..McpServerConfig::default()
+                },
+            );
+        }
+
+        let found = discover_slash_commands_with_paths(&paths, &full_cfg, true).await;
+        let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha:a_cmd", "zeta:z_cmd"]);
+
+        evict_cached(&paths, "alpha");
+        evict_cached(&paths, "zeta");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
