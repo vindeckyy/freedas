@@ -31,7 +31,7 @@ fn strip_inherited_git_env(cmd: &mut std::process::Command) {
 
 pub async fn git(args: &[&str], cwd: &Path) -> Result<std::process::Output, std::io::Error> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(args).current_dir(cwd);
+    cmd.args(args).current_dir(cwd).kill_on_drop(true);
     strip_inherited_git_env(cmd.as_std_mut());
     cmd.output().await
 }
@@ -254,24 +254,11 @@ impl SnapshotStore {
             .env("GIT_COMMITTER_EMAIL", "freedas@localhost");
     }
 
-    /// Run a shadow-git subcommand, returning its output or git's stderr.
+    /// Run a shadow-git subcommand with [`SNAPSHOT_CMD_TIMEOUT`], killing the
+    /// child on timeout or future cancellation and clearing `index.lock`.
     async fn run_ok(&self, project: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.args([
-            "-c",
-            &format!("core.excludesFile={}", self.excludes.display()),
-        ]);
-        cmd.args(args);
-        self.env(project, &mut cmd);
-        let out = cmd.output().await.map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!(
-                "git {}: {}",
-                args.first().copied().unwrap_or(""),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(out)
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.run_bounded(project, args, &cancel).await
     }
 
     /// `run_ok`, but bounded by [`SNAPSHOT_CMD_TIMEOUT`] and `cancel`.

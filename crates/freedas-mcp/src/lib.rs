@@ -657,7 +657,8 @@ pub async fn connect_stdio_with_handler(
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 // Inherit: a piped handle would fill up and stall servers that log.
-                .stderr(std::process::Stdio::inherit());
+                .stderr(std::process::Stdio::inherit())
+                .kill_on_drop(true);
             // Never leak provider keys into local servers; re-add a minimal set.
             cmd.env_clear();
             for key in [
@@ -966,7 +967,19 @@ pub async fn connect_http_with_timeout(
 }
 
 /// HTTP transport with an optional [`ElicitationHandler`] callback.
-pub async fn connect_http_with_handler(
+pub fn check_http_url(name: &str, url: &str) -> Result<(), String> {
+    // Never send credentials over cleartext: https, or http loopback only.
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("{name}: invalid mcp url: {e}"))?;
+    if !parsed.host_str().is_some_and(|h| !h.is_empty()) {
+        return Err(format!("{name}: mcp url has no host (got {url})"));
+    }
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && oauth::is_loopback(&parsed)) {
+        return Err(format!("{name}: mcp url must use https (got {url})"));
+    }
+    Ok(())
+}
+
+async fn connect_http_with_handler(
     name: &str,
     url: &str,
     headers: &std::collections::BTreeMap<String, String>,
@@ -974,15 +987,7 @@ pub async fn connect_http_with_handler(
     timeout_ms: u64,
     elicitation: Option<ElicitationHandler>,
 ) -> Result<McpServer, String> {
-    // Never send credentials over cleartext: https, or http loopback only.
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("{name}: invalid mcp url: {e}"))?;
-    let loopback = matches!(
-        parsed.host_str(),
-        Some("127.0.0.1") | Some("::1") | Some("localhost")
-    );
-    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
-        return Err(format!("{name}: mcp url must use https (got {url})"));
-    }
+    check_http_url(name, url)?;
     use rmcp::transport::streamable_http_client::{
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
     };
@@ -2265,5 +2270,15 @@ for line in sys.stdin:
         evict_cached(&paths, "alpha");
         evict_cached(&paths, "zeta");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_http_url_allows_ipv6_loopback_and_rejects_cleartext_remote() {
+        assert!(check_http_url("srv", "https://mcp.example.com/sse").is_ok());
+        assert!(check_http_url("srv", "http://[::1]:8080/mcp").is_ok());
+        assert!(check_http_url("srv", "http://127.0.0.1:8080/mcp").is_ok());
+        assert!(check_http_url("srv", "http://localhost:8080/mcp").is_ok());
+        assert!(check_http_url("srv", "http://127.evil.com/mcp").is_err());
+        assert!(check_http_url("srv", "http://example.com/mcp").is_err());
     }
 }

@@ -4,7 +4,12 @@
 
 use base64::Engine;
 use sha2::Digest;
+use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+const MAX_OAUTH_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CALLBACK_REQ_BYTES: usize = 8 * 1024;
 
 pub struct Discovery {
     pub authorization_endpoint: String,
@@ -53,19 +58,64 @@ pub struct OAuthOptions {
     pub device_flow: bool,
 }
 
-fn is_loopback(url: &reqwest::Url) -> bool {
-    matches!(
-        url.host_str(),
-        Some("127.0.0.1") | Some("::1") | Some("localhost")
-    )
+pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn require_https(label: &str, endpoint: &str) -> Result<(), String> {
     let url = reqwest::Url::parse(endpoint).map_err(|e| format!("{label}: {e}"))?;
+    if !url.host_str().is_some_and(|h| !h.is_empty()) {
+        return Err(format!("{label} has no host (got {endpoint})"));
+    }
     if url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url)) {
         return Ok(());
     }
     Err(format!("{label} must use https (got {endpoint})"))
+}
+
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+async fn read_json_capped(
+    mut resp: reqwest::Response,
+    what: &str,
+) -> Result<serde_json::Value, String> {
+    if let Some(len) = resp.content_length()
+        && len > MAX_OAUTH_BODY_BYTES as u64
+    {
+        return Err(format!(
+            "{what}: response exceeds {MAX_OAUTH_BODY_BYTES} byte limit"
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{what}: {e}"))? {
+        if buf.len().saturating_add(chunk.len()) > MAX_OAUTH_BODY_BYTES {
+            return Err(format!(
+                "{what}: response exceeds {MAX_OAUTH_BODY_BYTES} byte limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("{what}: {e}"))
 }
 
 fn origin(url: &str) -> String {
@@ -81,11 +131,16 @@ fn origin(url: &str) -> String {
 }
 
 async fn get_json(client: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
-    let resp = client.get(url).send().await.ok()?;
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    resp.json().await.ok()
+    read_json_capped(resp, "oauth discovery").await.ok()
 }
 
 /// Discover the authorization server for a remote MCP endpoint.
@@ -102,13 +157,10 @@ pub async fn discover(server_url: &str) -> Result<Discovery, String> {
 /// advertised scopes.
 pub async fn discover_full(server_url: &str) -> Result<FullDiscovery, String> {
     require_https("mcp server url", server_url)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
     let base = origin(server_url);
     let protected = get_json(
-        &client,
+        client,
         &format!("{base}/.well-known/oauth-protected-resource"),
     )
     .await;
@@ -120,7 +172,7 @@ pub async fn discover_full(server_url: &str) -> Result<FullDiscovery, String> {
     require_https("authorization server issuer", &issuer)?;
     let issuer_trimmed = issuer.trim_end_matches('/');
     let meta = match get_json(
-        &client,
+        client,
         &format!("{issuer_trimmed}/.well-known/oauth-authorization-server"),
     )
     .await
@@ -128,7 +180,7 @@ pub async fn discover_full(server_url: &str) -> Result<FullDiscovery, String> {
         Some(m) => Some(m),
         None => {
             get_json(
-                &client,
+                client,
                 &format!("{issuer_trimmed}/.well-known/openid-configuration"),
             )
             .await
@@ -186,6 +238,7 @@ pub fn build_authorization_url(
     resource: &str,
     scopes: &[String],
 ) -> Result<String, String> {
+    require_https("authorization endpoint", authorization_endpoint)?;
     let mut url = reqwest::Url::parse(authorization_endpoint)
         .map_err(|e| format!("authorization endpoint: {e}"))?;
     {
@@ -252,9 +305,7 @@ fn extract_code_from_pairs<'a>(
             None => format!("authorization failed: {e}"),
         });
     }
-    if let Some(s) = got_state.as_deref()
-        && s != expected_state
-    {
+    if got_state.as_deref() != Some(expected_state) {
         return Err("OAuth state mismatch in callback".into());
     }
     code.filter(|c| !c.is_empty())
@@ -274,20 +325,17 @@ pub async fn authorize_with_options(
     opts: &OAuthOptions,
 ) -> Result<TokenSet, String> {
     let discovery = discover_full(server_url).await?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
 
     if (opts.device_flow
         || (opts.no_browser && opts.redirect_uri.is_none() && opts.callback_port.is_none()))
         && let Some(device_ep) = &discovery.device_authorization_endpoint
     {
-        return authorize_device_flow(&client, server_url, &discovery, device_ep, opts).await;
+        return authorize_device_flow(client, server_url, &discovery, device_ep, opts).await;
     }
 
     let (listener, redirect) = resolve_redirect_and_listener(opts).await?;
-    let client_id = resolve_client_id(&client, &discovery, &redirect, opts).await?;
+    let client_id = resolve_client_id(client, &discovery, &redirect, opts).await?;
 
     let verifier = random_token(48);
     let challenge = b64url(&sha2::Sha256::digest(verifier.as_bytes()));
@@ -334,7 +382,7 @@ pub async fn authorize_with_options(
     if !resp.status().is_success() {
         return Err(format!("token exchange failed: {}", resp.status()));
     }
-    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let v = read_json_capped(resp, "token exchange").await?;
     Ok(TokenSet {
         access_token: v["access_token"]
             .as_str()
@@ -447,7 +495,7 @@ async fn resolve_client_id(
     if !resp.status().is_success() {
         return Err(format!("client registration failed: {}", resp.status()));
     }
-    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let v = read_json_capped(resp, "client registration").await?;
     v["client_id"]
         .as_str()
         .map(str::to_string)
@@ -469,43 +517,69 @@ async fn accept_loopback(
     listener: tokio::net::TcpListener,
     expected_state: &str,
 ) -> Result<String, String> {
-    let (mut stream, _) = listener
-        .accept()
-        .await
-        .map_err(|e| format!("callback accept: {e}"))?;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = [0u8; 4096];
-    let n = stream
-        .read(&mut buf)
-        .await
-        .map_err(|e| format!("callback read: {e}"))?;
-    let request = String::from_utf8_lossy(&buf[..n]).to_string();
-    let line = request
-        .lines()
-        .next()
-        .ok_or("empty callback HTTP request")?;
-    let path = line
-        .split_whitespace()
-        .nth(1)
-        .ok_or("malformed callback HTTP request")?;
-    let fake = format!("http://127.0.0.1{path}");
-    let parsed = reqwest::Url::parse(&fake).map_err(|e| format!("invalid callback path: {e}"))?;
-    let res = extract_code_from_pairs(parsed.query_pairs(), expected_state);
-    let body = if res.is_ok() {
-        "<html><body>Authorization received. You can close this tab.</body></html>"
-    } else {
-        "<html><body>Authorization failed. You can close this tab.</body></html>"
-    };
-    let _ = stream
-        .write_all(
-            format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n{body}",
-                body.len()
+
+    loop {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("callback accept: {e}"))?;
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("callback read: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let remaining = MAX_CALLBACK_REQ_BYTES.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_CALLBACK_REQ_BYTES {
+                break;
+            }
+        }
+        let request = String::from_utf8_lossy(&buf).to_string();
+        let Some(line) = request.lines().next().filter(|l| !l.trim().is_empty()) else {
+            continue;
+        };
+        let Some(path) = line.split_whitespace().nth(1) else {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+            return Err("malformed callback HTTP request".into());
+        };
+        let fake = format!("http://127.0.0.1{path}");
+        let parsed =
+            reqwest::Url::parse(&fake).map_err(|e| format!("invalid callback path: {e}"))?;
+        if parsed.path() == "/favicon.ico" {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+            continue;
+        }
+        let res = extract_code_from_pairs(parsed.query_pairs(), expected_state);
+        let body = if res.is_ok() {
+            "<html><body>Authorization received. You can close this tab.</body></html>"
+        } else {
+            "<html><body>Authorization failed. You can close this tab.</body></html>"
+        };
+        let _ = stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
             )
-            .as_bytes(),
-        )
-        .await;
-    res
+            .await;
+        return res;
+    }
 }
 
 async fn read_manual_code_from_stdin(expected_state: &str) -> Result<String, String> {
@@ -577,7 +651,7 @@ async fn authorize_device_flow(
     if !resp.status().is_success() {
         return Err(format!("device authorization failed: {}", resp.status()));
     }
-    let dev: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let dev = read_json_capped(resp, "device authorization").await?;
     let device_code = dev["device_code"]
         .as_str()
         .ok_or("device authorization returned no device_code")?;
@@ -588,6 +662,7 @@ async fn authorize_device_flow(
         .as_str()
         .or_else(|| dev["verification_uri"].as_str())
         .ok_or("device authorization returned no verification_uri")?;
+    require_https("device verification URI", verify_uri)?;
     let interval_secs = dev["interval"].as_u64().unwrap_or(5).max(1);
     let expires_in = dev["expires_in"].as_u64().unwrap_or(300).clamp(10, 600);
 
@@ -615,7 +690,7 @@ async fn authorize_device_flow(
             .await
             .map_err(|e| format!("device token poll: {e}"))?;
         let status = tok_resp.status();
-        let body: serde_json::Value = tok_resp.json().await.map_err(|e| e.to_string())?;
+        let body = read_json_capped(tok_resp, "device token poll").await?;
         if status.is_success()
             && let Some(access_token) = body["access_token"].as_str()
         {
@@ -659,10 +734,7 @@ pub async fn refresh_with_client(
     client_secret: Option<&str>,
 ) -> Result<TokenSet, String> {
     require_https("token endpoint", token_endpoint)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
     let mut form = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
@@ -675,6 +747,7 @@ pub async fn refresh_with_client(
     }
     let resp = client
         .post(token_endpoint)
+        .timeout(Duration::from_secs(10))
         .form(&form)
         .send()
         .await
@@ -682,7 +755,7 @@ pub async fn refresh_with_client(
     if !resp.status().is_success() {
         return Err(format!("token refresh failed: {}", resp.status()));
     }
-    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let v = read_json_capped(resp, "token refresh").await?;
     Ok(TokenSet {
         access_token: v["access_token"]
             .as_str()
@@ -959,5 +1032,72 @@ mod tests {
             .unwrap();
         assert_eq!(resolved, fixed_redirect);
         assert_eq!(listener_opt.unwrap().local_addr().unwrap().port(), cb_port);
+    }
+
+    #[test]
+    fn extract_code_and_loopback_enforce_state_and_ipv6_loopback() {
+        let missing_state =
+            parse_manual_callback("http://127.0.0.1:9000/cb?code=abc123", "st1").unwrap_err();
+        assert!(missing_state.contains("state mismatch"), "{missing_state}");
+        assert!(require_https("mcp", "http://[::1]:8080/mcp").is_ok());
+        assert!(require_https("mcp", "http://127.0.1.1:8080/mcp").is_ok());
+        assert!(require_https("mcp", "http://127.evil.com/mcp").is_err());
+        assert!(require_https("mcp", "javascript:alert(1)").is_err());
+    }
+
+    #[tokio::test]
+    async fn accept_loopback_skips_favicon_and_reads_oversized_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sender = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let favicon = client
+                .get(format!("http://127.0.0.1:{port}/favicon.ico"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(favicon.status().as_u16(), 404);
+            let cb = client
+                .get(format!(
+                    "http://127.0.0.1:{port}/callback?code=code-ok&state=st-ok"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb.status().as_u16(), 200);
+        });
+        let code = accept_loopback(listener, "st-ok").await.unwrap();
+        assert_eq!(code, "code-ok");
+        let _ = sender.await;
+    }
+
+    #[tokio::test]
+    async fn read_json_capped_rejects_oversized_oauth_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req).await;
+            let len = MAX_OAUTH_BODY_BYTES + 32;
+            let _ = sock
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+        let resp = http_client()
+            .unwrap()
+            .get(format!("http://{addr}/token"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_json_capped(resp, "oauth").await.unwrap_err();
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
     }
 }
