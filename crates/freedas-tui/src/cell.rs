@@ -163,36 +163,10 @@ const EXEC_OUTPUT_LINES: usize = 12;
 const DIFF_LINES: usize = 20;
 const EDITED_FILES_LIMIT: usize = 6;
 
-fn strip_diff_prefix(path: &str) -> &str {
-    let trimmed = path.trim();
-    trimmed
-        .strip_prefix("a/")
-        .or_else(|| trimmed.strip_prefix("b/"))
-        .unwrap_or(trimmed)
-}
-
-fn diff_path_from_header(line: &str) -> Option<String> {
-    let raw = line.get(4..)?.split('\t').next()?.trim();
-    let unquoted = raw
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(raw);
-    if unquoted.is_empty() || unquoted == "/dev/null" {
-        return None;
-    }
-    Some(strip_diff_prefix(unquoted).to_string())
-}
-
-fn diff_file_from_git_header(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("diff --git ")?.trim();
-    let mut parts = rest.split_whitespace();
-    let _a = parts.next();
-    let b = parts.next()?;
-    let clean = b
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(b);
-    Some(strip_diff_prefix(clean).to_string())
+fn diff_header_path(line: &str, prefix: &str) -> Option<String> {
+    let rest = line.get(4..)?;
+    let path = freedas_git::parse_diff_header_path(rest, prefix);
+    (!path.is_empty() && path != "/dev/null").then_some(path)
 }
 
 fn summarize_file_edits(tool: &Tool) -> Vec<(String, usize, usize)> {
@@ -224,11 +198,11 @@ fn summarize_file_edits(tool: &Tool) -> Vec<(String, usize, usize)> {
         let mut lines = diff.lines().peekable();
         while let Some(raw) = lines.next() {
             let line = raw.trim_end_matches('\r');
-            if line.starts_with("diff --git ") {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
                 has_diff_headers = true;
                 in_hunk = false;
                 pending_old = None;
-                current = diff_file_from_git_header(line);
+                current = freedas_git::parse_diff_git_b_path(rest);
                 if let Some(f) = current.as_deref() {
                     bump(&mut stats, f, 0, 0);
                 }
@@ -238,16 +212,19 @@ fn summarize_file_edits(tool: &Tool) -> Vec<(String, usize, usize)> {
                 .peek()
                 .is_some_and(|n| n.trim_end_matches('\r').starts_with("+++ "));
             let is_file_old_header = (!in_hunk && line.starts_with("--- "))
-                || (next_is_plus_header && (line.starts_with("--- a/") || line == "--- /dev/null"));
+                || (next_is_plus_header
+                    && (line.starts_with("--- a/")
+                        || line.starts_with("--- \"a/")
+                        || line == "--- /dev/null"));
             if is_file_old_header {
                 has_diff_headers = true;
                 in_hunk = false;
-                pending_old = diff_path_from_header(line);
+                pending_old = diff_header_path(line, "a/");
                 continue;
             }
             if !in_hunk && line.starts_with("+++ ") {
                 has_diff_headers = true;
-                let next = diff_path_from_header(line).or_else(|| pending_old.take());
+                let next = diff_header_path(line, "b/").or_else(|| pending_old.take());
                 current = next;
                 if let Some(f) = current.as_deref() {
                     bump(&mut stats, f, 0, 0);
@@ -602,6 +579,36 @@ mod tests {
         assert_eq!(multi_rows[1], "  Edited a.rs (+1 -1)");
         assert_eq!(multi_rows[2], "  Edited b.rs (+2 -0)");
         assert!(multi.plain().contains("Edited 2 files (+3 -1)"));
+
+        let quoted = Cell::Tool(Tool {
+            name: "patch".into(),
+            ok: Some(true),
+            output: String::new(),
+            diff: Some(concat!(
+                "diff --git \"a/dir with spaces/file \\\"one\\\".txt\" \"b/dir with spaces/file \\\"one\\\".txt\"\n",
+                "--- \"a/dir with spaces/file \\\"one\\\".txt\"\n",
+                "+++ \"b/dir with spaces/file \\\"one\\\".txt\"\n",
+                "@@ -1 +1 @@\n-old\n+new\n",
+                "diff --git a/foo b/bar.txt b/foo b/bar.txt\n",
+                "--- a/foo b/bar.txt\n",
+                "+++ b/foo b/bar.txt\n",
+                "@@ -1 +1,2 @@\n keep\n+added\n",
+                "diff --git \"a/caf\\303\\251.md\" \"b/caf\\303\\251.md\"\n",
+                "--- /dev/null\n",
+                "+++ \"b/caf\\303\\251.md\"\n",
+                "@@ -0,0 +1 @@\n+hi\n",
+            ).into()),
+            kind: Some("file_change".into()),
+            files: Vec::new(),
+        });
+        let quoted_rows: Vec<String> = quoted.lines(80).iter().map(flat).collect();
+        assert_eq!(quoted_rows[0], "✔ Edited 3 files (+3 -1)");
+        assert_eq!(
+            quoted_rows[1],
+            "  Edited dir with spaces/file \"one\".txt (+1 -1)"
+        );
+        assert_eq!(quoted_rows[2], "  Edited foo b/bar.txt (+1 -0)");
+        assert_eq!(quoted_rows[3], "  Edited café.md (+1 -0)");
     }
 
     #[test]

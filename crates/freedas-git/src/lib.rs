@@ -767,7 +767,8 @@ fn strip_diff_prefix(raw: &str, prefix: &str) -> String {
         .to_string()
 }
 
-fn parse_diff_git_b_path(rest: &str) -> Option<String> {
+/// Extract the prefix-stripped destination path from a `diff --git` header payload.
+pub fn parse_diff_git_b_path(rest: &str) -> Option<String> {
     let trimmed = rest.trim();
     if let Some((_first, after)) = take_quoted_git_token(trimmed) {
         let second = if let Some((tok, _)) = take_quoted_git_token(after) {
