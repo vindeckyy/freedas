@@ -574,12 +574,14 @@ impl Provider for OpenAiResponses {
             self.with_headers(self.client.get(&url))
         })
         .await?;
-        let v: serde_json::Value = resp.json().await.map_err(|e| ProviderError {
-            kind: "decode".into(),
-            status: None,
-            message: truncate_body(&e.to_string()),
-            retryable: false,
-        })?;
+        let v = crate::credentials::read_json_capped(resp, "models endpoint")
+            .await
+            .map_err(|message| ProviderError {
+                kind: "decode".into(),
+                status: None,
+                message: truncate_body(&message),
+                retryable: false,
+            })?;
         let mut out = Vec::new();
         if let Some(data) = v.get("data").and_then(|d| d.as_array()) {
             for m in data {

@@ -2254,7 +2254,7 @@ async fn zai_mint_key(mut credentials: OAuthCredentials) -> Result<OAuthCredenti
         .await
         .map_err(|e| e.to_string())?;
     let customer = zai_unwrap(
-        resp.json().await.map_err(|e| e.to_string())?,
+        crate::credentials::read_json_capped(resp, "Z.ai customer lookup").await?,
         "customer lookup",
     )?;
     let orgs = customer["organizations"]
@@ -2273,23 +2273,38 @@ async fn zai_mint_key(mut credentials: OAuthCredentials) -> Result<OAuthCredenti
         .iter()
         .find(|p| p["isDefault"].as_bool() == Some(true))
         .or_else(|| projects.first());
+    let is_safe_segment = |s: &str| -> bool {
+        !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '?', '#'])
+    };
     let (Some(org_id), Some(project_id)) = (
         org.and_then(|o| o["organizationId"].as_str())
-            .filter(|s| !s.is_empty()),
+            .filter(|s| is_safe_segment(s)),
         project
             .and_then(|p| p["projectId"].as_str())
-            .filter(|s| !s.is_empty()),
+            .filter(|s| is_safe_segment(s)),
     ) else {
         return Err("Z.ai key provisioning failed: no organization/project on account".into());
     };
-    let keys_url =
-        format!("{biz_base}/api/biz/v1/organization/{org_id}/projects/{project_id}/api_keys");
-    let resp = auth(client.get(&keys_url))
+    let mut keys_url = reqwest::Url::parse(&biz_base).map_err(|e| e.to_string())?;
+    keys_url
+        .path_segments_mut()
+        .map_err(|_| "invalid Z.ai business base URL".to_string())?
+        .extend([
+            "api",
+            "biz",
+            "v1",
+            "organization",
+            org_id,
+            "projects",
+            project_id,
+            "api_keys",
+        ]);
+    let resp = auth(client.get(keys_url.clone()))
         .send()
         .await
         .map_err(|e| e.to_string())?;
     let keys = zai_unwrap(
-        resp.json().await.map_err(|e| e.to_string())?,
+        crate::credentials::read_json_capped(resp, "Z.ai api key list").await?,
         "api key list",
     )?;
     let list = match &keys {
@@ -2305,27 +2320,33 @@ async fn zai_mint_key(mut credentials: OAuthCredentials) -> Result<OAuthCredenti
         None => {
             let resp = auth(
                 client
-                    .post(&keys_url)
+                    .post(keys_url.clone())
                     .json(&serde_json::json!({ "name": KEY_NAME })),
             )
             .send()
             .await
             .map_err(|e| e.to_string())?;
             zai_unwrap(
-                resp.json().await.map_err(|e| e.to_string())?,
+                crate::credentials::read_json_capped(resp, "Z.ai api key create").await?,
                 "api key create",
             )?
         }
     };
     let api_key = scalar_string(key_record.get("apiKey"))
+        .filter(|k| is_safe_segment(k))
         .ok_or("Z.ai key provisioning returned no apiKey")?;
     // The copy endpoint returns the unmasked secret; list entries mask it.
-    let resp = auth(client.get(format!("{keys_url}/copy/{api_key}")))
+    let mut copy_url = keys_url;
+    copy_url
+        .path_segments_mut()
+        .map_err(|_| "invalid Z.ai keys URL".to_string())?
+        .extend(["copy", &api_key]);
+    let resp = auth(client.get(copy_url))
         .send()
         .await
         .map_err(|e| e.to_string())?;
     let copied = zai_unwrap(
-        resp.json().await.map_err(|e| e.to_string())?,
+        crate::credentials::read_json_capped(resp, "Z.ai api key copy").await?,
         "api key copy",
     )?;
     let secret = scalar_string(copied.get("secretKey"))
@@ -2385,7 +2406,7 @@ async fn google_gemini_cli_project(
         "This account requires setting the GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_PROJECT_ID environment variable. See https://goo.gle/gemini-cli-auth-docs#workspace-gca".to_string()
     };
     let project_id = if load.status().is_success() {
-        let data: serde_json::Value = load.json().await.map_err(|e| e.to_string())?;
+        let data = crate::credentials::read_json_capped(load, "Code Assist loadCodeAssist").await?;
         if data["currentTier"].is_object() {
             match scalar_string(data.get("cloudaicompanionProject")).or(env_project.clone()) {
                 Some(p) => p,
@@ -2427,16 +2448,30 @@ async fn google_gemini_cli_project(
                 .map_err(|e| e.to_string())?;
             if !onboard.status().is_success() {
                 let status = onboard.status().as_u16();
-                let text = onboard.text().await.unwrap_or_default();
-                return Err(format!("onboardUser failed: {status} {text}"));
+                let text = crate::credentials::read_text_capped(onboard, "onboardUser error")
+                    .await
+                    .unwrap_or_default();
+                return Err(format!(
+                    "onboardUser failed: {status} {}",
+                    crate::truncate_body(&text)
+                ));
             }
-            let mut lro: serde_json::Value = onboard.json().await.map_err(|e| e.to_string())?;
+            let mut lro = crate::credentials::read_json_capped(onboard, "onboardUser").await?;
             // Poll the long-running operation until done.
             for _ in 0..20 {
                 if lro["done"].as_bool() == Some(true) {
                     break;
                 }
-                let Some(name) = lro["name"].as_str().map(str::to_string) else {
+                let Some(name) = lro["name"]
+                    .as_str()
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.starts_with('/')
+                            && !s.contains("..")
+                            && !s.contains(['?', '#', '\\'])
+                    })
+                    .map(str::to_string)
+                else {
                     break;
                 };
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2446,7 +2481,9 @@ async fn google_gemini_cli_project(
                 if let Ok(r) = poll
                     && r.status().is_success()
                 {
-                    lro = r.json().await.unwrap_or(lro);
+                    lro = crate::credentials::read_json_capped(r, "onboardUser poll")
+                        .await
+                        .unwrap_or(lro);
                 }
             }
             scalar_string(lro["response"].get("cloudaicompanionProject").and_then(|p| p.get("id")))
@@ -2458,11 +2495,16 @@ async fn google_gemini_cli_project(
     } else {
         // VPC-SC-affected users answer an access-exception body: standard tier
         // exists and the account owns no project, which falls through to env.
-        let text = load.text().await.unwrap_or_default();
+        let text = crate::credentials::read_text_capped(load, "loadCodeAssist error")
+            .await
+            .unwrap_or_default();
         if text.contains("VPC_SERVICE_CONTROLS") || text.contains("vpcServiceControls") {
             env_project.clone().ok_or_else(project_missing)?
         } else {
-            return Err(format!("loadCodeAssist failed: {text}"));
+            return Err(format!(
+                "loadCodeAssist failed: {}",
+                crate::truncate_body(&text)
+            ));
         }
     };
     credentials.project_id = Some(project_id);
@@ -2492,11 +2534,13 @@ async fn muse_code_key(mut credentials: OAuthCredentials) -> Result<OAuthCredent
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    let text = crate::credentials::read_text_capped(resp, "Muse Code key exchange")
+        .await
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         return Err(format!(
             "Muse Code key exchange failed: {status} {}",
-            &text[..text.len().min(500)]
+            crate::truncate_body(&text)
         ));
     }
     let payload: serde_json::Value = serde_json::from_str(&text)
@@ -3136,7 +3180,9 @@ async fn login_perplexity(host: &mut LoginHost<'_>) -> Result<OAuthCredentials, 
             csrf_resp.status()
         ));
     }
-    let csrf: serde_json::Value = csrf_resp.json().await.map_err(|e| e.to_string())?;
+    let csrf = crate::credentials::read_json_capped(csrf_resp, "Perplexity CSRF")
+        .await
+        .map_err(|e| e.to_string())?;
     let csrf_token = csrf["csrfToken"].as_str().unwrap_or_default().to_string();
     if csrf_token.is_empty() {
         return Err("Perplexity CSRF response missing csrfToken".into());
@@ -3155,9 +3201,12 @@ async fn login_perplexity(host: &mut LoginHost<'_>) -> Result<OAuthCredentials, 
     remember(&mut cookies, &send);
     if !send.status().is_success() {
         let status = send.status().as_u16();
-        let text = send.text().await.unwrap_or_default();
+        let text = crate::credentials::read_text_capped(send, "Perplexity login")
+            .await
+            .unwrap_or_default();
         return Err(format!(
-            "Perplexity send login code failed ({status}): {text}"
+            "Perplexity send login code failed ({status}): {}",
+            crate::truncate_body(&text)
         ));
     }
     let otp = host.ask("Enter the code sent to your email:", Some("123456"))?;
@@ -3178,7 +3227,9 @@ async fn login_perplexity(host: &mut LoginHost<'_>) -> Result<OAuthCredentials, 
         .map_err(|e| e.to_string())?;
     remember(&mut cookies, &verify);
     let success = verify.status().is_success();
-    let mut data: serde_json::Value = verify.json().await.unwrap_or_default();
+    let mut data = crate::credentials::read_json_capped(verify, "Perplexity OTP")
+        .await
+        .unwrap_or_default();
     if !success {
         let reason = data["text"]
             .as_str()
@@ -3210,7 +3261,9 @@ async fn login_perplexity(host: &mut LoginHost<'_>) -> Result<OAuthCredentials, 
             .await
             .map_err(|e| e.to_string())?;
         remember(&mut cookies, &tresp);
-        data = tresp.json().await.unwrap_or_default();
+        data = crate::credentials::read_json_capped(tresp, "Perplexity TOTP")
+            .await
+            .unwrap_or_default();
         if data["token"].is_null() {
             let session = cookies
                 .iter()

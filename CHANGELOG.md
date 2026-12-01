@@ -32,7 +32,9 @@
   `--session` preflight checks, keeping subagent child sessions out of
   `--continue`, parked permission route hints, usage totals, `server.lagged` /
   `server.gap` dropped-event alerts, idempotent HTTP read retries (never
-  retrying prompts), and control-character stripping across CLI listings.
+  retrying prompts), cached no-redirect timeout clients, strict HTTPS/loopback
+  endpoint and `session_id` path validation, `4 MiB` response/SSE buffer caps,
+  and control-character stripping across CLI listings.
 
 ### Terminal UI and Web UI
 
@@ -76,7 +78,7 @@
   `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `OPENAI_CODEX_BASE_URL`), shared
   same-host/no-downgrade HTTP redirects on `freedas_provider::http_client()`,
   symlink-safe capped `credentials.json` reads (`4 MiB`), strict browser-launch
-  URI checks, strict OAuth/custom-endpoint HTTPS/loopback validation, safe browser launch and polling lifetime guards across OAuth flows, symlink-safe mode `0600` repaired `4 MiB` `oauth.json` reads, and `4 MiB` capped control-plane/OAuth/`models` HTTP responses.
+  URI checks, strict OAuth/custom-endpoint HTTPS/loopback validation, safe browser launch and polling lifetime guards across OAuth flows, symlink-safe mode `0600` repaired `4 MiB` `oauth.json` reads, path-segment validation on Z.ai and Cloud Code Assist LRO polling, and `4 MiB` capped control-plane/OAuth/`models`/provider responses.
 - Unified `auto`/`default` (`freedas/auto`) and `auto-cheap`
   (`freedas/auto-cheap`) normalization across config, CLI, TUI, and server, and
   retained active catalog/session-history/custom models with discovered

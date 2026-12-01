@@ -2,6 +2,61 @@
 
 use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+fn request_client() -> &'static Client {
+    static CLIENT: LazyLock<Client> = LazyLock::new(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    });
+    &CLIENT
+}
+
+fn stream_client() -> &'static Client {
+    static CLIENT: LazyLock<Client> = LazyLock::new(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    });
+    &CLIENT
+}
+
+fn validate_endpoint(url: &str) -> Result<reqwest::Url, String> {
+    let trimmed = url.trim();
+    if !freedas_provider::strict_endpoint_url_ok(trimmed) {
+        return Err(format!(
+            "refusing unsafe server URL (must be https:// or loopback http:// without credentials): {trimmed}"
+        ));
+    }
+    reqwest::Url::parse(trimmed).map_err(|e| e.to_string())
+}
+
+async fn read_body_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if out.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
 
 /// Attach the configured server credential to a request. The server enforces
 /// auth only when `FREEDAS_SERVER_TOKEN`/`FREEDAS_SERVER_PASSWORD` is set.
@@ -42,11 +97,15 @@ pub async fn request(
     method: &str,
     json: Option<&Value>,
 ) -> Result<Value, String> {
+    let parsed_url = validate_endpoint(url)?;
     let idempotent = method.eq_ignore_ascii_case("GET");
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let mut req = authorized(client.request(method.parse().map_err(|e| format!("{e}"))?, url));
+        let mut req = authorized(client.request(
+            method.parse().map_err(|e| format!("{e}"))?,
+            parsed_url.clone(),
+        ));
         if let Some(body) = json {
             req = req.json(body);
         }
@@ -60,14 +119,22 @@ pub async fn request(
                 return Err(error.to_string());
             }
         };
+        if resp.status().is_redirection() {
+            return Err(format!(
+                "refusing HTTP redirect from server endpoint ({})",
+                resp.status()
+            ));
+        }
         if resp.status().is_success() {
-            return resp.json().await.map_err(|e| e.to_string());
+            let bytes = read_body_capped(resp).await?;
+            return serde_json::from_slice(&bytes).map_err(|e| e.to_string());
         }
         let status = resp.status();
         let retryable = idempotent && attempt < MAX_ATTEMPTS && transient_status(status.as_u16());
         // The server answers {"error": "..."}; keep it — a bare code tells
         // the user nothing.
-        let text = resp.text().await.unwrap_or_default();
+        let bytes = read_body_capped(resp).await.unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         if retryable {
             tokio::time::sleep(backoff(attempt)).await;
             continue;
@@ -82,18 +149,32 @@ pub async fn request(
 }
 
 pub async fn list_sessions(base: &str) -> Result<Vec<Value>, String> {
-    let client = Client::new();
-    let url = format!("{base}/session?limit=50");
-    let value = request(&client, &url, "GET", None).await?;
+    let mut url = validate_endpoint(base)?;
+    url.path_segments_mut()
+        .map_err(|_| "invalid server base URL".to_string())?
+        .pop_if_empty()
+        .push("session");
+    url.set_query(Some("limit=50"));
+    let value = request(request_client(), url.as_str(), "GET", None).await?;
     Ok(value.as_array().cloned().unwrap_or_default())
 }
 
 pub async fn prompt_session(base: &str, session_id: &str, text: &str) -> Result<Value, String> {
-    let client = Client::new();
-    let url = format!("{base}/session/{session_id}/message");
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || session_id.contains(['/', '\\', '?', '#'])
+    {
+        return Err("invalid session id".to_string());
+    }
+    let mut url = validate_endpoint(base)?;
+    url.path_segments_mut()
+        .map_err(|_| "invalid server base URL".to_string())?
+        .pop_if_empty()
+        .extend(["session", session_id, "message"]);
     request(
-        &client,
-        &url,
+        request_client(),
+        url.as_str(),
         "POST",
         Some(&serde_json::json!({"text": text})),
     )
@@ -102,15 +183,25 @@ pub async fn prompt_session(base: &str, session_id: &str, text: &str) -> Result<
 
 pub async fn stream_events(base: &str, on_event: impl AsyncFn(Value)) -> Result<(), String> {
     use futures::StreamExt;
-    let client = Client::new();
-    let url = format!("{base}/event");
-    let resp = authorized(client.get(&url))
+    let mut url = validate_endpoint(base)?;
+    url.path_segments_mut()
+        .map_err(|_| "invalid server base URL".to_string())?
+        .pop_if_empty()
+        .push("event");
+    let resp = authorized(stream_client().get(url))
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if resp.status().is_redirection() {
+        return Err(format!(
+            "refusing HTTP redirect from server stream ({})",
+            resp.status()
+        ));
+    }
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let bytes = read_body_capped(resp).await.unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         let detail = serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|v| v.get("error").and_then(|e| e.as_str().map(String::from)))
@@ -122,6 +213,11 @@ pub async fn stream_events(base: &str, on_event: impl AsyncFn(Value)) -> Result<
     let mut buffer = String::new();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| e.to_string())?;
+        if buffer.len().saturating_add(bytes.len()) > MAX_SSE_BUFFER_BYTES {
+            return Err(format!(
+                "SSE event buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes"
+            ));
+        }
         buffer.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(idx) = buffer.find("\n\n") {
             let frame = buffer[..idx].to_string();
@@ -220,5 +316,45 @@ mod tests {
             .expect_err("must fail");
         assert!(error.contains("404"), "got {error}");
         assert_eq!(hits.load(Ordering::SeqCst), 0, "the handler never ran");
+    }
+
+    #[tokio::test]
+    async fn client_refuses_remote_http_redirects_and_traversal_session_ids() {
+        let remote_err = list_sessions("http://example.com:4096").await.unwrap_err();
+        assert!(remote_err.contains("unsafe server URL"), "{remote_err}");
+
+        let userinfo_err = list_sessions("https://user:pass@example.com")
+            .await
+            .unwrap_err();
+        assert!(userinfo_err.contains("unsafe server URL"), "{userinfo_err}");
+
+        let traversal_err = prompt_session("http://127.0.0.1:4096", "../admin", "hi")
+            .await
+            .unwrap_err();
+        assert!(
+            traversal_err.contains("invalid session id"),
+            "{traversal_err}"
+        );
+
+        // Server issuing 302 redirect must fail instead of forwarding credentials cross-host.
+        let app = axum::Router::new().route(
+            "/session",
+            axum::routing::get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [("location", "http://169.254.169.254/latest")],
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let redir_err = list_sessions(&format!("http://{addr}")).await.unwrap_err();
+        assert!(redir_err.contains("redirect"), "{redir_err}");
     }
 }
