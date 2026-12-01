@@ -27,9 +27,13 @@ impl SandboxPolicy {
         let root = project_root
             .canonicalize()
             .unwrap_or_else(|_| project_root.to_path_buf());
-        match mode.trim().to_ascii_lowercase().as_str() {
-            "full-access" | "danger-full-access" => None,
-            "read-only" | "readonly" => Some(Self {
+        let mode = mode.trim();
+        if mode.eq_ignore_ascii_case("full-access")
+            || mode.eq_ignore_ascii_case("danger-full-access")
+        {
+            None
+        } else if mode.eq_ignore_ascii_case("read-only") || mode.eq_ignore_ascii_case("readonly") {
+            Some(Self {
                 read: vec![root.clone()],
                 write: Vec::new(),
                 network: network.to_string(),
@@ -37,25 +41,24 @@ impl SandboxPolicy {
                 timeout_ms,
                 cwd: Some(root),
                 allow_all_reads: false,
-            }),
-            _ => {
-                let mut write = vec![root.clone()];
-                for extra in extra_writable {
-                    let canon = extra.canonicalize().unwrap_or_else(|_| extra.clone());
-                    if !write.contains(&canon) {
-                        write.push(canon);
-                    }
+            })
+        } else {
+            let mut write = vec![root.clone()];
+            for extra in extra_writable {
+                let canon = extra.canonicalize().unwrap_or_else(|_| extra.clone());
+                if !write.contains(&canon) {
+                    write.push(canon);
                 }
-                Some(Self {
-                    read: vec![root.clone()],
-                    write,
-                    network: network.to_string(),
-                    env_allowlist: Vec::new(),
-                    timeout_ms,
-                    cwd: Some(root),
-                    allow_all_reads: false,
-                })
             }
+            Some(Self {
+                read: vec![root.clone()],
+                write,
+                network: network.to_string(),
+                env_allowlist: Vec::new(),
+                timeout_ms,
+                cwd: Some(root),
+                allow_all_reads: false,
+            })
         }
     }
 }

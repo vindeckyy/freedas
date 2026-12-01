@@ -2509,6 +2509,28 @@ async fn write_private_config(path: &std::path::Path, content: &str) -> std::io:
     Ok(())
 }
 
+async fn read_jsonc_object(path: &std::path::Path) -> Result<(String, Value), ApiError> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(text) => {
+            let root = match freedas_core::config::parse_jsonc_value(&text) {
+                Ok(Value::Null) => json!({}),
+                Ok(v) if v.is_object() => v,
+                Ok(_) => return Err(bad_request("existing config file is not a JSON object")),
+                Err(error) => {
+                    return Err(bad_request(format!(
+                        "existing config file is invalid JSONC: {error}"
+                    )));
+                }
+            };
+            Ok((text, root))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok((String::new(), json!({})))
+        }
+        Err(error) => Err(internal(error)),
+    }
+}
+
 /// Persist a config patch into the active global config file (`freedas.jsonc`
 /// if present, otherwise `freedas.json`), atomically with `0600` permissions
 /// while preserving existing JSONC comments, then return the redacted effective config.
@@ -2519,23 +2541,7 @@ async fn patch_config(State(s): State<AppState>, Json(body): Json<Value>) -> Api
     // Serialize read-modify-write so concurrent PATCHes cannot lose keys.
     let _guard = s.config_lock.lock().await;
     let path = freedas_core::config::loaded_global_config(&s.paths);
-    let (source, mut root): (String, Value) = match tokio::fs::read_to_string(&path).await {
-        Ok(text) => {
-            let parsed: Option<Value> =
-                jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default())
-                    .map_err(|error| {
-                    bad_request(format!("existing config file is invalid JSONC: {error}"))
-                })?;
-            let root = match parsed {
-                None => json!({}),
-                Some(v) if v.is_object() => v,
-                Some(_) => return Err(bad_request("existing config file is not a JSON object")),
-            };
-            (text, root)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), json!({})),
-        Err(error) => return Err(internal(error)),
-    };
+    let (source, mut root) = read_jsonc_object(&path).await?;
     let orig_root = root.clone();
     merge_patch(&mut root, body.clone());
     // Reject a patch that would leave a document the loader cannot read or validate.
@@ -2825,6 +2831,15 @@ async fn post_command(
     })))
 }
 
+fn project_config_candidates(root: &std::path::Path) -> [std::path::PathBuf; 4] {
+    [
+        root.join(".freedas").join("freedas.jsonc"),
+        root.join(".freedas").join("freedas.json"),
+        root.join("freedas.jsonc"),
+        root.join("freedas.json"),
+    ]
+}
+
 fn mcp_project_names(s: &AppState) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
     if s.config_options.disable_project
@@ -2832,19 +2847,11 @@ fn mcp_project_names(s: &AppState) -> std::collections::HashSet<String> {
     {
         return names;
     }
-    let root = &s.paths.project_root;
-    for candidate in [
-        root.join(".freedas").join("freedas.jsonc"),
-        root.join(".freedas").join("freedas.json"),
-        root.join("freedas.jsonc"),
-        root.join("freedas.json"),
-    ] {
+    for candidate in project_config_candidates(&s.paths.project_root) {
         let Ok(text) = std::fs::read_to_string(&candidate) else {
             continue;
         };
-        let Ok(Some(Value::Object(obj))) =
-            jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default())
-        else {
+        let Ok(Value::Object(obj)) = freedas_core::config::parse_jsonc_value(&text) else {
             continue;
         };
         if let Some(Value::Object(mcp)) = obj.get("mcp") {
@@ -7198,12 +7205,7 @@ async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResu
         } else {
             let root = &s.paths.project_root;
             (
-                vec![
-                    root.join(".freedas").join("freedas.jsonc"),
-                    root.join(".freedas").join("freedas.json"),
-                    root.join("freedas.jsonc"),
-                    root.join("freedas.json"),
-                ],
+                project_config_candidates(root).into_iter().collect(),
                 root.join(".freedas").join("freedas.jsonc"),
             )
         };
@@ -7212,23 +7214,7 @@ async fn add_mcp(State(s): State<AppState>, Json(body): Json<AddMcp>) -> ApiResu
         .find(|p| p.exists())
         .cloned()
         .unwrap_or(default_path);
-    let (source, existing_root): (String, Value) = match tokio::fs::read_to_string(&path).await {
-        Ok(text) => {
-            let parsed: Option<Value> =
-                jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default())
-                    .map_err(|error| {
-                    bad_request(format!("existing config file is invalid JSONC: {error}"))
-                })?;
-            let root = match parsed {
-                None => json!({}),
-                Some(v) if v.is_object() => v,
-                Some(_) => return Err(bad_request("existing config file is not a JSON object")),
-            };
-            (text, root)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), json!({})),
-        Err(error) => return Err(internal(error)),
-    };
+    let (source, existing_root) = read_jsonc_object(&path).await?;
     if let Some(mcp_val) = existing_root.get("mcp")
         && !mcp_val.is_object()
     {
