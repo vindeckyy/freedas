@@ -348,6 +348,8 @@ pub trait Tool: Send + Sync {
 /// `\ No newline at end of file` markers and lumps distant changes into one
 /// hunk, so it must never be fed to `patch`.
 pub fn unified_diff(path: &str, old: &str, new: &str, max_lines: usize) -> String {
+    use std::fmt::Write;
+
     if old == new {
         return String::new();
     }
@@ -371,44 +373,73 @@ pub fn unified_diff(path: &str, old: &str, new: &str, max_lines: usize) -> Strin
     let old_len = (a_end - start) + tail;
     let new_start = if b.is_empty() { 0 } else { start + 1 };
     let new_len = (b_end - start) + tail;
-    let old_header = if old.is_empty() {
-        "/dev/null".to_string()
+
+    let total_lines = 3 + (pre - start) + (a_end - pre) + (b_end - pre) + tail;
+    if max_lines == 0 {
+        return format!("\n... ({total_lines} more lines)");
+    }
+
+    let kept = total_lines.min(max_lines);
+    let mut out = String::with_capacity(kept * 32);
+    let mut emitted = 0usize;
+    if old.is_empty() {
+        out.push_str("--- /dev/null");
     } else {
-        format!("a/{path}")
-    };
-    let new_header = if new.is_empty() {
-        "/dev/null".to_string()
-    } else {
-        format!("b/{path}")
-    };
-    let mut out = vec![
-        format!("--- {old_header}"),
-        format!("+++ {new_header}"),
-        format!("@@ -{old_start},{old_len} +{new_start},{new_len} @@"),
-    ];
-    for l in &a[start..pre] {
-        out.push(format!(" {l}"));
+        let _ = write!(out, "--- a/{path}");
     }
-    for l in &a[pre..a_end] {
-        out.push(format!("-{l}"));
+    emitted += 1;
+    if emitted < max_lines {
+        if new.is_empty() {
+            out.push_str("\n+++ /dev/null");
+        } else {
+            let _ = write!(out, "\n+++ b/{path}");
+        }
+        emitted += 1;
     }
-    for l in &b[pre..b_end] {
-        out.push(format!("+{l}"));
+    if emitted < max_lines {
+        let _ = write!(out, "\n@@ -{old_start},{old_len} +{new_start},{new_len} @@");
+        emitted += 1;
     }
-    for l in &a[a_end..a_end + tail] {
-        out.push(format!(" {l}"));
+    'emit: for (prefix, slice) in [
+        (" ", &a[start..pre]),
+        ("-", &a[pre..a_end]),
+        ("+", &b[pre..b_end]),
+        (" ", &a[a_end..a_end + tail]),
+    ] {
+        for l in slice {
+            if emitted >= max_lines {
+                break 'emit;
+            }
+            out.push('\n');
+            out.push_str(prefix);
+            out.push_str(l);
+            emitted += 1;
+        }
     }
-    cap_lines(&out.join("\n"), max_lines)
+    if total_lines > max_lines {
+        let _ = write!(out, "\n... ({} more lines)", total_lines - max_lines);
+    }
+    out
 }
 
 /// First `max` lines of `text`, with a marker line when anything was dropped.
 pub(crate) fn cap_lines(text: &str, max: usize) -> String {
-    let mut lines = text.lines();
-    let head: Vec<&str> = lines.by_ref().take(max).collect();
-    let extra = lines.count();
-    let mut out = head.join("\n");
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let mut extra = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        if idx < max {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        } else {
+            extra += 1;
+        }
+    }
     if extra > 0 {
-        out.push_str(&format!("\n... ({extra} more lines)"));
+        let _ = write!(out, "\n... ({extra} more lines)");
     }
     out
 }
@@ -989,12 +1020,16 @@ fn apply_execpolicy(
 
 /// All rules that apply to this context: config, then agent rules, then rules
 /// remembered during the session ("allow always").
-fn rules_for(ctx: &ToolContext) -> Vec<freedas_core::config::PermissionRule> {
-    let mut rules = ctx.agent_rules.clone();
-    if let Ok(session) = ctx.session_rules.lock() {
-        rules.extend(session.iter().cloned());
+fn rules_for(ctx: &ToolContext) -> std::borrow::Cow<'_, [freedas_core::config::PermissionRule]> {
+    if let Ok(session) = ctx.session_rules.lock()
+        && !session.is_empty()
+    {
+        let mut rules = Vec::with_capacity(ctx.agent_rules.len() + session.len());
+        rules.extend_from_slice(&ctx.agent_rules);
+        rules.extend_from_slice(&session);
+        return std::borrow::Cow::Owned(rules);
     }
-    rules
+    std::borrow::Cow::Borrowed(&ctx.agent_rules)
 }
 
 /// Apply manual/sandbox/auto shaping and the interactive approver to a
@@ -1145,8 +1180,8 @@ pub(crate) fn check_perm_path(
             resource: format!("{input} (sandbox policy is read-only)"),
         });
     }
-    let canon = abs.to_string_lossy().to_string();
-    if canon == input {
+    let canon = abs.to_string_lossy();
+    if canon.as_ref() == input {
         let effect = combine(
             &[(action.to_string(), input.to_string())],
             &ctx.config,
@@ -1164,7 +1199,7 @@ pub(crate) fn check_perm_path(
     let effect = combine(
         &[
             (action.to_string(), input.to_string()),
-            (action.to_string(), canon),
+            (action.to_string(), canon.into_owned()),
         ],
         &ctx.config,
         &rules_for(ctx),
@@ -5570,6 +5605,33 @@ mod parity_tests {
         let d = unified_diff("x.txt", &old, &new, 4);
         assert_eq!(d.lines().count(), 5, "{d}");
         assert!(d.ends_with("more lines)"), "{d}");
+        assert_eq!(cap_lines("a\nb\nc", 0), "\n... (3 more lines)");
+        assert_eq!(cap_lines("a\nb", 2), "a\nb");
+    }
+
+    #[test]
+    fn rules_for_borrows_until_session_rules_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        c.agent_rules.push(freedas_core::config::PermissionRule {
+            action: "read".into(),
+            resource: "*.txt".into(),
+            effect: "allow".into(),
+            source: Some("agent".into()),
+        });
+        assert!(matches!(rules_for(&c), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(rules_for(&c).len(), 1);
+        c.session_rules
+            .lock()
+            .unwrap()
+            .push(freedas_core::config::PermissionRule {
+                action: "edit".into(),
+                resource: "*".into(),
+                effect: "allow".into(),
+                source: Some("remembered".into()),
+            });
+        assert!(matches!(rules_for(&c), std::borrow::Cow::Owned(_)));
+        assert_eq!(rules_for(&c).len(), 2);
     }
 
     #[tokio::test]
