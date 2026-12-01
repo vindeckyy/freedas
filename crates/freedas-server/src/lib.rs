@@ -2512,16 +2512,14 @@ async fn write_private_config(path: &std::path::Path, content: &str) -> std::io:
 async fn read_jsonc_object(path: &std::path::Path) -> Result<(String, Value), ApiError> {
     match tokio::fs::read_to_string(path).await {
         Ok(text) => {
-            let root = match freedas_core::config::parse_jsonc_value(&text) {
-                Ok(Value::Null) => json!({}),
-                Ok(v) if v.is_object() => v,
-                Ok(_) => return Err(bad_request("existing config file is not a JSON object")),
-                Err(error) => {
-                    return Err(bad_request(format!(
-                        "existing config file is invalid JSONC: {error}"
-                    )));
-                }
-            };
+            let root =
+                freedas_core::config::parse_jsonc_object_or_empty(&text).map_err(|error| {
+                    if error == "expected a JSON object" {
+                        bad_request("existing config file is not a JSON object")
+                    } else {
+                        bad_request(format!("existing config file is invalid JSONC: {error}"))
+                    }
+                })?;
             Ok((text, root))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

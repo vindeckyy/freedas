@@ -36,11 +36,18 @@ impl PermissionMode {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "bypass" => Some(PermissionMode::Bypass),
-            "auto" => Some(PermissionMode::Auto),
-            "ask" | "ask-every-time" | "manual" => Some(PermissionMode::Ask),
-            _ => None,
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("bypass") {
+            Some(PermissionMode::Bypass)
+        } else if s.eq_ignore_ascii_case("auto") {
+            Some(PermissionMode::Auto)
+        } else if s.eq_ignore_ascii_case("ask")
+            || s.eq_ignore_ascii_case("ask-every-time")
+            || s.eq_ignore_ascii_case("manual")
+        {
+            Some(PermissionMode::Ask)
+        } else {
+            None
         }
     }
 
@@ -262,12 +269,16 @@ impl<'de> serde::Deserialize<'de> for PermissionConfig {
 }
 
 fn validate_rule(rule: &PermissionRule) -> Result<(), String> {
-    match rule.effect.to_ascii_lowercase().as_str() {
-        "allow" | "ask" | "deny" => Ok(()),
-        other => Err(format!(
-            "permission: unknown effect `{other}` for {} `{}` (expected allow, ask, or deny)",
-            rule.action, rule.resource
-        )),
+    if rule.effect.eq_ignore_ascii_case("allow")
+        || rule.effect.eq_ignore_ascii_case("ask")
+        || rule.effect.eq_ignore_ascii_case("deny")
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "permission: unknown effect `{}` for {} `{}` (expected allow, ask, or deny)",
+            rule.effect, rule.action, rule.resource
+        ))
     }
 }
 
@@ -614,13 +625,7 @@ fn load_into(
     warn_permissive_config(cand, layer);
     let text = std::fs::read_to_string(cand)
         .map_err(|e| FreedasError::Config(format!("{}: {e}", cand.display())))?;
-    let json = parse_jsonc(&text, cand)?;
-    if !json.is_object() {
-        return Err(FreedasError::Config(format!(
-            "{}: expected a JSON object",
-            cand.display()
-        )));
-    }
+    let json = parse_jsonc_object(&text, cand)?;
     let mut warnings = Vec::new();
     let unknown = check_unknown_fields(&json);
     if !unknown.is_empty() {
@@ -1279,8 +1284,31 @@ pub fn parse_jsonc_value(text: &str) -> std::result::Result<serde_json::Value, S
         .map_err(|e| e.to_string())
 }
 
-fn parse_jsonc(text: &str, path: &Path) -> Result<serde_json::Value, FreedasError> {
-    parse_jsonc_value(text).map_err(|e| FreedasError::Config(format!("{}: {e}", path.display())))
+/// Parse a JSONC config document that must evaluate to a JSON object, treating
+/// empty or comment-only files (`ast.value == None`) as an empty `{}` object while
+/// still rejecting literal `null` and other non-object JSON values.
+pub fn parse_jsonc_object_or_empty(text: &str) -> std::result::Result<serde_json::Value, String> {
+    let value = parse_jsonc_value(text)?;
+    if value.is_object() {
+        return Ok(value);
+    }
+    if value.is_null() {
+        let ast = jsonc_parser::parse_to_ast(
+            text,
+            &Default::default(),
+            &jsonc_parser::ParseOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        if ast.value.is_none() {
+            return Ok(serde_json::Value::Object(Default::default()));
+        }
+    }
+    Err("expected a JSON object".into())
+}
+
+fn parse_jsonc_object(text: &str, path: &Path) -> Result<serde_json::Value, FreedasError> {
+    parse_jsonc_object_or_empty(text)
+        .map_err(|e| FreedasError::Config(format!("{}: {e}", path.display())))
 }
 
 /// Top-level config keys whose values are security-sensitive: network
@@ -1952,54 +1980,79 @@ pub fn validate_and_normalize(config: &mut Config) -> Result<(), FreedasError> {
     Ok(())
 }
 
+fn lookup_ascii_ci<'a, T: Copy>(value: &str, table: &[(&'a [&'a str], T)]) -> Option<T> {
+    let trimmed = value.trim();
+    table
+        .iter()
+        .find(|(aliases, _)| aliases.iter().any(|a| trimmed.eq_ignore_ascii_case(a)))
+        .map(|(_, val)| *val)
+}
+
 /// Validate and normalize `tui.notification_method`.
 pub fn normalize_notification_method(method: &str) -> Result<String, FreedasError> {
-    match method.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok("auto".into()),
-        "osc9" => Ok("osc9".into()),
-        "bel" => Ok("bel".into()),
-        "off" => Ok("off".into()),
-        other => Err(FreedasError::Config(format!(
-            "tui.notification_method: `{other}` is not valid; use \"auto\", \"osc9\", \"bel\", or \"off\""
-        ))),
-    }
+    const TABLE: &[(&[&str], &str)] = &[
+        (&["auto"], "auto"),
+        (&["osc9"], "osc9"),
+        (&["bel"], "bel"),
+        (&["off"], "off"),
+    ];
+    lookup_ascii_ci(method, TABLE)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            FreedasError::Config(format!(
+                "tui.notification_method: `{}` is not valid; use \"auto\", \"osc9\", \"bel\", or \"off\"",
+                method.trim()
+            ))
+        })
 }
 
 /// Only the exact value `allow` opens the sandbox network; every other value
 /// is rejected so a typo cannot silently widen the sandbox.
 pub fn normalize_sandbox_network(network: &str) -> Result<String, FreedasError> {
-    match network.trim().to_ascii_lowercase().as_str() {
-        "allow" => Ok("allow".into()),
-        "deny" => Ok("deny".into()),
-        other => Err(FreedasError::Config(format!(
-            "sandbox.network: `{other}` is not valid; use \"allow\" or \"deny\""
-        ))),
-    }
+    const TABLE: &[(&[&str], &str)] = &[(&["allow"], "allow"), (&["deny"], "deny")];
+    lookup_ascii_ci(network, TABLE)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            FreedasError::Config(format!(
+                "sandbox.network: `{}` is not valid; use \"allow\" or \"deny\"",
+                network.trim()
+            ))
+        })
 }
 
 /// Fail-closed validation of `sandbox.policy`.
 pub fn normalize_sandbox_policy(policy: &str) -> Result<String, FreedasError> {
-    match policy.trim().to_ascii_lowercase().as_str() {
-        "read-only" | "readonly" => Ok("read-only".into()),
-        "workspace-write" | "workspace" => Ok("workspace-write".into()),
-        "full-access" | "danger-full-access" => Ok("full-access".into()),
-        other => Err(FreedasError::Config(format!(
-            "sandbox.policy: `{other}` is not valid; use \"read-only\", \"workspace-write\", or \"full-access\""
-        ))),
-    }
+    const TABLE: &[(&[&str], &str)] = &[
+        (&["read-only", "readonly"], "read-only"),
+        (&["workspace-write", "workspace"], "workspace-write"),
+        (&["full-access", "danger-full-access"], "full-access"),
+    ];
+    lookup_ascii_ci(policy, TABLE)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            FreedasError::Config(format!(
+                "sandbox.policy: `{}` is not valid; use \"read-only\", \"workspace-write\", or \"full-access\"",
+                policy.trim()
+            ))
+        })
 }
 
 /// Validate and normalize `providers.<name>.wire_api`.
 pub fn normalize_wire_api(provider: &str, wire: &str) -> Result<String, FreedasError> {
-    match wire.trim().to_ascii_lowercase().as_str() {
-        "" | "chat" | "chat-completions" => Ok("chat".into()),
-        "responses" => Ok("responses".into()),
-        "anthropic" | "anthropic-messages" => Ok("anthropic".into()),
-        "gemini" => Ok("gemini".into()),
-        other => Err(FreedasError::Config(format!(
-            "providers.{provider}.wire_api: `{other}` is not valid; use \"chat\", \"responses\", \"anthropic\", or \"gemini\""
-        ))),
-    }
+    const TABLE: &[(&[&str], &str)] = &[
+        (&["", "chat", "chat-completions"], "chat"),
+        (&["responses"], "responses"),
+        (&["anthropic", "anthropic-messages"], "anthropic"),
+        (&["gemini"], "gemini"),
+    ];
+    lookup_ascii_ci(wire, TABLE)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            FreedasError::Config(format!(
+                "providers.{provider}.wire_api: `{}` is not valid; use \"chat\", \"responses\", \"anthropic\", or \"gemini\"",
+                wire.trim()
+            ))
+        })
 }
 
 fn validate(model: &str) -> Result<(), FreedasError> {
@@ -2684,11 +2737,18 @@ fn canonical_project_key(project_dir: &Path) -> String {
 fn parse_trust_entry(v: &serde_json::Value) -> Option<bool> {
     match v {
         serde_json::Value::Bool(b) => Some(*b),
-        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "trusted" | "true" => Some(true),
-            "untrusted" | "false" => Some(false),
-            _ => None,
-        },
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("trusted") || trimmed.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if trimmed.eq_ignore_ascii_case("untrusted")
+                || trimmed.eq_ignore_ascii_case("false")
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -2816,36 +2876,12 @@ pub fn remember_rule(
     } else {
         String::new()
     };
-    let root: serde_json::Value = if source.trim().is_empty() && path.exists() {
-        jsonc_parser::parse_to_serde_value(&source, &jsonc_parser::ParseOptions::default())
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}: {e}", path.display()),
-                )
-            })?
-    } else if !source.is_empty() {
-        jsonc_parser::parse_to_serde_value(&source, &jsonc_parser::ParseOptions::default())
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}: {e}", path.display()),
-                )
-            })?
-    } else {
-        serde_json::json!({})
-    };
-    let root = if root.is_null() {
-        serde_json::json!({})
-    } else {
-        root
-    };
-    if !root.is_object() {
-        return Err(std::io::Error::new(
+    let root = parse_jsonc_object_or_empty(&source).map_err(|e| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{}: expected a JSON object", path.display()),
-        ));
-    }
+            format!("{}: {e}", path.display()),
+        )
+    })?;
     if !root["permission"].is_object() && !root["permission"].is_null() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -3099,7 +3135,7 @@ mod tests {
         );
 
         // The real load path parses JSONC first; order must survive that too.
-        let v = parse_jsonc(
+        let v = parse_jsonc_object(
             r#"{"permission":{"bash":{"git push":"ask","*":"allow"}}}"#,
             Path::new("freedas.jsonc"),
         )
@@ -3923,5 +3959,43 @@ mod tests {
         unsafe { std::env::set_var("FREEDAS_MODEL", "auto-cheap") };
         let (env_cfg, _) = load_detailed_strict(&paths, &LoadOptions::default()).unwrap();
         assert_eq!(env_cfg.model.as_deref(), Some("freedas/auto-cheap"));
+    }
+
+    #[test]
+    fn comment_only_and_empty_configs_load_as_empty_while_null_fails() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(paths.project_root.join(".freedas")).unwrap();
+
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            "// personal config header\n/* none enabled yet */\n",
+        )
+        .unwrap();
+        std::fs::write(paths.project_root.join(".freedas/freedas.jsonc"), "   \n").unwrap();
+
+        let (cfg, _) = load_detailed_strict(&paths, &LoadOptions::default()).unwrap();
+        assert_eq!(cfg.permission_mode, PermissionMode::Auto);
+
+        // Literal JSON `null` is still rejected instead of treated as `{}`.
+        std::fs::write(paths.config_dir.join("freedas.jsonc"), "null\n").unwrap();
+        let err = load_detailed_strict(&paths, &LoadOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("expected a JSON object"), "{err}");
+
+        assert_eq!(
+            normalize_sandbox_policy("  WORKSPACE-WRITE ").unwrap(),
+            "workspace-write"
+        );
+        assert_eq!(normalize_wire_api("x", "CHAT-COMPLETIONS").unwrap(), "chat");
+        assert_eq!(
+            parse_trust_entry(&serde_json::json!(" Trusted ")),
+            Some(true)
+        );
+        assert_eq!(
+            parse_trust_entry(&serde_json::json!("UNTRUSTED")),
+            Some(false)
+        );
     }
 }
