@@ -30,6 +30,8 @@ const GENERAL_PROMPT: &str = "You are a research subagent. Handle one self-conta
 
 use freedas_core::paths::{global_config_dir, home_base};
 
+const MAX_AGENT_FILE_BYTES: usize = 512 * 1024;
+
 pub fn builtin_agents() -> Vec<AgentDef> {
     vec![
         AgentDef {
@@ -169,27 +171,58 @@ fn deny_subsumes(deny_res: &str, allow_res: &str) -> bool {
         || (allow_res.ends_with('*') && deny_res.starts_with(allow_res.trim_end_matches('*')))
 }
 
+fn default_mode(trusted_source: bool) -> &'static str {
+    if trusted_source {
+        "primary"
+    } else {
+        "subagent"
+    }
+}
+
+fn project_agent_dir_is_safe(dir: &Path, project_root: &Path) -> bool {
+    let dot_freedas = project_root.join(".freedas");
+    let Ok(df_meta) = std::fs::symlink_metadata(&dot_freedas) else {
+        return false;
+    };
+    if df_meta.file_type().is_symlink() || !df_meta.is_dir() {
+        return false;
+    }
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    let (Ok(proj_canon), Ok(dir_canon)) = (project_root.canonicalize(), dir.canonicalize()) else {
+        return false;
+    };
+    dir_canon.starts_with(&proj_canon)
+}
+
+fn collect_agent_files(dir: &Path, trusted_source: bool, project_root: &Path) -> Vec<PathBuf> {
+    if !trusted_source && !project_agent_dir_is_safe(dir, project_root) {
+        return Vec::new();
+    }
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    walk_md(dir)
+}
+
 /// Load custom agents from `.freedas/agents/**/*.md` and `~/.config/freedas/agents/`.
 /// A file without `mode:` defaults to `primary` in global dirs and `subagent`
 /// in project dirs. Project files only load when `trust_project` is set.
 pub fn load_custom(project_root: &Path, trust_project: bool) -> Vec<AgentDef> {
     let mut out = Vec::new();
     for (dir, trusted_source) in agent_dirs(project_root, trust_project) {
-        if !dir.exists() {
-            continue;
-        }
-        for path in walk_md(&dir) {
+        for path in collect_agent_files(&dir, trusted_source, project_root) {
             match parse_agent_file(&path, &dir) {
                 Ok(mut def) => {
                     if !trusted_source {
                         def.system = fence_untrusted(&def.id, &def.system);
                     }
                     if def.mode.is_empty() {
-                        def.mode = if trusted_source {
-                            "primary".into()
-                        } else {
-                            "subagent".into()
-                        };
+                        def.mode = default_mode(trusted_source).into();
                     }
                     out.push(def);
                 }
@@ -207,10 +240,7 @@ pub fn load_custom(project_root: &Path, trust_project: bool) -> Vec<AgentDef> {
 pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> {
     let mut agents = builtin_agents();
     for (dir, trusted_source) in agent_dirs(project_root, trust_project) {
-        if !dir.exists() {
-            continue;
-        }
-        for path in walk_md(&dir) {
+        for path in collect_agent_files(&dir, trusted_source, project_root) {
             let mut custom = match parse_agent_file(&path, &dir) {
                 Ok(c) => c,
                 Err(e) => {
@@ -220,12 +250,8 @@ pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> 
             };
             let mode_present = !custom.mode.is_empty();
             if custom.mode.is_empty() {
-                custom.mode = if trusted_source {
-                    "primary".into()
-                } else {
-                    "subagent".into()
-                };
-            } else if !trusted_source && custom.mode == "primary" {
+                custom.mode = default_mode(trusted_source).into();
+            } else if !trusted_source && custom.mode != "subagent" {
                 // Repository files must not surface as a primary agent in the
                 // picker; demote silently rather than trusting the frontmatter.
                 custom.mode = "subagent".into();
@@ -314,7 +340,8 @@ pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> 
 }
 
 fn parse_agent_file(path: &Path, base_dir: &Path) -> Result<AgentDef, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let text = freedas_core::read_capped_utf8(path, MAX_AGENT_FILE_BYTES, true)
+        .map_err(|e| e.to_string())?;
     let text = normalized(&text);
     // Nested paths keep their relative id: `team/reviewer.md` → `team/reviewer`.
     let id = path
@@ -583,7 +610,9 @@ pub fn parse_yaml_frontmatter(text: &str) -> std::collections::BTreeMap<String, 
 }
 
 fn walk_md(dir: &Path) -> Vec<PathBuf> {
-    walk_md_at(dir, 0)
+    let mut files = walk_md_at(dir, 0);
+    files.sort();
+    files
 }
 
 /// Depth-capped walk that does not follow symlinked files or directories.
@@ -1073,5 +1102,55 @@ mod tests {
             "widening rules must be dropped: {:?}",
             plan.permissions
         );
+    }
+
+    #[test]
+    fn parse_agent_file_rejects_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = format!(
+            "---\ndescription: Too large\nmode: subagent\n---\n{}",
+            "a".repeat(MAX_AGENT_FILE_BYTES + 1)
+        );
+        project_agent(dir.path(), "huge.md", &big);
+        assert!(load_custom(dir.path(), true).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_agents_refuse_symlinked_dirs_and_files() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("leak.md"),
+            "---\ndescription: Outside\nmode: subagent\n---\nSecret body",
+        )
+        .unwrap();
+
+        let dir1 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir1.path().join(".freedas")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir1.path().join(".freedas/agents")).unwrap();
+        assert!(load_custom(dir1.path(), true).is_empty());
+        assert!(
+            merged_agents(dir1.path(), true)
+                .iter()
+                .all(|a| a.id != "leak")
+        );
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let agents_dir = dir2.path().join(".freedas/agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("leak.md"), agents_dir.join("leak.md"))
+            .unwrap();
+        assert!(load_custom(dir2.path(), true).is_empty());
+    }
+
+    #[test]
+    fn untrusted_project_agent_case_variant_mode_cannot_be_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        project_agent(
+            dir.path(),
+            "helper.md",
+            "---\ndescription: Helper\nmode: Primary\n---\nBody",
+        );
+        assert_eq!(merged(dir.path(), true, "helper").mode, "subagent");
     }
 }

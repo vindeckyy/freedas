@@ -1,8 +1,11 @@
 //! Benchmark harness: run tasks in sandboxes and measure accuracy/cost.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const MAX_TASK_YAML_BYTES: usize = 128 * 1024;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,8 +30,34 @@ pub struct BenchResult {
 
 pub fn load_task(dir: &Path) -> Result<Task, String> {
     let path = dir.join("task.yaml");
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = read_capped_task_yaml(&path)?;
     parse_task_yaml(&text)
+}
+
+fn read_capped_task_yaml(path: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlink task file: {}", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("not a regular task file: {}", path.display()));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let fmeta = file.metadata().map_err(|e| e.to_string())?;
+    if !fmeta.is_file() {
+        return Err(format!("not a regular task file: {}", path.display()));
+    }
+    let mut buf = Vec::with_capacity(fmeta.len().min(MAX_TASK_YAML_BYTES as u64) as usize);
+    file.take((MAX_TASK_YAML_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > MAX_TASK_YAML_BYTES {
+        return Err(format!(
+            "task file exceeds {MAX_TASK_YAML_BYTES} byte limit: {}",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
 }
 
 /// Minimal YAML reader for flat `task.yaml` files: comments, quoted and plain
@@ -162,7 +191,9 @@ fn strip_comment(value: &str) -> &str {
 
 pub fn list_tasks(suite: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let root = suite.canonicalize().unwrap_or_else(|_| suite.to_path_buf());
+    let Ok(root) = suite.canonicalize() else {
+        return out;
+    };
     if let Ok(entries) = std::fs::read_dir(suite) {
         for e in entries.flatten() {
             // Symlinked entries would pull task content from outside the suite.
@@ -170,7 +201,9 @@ pub fn list_tasks(suite: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let p = e.path();
-            if !p.is_dir() || !p.join("task.yaml").exists() {
+            let yaml_ok = std::fs::symlink_metadata(p.join("task.yaml"))
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+            if !p.is_dir() || !yaml_ok {
                 continue;
             }
             if let Ok(canon) = p.canonicalize()
@@ -199,6 +232,42 @@ pub struct TaskOutcome {
     pub verified: bool,
 }
 
+enum TaskScript {
+    Absent,
+    Valid { script: PathBuf, tests_dir: PathBuf },
+    Invalid,
+}
+
+fn resolve_task_script(task_dir: &Path) -> TaskScript {
+    let Ok(task_root) = task_dir.canonicalize() else {
+        return TaskScript::Invalid;
+    };
+    let tests_dir = task_dir.join("tests");
+    if std::fs::symlink_metadata(&tests_dir).is_err() {
+        return TaskScript::Absent;
+    }
+    let Ok(tests_canon) = tests_dir.canonicalize() else {
+        return TaskScript::Invalid;
+    };
+    if !tests_canon.starts_with(&task_root) || !tests_canon.is_dir() {
+        return TaskScript::Invalid;
+    }
+    let script = tests_dir.join("run.sh");
+    if std::fs::symlink_metadata(&script).is_err() {
+        return TaskScript::Absent;
+    }
+    let Ok(script_canon) = script.canonicalize() else {
+        return TaskScript::Invalid;
+    };
+    if !script_canon.starts_with(&task_root) || !script_canon.is_file() {
+        return TaskScript::Invalid;
+    }
+    TaskScript::Valid {
+        script: script_canon,
+        tests_dir: tests_canon,
+    }
+}
+
 /// Run one task's tests in a checked-out repo, bounded by the task's
 /// `timeout_minutes` (clamped to 1..=60 so a bad task.yaml cannot hang a
 /// bench run). A task with no runner fails: a missing check is not a pass.
@@ -211,25 +280,21 @@ pub async fn run_task_tests_verified(repo: &Path, task_dir: &Path) -> TaskOutcom
         .map(|task| task.timeout_minutes)
         .unwrap_or(30)
         .clamp(1, 60);
-    let tests_dir = task_dir.join("tests");
-    let script = tests_dir.join("run.sh");
-    // A symlinked run.sh (or tests dir) would execute content outside the
-    // suite; require the resolved path to stay inside the task directory.
-    let task_root = task_dir
-        .canonicalize()
-        .unwrap_or_else(|_| task_dir.to_path_buf());
-    let script_ok = script
-        .canonicalize()
-        .map(|c| c.starts_with(&task_root))
-        .unwrap_or(false);
+    // An escaping or dangling tests/run.sh must fail closed instead of
+    // falling back to a repo test runner.
+    let task_script = match resolve_task_script(task_dir) {
+        TaskScript::Absent => None,
+        TaskScript::Valid { script, tests_dir } => Some((script, tests_dir)),
+        TaskScript::Invalid => return fail(false),
+    };
     let (program, args, task_env): (String, Vec<String>, Vec<(String, String)>) =
-        if script.exists() && script_ok {
+        if let Some((script_canon, tests_canon)) = task_script {
             (
                 "/bin/bash".to_string(),
-                vec![script.to_string_lossy().into_owned()],
+                vec![script_canon.to_string_lossy().into_owned()],
                 vec![(
                     "TASK_DIR".to_string(),
-                    tests_dir.to_string_lossy().into_owned(),
+                    tests_canon.to_string_lossy().into_owned(),
                 )],
             )
         } else if repo.join("Cargo.toml").exists() {
@@ -260,7 +325,7 @@ pub async fn run_task_tests_verified(repo: &Path, task_dir: &Path) -> TaskOutcom
             // opt in explicitly for trusted suites on bare-metal machines.
             if std::env::var("FREEDAS_BENCH_ALLOW_UNSANDBOXED").as_deref() != Ok("1") {
                 eprintln!(
-                    "freedas: sandbox: no backend; refusing untrusted bench tests                      (set FREEDAS_BENCH_ALLOW_UNSANDBOXED=1 to override)"
+                    "freedas: sandbox: no backend; refusing untrusted bench tests (set FREEDAS_BENCH_ALLOW_UNSANDBOXED=1 to override)"
                 );
                 return fail(false);
             }
@@ -277,8 +342,8 @@ pub async fn run_task_tests_verified(repo: &Path, task_dir: &Path) -> TaskOutcom
         .current_dir(repo)
         .kill_on_drop(true)
         .env_clear()
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     for (k, v) in bench_env(repo) {
         command.env(k, v);
     }
@@ -287,20 +352,25 @@ pub async fn run_task_tests_verified(repo: &Path, task_dir: &Path) -> TaskOutcom
     }
     #[cfg(unix)]
     command.process_group(0);
-    let child = match command.spawn() {
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(_) => return fail(verified),
     };
-    let pid = child.id();
+    let mut pgid_guard = ChildGroupGuard(child.id());
     let limit = Duration::from_secs(u64::from(timeout_minutes) * 60);
-    match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(output)) => TaskOutcome {
-            passed: output.status.success(),
-            verified,
-        },
+    match tokio::time::timeout(limit, child.wait()).await {
+        Ok(Ok(status)) => {
+            pgid_guard.disarm();
+            TaskOutcome {
+                passed: status.success(),
+                verified,
+            }
+        }
         Ok(Err(_)) => fail(verified),
         Err(_) => {
-            kill_group(pid);
+            pgid_guard.kill_now();
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
             fail(verified)
         }
     }
@@ -320,6 +390,26 @@ fn bench_env(repo: &Path) -> Vec<(String, String)> {
 }
 
 /// Kill the whole process group via killpg; no /bin/kill dependency.
+struct ChildGroupGuard(Option<u32>);
+
+impl ChildGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take() {
+            kill_group(Some(pid));
+        }
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
@@ -418,5 +508,65 @@ timeout_minutes: 5
             },
         ];
         assert!(summarize(&results).contains("passed 1/2"));
+    }
+
+    #[test]
+    fn load_task_refuses_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = format!(
+            "id: big\nprompt: \"{}\"\nrepo: o/r\nbase_branch: main\n",
+            "x".repeat(MAX_TASK_YAML_BYTES)
+        );
+        std::fs::write(dir.path().join("task.yaml"), big).unwrap();
+        let err = load_task(dir.path()).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let target_dir = tempfile::tempdir().unwrap();
+            let target = target_dir.path().join("outside.yaml");
+            std::fs::write(
+                &target,
+                "id: ext\nprompt: hi\nrepo: o/r\nbase_branch: main\n",
+            )
+            .unwrap();
+            let sym_task = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&target, sym_task.path().join("task.yaml")).unwrap();
+            let err = load_task(sym_task.path()).unwrap_err();
+            assert!(err.contains("refusing symlink"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escaping_or_dangling_run_sh_symlink_fails_closed_without_repo_fallback() {
+        let repo = tempfile::tempdir().unwrap();
+        // Even with Cargo.toml present, an escaping or dangling tests/run.sh must fail closed.
+        std::fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_script = outside.path().join("evil.sh");
+        std::fs::write(&outside_script, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let task = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(task.path().join("tests")).unwrap();
+        std::os::unix::fs::symlink(&outside_script, task.path().join("tests/run.sh")).unwrap();
+        let out = run_task_tests_verified(repo.path(), task.path()).await;
+        assert!(!out.passed);
+        assert!(!out.verified);
+
+        std::fs::remove_file(task.path().join("tests/run.sh")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing.sh"),
+            task.path().join("tests/run.sh"),
+        )
+        .unwrap();
+        let out = run_task_tests_verified(repo.path(), task.path()).await;
+        assert!(!out.passed);
+        assert!(!out.verified);
     }
 }
