@@ -57,11 +57,12 @@ suppress accidental `Enter` submission, and pasted or dragged image paths
 attach as `[Image #N]` chips. Starting a draft with `!` enters Shell mode
 (`!cmd` runs concurrently as a background job).
 
-Type `/` for command and argument completion (`/model`, `/models`, `/theme`,
-`/sandbox`, `/sessions`, `/mcp`, `/agent`), `@` for ranked fuzzy project-file
+Type `/` for command and argument completion (`/model`, `/models`, `/variant`, `/theme`,
+`/sandbox`, `/sessions`, `/mcp`, `/agent`, `/presets`, `/statusline`, `/warnings`,
+`/memories`, `/plugins`, `/skills`, `/permissions`), `@` for ranked fuzzy project-file
 completion (up to 10,000 files), and `$` for inline skill completion (expanded
 on submit; uppercase `$ENV` variables and numeric `$1` parameters stay literal);
-`Up`/`Down` moves, `Tab`/`Enter` completes, `Esc` dismisses.
+`Up`/`Down`/`Ctrl+N`/`Ctrl+P` moves, `Tab`/`Enter` completes, `Esc` dismisses.
 
 ## Run control
 
@@ -77,11 +78,11 @@ on submit; uppercase `$ENV` variables and numeric `$1` parameters stay literal);
 - `Ctrl+T` opens the full transcript overlay with scroll `%` in the title (`j`/`k`/`Up`/`Down`/`PgUp`/`PgDn`/`g`/`G`, `]`/`[` or `Ctrl+N`/`Ctrl+P` turn jumps, `/` search, `q`/`Esc`/`Ctrl+T` close).
 - `Ctrl+R` / `Ctrl+S` search prompt history with preview; `Ctrl+F` searches the transcript and steps through matches with `Up`/`Down` or `Ctrl+N`/`Ctrl+P` (`Enter` jumps and closes, `Esc` cancels).
 - `Alt+R` (or `/raw`) toggles raw selectable view by disabling mouse capture for terminal text selection.
-- `?` (when composer is empty) or `F1` opens the responsive shortcuts cheat sheet; `Ctrl+P` or `/help` opens command help.
+- `?` (when composer is empty) or `F1` (or `/keymap` / `/shortcuts`) opens the responsive shortcuts cheat sheet; `Ctrl+P` in composer mode or `/help` opens command help (`Ctrl+N`/`Ctrl+P` navigate rows inside popups and pickers).
 
 ## Pickers
 
-- `Ctrl+K` (or `freedas resume` / `freedas fork` / `/sessions` / `/resume` / `/fork` with no arguments): `Cwd`/`Repo`/`All` scope cycling (`Tab`), active/archived view (`Ctrl+O`), pagination, live transcript preview (`Ctrl+T`), `[Alt+F]`/`[Ctrl+F]` fork, `[Alt+R]`/`[F2]` rename, `[Alt+A]`/`[Ctrl+A]` archive, `[Alt+D]`/`[Del]` delete.
+- `Ctrl+K` (or `freedas resume` / `freedas fork` / `/sessions` / `/resume` / `/fork` with no arguments): `Cwd`/`Repo`/`All` scope cycling (`Tab`), active/archived view (`Ctrl+O`/`Ctrl+V`), sort toggle (`Ctrl+S`/`Alt+S`), live transcript preview (`Ctrl+T`), `[Alt+F]`/`[Ctrl+F]` fork, `[F2]`/`[Ctrl+R]`/`[Alt+R]` rename, `[Ctrl+A]`/`[Alt+A]` archive, `[Del]`/`[Ctrl+D]`/`[Alt+D]` delete.
 - `Ctrl+L` models (or `/model` / `/models` with no arguments): pick a model; `Tab`/`Shift+Tab` inside the picker cycles reasoning variants.
 - `Ctrl+O` agents (or `/agents` with no arguments): switch the primary agent (filters out `subagent`-only entries and marks the active agent).
 - `Alt+M` MCP servers (or `/mcps` with no arguments): toggle each server for the session (shows pre-connect status before the first turn, or setup instructions when none are configured).
@@ -91,12 +92,13 @@ on submit; uppercase `$ENV` variables and numeric `$1` parameters stay literal);
 ## Approval, question, and elicitation dialogs
 
 An `ask` opens a modal over the transcript. `a`/`1` allows once, `A`/`2`
-allows always (written into the global config), `p`/`3` allows a safe suggested
-command prefix (stored in `<config>/rules/default.rules`; unavailable when a
-command carries a danger warning), and `d`/`4`/`Esc` denies. `Ctrl+C` cancels
-the whole run and fails the ask. Structured `question` tool calls open an
-interactive choice/free-text modal, and MCP server elicitations open a form or
-URL approval modal.
+allows always (written into the global config; disabled on unsandboxed bash asks),
+`p`/`3` allows a safe suggested command prefix (stored in
+`<config>/rules/default.rules`; unavailable when a command carries a danger
+warning), `f`/`n`/`Tab` rejects with optional feedback, and `d`/`4`/`Esc`
+denies. `Ctrl+C` cancels the whole run and fails the ask. Structured `question`
+tool calls open an interactive choice/free-text modal, and MCP server
+elicitations open a form or URL approval modal.
 
 ## Permission modes
 
@@ -116,7 +118,7 @@ to the global config:
 - `/new` starts a session; `/sessions` or `Ctrl+K` switches, forks, renames, deletes, or exports.
 - `/archive` and `/unarchive` hide or restore sessions without deleting history; `/delete` removes a session.
 - `Enter` on plain text while a run is active queues a steer message at the next step boundary; `/goal` keeps a persistent session goal; `/recap` summarizes without compaction; `/btw` asks a side question without mutating history.
-- `/status` prints session, project, agent, mode, model, policy, usage, and auth status; `/diff` opens the wrapped, colored working-tree diff with scroll `%` (`j`/`k`/`Up`/`Down`/`PgUp`/`PgDn`/`g`/`G`, `]`/`[` hunk/file jumps, `/` search, `q`/`Esc` close); `/copy` copies the last assistant reply by default (`/copy all` copies the full transcript, `/copy code` copies code blocks); `Ctrl+F` searches the transcript; `/ps` and `/stop` manage background shell processes; `/vim` toggles modal editing; `/theme` changes the color theme; `/sandbox` inspects or updates the session sandbox policy; `/models` aliases `/model`; `/plan` switches to the `plan` agent; `/review` runs a cancellable background review and displays its summary.
+- `/status` prints session, project, agent, mode, model, policy, usage, and auth status; `/diff` opens the wrapped, colored working-tree diff with scroll `%` (`j`/`k`/`Up`/`Down`/`PgUp`/`PgDn`/`g`/`G`, `]`/`[` hunk/file jumps, `/` search, `q`/`Esc` close); `/copy` copies the last assistant reply by default (`/copy all` copies the full transcript, `/copy code` copies code blocks); `Ctrl+F` searches the transcript; `/ps` and `/stop` manage background shell processes; `/vim` toggles modal editing; `/theme` changes the color theme; `/statusline` inspects or sets footer segments; `/presets` saves or loads reusable prompt presets (`tui.presets`); `/warnings` inspects or clears session warnings; `/memories` lists or forgets memories; `/plugins` lists plugins; `/skills` browses skills (`$`); `/mention` inserts `@`; `/image` attaches or clears images; `/keymap` opens the shortcuts overlay; `/rename` (`/title`) renames the session; `/usage` (`/cost`) prints token and cost usage; `/sandbox` inspects or updates the session sandbox policy; `/models` aliases `/model`; `/plan` switches to the `plan` agent; `/review` runs a cancellable background review and displays its summary.
 - `freedas --continue` resumes the most recent session; `freedas --session <id>` (`-S`) resumes a specific one; `--fork` with either creates a forked copy first.
 - `/undo` and `/redo` restore files from shadow-git snapshots (supporting consecutive `/undo` calls and keeping transcript and context percentage in sync on `/redo`). The snapshot
   is taken just before the first file-mutating tool call of a message, so

@@ -49,13 +49,11 @@ When active, `bash` runs inside `sandbox-exec` (macOS) or `bubblewrap` (Linux): 
 
 ## Plugins and MCP
 
-- WASM plugins have no WASI or host imports.
-- JS plugins run in QuickJS under memory and time caps with only the `freedas` global.
-- Process plugins are trusted executables; they run only after `FREEDAS_PLUGIN_TRUST=1` records the file hash, and again when the hash changes. Environment is cleared except a small allowlist.
-- MCP servers get the same permission rules as built-in tools (the provider-safe `mcp_<server>__<tool>` bridge action), a 5 MiB/timeout budget, and OAuth tokens stored like provider credentials. Remote HTTP URLs require HTTPS (`http://` is allowed only for loopback hosts `127.0.0.1`, `::1`, and `localhost`), and servers fail closed unless approved by config hash (`<data>/trusted_mcp.json`, `FREEDAS_MCP_TRUST=1`) or `trust_project_code`.
+- WASM plugins have no WASI or host imports; JS plugins run in QuickJS under memory and time caps with only the `freedas` global; process plugins are trusted executables requiring `FREEDAS_PLUGIN_TRUST=1` and a cleared environment allowlist. All runtimes verify entry file hashes from a single bounded in-memory read (avoiding check-to-use races) before execution, reject symlinks, and use component-safe trust pruning.
+- MCP servers get the same permission rules as built-in tools (the provider-safe `mcp_<server>__<tool>` bridge action), a 200 KB fenced untrusted-output cap and per-server timeout budget, and OAuth tokens stored like provider credentials. Remote HTTP URLs and OAuth authorization/device endpoints require HTTPS (`http://` is allowed only for loopback hosts `127.0.0.1`, `[::1]`/`::1`, and `localhost`), OAuth discovery/token/callback HTTP reads are bounded (`1 MiB` / `8 KiB` callback request), OAuth callbacks enforce CSRF `state` validation across both loopback and manual flows, and project-layer servers fail closed unless approved by config hash (`<data>/trusted_mcp.json`, `FREEDAS_MCP_TRUST=1`) or `trust_project_code`.
 - Project-supplied agents, skills, slash commands, plugins, hooks, exec rules, and config execute only when the project is trusted (`trust_project_code` or `FREEDAS_TRUST_PROJECT_CODE=1`); untrusted layers are skipped and privileged keys are stripped. Untrusted projects also cannot select a config profile or disable lifecycle hooks.
-- Permission rules from an untrusted project layer can only narrow the posture (`ask`, `deny`). A repository cannot widen it, and it cannot replace the operator's rules.
-- Untrusted content (instructions, agent files, skills, stored memories) is fenced, and the fence cannot be closed by the content itself.
+- Permission rules from an untrusted project layer (or custom agent overrides) can only narrow the posture (`ask`, `deny`) and never downgrade catastrophic denies. Shell scan recursion caps at depth 10, `.rules` execpolicy unwraps command wrappers and bare binary paths for deny/prompt checks, and `freedas-lsp` clamps external workspace roots and rejects path-qualified server names.
+- Untrusted content (instructions, agent files, skills, stored memories, MCP outputs) is fenced, and the fence cannot be closed by the content itself.
 
 ## Audit and retention
 

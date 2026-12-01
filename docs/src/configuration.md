@@ -85,10 +85,11 @@ Every top-level key, with its type and default:
 | `tui.collaboration_mode` | string | none | Preferred collaboration mode (`default` or `plan`) |
 | `tui.notifications` | bool\|array | `true` | Desktop notification filter: `true`, `false`, or event names (`"agent-turn-complete"`, `"approval-requested"`) |
 | `tui.notification_method` | `auto\|osc9\|bel\|off` | `auto` | Terminal notification transport (`auto` chooses `osc9` when supported, else `bel`; trimmed and lowercased, invalid values fail config load) |
+| `tui.presets` | object | `{}` | Named reusable prompts invoked with `/presets <name>` |
 | `mcp` | object | `{}` | MCP server map (see [MCP](./mcp.md)) |
 | `mcp_defer_threshold` | number | `8` | Defer MCP schemas behind `tool_search` above this count; `0` disables deferral |
 | `model_context_window` | number | none | Positive integer context-window override in tokens (`context_limit` alias) |
-| `providers` | object | `{}` | Custom providers: `base_url`, `wire_api` (`chat`/`responses`/`anthropic`), optional `env_key`, `headers`, `models`, `model_context_window` (`context_limit` alias) |
+| `providers` | object | `{}` | Custom providers: `base_url`, `wire_api` (`chat`/`responses`/`anthropic`/`gemini`), optional `env_key`, `headers`, `models`, `model_context_window` (`context_limit` alias) |
 | `profiles` | object | `{}` | Named config objects applied by `--profile`, `FREEDAS_PROFILE`, or trusted config |
 | `profile` | string | none | Default profile name (project layers cannot select it unless trusted) |
 | `hooks_enabled` | bool | `true` | Enable lifecycle hooks |
@@ -175,19 +176,21 @@ session history, or discovered from `/v1/models`:
 ```
 
 Remote plain-HTTP endpoints are rejected; HTTPS and loopback HTTP are allowed.
-`wire_api` accepts `"chat"` (default), `"responses"`, or `"anthropic"` (Anthropic
-Messages API with `x-api-key` and `anthropic-version` headers on `/v1/models`
-and `/v1/messages`). `model_context_window` (aliased as `context_limit`) sets a
-positive integer context window in tokens for custom/discovered models instead
-of the default `128000`; a per-provider value overrides the top-level setting.
-The built-in `anthropic` provider honors `ANTHROPIC_BASE_URL`, `openai` and
+`wire_api` accepts `"chat"` (default; `"chat-completions"` alias), `"responses"`,
+`"anthropic"` (`"anthropic-messages"` alias, using `x-api-key` and
+`anthropic-version` headers on `/v1/models` and `/v1/messages`), or `"gemini"`.
+`model_context_window` (aliased as `context_limit`) sets a positive integer
+context window in tokens for custom/discovered models instead of the default
+`128000`; a per-provider value overrides the top-level setting. The built-in
+`anthropic` provider honors `ANTHROPIC_BASE_URL`, `openai` and
 `openai-responses` honor `OPENAI_BASE_URL`, `openai-codex` honors
-`OPENAI_CODEX_BASE_URL`, and `ollama`/`lmstudio` default to loopback endpoints
-and honor `OLLAMA_HOST`/`LMSTUDIO_BASE_URL` (all `ANTHROPIC_BASE_URL`,
-`OPENAI_BASE_URL`, and `OPENAI_CODEX_BASE_URL` overrides enforce HTTPS or
-loopback HTTP and normalize `/v1`). OpenAI Codex models use the Responses API
-automatically; `openai-responses`, `openai-codex`, or
-`FREEDAS_OPENAI_WIRE_API=responses` also use that wire protocol.
+`OPENAI_CODEX_BASE_URL`, `google` honors `GEMINI_BASE_URL`, and local providers
+default to loopback endpoints while honoring `OLLAMA_HOST`, `LMSTUDIO_BASE_URL`
+(`LM_STUDIO_BASE_URL`), `VLLM_BASE_URL`, `LLAMA_CPP_BASE_URL`, and
+`LITELLM_BASE_URL` (base URL overrides enforce HTTPS or loopback HTTP). OpenAI
+Codex models use the Responses API automatically; `openai-responses`,
+`openai-codex`, or `FREEDAS_OPENAI_WIRE_API=responses` also use that wire
+protocol.
 
 ## Instructions
 

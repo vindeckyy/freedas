@@ -63,8 +63,13 @@ repository-controlled and fail closed until approved:
   SHA-256 hash and requires re-approval; unapproved project-layer servers never
   spawn or dial.
 
-Remote HTTP URLs must use `https://` (`http://` is permitted only for loopback
-hosts `127.0.0.1`, `::1`, and `localhost`).
+Remote HTTP URLs and OAuth authorization/device endpoints must use `https://`
+(`http://` is permitted only for verified loopback hosts `127.0.0.1`, `::1`, and
+`localhost`). OAuth HTTP responses are capped at `1 MiB` with connection and
+request timeouts, loopback listeners tolerate `/favicon.ico` preflight requests
+while waiting for the callback, both loopback and manual callbacks enforce
+required CSRF `state` verification, server discovery polls enabled servers in
+parallel, and stdio transports set `kill_on_drop(true)`.
 
 ## Manage
 

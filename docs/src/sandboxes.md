@@ -26,7 +26,14 @@ fails with `session_limit`.
 `freedas-sandbox-runner` polls the shared Postgres for `queued` rows with a
 lease (`UPDATE ... status='provisioning' ... RETURNING`), runs the workload,
 heartbeats while `running`, and settles compute billing into `wallet_ledger`
-and `audit_log`.
+and `audit_log`. It shuts down cleanly on `SIGINT` or `SIGTERM`, cancelling
+in-flight sandboxes and tearing them down. Host `work_dir` and workspace paths
+must not be symlinks (`work_dir` is set mode `0700` on Unix), repository and
+branch arguments reject flag prefixes or unsafe URL characters, clones disable
+symlinks (`-c core.symlinks=false`, plus `-c protocol.file.allow=never` on
+remote clones) and reset the `origin` remote URL to strip installation tokens
+after cloning, and control-plane/GitHub HTTP reads are capped at `1 MiB` with
+timeouts.
 
 ```bash
 DATABASE_URL=postgres://... freedas-sandbox-runner \

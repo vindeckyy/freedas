@@ -46,6 +46,11 @@ All JSON, camelCase.
 | GET | `/provider/auth` | Supported API key, OAuth, and local auth methods per provider |
 | PUT | `/auth/{id}` | Set a credential |
 | GET/POST | `/mcp` | MCP status / add server |
+| DELETE | `/mcp/{name}` | Remove a project or global (`?scope=global`) MCP server entry |
+| GET | `/skill` | Discovered skills |
+| GET | `/plugin` | Configured and installed plugins |
+| GET/POST | `/memory` | List (`?limit=&all=`) or create local memory records |
+| DELETE | `/memory/{id}` | Delete a local memory record |
 | GET | `/command` | Commands |
 | GET | `/lsp` | LSP status |
 | GET | `/formatter` | Formatter status |
@@ -57,7 +62,8 @@ All JSON, camelCase.
 | GET | `/file/status` | Tracked file status |
 | GET/POST | `/session` | List / create sessions |
 | GET | `/session/status` | Session statuses |
-| GET/DELETE/PATCH | `/session/{id}` | Details / delete / rename |
+| GET | `/session/usage` | Project session usage totals |
+| GET/DELETE/PATCH | `/session/{id}` | Details / delete / update (`title`, `archived`) |
 | GET | `/session/{id}/children` | Child sessions |
 | GET | `/session/{id}/todo` | Todos |
 | GET | `/session/{id}/message` | List messages |
@@ -118,6 +124,9 @@ a 502 from a proxy); a prompt is never retried, so a second run cannot start.
 `POST /session/{id}/archive` and `/unarchive` hide or restore a session while
 it is idle. `POST /session/{id}/steer` queues a non-empty text message (16 KiB
 maximum, 32 queued messages maximum) for the active run; it returns 409 when
-no run is active or the queue is full. Prompt posts (`POST /session/{id}/message`)
-accept optional `agent`, `collab_mode` (`"default"` or `"plan"`), `images`
-(`ImageInput` objects or base64 data URLs), `output_schema`, and `goal` fields.
+no run is active or the queue is full. Prompt and steer endpoints
+(`/session/{id}/message`, `/session/{id}/prompt_async`, and
+`/session/{id}/steer`) enforce a 32 MiB request body limit. Prompt posts
+(`POST /session/{id}/message`) accept optional `agent`, `collab_mode`
+(`"default"` or `"plan"`), `images` (`ImageInput` objects or base64 data URLs),
+`output_schema`, and `goal` fields.

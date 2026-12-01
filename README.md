@@ -64,7 +64,7 @@ cargo build --release -p freedas
 ./target/release/freedas              # open the terminal UI
 ```
 
-The release workflow is wired to build macOS and Linux archives for tagged versions, but no public release artifact has been published yet. Once one is available, `./install.sh` will download the matching archive, require the published SHA-256 (and verify a cosign signature when one ships), install to `~/.freedas/bin`, and define `fd` as a shell function without conflicting with fd-find. musl hosts (Alpine) will still build from source — only glibc Linux assets are planned.
+The release workflow is wired to build macOS and Linux archives for tagged versions, but no public release artifact has been published yet. Once one is available, `./install.sh` will download the matching archive, require the published SHA-256 (and verify a cosign signature when one ships), install to `~/.freedas/bin`, and define `fd` as a shell function without conflicting with fd-find. musl hosts (Alpine) will still build from source (only glibc Linux assets are planned).
 
 Native Windows is not a release target. You run the Linux artifacts inside WSL.
 
@@ -90,7 +90,7 @@ freedas run --worktree "refactor the router" --format json
 
 ### Terminal UI
 
-`freedas` opens a streaming transcript with tool cards, diffs, permission dialogs, a session switcher, and slash commands (`/new`, `/sessions`, `/compact`, `/move`, `/undo`, `/redo`, `/review`, `/standards-review`, `/ui-review`).
+`freedas` opens a streaming transcript with tool cards, diffs, permission dialogs, a session switcher, and slash commands (`/new`, `/sessions`, `/compact`, `/move`, `/undo`, `/redo`, `/review`, `/standards-review`, `/ui-review`, `/presets`, `/statusline`, `/warnings`, `/keymap`, `/memories`, `/plugins`).
 
 ### Sessions, undo, redo
 
@@ -174,7 +174,7 @@ The same session engine backs every client. The TUI and headless CLI use it dire
 |---|---|
 | Local server | `freedas serve`, `freedas attach <url>` |
 | Browser UI | `freedas web` serves the static SPA on localhost |
-| Agent Client Protocol | `freedas acp` over stdio |
+| Agent Client Protocol | `freedas acp` over stdio (rooted `fs/*`, OS-sandboxed `terminal/*`) |
 | Remote control | `freedas relay start|stop|share|unshare|status` |
 
 Relay traffic stays outbound-only. Your machine opens a WebSocket to `freedas-relay-server`, which fans events to dashboard subscribers. You open no inbound port.
@@ -205,9 +205,11 @@ Provider and endpoint ids appear before the slash in `provider/model`:
 |---|---|
 | `openai` | OpenAI-compatible Chat Completions; Codex models can use the Responses wire API |
 | `openai-responses` | OpenAI Responses API explicitly |
+| `openai-codex` | ChatGPT Codex backend with OAuth or `OPENAI_CODEX_API_KEY` |
 | `meta` | Meta Model API OpenAI-compatible endpoint |
-| `ollama` | Local OpenAI-compatible endpoint, default `127.0.0.1:11434` |
-| `lmstudio` | Local OpenAI-compatible endpoint, default `127.0.0.1:1234` |
+| `deepseek` | DeepSeek API |
+| `xai` | xAI API (`xai-oauth` also supports OAuth) |
+| `ollama`, `lmstudio`, `vllm`, `llama.cpp`, `litellm` | Local OpenAI-compatible loopback endpoints (configurable via `OLLAMA_HOST`, `LMSTUDIO_BASE_URL`, `VLLM_BASE_URL`, `LLAMA_CPP_BASE_URL`, `LITELLM_BASE_URL`) |
 | `anthropic` | Anthropic Messages API |
 | `google` (`gemini` alias) | Gemini API |
 | `openrouter` | OpenRouter, OpenAI-compatible |
@@ -215,7 +217,7 @@ Provider and endpoint ids appear before the slash in `provider/model`:
 | `opencode-go` | OpenCode Go endpoints, free-tier models are pin-only |
 | `freedas` | Your self-hosted `freedas-gateway`, `freedas/auto` routes server-side |
 
-Freedas reads keys from the environment first (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_ZEN_API_KEY`, `OPENCODE_GO_API_KEY`), then from `<data>/credentials.json` written mode `0600` by `freedas providers login`. Additional OpenAI-compatible endpoints can be defined in config under `providers`, including custom headers and the Responses wire API.
+Freedas reads keys from the environment first (`OPENAI_API_KEY`, `OPENAI_CODEX_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `META_MODEL_API_KEY`, `XAI_API_KEY`, `OPENCODE_ZEN_API_KEY`, `OPENCODE_GO_API_KEY`), then from `<data>/credentials.json` written mode `0600` by `freedas providers login`. Additional custom endpoints can be defined in config under `providers`, including custom headers and `"chat"`, `"responses"`, `"anthropic"`, or `"gemini"` `wire_api` modes.
 
 ## How a prompt becomes a tool call
 

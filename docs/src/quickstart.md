@@ -5,11 +5,16 @@ terminal and a project to work in.
 
 ## Install
 
+Build from source until release artifacts are published (see [Installation](./install.md) for the release installer):
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vindeckyy/freedas/main/install.sh | bash
+git clone https://github.com/vindeckyy/freedas.git
+cd freedas
+cargo build --locked --release -p freedas
+cp target/release/freedas ~/.freedas/bin/freedas
 ```
 
-Then open a new terminal in a project and run:
+Then open a terminal in a project and run:
 
 ```bash
 cd your-project

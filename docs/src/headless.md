@@ -13,24 +13,38 @@ freedas run [OPTIONS] <TASK>
 | Flag | Behavior |
 |---|---|
 | `--format text\|json` | `text` (default) prints the final message; `json` prints one JSONL event per line |
+| `--json` | Emit JSON Lines events to stdout (shorthand for `--format json`; alias `--experimental-json`) |
+| `--color auto\|always\|never` | Colorize stderr progress output (`auto` by default) |
 | `--file, -f <path>` | Append a file's contents to the prompt (repeatable) |
 | `--image, -i <path>` | Attach a png/jpeg/webp/gif image (repeatable or comma-separated; fails fast if missing or unreadable) |
 | `--output-schema <file>` | JSON Schema file the final response must satisfy |
 | `--output-last-message, -o <file>` | Write only the final assistant message to a file |
 | `--ephemeral` | Keep the session in memory without writing to SQLite |
+| `--skip-git-repo-check` | Allow running outside a git repository or trusted directory |
+| `--ignore-user-config` | Ignore user global config files (auth and DB remain available) |
+| `--ignore-rules` | Ignore user execpolicy `.rules` files |
 | `--attach <url>` | Run against a remote `freedas serve` and stream its events |
 | `--title <title>` | Name the session |
 | `--worktree [name]` | Create a worktree first (requires a git repo) |
 | `--continue, -c` | Continue the most recent session in the project |
-| `--session, -s <id>` | Continue a specific session |
+| `--session, -S <id>` | Continue a specific session |
 | `--fork` | Fork the session before prompting (requires `--continue` or `--session`) |
+| `--cd, -C <dir>` | Working directory override |
+| `--profile, -p <name>` | Apply a named config profile |
+| `--config <key=value>` | Inline dotted config override (repeatable; alias `--set`) |
+| `--strict-config` | Fail when config files or overrides contain unknown keys |
+| `--sandbox, -s <policy>` | Sandbox filesystem posture: `read-only`, `workspace-write`, or `full-access` |
+| `--add-dir <dir>` | Extra writable sandbox directory (repeatable) |
 | `--agent <id>` | Primary agent for the run |
 | `--model, -m <provider/model>` | Pin the model |
 | `--variant <name>` | Reasoning variant for the model |
 | `--auto` | Approve asks that are not denied |
+| `--full-auto` | Convenience alias for `--auto --sandbox workspace-write` |
+| `--dangerously-bypass-approvals-and-sandbox` | Disable all permission approvals and OS sandboxing (alias `--yolo`) |
 | `--manual` | Ask before every action (rejected without a TTY) |
 
-`--auto` and `--manual` conflict.
+`--manual` conflicts with `--auto`, `--full-auto`, and
+`--dangerously-bypass-approvals-and-sandbox` (`--yolo`).
 
 ## Subcommands (`exec resume`, `fork`, `review`)
 
@@ -75,10 +89,13 @@ and both `bash` and `edit` permission rules atomically, and emits structured
 
 ## JSON events
 
-`--format json` emits one event per line:
+`--format json` (or `--json`) emits one event per line:
 
 ```json
 {"type":"session.started","sessionID":"ses_...","timestamp":1760000000000}
+{"type":"instructions.loaded","sessionID":"ses_...","sources":["AGENTS.md"],"truncated":false,"trust":"trusted"}
+{"type":"collaboration_mode.changed","sessionID":"ses_...","mode":"default"}
+{"type":"tool.started","sessionID":"ses_...","callID":"call_1","tool":"edit","kind":"file_change","path":"src/lib.rs"}
 {"type":"message.part.delta","sessionID":"ses_...","text":"..."}
 {"type":"message.part.delta","sessionID":"ses_...","part":{"type":"reasoning","text":"..."}}
 {"type":"message.part.updated","sessionID":"ses_...","messageID":"msg_...","part":{"type":"text","text":"..."}}

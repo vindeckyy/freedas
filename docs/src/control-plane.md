@@ -28,7 +28,7 @@ The dashboard SPA is served at `/`, `/me`, and `/org/{slug}`.
 - `GET /auth/me` - current user.
 - `GET /auth/oidc/start`, `GET /auth/oidc/callback` - OIDC login when `FREEDAS_OIDC_ISSUER` and `FREEDAS_OIDC_CLIENT_ID` are set (plus `FREEDAS_OIDC_CLIENT_SECRET` when required); JIT user creation on first login.
 - SCIM 2.0 at `/scim/v2/Users` and `/scim/v2/Groups` behind `FREEDAS_SCIM_TOKEN` bearer auth: list, create, PATCH, delete users; list groups.
-- Device flow for the CLI: `POST /device/code` issues a user code, `GET /device` is the approval page, `POST /device/approve` approves, `POST /device/token` returns the token the CLI polls for. `freedas providers login freedas` uses this when `FREEDAS_CONTROL_URL` (or stored `control_url`) is set.
+- Device flow for the CLI: `POST /device/code` issues a user code, `GET /device` is the approval page, `POST /device/approve` atomically binds approval once (`409 Conflict` on already-approved codes), and `POST /device/token` consumes the approved code in the same transaction as minting the API token (`410 Gone` if expired or already claimed). `freedas providers login freedas` uses this when `FREEDAS_CONTROL_URL` (or stored `control_url`) is set.
 
 API tokens authenticate as `Authorization: Bearer <token>`; the DB stores
 only the SHA-256 hash, the plaintext shows once at creation. Human tokens
@@ -36,7 +36,11 @@ expire after 30 days; a user token's bound workspace is also re-checked
 against live membership on every request, so a removed member's credential
 dies with the membership. Sandbox-scoped tokens (`sandbox:<id>`) carry a
 one-hour expiry and are restricted to their own sandbox endpoints, `/v1`
-proxy, and `GET /workspaces`, `GET /usage`, and `GET /usage/summary`.
+proxy, and `GET /workspaces`, `GET /usage`, and `GET /usage/summary`. Auth
+throttling and pending OIDC state maps are bounded (`10,000` entries each),
+outbound OIDC/GitHub HTTP calls use bounded timeouts and `1 MiB` response caps,
+GitHub App private key files are read with symlink rejection (`128 KiB` cap),
+and monetary amounts/rates are checked against finite limits.
 
 ## Resources
 

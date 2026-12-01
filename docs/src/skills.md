@@ -23,9 +23,10 @@ one:
 5. Directories named by the `skills` config key (relative paths resolve against the project)
 
 Each source supports root-level `*.md` files (a one-file skill named by its
-stem) and directories containing `SKILL.md` up to six levels deep. A
-`SKILL.md` folder is one skill; recursion does not continue inside it. Hidden
-files are skipped.
+stem) and directories containing `SKILL.md` up to six levels deep. Skill and
+command files are bounded at `1 MiB` (oversized files log a warning and are
+ignored). A `SKILL.md` folder is one skill; recursion does not continue inside
+it. Hidden files are skipped.
 
 A skill does not register if a built-in slash command already owns its name
 (see the reserved list in [Slash commands](./slash-commands.md)).
@@ -77,11 +78,13 @@ freedas skill pull <name> [--global] [--force]
 
 `push` packs the directory into a gzip tarball and uploads it with a SHA-256
 (registry writes need an owner/admin role on the workspace). `pull` verifies
-the hash, requires the registry URL to be HTTPS (loopback exempt), and
-extracts to `.freedas/skills/<name>` (or `~/.config/freedas/skills/` with
-`--global`), rejecting entries that escape the target directory. If the
-target exists and differs, pull refuses without `--force`. `forget` removes
-the skill from every root that contains it, not just the first.
+the hash (and honors an out-of-band `FREEDAS_SKILL_SHA256_<NAME>` pin when set),
+requires the registry URL to be HTTPS (loopback exempt), and extracts to
+`.freedas/skills/<name>` (or `~/.config/freedas/skills/` with `--global`) under
+`64 MiB` compressed / `256 MiB` unpacked / `4,096` entry bounds, rejecting
+entries that escape the target directory. If the target exists and differs, pull
+refuses without `--force`. `forget` removes the skill from every root that
+contains it, not just the first, and skips symlinks.
 
 The registry base URL comes from `FREEDAS_REGISTRY`, else
 `FREEDAS_CONTROL_URL`/`FREEDAS_API_URL` with `/registry` appended, else

@@ -19,6 +19,9 @@ other agents, without touching anything outside the managed markers.
 
 Detection is rooted at the project directory; `--dir <path>` scans a
 different root. A skill's `name` frontmatter wins over its directory name.
+Symlinked sync sources and targets are rejected, imported text files are
+bounded at `2 MiB`, and command imports skip all names reserved by
+`BUILTIN_COMMANDS`.
 
 ## Preview and apply
 

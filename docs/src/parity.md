@@ -23,7 +23,7 @@ means the product deliberately does not implement it.
 | Agents and subagents | `freedas-agent`: `build`, `plan`, `plan-quick`, `explore`, `general`, custom frontmatter agents, `task` child sessions, merge/disable | Implemented |
 | Skills and commands | `freedas-skill`: `SKILL.md` discovery in all documented dirs, `/skill-name`, `$ARGUMENTS`/`$1`..`$9`, `agent`/`model`/`subtask` frontmatter | Implemented |
 | Team skill registry | `freedas skill push|pull|list` against `freedas-control` | Implemented |
-| MCP | `freedas-mcp` (`rmcp`): stdio + HTTP servers, OAuth, tools as `mcp_<server>__<tool>`, prompts as `/<server>:<prompt>`, resource tools, elicitation, per-server hash trust, `mcp list/get/add/remove/auth/login/logout/debug` | Implemented |
+| MCP | `freedas-mcp` (`rmcp`): stdio + HTTP servers, OAuth (CSRF `state` check, HTTPS checks, IPv6 loopback, `1 MiB` read caps), tools as `mcp_<server>__<tool>`, prompts as `/<server>:<prompt>`, resource tools, elicitation, per-server hash trust, `mcp list/get/add/remove/auth/login/logout/debug` | Implemented |
 | Plugins | `freedas-plugin`: WASM (wasmtime, no WASI, fuel/memory bounded), JS/TS (QuickJS), process sidecars (hash trust) | Implemented |
 | Import/sync | `freedas-sync`: `AGENTS.override.md`/`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.cursor/rules/`, `.windsurfrules`, `.clinerules`, copilot instructions, `.claude/skills`, `.agents/skills`; markers, hashes, dry-run | Implemented |
 | Git worktrees | `--worktree`, `freedas run --worktree`, `freedas pr <n>` | Implemented |
@@ -36,11 +36,11 @@ means the product deliberately does not implement it.
 | SSO and SCIM | OIDC (`/auth/oidc/*`) and SCIM (`/scim/v2/Users`, `/Groups`) | Partial: endpoints exist; not conformance-tested against a live IdP |
 | Payments | Manual credits in `wallet_ledger`; invoices generated from the ledger (`/invoices/generate`) | Partial: no card processor integration |
 | CLI reference | Full `freedas --help` tree, `login`/`logout`, `features`, `apply`, `exec resume/fork/review`, dynamic shell completions | Implemented |
-| Slash commands | Documented TUI commands including `/plan`, `/sandbox`, `/archive`, `/unarchive`, `/delete`, `/recap`, `/btw`, `/goal`, `/diff`, `/search`, `/ps`, `/stop`, `/theme`, `/vim`, `/raw`, `/status`, `/login`, `/logout`, `/hooks`, `/debug-config`, `/model`, `/permissions`, `/config` | Implemented |
+| Slash commands | Documented TUI commands including `/plan`, `/sandbox`, `/archive`, `/unarchive`, `/delete`, `/recap`, `/btw`, `/goal`, `/diff`, `/search`, `/ps`, `/stop`, `/theme`, `/statusline`, `/presets`, `/warnings`, `/memories`, `/plugins`, `/skills`, `/mention`, `/image`, `/keymap`, `/vim`, `/raw`, `/status`, `/login`, `/logout`, `/hooks`, `/debug-config`, `/model`, `/permissions`, `/config` | Implemented |
 | Configuration | JSONC, `{env:}`/`{file:}`, documented precedence, `FREEDAS_DISABLE_PROJECT_CONFIG`, `FREEDAS_CONFIG` | Implemented |
 | Security and data | Local-first, no telemetry, redaction, scoped tokens, sandbox egress deny | Implemented |
-| Local web UI | `freedas web`: static SPA served by `freedas-server` (diff drawer, model+variant pickers, mid-turn steer, question and `[p]` prefix modals, dark/light themes) | Partial: zero-build static app, not the Leptos WASM app; same JSON/SSE routes |
-| ACP | `freedas acp` over stdio: initialize, session new/load/prompt/cancel, set_mode/set_model | Implemented |
+| Local web UI | `freedas web`: static SPA served by `freedas-server` (diff drawer, archive/unarchive, local slash routing, model+variant pickers, mid-turn steer, question and `[p]` prefix modals, dark/light themes) | Partial: zero-build static app, not the Leptos WASM app; same JSON/SSE routes |
+| ACP | `freedas acp` over stdio: initialize, session new/load/prompt/cancel, set_mode/set_model, rooted `fs/*`, OS-sandboxed `terminal/*` | Implemented |
 | Stats | `freedas stats` + `/usage`: days, tools, models, project filters | Implemented |
 | Benchmark harness | `freedas bench run --suite` with repeat, `--router`, `--model`, `--json` | Implemented; no adapter suites bundled |
 | Standards gate | `freedas-standards`: detected or configured commands, fix loop via synthetic messages, `gate.passed`/`gate.failed` | Implemented |

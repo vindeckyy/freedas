@@ -37,8 +37,8 @@ not double-bill.
 
 1. Mint a repository-scoped installation token for the App (`--github-app-id`, `--github-private-key-path`), requesting only `contents:read`, `pull_requests:write`, and `checks:write`.
 2. Fetch the PR diff at the queued `head_sha` (validated as a 40- or 64-hex object id, so a malformed row fails closed) using the configured API base (`--github-api-base` / `FREEDAS_GITHUB_API_BASE`, default `https://api.github.com`) for both the pull and compare calls. When the pinned diff cannot be fetched the review fails (retryable) rather than silently reviewing the floating head.
-3. Run the review agent against a local checkout under `FREEDAS_REVIEW_CHECKOUT_DIR` via `FREEDAS_GATEWAY_URL` (`FREEDAS_GATEWAY_TOKEN` or `FREEDAS_TOKEN`, model `FREEDAS_REVIEW_MODEL` defaulting to `freedas/auto`), including full file sections, custom rules, context files, and linked repositories.
-4. Post the review (inline comments plus summary), a `freedas/review` check run, and an optional reviewer request or auto-approval when thresholds pass.
+3. Run the review agent against a local checkout under `FREEDAS_REVIEW_CHECKOUT_DIR` via `FREEDAS_GATEWAY_URL` (`FREEDAS_GATEWAY_TOKEN` or `FREEDAS_TOKEN`, model `FREEDAS_REVIEW_MODEL` defaulting to `freedas/auto`), including full file sections, custom rules, context files, and linked repositories (cloned with `-c core.symlinks=false` and `-c protocol.file.allow=never`; file reads reject symlinks and HTTP/subprocess reads are size- and timeout-bounded).
+4. Post the review (inline comments plus summary, redacting secrets in inline and fallback review comments), a `freedas/review` check run, and an optional reviewer request or auto-approval when thresholds pass.
 5. Mark `completed` (with findings, confidence, risk, and summary) or `failed` (retrying retryable errors up to 2 retries; configuration errors wait backoff without spending retries).
 
 Review records store metadata and findings (findings are posted to GitHub);

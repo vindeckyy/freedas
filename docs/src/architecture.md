@@ -20,10 +20,10 @@ summarizes.
 | `freedas` | CLI dispatch |
 | `freedas-core` | Config, paths, ids, redaction, `PermissionMode` |
 | `freedas-db` | SQLite (sessions, messages, parts, usage, memory, …) |
-| `freedas-tools` | Built-in tool registry (`read`, `write`, `edit`, `bash`, `glob`, `grep`, `skill`, `todo`, `memory`, `question`, `task`, `webfetch`, `websearch`, `lsp`, `patch`, `apply_patch`, `browser`; MCP server tools appear as `mcp_<server>__<tool>`) |
+| `freedas-tools` | Built-in tool registry (`read`, `write`, `edit`, `bash`, `glob`, `grep`, `skill`, `todo`, `memory`, `question`, `task`, `webfetch`, `websearch`, `lsp`, `patch`, `apply_patch`, `browser`; plus deferred `tool_search` and MCP resource tools; MCP server tools appear as `mcp_<server>__<tool>`) |
 | `freedas-permission` | Rule engine, shell scanner, catastrophic deny list |
 | `freedas-sandbox` | `sandbox-exec` / `bwrap` profiles |
-| `freedas-provider` | Provider adapters (openai, anthropic, google, openrouter, freedas, opencode-zen/go, ollama, deepseek, …) |
+| `freedas-provider` | Provider adapters (`openai`, `openai-responses`, `openai-codex`, `anthropic`, `google`, `openrouter`, `freedas`, `opencode-zen`/`opencode-go`, `ollama`/`lmstudio`/`vllm`/`llama.cpp`/`litellm`, `meta`, `deepseek`, `xai`, …) |
 | `freedas-router` | Step classification, scoring, selection, escalation, learned stats |
 | `freedas-catalog` | Model catalog and variants |
 | `freedas-agent` | Built-in/custom agents, frontmatter merge |

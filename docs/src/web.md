@@ -33,15 +33,15 @@ the same JSON and SSE API, with the same routes and behavior.
 | `#/reviews` | PR review records from the control plane |
 | `#/sandboxes` | Cloud sandbox lifecycle |
 | `#/workspaces` | Personal and org workspaces, wallet, budgets |
-| `#/relay` | Machines and shared sessions |
+| `#/relay` | Machines and shared sessions (`#/relay/:id` opens a single shared session) |
 
 ## What a session page can do
 
-- Send prompts (with an explicit auto-approve toggle, plus interactive model and reasoning variant pickers); the composer also handles `/diff`, `/undo`, `/redo`, `/new`, `/model`, `/models` (with or without `<provider/model>`), `/stop`, and custom `/command` input.
+- Send prompts (with an explicit auto-approve toggle, plus interactive model and reasoning variant pickers); the composer also handles page navigation slash commands (`/sessions`, `/resume`, `/history`, `/settings`, `/config`, `/usage`, `/cost`, `/agents`, `/skills`, `/mcp`, `/mcps`, `/plugins`, `/plugin`, `/memory`, `/memories`, `/reviews`, `/sandboxes`, `/workspaces`, `/relay`), session/mode commands (`/new`, `/clear`, `/default`, `/plan`, `/undo`, `/redo`, `/diff`, `/compact`, `/summarize`, `/fork`, `/rename`, `/title`, `/export`, `/archive`, `/unarchive`, `/delete`, `/status`, `/stop`, `/model`, `/models`), and custom `/command` input.
 - Steer active runs mid-turn from the same composer (`POST /session/{id}/steer`).
 - Watch the transcript stream over SSE (`EventSource` when unauthenticated, or a streaming `fetch("/event")` SSE reader with `Authorization: Bearer` headers, `Last-Event-ID` reconnect backoff, and `resyncSession()` on stream open when a token is stored in `localStorage`); tool calls collapse under the "freedas" role.
-- Answer permission asks (allow once / always / prefix `[p]` / deny, with command/diff previews and destructive-command warnings) and structured `question` tool prompts (selectable choices and free-text replies, automatically falling back to free-text input when `options` is empty).
-- Stop a run; open the slide-over diff drawer (`?scope=auto|working|snapshot`) with per-file stats, colored unified diff, and untracked files; undo/redo the last turn with per-session redo state.
+- Answer permission asks (allow once `y`/`a` / always `A` / prefix `p` / deny `n` or `Esc`, with command/diff previews and destructive-command warnings) and structured `question` tool prompts (`1`-`9` toggles, free-text fallback when `options` is empty, `Cmd/Ctrl+Enter` submit).
+- Stop a run; open the slide-over diff drawer (`?scope=auto|working|snapshot`) with per-file stats, colored unified diff, copy diff, and untracked files; undo/redo the last turn with per-session redo state; archive and unarchive sessions (`POST /session/{id}/archive` and `/unarchive`).
 - Switch color themes (`Theme: auto|dark|light`) and navigate via keyboard (`Tab`, `Enter`, `Escape`).
 - See token and cost totals.
 

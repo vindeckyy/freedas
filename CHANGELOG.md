@@ -2,53 +2,218 @@
 
 ## Unreleased
 
-Fixes and hardening since 0.1.0:
+### CLI and headless runs
 
-- Codex-compatible operator controls: named config profiles, `-c key=value`
-  overrides, custom OpenAI-compatible/Responses providers, lifecycle hooks,
-  `.rules` prefix policies, `doctor`, shell completions, sandbox inspection,
-  and non-interactive `review`.
-- Headless runs accept stdin-only prompts, image attachments, structured-output
-  schemas, `--ephemeral`, and `--output-last-message`; `exec` is an alias for
-  `run`.
-- Sessions can be archived without deletion, resumed or forked through dedicated
-  commands, steered while running through the server/TUI, summarized with
-  `/recap`, and questioned ephemerally with `/btw`.
-- Tool subprocesses support read-only/workspace-write/full-access filesystem
-  postures, extra writable roots, background shell sessions, and `.git` write
-  protection inside the OS sandbox.
-- The TUI adds Vim mode, themes, fuzzy file completion, transcript search and
-  diff overlays, background-process management, config provenance, and live
-  steering.
-- MCP bridge names are provider-safe, collision-resistant, and length-capped;
-  permission actions support globs such as `mcp_linear__*`, and large MCP
-  catalogs can be loaded on demand through `tool_search`.
-- Image attachments are count- and byte-capped and initial attachments survive
-  session resume instead of silently disappearing.
-- Local review rejects option-looking revisions and includes untracked file
-  contents rather than only their names.
-- Security hardening: untrusted projects cannot select profiles or disable
-  hooks; execpolicy allows satisfy only the shell subcommand they match and
-  cannot erase unrelated file permission asks; background shells are bound to
-  their owning session; patch moves/adds no longer overwrite existing files;
-  server steering is size- and queue-limited; cross-project resume corruption
-  and silently ignored attach options are rejected.
-- The local server keeps answering while a permission prompt is parked. A
-  parked ask no longer freezes every request, a client that connects while
-  one is parked is told about it, and `SIGTERM` ends the run instead of
-  waiting out the ten-minute timeout.
-- `freedas memory forget` sticks: the agent's `memory` tool can no longer
-  re-add a forgotten record.
-- ACP: a terminal whose process has ended no longer occupies a terminal
-  slot, and the oldest idle session is evicted instead of the server
-  refusing new sessions for the life of the process.
-- The web UI and `freedas attach` report that the server dropped events and
-  refetch, instead of showing a transcript that silently lost a turn.
-- The CLI retries an idempotent read after a transient failure. A prompt is
-  never retried, so a second run cannot start.
-- The control plane applies its schema under a database lock, so two
-  instances starting at once no longer race, and a sandbox without a branch
-  no longer answers `500`.
+- Added Codex-compatible CLI controls: global `-C/--cd`, `-p/--profile`,
+  repeatable `--config`/`--set` dotted overrides (with null removal and JSONC
+  comment preservation), `--strict-config`, `-s/--sandbox`, repeatable
+  `--add-dir`, `--full-auto`, `--oss`, `--local-provider`,
+  `--skip-git-repo-check`, `--ignore-user-config`, `--ignore-rules`,
+  `--dangerously-bypass-approvals-and-sandbox` (`--yolo`), `--agent`,
+  `--no-alt-screen`, `--color`, `--json` (`--experimental-json`), `-f/--file`,
+  `-i/--image`, `--output-schema`, `-o/--output-last-message`, and `--ephemeral`.
+- Added `exec` (`e`) as an alias for `run` with nested `exec resume`,
+  `exec fork`, and `exec review` subcommands, plus top-level `archive`,
+  `unarchive`, `delete`, `doctor` (checking `0600` config permissions and MCP
+  binaries on `$PATH`), `sandbox`, `execpolicy check`, `hooks list|test`,
+  `features list|enable|disable`, `apply --check`/`--3way`, `completion`
+  (gzip-compressed scripts for bash, zsh, fish, PowerShell, elvish),
+  `login status`, and `providers list|login|logout` (`--with-api-key`,
+  `--device-auth`).
+- Added fast pre-Tokio dispatch for synchronous CLI subcommands, UTF-8/UTF-16
+  BOM prompt handling, bounded file/stdin reads, and `Ctrl-C` cancellation for
+  headless runs.
+- Expanded `--format json` / `--json` JSONL events with `session.started`,
+  `instructions.loaded`, `collaboration_mode.changed`, `tool.started`,
+  `session.marker`, `tool.result`, `permission.asked`/`replied`, `usage`, and
+  `session.error`, while normalizing exit codes (`2` usage/non-TTY, `3` blocked
+  permission, `4` budget exceeded, `5` sandbox unavailable).
+- Hardened `freedas attach` and `run --attach`: cross-project/unknown
+  `--session` preflight checks, keeping subagent child sessions out of
+  `--continue`, parked permission route hints, usage totals, `server.lagged` /
+  `server.gap` dropped-event alerts, idempotent HTTP read retries (never
+  retrying prompts), and control-character stripping across CLI listings.
+
+### Terminal UI and Web UI
+
+- Added inline viewport mode (`--no-alt-screen` / `tui.no_alt_screen`), onboarding
+  `TrustDirectory`, `LoginPicker` (with masked input and `Esc` secret clear),
+  and `CwdMismatch` modals, `PasteBurst` capture and `[Image #N]` chips, `!cmd`
+  concurrent shell mode, `Shift+Tab` Default/Plan toggle, `Tab` prompt queuing
+  (`Alt+Up` pop), `Esc-Esc` backtrack, Vim modal editing, Emacs `TextField`
+  bindings, `/config` settings panel with search and `0600` JSONC save, and
+  terminal notifications (`tui.notifications`, `tui.notification_method`).
+- Added `/archive`, `/unarchive`, `/delete`, `/recap`, `/btw` (`/side`), `/goal`,
+  `/ps`, `/stop` (`/clean`), `/theme`, `/vim`, `/raw`, `/status`,
+  `/debug-config`, `/presets` (`/preset` persisted in `tui.presets`),
+  `/statusline`, `/warnings`, `/memories` (`/memory`), `/plugins` (`/plugin`),
+  `/skills` (`/skill`), `/mention`, `/image`, `/keymap` (`/shortcuts`),
+  `/rename` (`/title`), `/usage` (`/cost`), `/variants` (`/variant`), `/mcp`
+  (`/mcps`), `/models` (`/model`), and `/agents` (`/agent`), plus `Ctrl+N`/`P`
+  modal navigation, `$` skill completion, `@` fuzzy file completion, and `Ctrl+T`
+  transcript / `Ctrl+F` find / `Ctrl+R` history / `/diff` overlays.
+- Updated the static Web SPA (`freedas-web`, gzip-compressed): 15 hash routes
+  plus `#/session/:id` and `#/relay/:id`, local slash command routing, archive
+  and unarchive controls, mid-turn steering, model and reasoning variant
+  pickers, diff drawer (`?scope=auto|working|snapshot`, untracked files, copy
+  diff), `[p]` allow-prefix and structured `question` modals with keyboard
+  shortcuts, safe DOM Markdown rendering, dark/light/auto themes, mobile
+  layout with coarse touch targets, and authenticated streaming SSE with
+  `Last-Event-ID` reconnect and resync on dropped events.
+
+### Providers, catalog, and router
+
+- Added OpenAI Responses API support (`openai-responses`, `openai-codex` ChatGPT
+  backend with OAuth/device flow, automatic Codex Responses routing,
+  `FREEDAS_OPENAI_WIRE_API=responses`, `max_completion_tokens`, reasoning replay,
+  and thinking signatures).
+- Added built-in `meta` (`META_MODEL_API_KEY`/`META_API_KEY`), `xai`/`xai-oauth`,
+  `minimax-code`/`minimax-code-cn`, and local `vllm`, `llama.cpp`, and `litellm`
+  endpoints, plus custom `providers.<name>` `wire_api` values (`chat`,
+  `responses`, `anthropic`, `gemini`), `models`, `model_context_window`
+  (`context_limit` alias), live `/v1/models` probing, and HTTPS/loopback URL
+  enforcement on base URL env overrides (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`,
+  `GEMINI_BASE_URL`, `OPENAI_CODEX_BASE_URL`).
+- Unified `auto`/`default` (`freedas/auto`) and `auto-cheap`
+  (`freedas/auto-cheap`) normalization across config, CLI, TUI, and server, and
+  retained active catalog/session-history/custom models with discovered
+  reasoning variants.
+- Added workspace budget enforcement (`router.budget_usd`, exit 4 headless) and
+  fail-closed checks for non-finite remaining budgets.
+
+### Security, permissions, and OS sandbox
+
+- Enforced repository trust gating (`trust_project_code`,
+  `FREEDAS_TRUST_PROJECT_CODE=1`, `FREEDAS_DISABLE_PROJECT_CONFIG=1`, opt-in
+  `FREEDAS_CONFIG_ANCESTORS=1`): untrusted project layers cannot set privileged
+  keys, choose profiles, widen permissions, disable hooks, or load project
+  agents, skills, commands, hooks, `.rules`, plugins, or MCP servers; project
+  agents demote `primary` to `subagent` and custom non-deny rules cannot widen
+  built-in wildcard denies or downgrade catastrophic `Deny` rules.
+- Hardened permissions and `.rules` execpolicy: wrapper (`sudo`, `env`,
+  `xargs`, `timeout`) and bare binary unwrapping for `prompt`/`forbidden`
+  rules, depth-capped shell scanning (`MAX_SHELL_SCAN_DEPTH = 10`), tab/quoted
+  redirection parsing, safe symlink/size-bounded project `.rules` loading
+  (`512 KiB`) with fallback to user rules on warning, danger warnings
+  downgrading persistent/prefix approvals to once, MCP action globs
+  (`mcp_<server>__*`), and atomic `bash` `apply_patch` interception under both
+  `bash` and `edit` rules.
+- Expanded OS sandbox containment (`freedas-sandbox`): `read-only`,
+  `workspace-write`, and `full-access` postures, `--add-dir` /
+  `sandbox.writable_roots`, `.git` write protection, cleared env allowlist,
+  process-group kill on cancel/timeout, and fail-closed headless enforcement
+  when no working backend is installed.
+- Replaced `html2md` with a pure-Rust `html_md` converter, hardened `webfetch`
+  trailing-dot/IPv4-mapped IPv6/redirect SSRF checks, unified `write_atomic_0600`
+  and `credentials.json` mode `0600` repair on read, centralized `read_capped_*`
+  and `BUILTIN_COMMANDS` in `freedas-core`, isolated `freedas-git` environment
+  variables and worktree/untracked paths with bounded `120s` shadow-git calls,
+  and closed background-shell, CDP, and multi-op patch conflicts in
+  `freedas-tools`.
+
+### Sessions, memory, sync, MCP, and plugins
+
+- Added prepared-statement caching (`64`) and DB-scoped snapshot directories in
+  `freedas-db`, bounded `O(1)` part queries for session history/compaction/
+  backtrack/resume/picker/export, overflow and single-turn compaction with
+  tail retention, non-mutating `/undo`/`/redo` snapshots, and unknown-agent
+  rejection on subagent spawns.
+- Enforced `freedas memory forget` tombstones across recall, distillation,
+  import, and the agent `memory` tool, alongside secret-redacted writes.
+- Hardened `freedas-sync` and `freedas-skill`: shared `globset`/`ignore`
+  instruction discovery with canonical symlink checks, symlink rejection and
+  `2 MiB` caps in `freedas-sync`, streaming SHA-256/file equality checks,
+  unified `BUILTIN_COMMANDS` collision skips, bounded `1 MiB` skill/command
+  reads, root deduplication and symlink-safe `forget` in `freedas-skill`, and
+  `FREEDAS_SKILL_SHA256_<NAME>` + archive bounds on `skill pull`.
+- Hardened `freedas-mcp` (`rmcp 3.12`): length-capped provider-safe bridge
+  names, deferred tool loading (`tool_search`), MCP resource tools and
+  elicitation forms, SHA-256 project server approval, parallelized server
+  discovery, `kill_on_drop(true)` on stdio transports, strict OAuth CSRF `state`
+  checks on loopback and manual callbacks, HTTPS checks on discovery/auth/
+  device endpoints, unified IPv6/IPv4 loopback validation, `1 MiB` capped OAuth
+  HTTP reads with timeouts, and `/favicon.ico` tolerance in loopback callbacks.
+- Hardened `freedas-plugin`: cached `wasmtime 51` engine (`32 MiB` module cap),
+  `rquickjs 0.15` (`4 MiB` cap), process sidecars (`128 MiB` binary / `4 MiB`
+  response cap, cleared env allowlist, Unix process groups), single-read
+  hash-to-execution verification eliminating entry TOCTOU, symlink skipping,
+  npm segment validation, bounded tarball (`32 MiB`) and unpack (`64 MiB` /
+  `4,096` entries), and component-safe trust pruning.
+
+### Local server, ACP, and relay
+
+- Hardened `freedas-server`: duplicate/loopback `Host` header validation
+  (`FREEDAS_SERVER_ALLOW_MISSING_HOST=1`), graceful `SIGINT`/`SIGTERM` shutdown,
+  non-blocking parked permissions and questions with deduplicated SSE replay,
+  `server.lagged`/`server.gap` notifications, `409` on transcript mutations
+  during live runs, run cancellation on session deletion, project scoping across
+  session endpoints, `32 MiB` body limits on prompt/steer routes, and added
+  `/session/usage`, `DELETE /mcp/{name}`, `/skill`, `/plugin`, `/memory`,
+  `/memory/{id}`, `/session/{id}/archive|unarchive|steer`, and
+  `/session/{id}/questions/{qid}`.
+- Hardened `freedas-acp`: `terminal/create` now enforces catastrophic deny,
+  wrapper-aware shell scanning, `.rules` execpolicy, cleared env + allowlist,
+  per-run private temp dirs, and OS sandboxing (`sandbox-exec`/`bwrap`);
+  `fs/read_text_file` and `fs/write_text_file` reject symlinks and dangling
+  symlinks (`rooted()`); `session/new`/`load` enforce allowed workspace roots
+  (`FREEDAS_ACP_ALLOW_ANY_CWD=1` overrides) and known agents; broken configs fail
+  closed (`-32603`); idle sessions evict at `64`, finished terminals no longer
+  consume the `32`-terminal cap, concurrent prompts cap at `8` with per-session
+  serialization, waits are event-driven, and terminals clean up process groups
+  and sandbox mounts on drop/release.
+- Hardened `freedas-relay` and `freedas-relay-server`: strict `wss://` vs
+  verified-loopback `ws://` URL validation, `15s` connect/handshake timeout,
+  `1 MiB` frame cap, abort-on-drop socket tasks, validated `machine-id`,
+  fail-closed `relay.json` share state and session config loading, PID-guarded
+  `relay stop`, cached `poll_db` queries, run cancel IDs, server-side `seq`
+  stamping, cross-machine session spoofing blocks, graceful `SIGINT`/`SIGTERM`
+  shutdown, one-time SSE tickets (`/events/ticket`), and bounded FIFO eviction
+  (`4,096` sessions / `512` per machine / `1,024` tickets).
+
+### Self-hosted services, LSP, standards gate, and benchmarks
+
+- `freedas-control`: Postgres schema lock on migrations, nullable sandbox branch
+  handling, `argon2 0.6`, transactional webhook delivery dedupe, atomic
+  single-use device-flow `device/approve` (`409`) and `device/token` (`410`)
+  state transitions, bounded throttle and OIDC state maps (`10,000` entries),
+  `1 MiB` OIDC HTTP & `128 KiB` non-symlink key PEM caps, shared client timeouts,
+  and monetary limit / sandbox repo-and-branch validation.
+- `freedas-gateway`: per-model embedding pricing, `10s` connect / `300s` request
+  timeouts, `16 MiB` upstream body / `1 MiB` error caps, `ReservationGuard`
+  wallet release on upstream error or drop, recursive JSON schema char
+  counting, and in-place SSE line scanning.
+- `freedas-review`: symlink rejection, bounded HTTP/subprocess reads (`2 MiB`
+  JSON, `8 MiB` diff) with timeouts and process-group cleanup, safe clone flags
+  (`core.symlinks=false`, `protocol.file.allow=never`), strict GitHub repo URL
+  validation, `u64` diff-line bounds, blocking-pool model calls, and redacted
+  inline and 422 fallback PR review comments.
+- `freedas-sandbox-runner`: repo/branch validation, `-c core.symlinks=false` and
+  `-c protocol.file.allow=never` clones with post-clone `origin` token removal,
+  non-symlink `work_dir` (`0700` on Unix), `--fixture-root` enforcement
+  (rejected on `k8s`), guaranteed `k8s` Job/Secret/NetworkPolicy teardown on
+  cancellation/errors, `1 MiB` HTTP caps with timeouts, redacted error URLs, and
+  `SIGINT`/`SIGTERM` shutdown.
+- `freedas-lsp`, `freedas-standards`, `freedas-bench`: `freedas-lsp` clamps
+  external workspace roots, rejects path-qualified servers, bounds file (`1 MiB`)
+  and framed (`8 MiB`) reads, and kills process groups on cancel/drop;
+  `freedas-standards` bounds `package.json` reads (`256 KiB`) and cleans up
+  process groups via `ChildGroupGuard`; `freedas-bench` rejects symlinked
+  `task.yaml` (`128 KiB`) and escaping/dangling test scripts, sandboxes task
+  tests (`FREEDAS_BENCH_ALLOW_UNSANDBOXED=1` opts in unverified runs), and
+  kills process groups on timeout/drop.
+
+### Performance and reliability
+
+- Eliminated hot-path allocations across `freedas-provider` (owned `ChatRequest`
+  consumption across adapters), `freedas-tools` (fast `Edit` scan, streaming
+  `Read` formatting, binary/regex `Grep` prefilter, zero-alloc punct fold, no
+  per-file `ToolContext` clones), `freedas-tui` (`PopupRankCache`,
+  `SlashArgCache`, DP popup scoring, bounded row highlighting, zero-alloc
+  streaming Markdown/query matching), `freedas-catalog`, `freedas-core`,
+  `freedas-db`, `freedas-git`, `freedas-permission`, and `freedas-router`,
+  paired with `panic=abort` release builds and updated workspace dependencies
+  (`rusqlite 0.43`, `kube 5.2`, `curve25519-dalek 5.1`, `jsonwebtoken 12`,
+  `url 2.5.9`).
 
 ## 0.1.0
 

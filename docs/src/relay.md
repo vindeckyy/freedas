@@ -24,9 +24,15 @@ daemon polls every 2 seconds. `relay status` reads `running` and `shared` from
 
 Connection details:
 
-- URL: `FREEDAS_RELAY_URL`, default `ws://127.0.0.1:4098/ws`.
+- URL: `FREEDAS_RELAY_URL`, default `ws://127.0.0.1:4098/ws`. Non-loopback endpoints require `wss://`; plain `ws://` is restricted strictly to `localhost` and verified loopback IP addresses (`127.0.0.1`, `::1`).
 - Token: `FREEDAS_RELAY_TOKEN`, else the stored `relay` credential.
-- Machine id: generated once into `<state>/machine-id` (mode 0600) by the daemon (`<config>/machine-id` via `freedas_relay::machine_id()`).
+- Machine id: generated once into `<state>/machine-id` (mode 0600, validated `1..=128` `[A-Za-z0-9_-]`) by the daemon (`<config>/machine-id` via `freedas_relay::machine_id()`).
+
+Connections apply a `15 s` connect and `hello` handshake timeout and cap
+WebSocket frames at `1 MiB`. Both `relay.json` share state (`256 KiB` cap) and
+session configs fail closed on symlinks, unreadable files, or invalid values
+(`relay.json` drops to `session` scope; config errors emit `session.error`),
+and `relay stop` validates a PID > 1 before sending `SIGTERM`.
 
 ## Frames
 
@@ -54,13 +60,15 @@ Refuses to bind a non-loopback host without `--token` (env
 `FREEDAS_RELAY_TOKEN`; library callers also fall back to `RELAY_TOKEN`).
 Per-machine credentials can be layered on with `RELAY_MACHINE_TOKENS`
 (`id=token,id=token`) and scope allowlists with `RELAY_MACHINE_SCOPES`; failed
-authentication backs off. The server assigns event sequence numbers itself
-(client-supplied `seq` values are ignored) and discards exact replayed
+authentication backs off. The server validates machine and session identifiers,
+blocks cross-machine session spoofing, assigns event sequence numbers itself
+(client-supplied `seq` values are ignored), and discards exact replayed
 payloads. Machine-originated events go to the dashboard channel only, never to
-peer machine sockets, and history plus tracked sessions are bounded. The
-dashboard API needs the same bearer token as the `hello` frame; for browser
-`EventSource` clients, `POST /events/ticket` first mints a short-lived
-one-time ticket accepted as `/events?ticket=`:
+peer machine sockets, and history, tracked sessions (`4,096` total / `512` per
+machine), and one-time SSE tickets (`1,024`) use bounded deterministic FIFO
+eviction. The dashboard API needs the same bearer token as the `hello` frame;
+for browser `EventSource` clients, `POST /events/ticket` first mints a
+short-lived one-time ticket accepted as `/events?ticket=`:
 
 | Method | Path | Purpose |
 |---|---|---|

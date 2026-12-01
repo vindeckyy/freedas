@@ -28,9 +28,10 @@ overrides cannot widen a built-in `deny`, and project rules can only narrow
 permissions (`ask`/`deny`).
 
 A custom agent is a Markdown file in `.freedas/agents/` (project) or
-`~/.config/freedas/agents/` (global). Nested paths become IDs
-(`team/reviewer.md` → `team/reviewer`). The body is the system prompt;
-frontmatter configures it:
+`~/.config/freedas/agents/` (global), bounded at `512 KiB` and rejecting
+symlinks. Nested paths become IDs (`team/reviewer.md` -> `team/reviewer`), and
+untrusted `.freedas/agents/` directories cannot escape the project root via
+symlinks. The body is the system prompt; frontmatter configures it:
 
 ```markdown
 ---

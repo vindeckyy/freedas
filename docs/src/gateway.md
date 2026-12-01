@@ -31,13 +31,16 @@ to start.
 |---|---|---|
 | GET | `/v1/models` | Models available to the workspace (only providers with a configured upstream key) |
 | POST | `/v1/chat/completions` | Stream or non-stream chat |
-| POST | `/v1/embeddings` | Embeddings for the allowlisted models only (`text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, with or without `openai/` prefix), metered at a fixed rate |
+| POST | `/v1/embeddings` | Embeddings for the allowlisted models only (`text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, with or without `openai/` prefix), metered per model |
 
 Auth is `Authorization: Bearer <workspace token>`; the token hash resolves to
 a workspace and user. Optional `X-Freedas-Session` ties metering to a session.
 Sandbox-scoped tokens (`sandbox:<id>`) must also send a matching
 `X-Freedas-Sandbox` header. Non-sandbox tokens with explicit scopes require one
-of `model`, `write`, `read`, `*`, `chat`, or `completions`.
+of `model`, `write`, `read`, `*`, `chat`, or `completions`. Upstream HTTP
+requests enforce a 10 s connect timeout, 300 s request timeout, and capped body
+reads (`16 MiB` response body limit, `1 MiB` error body limit); failed,
+oversized, or cancelled dispatches release held wallet reservations immediately.
 
 ## Routing `freedas/auto`
 

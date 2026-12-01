@@ -363,25 +363,31 @@ Remove the binary, PATH line, and data/state/cache after confirmation.
 | `FREEDAS_CONFIG_ANCESTORS=1` | Also load config from every ancestor directory |
 | `FREEDAS_TRUST_PROJECT_CODE=1` | Trust project-sourced agents, skills, commands, plugins, hooks, rules, and MCP for this repo |
 | `FREEDAS_MCP_TRUST=1` | Trust configured project MCP servers |
+| `FREEDAS_ACP_ALLOW_ANY_CWD=1` | Allow `freedas acp` `session/new` and `session/load` to open directories outside the server's allowed workspace roots |
 | `FREEDAS_BENCH_ALLOW_UNSANDBOXED=1` | Allow bench task tests to run without an OS sandbox (results are unverified) |
 | `FREEDAS_SANDBOX_ALLOW_ALL_READS=1` | macOS sandbox: allow all reads |
 | `FREEDAS_SANDBOX_ID` | Cloud sandbox identifier forwarded on provider requests |
 | `FREEDAS_OPENAI_WIRE_API` | Set `responses` to force the OpenAI Responses API on the `openai` provider |
 | `OPENAI_CODEX_BASE_URL` | Override base URL for the `openai-codex` ChatGPT backend |
-| `OLLAMA_HOST` | Local Ollama endpoint URL |
-| `LMSTUDIO_BASE_URL` | Local LM Studio endpoint URL (`LM_STUDIO_BASE_URL` alias supported) |
+| `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL` | Override base URLs for OpenAI, Anthropic, and Google Gemini (HTTPS or loopback HTTP) |
+| `OLLAMA_HOST`, `LMSTUDIO_BASE_URL`, `VLLM_BASE_URL`, `LLAMA_CPP_BASE_URL`, `LITELLM_BASE_URL` | Local OpenAI-compatible endpoint URLs (`LM_STUDIO_BASE_URL` alias supported) |
 | `FREEDAS_SERVER_TOKEN` / `FREEDAS_SERVER_PASSWORD` / `FREEDAS_SERVER_USERNAME` | Server auth |
 | `FREEDAS_SERVER_ALLOW_MISSING_HOST=1` | Accept loopback requests with no `Host` header |
 | `FREEDAS_CONTROL_URL` | Control-plane base URL for device login, workspaces, and the skill registry |
 | `FREEDAS_API_URL` | Control-plane fallback for the skill registry |
+| `FREEDAS_BASE_URL` | Public control-plane base URL (`freedas-control` / `freedas-review` flags) |
+| `FREEDAS_RUNNER_TOKEN`, `FREEDAS_SCIM_TOKEN`, `FREEDAS_OIDC_ISSUER`, `FREEDAS_OIDC_CLIENT_ID`, `FREEDAS_OIDC_CLIENT_SECRET` | Self-hosted `freedas-control` and `freedas-sandbox-runner` auth/OIDC settings |
 | `FREEDAS_GATEWAY_URL` | `freedas` provider's gateway base URL (default `http://127.0.0.1:8081/v1`) |
+| `FREEDAS_GATEWAY_TOKEN`, `FREEDAS_TOKEN` | Bearer token used by `freedas-review` when calling the gateway |
 | `FREEDAS_GATEWAY_UPSTREAM` | Gateway's upstream OpenAI-compatible base (canonical; `FREEDAS_UPSTREAM_URL` is the deprecated alias) |
 | `FREEDAS_GATEWAY_INSECURE_NO_AUTH=1` | Gateway library mode: accept any bearer, no metering |
-| `FREEDAS_GITHUB_API_BASE` | GitHub API base for review diffs and the review worker (default `https://api.github.com`) |
+| `FREEDAS_GITHUB_API_BASE`, `FREEDAS_GITHUB_APP_ID`, `FREEDAS_GITHUB_PRIVATE_KEY_PATH`, `FREEDAS_GITHUB_WEBHOOK_SECRET`, `FREEDAS_GITHUB_TOKEN` | GitHub App, webhook verification, and sandbox/review PR settings |
+| `FREEDAS_REVIEW_CONCURRENCY`, `FREEDAS_REVIEW_CHECKOUT_DIR`, `FREEDAS_REVIEW_MODEL` | `freedas-review` worker concurrency, checkout dir, and model |
 | `FREEDAS_RELAY_URL` / `FREEDAS_RELAY_TOKEN` | Relay WebSocket and token |
 | `RELAY_TOKEN` | Relay-server bearer token (required for non-loopback bind) |
 | `RELAY_MACHINE_TOKENS` / `RELAY_MACHINE_SCOPES` | Relay-server per-machine credentials and scope allowlists |
 | `FREEDAS_REGISTRY` | Skill registry override |
+| `FREEDAS_SKILL_SHA256_<NAME>` | Optional out-of-band SHA-256 digest pin for `freedas skill pull <name>` |
 | `FREEDAS_NPM_REGISTRY` | npm registry mirror for plugin install |
 | `FREEDAS_PLUGIN_TRUST=1` | Record a process plugin's hash (first load or after change) |
 | `FREEDAS_PLUGIN_TRUST_FILE` | Override the trusted-plugins hash file (CI/test isolation) |
@@ -389,5 +395,5 @@ Remove the binary, PATH line, and data/state/cache after confirmation.
 | `FREEDAS_TEST_PROVIDER=fake` | Offline fake provider for tests (debug builds only) |
 | `FREEDAS_TUI_TIMING=1` | Print TUI startup stage timings to stderr |
 | `FREEDAS_DUMP_REQUEST=1` | Fake provider: print system/message/tool byte sizes per request |
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `OPENCODE_API_KEY` | Provider credentials |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENAI_CODEX_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `META_MODEL_API_KEY`/`META_API_KEY`, `XAI_API_KEY`, `OPENCODE_API_KEY` | Provider credentials |
 

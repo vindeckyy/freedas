@@ -5,21 +5,24 @@ WASM, JavaScript/TypeScript, and process sidecars.
 
 ## Formats
 
-- **WASM** (`.wasm`) - runs in a wasmtime store with no WASI and no host imports. It cannot read the filesystem, open sockets, or see the environment; each call is bounded by a fuel budget and a 64 MiB linear-memory cap.
-- **JS/TS** (`.js`, `.ts`, `.mjs`, `.cjs`) - runs in QuickJS with only the stubbed `freedas` global, a 64 MiB memory cap, and a 2-second wall-clock limit per call. No Node.js APIs or native addons.
-- **Process** - an executable speaking JSON-RPC over stdio. It is trusted code: it runs only after its file hash is recorded in `<data>/trusted_plugins.json`, which requires `FREEDAS_PLUGIN_TRUST=1` on first load and again whenever the file changes. The process gets a cleared environment plus a small allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TERM`, `SYSTEMROOT`, `COMSPEC`) and a 5-second handshake.
+- **WASM** (`.wasm`) - runs in a cached wasmtime engine store with no WASI and no host imports. It cannot read the filesystem, open sockets, or see the environment; modules are capped at `32 MiB`, and each call is bounded by a fuel budget and a 64 MiB linear-memory cap.
+- **JS/TS** (`.js`, `.ts`, `.mjs`, `.cjs`) - runs in QuickJS with only the stubbed `freedas` global, a `4 MiB` source cap, a 64 MiB memory cap, and a 2-second wall-clock limit per call. No Node.js APIs or native addons.
+- **Process** - an executable speaking JSON-RPC over stdio (`128 MiB` binary cap, `4 MiB` response line cap, Unix process-group isolation). It is trusted code: it runs only after its file hash is recorded in `<data>/trusted_plugins.json`, which requires `FREEDAS_PLUGIN_TRUST=1` on first load and again whenever the file changes. The process gets a cleared environment plus a small allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TERM`, `SYSTEMROOT`, `COMSPEC`) and a 5-second handshake.
 
 ## Discovery
 
 A plugin lives in `<project>/.freedas/plugins/` or
 `~/.config/freedas/plugins/` as a `.wasm`/`.js`/`.ts`/`.mjs`/`.cjs` file, a
 directory containing one, or a `freedas-plugin.json` manifest naming the
-entry file (plus npm packages in `~/.local/share/freedas/plugins/`). Every
-WASM, JS, or process entry file is hash-verified against
-`<data>/trusted_plugins.json` (`FREEDAS_PLUGIN_TRUST=1`) on initialize and
-hook calls; `FREEDAS_PLUGIN_TRUST_FILE` relocates the trust store for CI
-isolation. When `plugin` entries are configured, discovery of configured
-local path entries requires `FREEDAS_TRUST_PROJECT_CODE=1` or hash approval.
+entry file (plus npm packages in `~/.local/share/freedas/plugins/`; symlinks
+are skipped during directory scans and manifests are capped at `1 MiB`). Every
+WASM, JS, or process entry file is read once up to its runtime byte cap, hashed
+in memory, hash-verified against `<data>/trusted_plugins.json`
+(`FREEDAS_PLUGIN_TRUST=1`) before executing those verified bytes (closing
+check-to-use TOCTOU gaps), and pruned by path components on removal;
+`FREEDAS_PLUGIN_TRUST_FILE` relocates the trust store for CI isolation. When
+`plugin` entries are configured, discovery of configured local path entries
+requires `FREEDAS_TRUST_PROJECT_CODE=1` or hash approval.
 
 The `plugin` config key enables plugins:
 
@@ -35,11 +38,13 @@ The `plugin` config key enables plugins:
 ```
 
 Local relative paths resolve against `<project>/.freedas/`, then
-`~/.config/freedas/`, then `<project>/`. npm names are resolved
-through `https://registry.npmjs.org` (override `FREEDAS_NPM_REGISTRY` for a
-mirror), the tarball is integrity-checked, and the package is extracted to
-`~/.local/share/freedas/plugins/<name>@<version>/`. The package's
-`freedas` field names the entry point.
+`~/.config/freedas/`, then `<project>/`. npm names are validated by package
+segment (rejecting traversal segments), resolved through
+`https://registry.npmjs.org` (override `FREEDAS_NPM_REGISTRY` for a mirror),
+integrity-checked, and extracted under bounded tarball (`32 MiB`) and unpacked
+(`64 MiB` / `4,096` entry) caps to
+`~/.local/share/freedas/plugins/<name>@<version>/`. The package's `freedas` field
+names the entry point.
 
 ## Hooks
 

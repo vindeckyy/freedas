@@ -7,11 +7,20 @@ runs on your machine or on services you host yourself.
 
 ## Install
 
+Until the first tagged release artifacts are published, build from source:
+
+```bash
+cargo build --release -p freedas
+./target/release/freedas --version
+```
+
+Once release artifacts are published, the installer script will install the same binary to `~/.freedas/bin` without sudo:
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vindeckyy/freedas/main/install.sh | bash
 ```
 
-macOS and Linux, and Windows through WSL. No sudo required. See
+macOS and Linux (glibc), plus Windows through WSL. No sudo required. See
 [Installation](./install.md) for details.
 
 ## Start here

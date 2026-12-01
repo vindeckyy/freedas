@@ -84,9 +84,12 @@ while ACP exposes once, always, and reject (`session/request_permission`) with
 session-scoped remembered rules.
 
 Command prefix rules in `<config>/rules/*.rules` and `.freedas/rules/*.rules`
-also evaluate `prefix_rule(pattern = [...], decision = "allow" | "prompt" | "forbidden")`.
-Untrusted project `.rules` files may narrow decisions (`prompt` or `forbidden`)
-but never widen to `allow`. Test rules with `freedas execpolicy check -- <cmd>`.
+also evaluate `prefix_rule(pattern = [...], decision = "allow" | "prompt" | "forbidden")`,
+unwrapping command wrappers (`sudo`, `env`, `xargs`, `timeout`) and bare binary
+paths for `prompt` and `forbidden` matches. Untrusted project `.rules` files
+may narrow decisions (`prompt` or `forbidden`) but never widen to `allow`, and
+symlinked or oversized (`512 KiB` cap) project rules fail safely back to user
+rules with a warning. Test rules with `freedas execpolicy check -- <cmd>`.
 
 ## Shell scanner
 
@@ -95,11 +98,13 @@ extracts:
 
 - every simple command (argv), including pipelines, `&&`, `||`, `;`, subshells, and background jobs;
 - `cd` targets (so later relative paths resolve);
-- write targets from `>`, `>>`, `tee`, `cp`, `mv`, `rm`, `mkdir`, `touch`, `chmod`, `chown`, `dd`;
+- write targets from `>`, `>>`, `tee`, `cp`, `mv`, `rm`, `mkdir`, `touch`, `chmod`, `chown`, `dd` (including tab-separated and quoted/escaped redirections);
 - read targets from read-like commands (`cat`, `bat`, `grep`, `rg`, `head`, `tail`, `less`, `more`, `source`, `wc`, `sort`, `uniq`, `cut`, `strings`, `file`, `diff`, `cmp`, `nl`, `od`, `xxd`, `tac`), which then follow the `read` rules - `cat .env` asks exactly like the read tool.
 
 Dynamic constructs the scanner cannot resolve statically fail closed: the
-command is `ask` unless an explicit bash rule already covers it. Markers
+command is `ask` unless an explicit bash rule already covers it (and deep
+process-substitution / `bash -c` nesting stops at depth 10 and flags
+`needs_ask`). Markers
 include `$(…)`, backticks, `$[…]`, `<<<`, `eval`, `sh -c`, `bash -c`, `env`,
 `xargs`, `find -exec`, `git -c`, `rg --pre`, `sed -e`, and `-c`/` -e` invocations
 of `python`, `node`, `perl`, `ruby`. A path that cannot be resolved
@@ -111,8 +116,8 @@ These patterns deny regardless of mode, detected through wrappers and quoting:
 `rm -rf /` and `rm -rf /*`, `mkfs`-style device writes (`dd of=/dev/…`),
 `shutdown`, `reboot`, `halt`, `poweroff`, `killall`, `kill -9 1`,
 `chown -R /`, and the `:(){ :|:& };:` fork bomb. The only override is an
-explicit non-`*` `bash` allow rule naming the command - `--auto` alone never
-overrides.
+explicit non-`*` `bash` allow rule authored outside the project layer -
+`--auto` and project-sourced allow rules never override.
 
 ## OS sandbox layering
 
