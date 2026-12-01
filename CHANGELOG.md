@@ -143,11 +143,13 @@
   caps (`256 MiB`), and staged symlink-safe archive unpack on `skill pull`.
 - Hardened `freedas-mcp` (`rmcp 3.12`): length-capped provider-safe bridge
   names, deferred tool loading (`tool_search`), MCP resource tools and
-  elicitation forms, SHA-256 project server approval, parallelized server
-  discovery, `kill_on_drop(true)` on stdio transports, strict OAuth CSRF `state`
-  checks on loopback and manual callbacks, HTTPS checks on discovery/auth/
-  device endpoints, unified IPv6/IPv4 loopback validation, `1 MiB` capped OAuth
-  HTTP reads with timeouts, and `/favicon.ico` tolerance in loopback callbacks.
+  elicitation forms, SHA-256 project server approval with atomic `0600`
+  symlink-safe `trusted_mcp.json` persistence, parallelized server discovery,
+  `kill_on_drop(true)` on stdio transports, strict OAuth CSRF `state` checks on
+  loopback and manual callbacks, HTTPS/no-userinfo checks on discovery/auth/
+  device/HTTP endpoints, non-blocking validated browser open, no-redirect
+  timeout OAuth HTTP client, unified IPv6/IPv4 loopback validation, `1 MiB`
+  capped OAuth HTTP reads, and `/favicon.ico` tolerance in loopback callbacks.
 - Hardened `freedas-plugin`: cached `wasmtime 51` engine (`32 MiB` module cap),
   `rquickjs 0.15` (`4 MiB` cap), process sidecars (`128 MiB` binary / `4 MiB`
   response cap, cleared env allowlist, Unix process groups), single-read

@@ -75,6 +75,9 @@ fn require_https(label: &str, endpoint: &str) -> Result<(), String> {
     if !url.host_str().is_some_and(|h| !h.is_empty()) {
         return Err(format!("{label} has no host (got {endpoint})"));
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{label} must not embed credentials"));
+    }
     if url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url)) {
         return Ok(());
     }
@@ -88,6 +91,7 @@ fn http_client() -> Result<&'static reqwest::Client, String> {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())
         })
@@ -503,14 +507,19 @@ async fn resolve_client_id(
 }
 
 fn open_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).status();
+    if require_https("browser url", url).is_err() {
+        return;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).status();
-    }
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 async fn accept_loopback(
@@ -1042,7 +1051,31 @@ mod tests {
         assert!(require_https("mcp", "http://[::1]:8080/mcp").is_ok());
         assert!(require_https("mcp", "http://127.0.1.1:8080/mcp").is_ok());
         assert!(require_https("mcp", "http://127.evil.com/mcp").is_err());
+        assert!(require_https("mcp", "https://user:pass@auth.example.com/token").is_err());
+        assert!(require_https("mcp", "http://user@127.0.0.1:8080/mcp").is_err());
         assert!(require_https("mcp", "javascript:alert(1)").is_err());
+    }
+
+    #[tokio::test]
+    async fn refresh_with_client_refuses_http_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+        let err = refresh_with_client(&format!("http://{addr}/token"), "rt-1", None, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("302"), "expected 302 refusal, got: {err}");
     }
 
     #[tokio::test]

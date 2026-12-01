@@ -261,28 +261,28 @@ fn trust_project_code_opt_in() -> bool {
     )
 }
 
-fn read_approvals(file: &std::path::Path) -> std::collections::BTreeMap<String, String> {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+const MAX_APPROVALS_BYTES: usize = 1024 * 1024;
+
+fn read_approvals_checked(
+    file: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    match freedas_core::read_capped_utf8(file, MAX_APPROVALS_BYTES, true) {
+        Ok(text) if text.trim().is_empty() => Ok(std::collections::BTreeMap::new()),
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", file.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::BTreeMap::new()),
+        Err(e) => Err(format!("read {}: {e}", file.display())),
+    }
 }
 
 fn write_approvals(
     file: &std::path::Path,
     approved: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
     let text = serde_json::to_string_pretty(approved).map_err(|e| e.to_string())?;
-    std::fs::write(file, text).map_err(|e| format!("write {}: {e}", file.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    freedas_core::write_atomic_0600(file, text.as_bytes())
+        .map_err(|e| format!("write {}: {e}", file.display()))
 }
 
 /// Whether `name` with `cfg` is already approved in `trusted_mcp.json` or via env opt-in.
@@ -295,9 +295,10 @@ pub fn is_mcp_trusted(
         return true;
     }
     let hash = mcp_approval_hash(cfg);
-    read_approvals(&mcp_trust_file(paths))
-        .get(name)
-        .is_some_and(|known| known == &hash)
+    read_approvals_checked(&mcp_trust_file(paths))
+        .ok()
+        .and_then(|map| map.get(name).cloned())
+        .is_some_and(|known| known == hash)
 }
 
 /// Persist approval for `name` at its current `cfg` hash into `trusted_mcp.json`.
@@ -307,7 +308,7 @@ pub fn record_mcp_approval(
     cfg: &freedas_core::config::McpServerConfig,
 ) -> Result<(), String> {
     let store = mcp_trust_file(paths);
-    let mut approved = read_approvals(&store);
+    let mut approved = read_approvals_checked(&store)?;
     approved.insert(name.to_owned(), mcp_approval_hash(cfg));
     write_approvals(&store, &approved)
 }
@@ -344,7 +345,7 @@ fn ensure_mcp_trusted_in(
         return Ok(());
     }
     let hash = mcp_approval_hash(cfg);
-    let mut approved = read_approvals(store);
+    let mut approved = read_approvals_checked(store)?;
     if approved.get(name).is_some_and(|known| known == &hash) {
         return Ok(());
     }
@@ -972,6 +973,9 @@ pub fn check_http_url(name: &str, url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("{name}: invalid mcp url: {e}"))?;
     if !parsed.host_str().is_some_and(|h| !h.is_empty()) {
         return Err(format!("{name}: mcp url has no host (got {url})"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{name}: mcp url must not embed credentials"));
     }
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && oauth::is_loopback(&parsed)) {
         return Err(format!("{name}: mcp url must use https (got {url})"));
@@ -2279,6 +2283,24 @@ for line in sys.stdin:
         assert!(check_http_url("srv", "http://127.0.0.1:8080/mcp").is_ok());
         assert!(check_http_url("srv", "http://localhost:8080/mcp").is_ok());
         assert!(check_http_url("srv", "http://127.evil.com/mcp").is_err());
+        assert!(check_http_url("srv", "https://user:pass@mcp.example.com/sse").is_err());
         assert!(check_http_url("srv", "http://example.com/mcp").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_mcp_store_refuses_symlinks_without_clobbering_target() {
+        let dir = unique_dir("symlink-store");
+        let outside = dir.join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let store_dir = dir.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = store_dir.join(TRUST_FILE);
+        std::os::unix::fs::symlink(&outside, &store).unwrap();
+
+        let err = ensure_mcp_trusted_in(&store, "mock", &mock_config(), false).unwrap_err();
+        assert!(err.contains(&store.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
