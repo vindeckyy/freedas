@@ -5585,16 +5585,32 @@ fn offline_unfocused_summary(transcript: &str) -> String {
 }
 
 fn offline_focused_summary(transcript: &str, focus: &str) -> String {
+    let ascii_focus = focus.is_ascii();
     let keywords: Vec<String> = focus
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/')
-        .map(|w| w.trim().to_ascii_lowercase())
+        .map(str::trim)
         .filter(|w| w.len() >= 2)
+        .map(|w| {
+            if ascii_focus {
+                w.to_string()
+            } else {
+                w.to_lowercase()
+            }
+        })
         .collect();
     let mut prioritized = Vec::new();
     let mut rest = Vec::new();
     for line in transcript.lines() {
-        let lower = line.to_ascii_lowercase();
-        if !keywords.is_empty() && keywords.iter().any(|kw| lower.contains(kw)) {
+        let matched = !keywords.is_empty()
+            && if ascii_focus {
+                keywords
+                    .iter()
+                    .any(|kw| freedas_core::contains_ascii_ci(line, kw))
+            } else {
+                let lower = line.to_lowercase();
+                keywords.iter().any(|kw| lower.contains(kw.as_str()))
+            };
+        if matched {
             prioritized.push(line);
         } else {
             rest.push(line);
@@ -6484,22 +6500,20 @@ fn load_deferred_mcp_tools(
     deferred: &mut Vec<ToolSchema>,
     active: &mut Vec<ToolSchema>,
 ) -> String {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let terms: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
     let mut scored: Vec<(usize, usize)> = deferred
         .iter()
         .enumerate()
         .filter_map(|(i, t)| {
-            let hay = format!("{} {}", t.name, t.description).to_ascii_lowercase();
             let score = if terms.is_empty() {
                 1
             } else {
                 terms
                     .iter()
-                    .filter(|term| hay.contains(term.as_str()))
+                    .filter(|term| {
+                        freedas_core::contains_ascii_ci(&t.name, term)
+                            || freedas_core::contains_ascii_ci(&t.description, term)
+                    })
                     .count()
             };
             (score > 0).then_some((score, i))

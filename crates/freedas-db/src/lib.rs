@@ -1349,15 +1349,37 @@ impl Db {
     /// not defeat the tombstone.
     fn memory_hash(text: &str) -> String {
         use sha2::Digest;
-        let norm: String = text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        sha2::Sha256::digest(norm.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        use std::fmt::Write;
+        let mut hasher = sha2::Sha256::new();
+        let mut first = true;
+        let mut utf8 = [0u8; 4];
+        for word in text.split_whitespace() {
+            if !first {
+                hasher.update(b" ");
+            }
+            first = false;
+            if word.is_ascii() {
+                let mut buf = [0u8; 64];
+                for chunk in word.as_bytes().chunks(buf.len()) {
+                    for (dst, &src) in buf.iter_mut().zip(chunk) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    hasher.update(&buf[..chunk.len()]);
+                }
+            } else {
+                for ch in word.chars() {
+                    for lc in ch.to_lowercase() {
+                        hasher.update(lc.encode_utf8(&mut utf8).as_bytes());
+                    }
+                }
+            }
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
     }
 
     /// A forgotten text is permanently suppressed from distill/import.
@@ -2680,10 +2702,10 @@ pub fn scrub_value(value: &mut serde_json::Value, home: &str) {
 }
 
 pub fn scrub_text(text: &str, home: &str) -> String {
-    let replaced = if home.is_empty() {
-        text.to_string()
+    let replaced: std::borrow::Cow<'_, str> = if home.is_empty() || !text.contains(home) {
+        std::borrow::Cow::Borrowed(text)
     } else {
-        text.replace(home, "~")
+        std::borrow::Cow::Owned(text.replace(home, "~"))
     };
     scrub_env_assignments(&replaced)
 }
@@ -2691,44 +2713,65 @@ pub fn scrub_text(text: &str, home: &str) -> String {
 /// A key that names a credential: an environment variable shape (`API_KEY`,
 /// `DB_PASSWORD`) with a sensitive word in it.
 fn sensitive_env_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    let shaped = key.contains('_') || key.chars().all(|c| !c.is_ascii_lowercase());
+    let shaped = key.contains('_') || !key.bytes().any(|b| b.is_ascii_lowercase());
     shaped
         && ["key", "secret", "token", "password", "passwd", "credential"]
             .iter()
-            .any(|w| lower.contains(w))
+            .any(|w| freedas_core::contains_ascii_ci(key, w))
+}
+
+fn scrub_env_line(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let eq = trimmed.find('=')?;
+    let key = &trimmed[..eq];
+    let value = &trimmed[eq + 1..];
+    let env_like = !key.is_empty()
+        && !value.is_empty()
+        && !value.contains(char::is_whitespace)
+        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_');
+    // Only a value that looks like a secret is redacted: an ordinary
+    // `registry=https://…` line is not one, and dropping it would
+    // quietly lose content from every export.
+    if env_like
+        && (sensitive_env_key(key)
+            || !matches!(
+                freedas_core::redact::redact_cow(value),
+                std::borrow::Cow::Borrowed(_)
+            ))
+    {
+        let indent = &line[..line.len() - trimmed.len()];
+        Some(format!("{indent}{key}=[REDACTED]"))
+    } else {
+        None
+    }
 }
 
 pub fn scrub_env_assignments(text: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            let trimmed = line.trim_start();
-            let Some(eq) = trimmed.find('=') else {
-                return line.to_string();
-            };
-            let key = &trimmed[..eq];
-            let value = &trimmed[eq + 1..];
-            let env_like = !key.is_empty()
-                && !value.is_empty()
-                && !value.contains(char::is_whitespace)
-                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && key
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-            // Only a value that looks like a secret is redacted: an ordinary
-            // `registry=https://…` line is not one, and dropping it would
-            // quietly lose content from every export.
-            if env_like && (sensitive_env_key(key) || freedas_core::redact::redact(value) != value)
-            {
-                let indent = &line[..line.len() - trimmed.len()];
-                format!("{indent}{key}=[REDACTED]")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out: Option<String> = None;
+    let mut byte_pos = 0usize;
+    for seg in text.split_inclusive('\n') {
+        let (line, nl) = match seg.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (seg, ""),
+        };
+        if let Some(redacted_line) = scrub_env_line(line) {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                s.push_str(&text[..byte_pos]);
+                s
+            });
+            buf.push_str(&redacted_line);
+            buf.push_str(nl);
+        } else if let Some(buf) = out.as_mut() {
+            buf.push_str(seg);
+        }
+        byte_pos += seg.len();
+    }
+    out.unwrap_or_else(|| text.to_string())
 }
 
 #[cfg(test)]
@@ -3939,5 +3982,25 @@ mod tests {
             .unwrap();
         assert_eq!(db.session_usage_totals(&s1).unwrap(), (1200, 300, 0.02));
         assert_eq!(db.session_usage_totals(&s2).unwrap(), (0, 0, 0.0));
+    }
+
+    #[test]
+    fn memory_hash_and_scrub_preserve_normalized_semantics() {
+        assert_eq!(
+            Db::memory_hash("  Hello   WORLD "),
+            Db::memory_hash("hello world")
+        );
+        assert_eq!(Db::memory_hash("  CAFÉ   bar"), Db::memory_hash("café bar"));
+        assert_eq!(
+            scrub_text(
+                "/Users/alice/proj\nAPI_KEY=plain_val\nok=true\n",
+                "/Users/alice"
+            ),
+            "~/proj\nAPI_KEY=[REDACTED]\nok=true\n"
+        );
+        assert_eq!(
+            scrub_env_assignments("registry=https://example.com\n"),
+            "registry=https://example.com\n"
+        );
     }
 }

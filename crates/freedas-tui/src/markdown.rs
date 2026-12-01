@@ -36,15 +36,23 @@ pub(crate) struct CodePalette {
 }
 
 pub(crate) fn detect_lang(tag: &str) -> Option<Lang> {
-    match tag.trim().to_ascii_lowercase().as_str() {
-        "rust" | "rs" => Some(Lang::Rust),
-        "python" | "py" | "pyi" => Some(Lang::Python),
-        "js" | "javascript" | "jsx" | "mjs" | "cjs" => Some(Lang::Js),
-        "ts" | "typescript" | "tsx" | "mts" | "cts" => Some(Lang::Ts),
-        "go" | "golang" => Some(Lang::Go),
-        "sh" | "bash" | "zsh" | "shell" | "fish" => Some(Lang::Sh),
-        "json" | "jsonc" | "jsonl" => Some(Lang::Json),
-        _ => None,
+    let t = tag.trim();
+    if crate::eq_any_ascii_ci(t, &["rust", "rs"]) {
+        Some(Lang::Rust)
+    } else if crate::eq_any_ascii_ci(t, &["python", "py", "pyi"]) {
+        Some(Lang::Python)
+    } else if crate::eq_any_ascii_ci(t, &["js", "javascript", "jsx", "mjs", "cjs"]) {
+        Some(Lang::Js)
+    } else if crate::eq_any_ascii_ci(t, &["ts", "typescript", "tsx", "mts", "cts"]) {
+        Some(Lang::Ts)
+    } else if crate::eq_any_ascii_ci(t, &["go", "golang"]) {
+        Some(Lang::Go)
+    } else if crate::eq_any_ascii_ci(t, &["sh", "bash", "zsh", "shell", "fish"]) {
+        Some(Lang::Sh)
+    } else if crate::eq_any_ascii_ci(t, &["json", "jsonc", "jsonl"]) {
+        Some(Lang::Json)
+    } else {
+        None
     }
 }
 
@@ -1250,8 +1258,9 @@ fn parse_autolink(rest: &str) -> Option<(&str, usize)> {
     if candidate.contains(char::is_whitespace) || candidate.contains('<') {
         return None;
     }
-    let lower = candidate.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    if freedas_core::starts_with_ascii_ci(candidate, "https://")
+        || freedas_core::starts_with_ascii_ci(candidate, "http://")
+        || freedas_core::starts_with_ascii_ci(candidate, "mailto:")
     {
         Some((candidate, 1 + end + 1))
     } else {
