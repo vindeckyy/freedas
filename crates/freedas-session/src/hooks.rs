@@ -249,11 +249,13 @@ fn load_file(path: &Path, from_project: bool, active: bool, out: &mut Vec<HookEn
         }
         for group in groups {
             for handler in group.hooks {
-                let kind = handler.kind.trim().to_ascii_lowercase();
-                let target = match kind.as_str() {
-                    "command" => handler.command.unwrap_or_default(),
-                    "http" => handler.url.or(handler.command).unwrap_or_default(),
-                    _ => continue,
+                let raw_kind = handler.kind.trim();
+                let (kind, target) = if raw_kind.eq_ignore_ascii_case("command") {
+                    ("command", handler.command.unwrap_or_default())
+                } else if raw_kind.eq_ignore_ascii_case("http") {
+                    ("http", handler.url.or(handler.command).unwrap_or_default())
+                } else {
+                    continue;
                 };
                 if target.trim().is_empty() {
                     continue;
@@ -261,7 +263,7 @@ fn load_file(path: &Path, from_project: bool, active: bool, out: &mut Vec<HookEn
                 out.push(HookEntry {
                     event: event.clone(),
                     matcher: group.matcher.clone().filter(|m| !m.trim().is_empty()),
-                    kind,
+                    kind: kind.to_string(),
                     command: target,
                     headers: handler
                         .headers
@@ -296,23 +298,23 @@ fn matcher_hits(matcher: Option<&str>, target: Option<&str>) -> bool {
         return true;
     };
     pat.split('|').any(|raw| {
-        let alt = raw
-            .trim()
-            .trim_start_matches('^')
-            .trim_end_matches('$')
-            .replace(".*", "*");
-        wildcard_match(&alt, val)
+        let trimmed = raw.trim().trim_start_matches('^').trim_end_matches('$');
+        if trimmed.contains(".*") {
+            let alt = trimmed.replace(".*", "*");
+            wildcard_match(&alt, val)
+        } else {
+            wildcard_match(trimmed, val)
+        }
     })
 }
 
-fn wildcard_match(pat: &str, val: &str) -> bool {
-    let (p, v): (Vec<char>, Vec<char>) = (pat.chars().collect(), val.chars().collect());
+fn wildcard_match_elems<T: Copy + PartialEq>(p: &[T], v: &[T], star: T, qmark: T) -> bool {
     let (mut pi, mut vi, mut star_p, mut star_v) = (0, 0, usize::MAX, 0);
     while vi < v.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == v[vi]) {
+        if pi < p.len() && (p[pi] == qmark || p[pi] == v[vi]) {
             pi += 1;
             vi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_p = pi;
             star_v = vi;
             pi += 1;
@@ -324,10 +326,21 @@ fn wildcard_match(pat: &str, val: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()
+}
+
+fn wildcard_match(pat: &str, val: &str) -> bool {
+    if !pat.contains(['*', '?']) {
+        return pat == val;
+    }
+    if pat.is_ascii() && val.is_ascii() {
+        return wildcard_match_elems(pat.as_bytes(), val.as_bytes(), b'*', b'?');
+    }
+    let (p, v): (Vec<char>, Vec<char>) = (pat.chars().collect(), val.chars().collect());
+    wildcard_match_elems(&p, &v, '*', '?')
 }
 
 fn apply_hook_stdout(stdout: &str, out: &mut HookOutcome) {
@@ -814,5 +827,13 @@ mod tests {
                 "{blocked} must be rejected by SSRF/URL guard"
             );
         }
+    }
+
+    #[test]
+    fn matcher_hits_handles_exact_wildcard_and_unicode() {
+        assert!(matcher_hits(Some("^bash$|^read$"), Some("bash")));
+        assert!(matcher_hits(Some("mcp_.*"), Some("mcp_linear_list")));
+        assert!(matcher_hits(Some("caf?"), Some("café")));
+        assert!(!matcher_hits(Some("bash|edit"), Some("read")));
     }
 }

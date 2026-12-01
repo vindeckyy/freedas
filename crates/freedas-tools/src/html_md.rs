@@ -626,7 +626,7 @@ impl Converter {
             .find(|(k, _)| k == "src")
             .map(|(_, v)| normalize_href(v))
             .unwrap_or_default();
-        let md = if !src.is_empty() && !src.to_ascii_lowercase().starts_with("data:") {
+        let md = if !src.is_empty() && !freedas_core::starts_with_ascii_ci(&src, "data:") {
             format!("![{alt}]({src})")
         } else {
             alt

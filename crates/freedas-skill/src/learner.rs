@@ -11,11 +11,10 @@ const MAX_SECTION_CHARS: usize = 2000;
 /// Draft a skill name from a successful prompt.
 pub fn draft_name(prompt: &str) -> String {
     let words: Vec<String> = prompt
-        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty() && *w != "the")
+        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("the"))
         .take(3)
-        .map(str::to_string)
+        .map(str::to_lowercase)
         .collect();
     let slug = if words.is_empty() {
         "workflow".to_string()
@@ -65,19 +64,18 @@ fn truncate_chars(s: &str, max: usize) -> String {
 fn slugify_skill_name(name: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = true;
-    for c in name.to_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-            prev_dash = false;
-        } else if (c == '-' || c == '_' || c == ' ' || c == '/' || c == '.')
-            && !out.is_empty()
-            && !prev_dash
-        {
-            out.push('-');
-            prev_dash = true;
-        }
-        if out.len() >= 64 {
-            break;
+    'outer: for ch in name.chars() {
+        for c in ch.to_lowercase() {
+            if c.is_ascii_alphanumeric() {
+                out.push(c);
+                prev_dash = false;
+            } else if matches!(c, '-' | '_' | ' ' | '/' | '.') && !out.is_empty() && !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+            if out.len() >= 64 {
+                break 'outer;
+            }
         }
     }
     while out.ends_with('-') {
