@@ -13,7 +13,7 @@ fn canonical_str(path: &str) -> Option<String> {
 
 fn snippet_from_text(text: &str) -> Option<String> {
     const MAX_CHARS: usize = 160;
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len().min(MAX_CHARS + 3));
     let mut count = 0usize;
     for word in text.split_whitespace() {
         if count > 0 {
@@ -41,6 +41,10 @@ fn snippet_from_text(text: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+fn has_model_label(model_id: Option<&str>) -> bool {
+    model_id.is_some_and(|s| !s.trim().is_empty())
+}
+
 fn format_model_label(provider: Option<&str>, model_id: Option<&str>) -> Option<String> {
     let id = model_id.map(str::trim).filter(|s| !s.is_empty())?;
     match provider.map(str::trim).filter(|s| !s.is_empty()) {
@@ -51,12 +55,135 @@ fn format_model_label(provider: Option<&str>, model_id: Option<&str>) -> Option<
     }
 }
 
+/// Extract a top-level string field from a JSON object without building a full `Value` tree.
+pub(crate) fn extract_json_str_field<'a>(
+    data: &'a str,
+    target_key: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    struct LenientStr<'de>(Option<std::borrow::Cow<'de, str>>);
+
+    impl<'de> serde::Deserialize<'de> for LenientStr<'de> {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = Option<std::borrow::Cow<'de, str>>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+
+                fn visit_borrowed_str<E: serde::de::Error>(
+                    self,
+                    v: &'de str,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(Some(std::borrow::Cow::Borrowed(v)))
+                }
+
+                fn visit_str<E: serde::de::Error>(
+                    self,
+                    v: &str,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(Some(std::borrow::Cow::Owned(v.to_owned())))
+                }
+
+                fn visit_string<E: serde::de::Error>(
+                    self,
+                    v: String,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(Some(std::borrow::Cow::Owned(v)))
+                }
+
+                fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_some<D2: serde::Deserializer<'de>>(
+                    self,
+                    deserializer: D2,
+                ) -> std::result::Result<Self::Value, D2::Error> {
+                    deserializer.deserialize_any(self)
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(None)
+                }
+            }
+            deserializer.deserialize_any(V).map(LenientStr)
+        }
+    }
+
+    struct ObjectVisitor<'k>(&'k str);
+
+    impl<'de> serde::de::Visitor<'de> for ObjectVisitor<'_> {
+        type Value = Option<std::borrow::Cow<'de, str>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut found = None;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == self.0 {
+                    found = map.next_value::<LenientStr<'de>>()?.0;
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(data);
+    let val = serde::Deserializer::deserialize_map(&mut de, ObjectVisitor(target_key)).ok()??;
+    de.end().ok()?;
+    Some(val)
+}
+
 fn parse_preview_row(created_at: i64, rowid: i64, data: &str) -> Option<(i64, i64, String)> {
-    let text = serde_json::from_str::<serde_json::Value>(data)
-        .ok()
-        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
-        .and_then(|t| snippet_from_text(&t))?;
-    Some((created_at, rowid, text))
+    let text = extract_json_str_field(data, "text")?;
+    let snippet = snippet_from_text(&text)?;
+    Some((created_at, rowid, snippet))
 }
 
 fn latest_role_preview(
@@ -189,12 +316,11 @@ fn enrich_session_summary(conn: &Connection, raw: RawSessionMeta) -> Result<Sess
     )?;
     let user_msg = latest_role_preview(conn, &raw.id, "user")?;
     let assistant_msg = latest_role_preview(conn, &raw.id, "assistant")?;
-    let fallback_model =
-        if format_model_label(raw.model_provider.as_deref(), raw.model_id.as_deref()).is_none() {
-            fallback_message_model(conn, &raw.id)?
-        } else {
-            None
-        };
+    let fallback_model = if !has_model_label(raw.model_id.as_deref()) {
+        fallback_message_model(conn, &raw.id)?
+    } else {
+        None
+    };
     Ok(assemble_session_summary(
         raw,
         message_count,
@@ -289,9 +415,7 @@ fn enrich_session_summaries(
 
         let fallback_ids: Vec<SqlValue> = chunk
             .iter()
-            .filter(|r| {
-                format_model_label(r.model_provider.as_deref(), r.model_id.as_deref()).is_none()
-            })
+            .filter(|r| !has_model_label(r.model_id.as_deref()))
             .map(|r| SqlValue::Text(r.id.clone()))
             .collect();
         if !fallback_ids.is_empty() {
@@ -1178,5 +1302,34 @@ mod tests {
         assert_eq!(sql_placeholders(0), "");
         assert_eq!(sql_placeholders(1), "?1");
         assert_eq!(sql_placeholders(3), "?1, ?2, ?3");
+    }
+
+    #[test]
+    fn extract_json_str_field_handles_borrowed_escaped_and_non_string_values() {
+        let plain = r#"{"extra":{"deep":[1,2,3]},"text":"hello world","flag":true}"#;
+        let borrowed = extract_json_str_field(plain, "text").unwrap();
+        assert!(matches!(
+            borrowed,
+            std::borrow::Cow::Borrowed("hello world")
+        ));
+
+        let escaped = r#"{"text":"line1\nline2"}"#;
+        let owned = extract_json_str_field(escaped, "text").unwrap();
+        assert_eq!(owned.as_ref(), "line1\nline2");
+
+        let dup = r#"{"text":"first","text":"second"}"#;
+        assert_eq!(
+            extract_json_str_field(dup, "text").as_deref(),
+            Some("second")
+        );
+
+        assert_eq!(extract_json_str_field(r#"{"text":123}"#, "text"), None);
+        assert_eq!(extract_json_str_field(r#"{"text":null}"#, "text"), None);
+        assert_eq!(extract_json_str_field(r#"{"text":["a"]}"#, "text"), None);
+        assert_eq!(extract_json_str_field(r#"["text"]"#, "text"), None);
+        assert_eq!(
+            extract_json_str_field(r#"{"text":"ok"} trailing"#, "text"),
+            None
+        );
     }
 }

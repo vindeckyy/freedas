@@ -1757,22 +1757,13 @@ impl Db {
                 "unsupported export version {version} (expected 1)"
             )));
         }
-        let session = v.get("session").cloned().unwrap_or_default();
+        let session = v.get("session").unwrap_or(&serde_json::Value::Null);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let now = freedas_core::paths::now_ms();
         let wanted = session.get("id").and_then(|x| x.as_str()).unwrap_or("");
-        let session_exists: bool = if wanted.is_empty() {
-            false
-        } else {
-            tx.query_row(
-                "SELECT 1 FROM sessions WHERE id = ?1",
-                params![wanted],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false)
-        };
+        let session_exists =
+            row_exists_cached(&tx, "SELECT 1 FROM sessions WHERE id = ?1", wanted)?;
         let mut remapped = 0usize;
         let sid = if wanted.is_empty() || session_exists {
             if !wanted.is_empty() {
@@ -1785,14 +1776,7 @@ impl Db {
         let get = |key: &str| session.get(key).and_then(|x| x.as_str());
         // Keep the parent link only when that session exists in this database.
         let parent: Option<String> = match get("parentID") {
-            Some(p)
-                if tx
-                    .query_row("SELECT 1 FROM sessions WHERE id = ?1", params![p], |_| {
-                        Ok(true)
-                    })
-                    .optional()?
-                    .unwrap_or(false) =>
-            {
+            Some(p) if row_exists_cached(&tx, "SELECT 1 FROM sessions WHERE id = ?1", p)? => {
                 Some(p.to_string())
             }
             _ => None,
@@ -1823,9 +1807,9 @@ impl Db {
         let msgs_arr = v
             .get("messages")
             .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut mid_map: std::collections::HashMap<String, String> =
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut mid_map: std::collections::HashMap<&str, String> =
             std::collections::HashMap::with_capacity(msgs_arr.len());
         let mut planned_msgs = Vec::with_capacity(msgs_arr.len());
         let mut seen_mids = std::collections::HashSet::with_capacity(msgs_arr.len());
@@ -1833,16 +1817,10 @@ impl Db {
             let wanted_mid = m.get("id").and_then(|x| x.as_str()).unwrap_or("");
             let mid_exists: bool = if wanted_mid.is_empty() {
                 false
-            } else if !seen_mids.insert(wanted_mid.to_string()) {
+            } else if !seen_mids.insert(wanted_mid) {
                 true
             } else {
-                tx.query_row(
-                    "SELECT 1 FROM messages WHERE id = ?1",
-                    params![wanted_mid],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false)
+                row_exists_cached(&tx, "SELECT 1 FROM messages WHERE id = ?1", wanted_mid)?
             };
             let mid = if wanted_mid.is_empty() || mid_exists {
                 if !wanted_mid.is_empty() {
@@ -1853,48 +1831,43 @@ impl Db {
                 wanted_mid.to_string()
             };
             if !wanted_mid.is_empty() {
-                mid_map.insert(wanted_mid.to_string(), mid.clone());
+                mid_map.insert(wanted_mid, mid.clone());
             }
             planned_msgs.push((mid, m));
         }
+        let remap_lookup: std::collections::HashMap<String, String> = mid_map
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
         for (mid, m) in planned_msgs {
             let raw_meta = m
                 .pointer("/metadata")
                 .map(|x| x.to_string())
                 .unwrap_or_else(|| "{}".into());
-            let remapped_meta = remap_compaction_metadata(&raw_meta, &mid_map);
-            tx.execute(
+            let remapped_meta = remap_compaction_metadata(&raw_meta, &remap_lookup);
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO messages (id, session_id, role, model, usage, error, metadata, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    mid,
-                    sid,
-                    m.get("role").and_then(|x| x.as_str()).unwrap_or("user"),
-                    m.get("model").map(|x| x.to_string()),
-                    m.get("usage").map(|x| x.to_string()),
-                    m.get("error").map(|x| x.to_string()),
-                    remapped_meta.as_ref(),
-                    m.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
-                ],
-            )?;
+            )?
+            .execute(params![
+                mid,
+                sid,
+                m.get("role").and_then(|x| x.as_str()).unwrap_or("user"),
+                m.get("model").map(|x| x.to_string()),
+                m.get("usage").map(|x| x.to_string()),
+                m.get("error").map(|x| x.to_string()),
+                remapped_meta.as_ref(),
+                m.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
+            ])?;
             nmsg += 1;
             for p in m
                 .get("parts")
                 .and_then(|x| x.as_array())
-                .cloned()
-                .unwrap_or_default()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
             {
                 let wanted_pid = p.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                let pid_exists: bool = if wanted_pid.is_empty() {
-                    false
-                } else {
-                    tx.query_row(
-                        "SELECT 1 FROM parts WHERE id = ?1",
-                        params![wanted_pid],
-                        |_| Ok(true),
-                    )
-                    .optional()?
-                    .unwrap_or(false)
-                };
+                let pid_exists =
+                    row_exists_cached(&tx, "SELECT 1 FROM parts WHERE id = ?1", wanted_pid)?;
                 let pid = if wanted_pid.is_empty() || pid_exists {
                     if !wanted_pid.is_empty() {
                         remapped += 1;
@@ -1903,37 +1876,29 @@ impl Db {
                 } else {
                     wanted_pid.to_string()
                 };
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT OR REPLACE INTO parts (id, session_id, message_id, idx, kind, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        pid,
-                        sid,
-                        mid,
-                        p.get("idx").and_then(|x| x.as_i64()).unwrap_or(0),
-                        p.get("kind").and_then(|x| x.as_str()).unwrap_or("text"),
-                        p.get("data").map(|x| x.to_string()).unwrap_or_else(|| "{}".into()),
-                        p.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
-                    ],
-                )?;
+                )?
+                .execute(params![
+                    pid,
+                    sid,
+                    mid,
+                    p.get("idx").and_then(|x| x.as_i64()).unwrap_or(0),
+                    p.get("kind").and_then(|x| x.as_str()).unwrap_or("text"),
+                    p.get("data").map(|x| x.to_string()).unwrap_or_else(|| "{}".into()),
+                    p.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
+                ])?;
                 nparts += 1;
             }
         }
         for u in v
             .get("usage")
             .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
         {
             let wanted = u.get("id").and_then(|x| x.as_str()).unwrap_or("");
-            let exists: bool = if wanted.is_empty() {
-                false
-            } else {
-                tx.query_row("SELECT 1 FROM usage WHERE id = ?1", params![wanted], |_| {
-                    Ok(true)
-                })
-                .optional()?
-                .unwrap_or(false)
-            };
+            let exists = row_exists_cached(&tx, "SELECT 1 FROM usage WHERE id = ?1", wanted)?;
             let uid = if wanted.is_empty() || exists {
                 if !wanted.is_empty() {
                     remapped += 1;
@@ -1942,43 +1907,33 @@ impl Db {
             } else {
                 wanted.to_string()
             };
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO usage (id, session_id, workspace_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    uid,
-                    sid,
-                    u.get("workspaceId").or_else(|| u.get("workspaceID")).and_then(|x| x.as_str()),
-                    u.get("provider").and_then(|x| x.as_str()).unwrap_or("unknown"),
-                    u.get("model").and_then(|x| x.as_str()).unwrap_or("unknown"),
-                    u.get("inputTokens").and_then(|x| x.as_i64()).unwrap_or(0),
-                    u.get("outputTokens").and_then(|x| x.as_i64()).unwrap_or(0),
-                    u.get("cacheReadTokens").and_then(|x| x.as_i64()).unwrap_or(0),
-                    u.get("cacheWriteTokens").and_then(|x| x.as_i64()).unwrap_or(0),
-                    u.get("costUSD").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                    u.get("kind").and_then(|x| x.as_str()).unwrap_or("primary"),
-                    u.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
-                ],
-            )?;
+            )?
+            .execute(params![
+                uid,
+                sid,
+                u.get("workspaceId").or_else(|| u.get("workspaceID")).and_then(|x| x.as_str()),
+                u.get("provider").and_then(|x| x.as_str()).unwrap_or("unknown"),
+                u.get("model").and_then(|x| x.as_str()).unwrap_or("unknown"),
+                u.get("inputTokens").and_then(|x| x.as_i64()).unwrap_or(0),
+                u.get("outputTokens").and_then(|x| x.as_i64()).unwrap_or(0),
+                u.get("cacheReadTokens").and_then(|x| x.as_i64()).unwrap_or(0),
+                u.get("cacheWriteTokens").and_then(|x| x.as_i64()).unwrap_or(0),
+                u.get("costUSD").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                u.get("kind").and_then(|x| x.as_str()).unwrap_or("primary"),
+                u.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
+            ])?;
             nusage += 1;
         }
         for s in v
             .get("snapshots")
             .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
         {
             let wanted = s.get("id").and_then(|x| x.as_str()).unwrap_or("");
-            let exists: bool = if wanted.is_empty() {
-                false
-            } else {
-                tx.query_row(
-                    "SELECT 1 FROM snapshots WHERE id = ?1",
-                    params![wanted],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false)
-            };
+            let exists = row_exists_cached(&tx, "SELECT 1 FROM snapshots WHERE id = ?1", wanted)?;
             let snapshot_id = if wanted.is_empty() || exists {
                 if !wanted.is_empty() {
                     remapped += 1;
@@ -1990,7 +1945,7 @@ impl Db {
             let message_id = s
                 .get("messageID")
                 .and_then(|x| x.as_str())
-                .map(|m| mid_map.get(m).cloned().unwrap_or_else(|| m.to_string()))
+                .map(|m| mid_map.get(m).map(String::as_str).unwrap_or(m))
                 .unwrap_or_default();
             // Snapshot SHAs become `git` arguments during undo/redo; reject
             // anything that is not a short or full lowercase hex object name.
@@ -2000,43 +1955,43 @@ impl Db {
                     "invalid snapshots[].commitSha {commit_sha:?}: expected ^[0-9a-f]{{4,64}}$"
                 )));
             }
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO snapshots (id, session_id, message_id, commit_sha, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    snapshot_id,
-                    sid,
-                    message_id,
-                    commit_sha,
-                    s.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
-                ],
-            )?;
+            )?
+            .execute(params![
+                snapshot_id,
+                sid,
+                message_id,
+                commit_sha,
+                s.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
+            ])?;
         }
         for t in v
             .get("todos")
             .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
         {
             let id = match t.get("id").and_then(|x| x.as_str()) {
                 Some(id) if !id.is_empty() => id.to_string(),
                 _ => format!("todo_{}", ulid::Ulid::new()),
             };
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO todos (session_id, id, content, status, priority) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    sid,
-                    id,
-                    t.get("content").and_then(|x| x.as_str()).unwrap_or(""),
-                    t.get("status").and_then(|x| x.as_str()).unwrap_or("pending"),
-                    t.get("priority").and_then(|x| x.as_str()).unwrap_or("medium"),
-                ],
-            )?;
+            )?
+            .execute(params![
+                sid,
+                id,
+                t.get("content").and_then(|x| x.as_str()).unwrap_or(""),
+                t.get("status").and_then(|x| x.as_str()).unwrap_or("pending"),
+                t.get("priority").and_then(|x| x.as_str()).unwrap_or("medium"),
+            ])?;
         }
         for p in v
             .get("permissions")
             .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
         {
             // Session-scoped rows are recreated under the new session id; global
             // rows (no session) are skipped because they are not part of the export.
@@ -2045,17 +2000,7 @@ impl Db {
                 continue;
             }
             let wanted = p.get("id").and_then(|x| x.as_str()).unwrap_or("");
-            let exists: bool = if wanted.is_empty() {
-                false
-            } else {
-                tx.query_row(
-                    "SELECT 1 FROM permissions WHERE id = ?1",
-                    params![wanted],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false)
-            };
+            let exists = row_exists_cached(&tx, "SELECT 1 FROM permissions WHERE id = ?1", wanted)?;
             let pid_out = if wanted.is_empty() || exists {
                 if !wanted.is_empty() {
                     remapped += 1;
@@ -2064,18 +2009,18 @@ impl Db {
             } else {
                 wanted.to_string()
             };
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO permissions (id, session_id, action, resource, effect, scope, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    pid_out,
-                    sid,
-                    p.get("action").and_then(|x| x.as_str()).unwrap_or("read"),
-                    p.get("resource").and_then(|x| x.as_str()).unwrap_or("*"),
-                    p.get("effect").and_then(|x| x.as_str()).unwrap_or("allow"),
-                    scope,
-                    p.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
-                ],
-            )?;
+            )?
+            .execute(params![
+                pid_out,
+                sid,
+                p.get("action").and_then(|x| x.as_str()).unwrap_or("read"),
+                p.get("resource").and_then(|x| x.as_str()).unwrap_or("*"),
+                p.get("effect").and_then(|x| x.as_str()).unwrap_or("allow"),
+                scope,
+                p.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(now),
+            ])?;
         }
         tx.commit()?;
         Ok(ImportReport {
@@ -2086,6 +2031,17 @@ impl Db {
             remapped,
         })
     }
+}
+
+fn row_exists_cached(conn: &Connection, sql: &str, id: &str) -> Result<bool> {
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare_cached(sql)?;
+    Ok(stmt
+        .query_row(params![id], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// Read the rows a revert removes, beginning at `message_id`. `created_at`
@@ -2561,7 +2517,61 @@ pub fn export_session(
         .ok_or_else(|| freedas_core::FreedasError::Other(format!("session {sid} not found")))?;
     let messages = d.list_messages(&sid)?;
     let parts_by_msg = d.list_parts_for_session(&sid)?;
-    let mut msgs = Vec::new();
+    let usage = d.list_usage_rows(&sid)?;
+    if format == "markdown" {
+        use std::fmt::Write as _;
+        let mut md = format!(
+            "# {}\n\n- id: {}\n- agent: {}\n- status: {}\n- created: {}\n\n",
+            session.title, session.id, session.agent, session.status, session.created_at
+        );
+        for m in &messages {
+            let _ = write!(&mut md, "## {}\n\n", m.role);
+            for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
+                match p.kind.as_str() {
+                    "text" | "reasoning" => {
+                        if let Some(t) = session_ops::extract_json_str_field(&p.data, "text") {
+                            md.push_str(t.as_ref());
+                            md.push_str("\n\n");
+                        }
+                    }
+                    "tool" => {
+                        let data: serde_json::Value =
+                            serde_json::from_str(&p.data).unwrap_or_default();
+                        let _ = write!(&mut md, "```json\n{data}\n```\n\n");
+                    }
+                    "compaction" => {
+                        if let Some(s) = session_ops::extract_json_str_field(&p.data, "summary") {
+                            let _ = write!(&mut md, "> compaction: {s}\n\n");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !usage.is_empty() {
+            md.push_str("## Usage\n\n");
+            for u in &usage {
+                let _ = writeln!(
+                    &mut md,
+                    "- {} / {}: in {} out {} cost ${:.4}",
+                    u.provider, u.model, u.input_tokens, u.output_tokens, u.cost_usd
+                );
+            }
+        }
+        if sanitize {
+            let redacted = freedas_core::redact::redact_cow(&md);
+            let home = paths.home.to_string_lossy();
+            return Ok(match scrub_text_cow(redacted.as_ref(), &home) {
+                std::borrow::Cow::Owned(cleaned) => cleaned,
+                std::borrow::Cow::Borrowed(_) => match redacted {
+                    std::borrow::Cow::Owned(r) => r,
+                    std::borrow::Cow::Borrowed(_) => md,
+                },
+            });
+        }
+        return Ok(md);
+    }
+    let mut msgs = Vec::with_capacity(messages.len());
     for m in &messages {
         let parts = parts_by_msg
             .get(&m.id)
@@ -2590,53 +2600,9 @@ pub fn export_session(
             "parts": parts,
         }));
     }
-    let usage = d.list_usage_rows(&sid)?;
     let snapshots = d.list_snapshot_rows(&sid)?;
     let todos = d.list_todo_rows(&sid)?;
     let permissions = d.list_permission_rows(&sid)?;
-    if format == "markdown" {
-        let mut md = format!(
-            "# {}\n\n- id: {}\n- agent: {}\n- status: {}\n- created: {}\n\n",
-            session.title, session.id, session.agent, session.status, session.created_at
-        );
-        for m in &messages {
-            md.push_str(&format!("## {}\n\n", m.role));
-            for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
-                let data: serde_json::Value = serde_json::from_str(&p.data).unwrap_or_default();
-                match p.kind.as_str() {
-                    "text" | "reasoning" => {
-                        if let Some(t) = data["text"].as_str() {
-                            md.push_str(t);
-                            md.push_str("\n\n");
-                        }
-                    }
-                    "tool" => {
-                        md.push_str(&format!("```json\n{data}\n```\n\n"));
-                    }
-                    "compaction" => {
-                        if let Some(s) = data["summary"].as_str() {
-                            md.push_str(&format!("> compaction: {s}\n\n"));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !usage.is_empty() {
-            md.push_str("## Usage\n\n");
-            for u in &usage {
-                md.push_str(&format!(
-                    "- {} / {}: in {} out {} cost ${:.4}\n",
-                    u.provider, u.model, u.input_tokens, u.output_tokens, u.cost_usd
-                ));
-            }
-        }
-        if sanitize {
-            let redacted = freedas_core::redact::redact(&md);
-            return Ok(scrub_text(&redacted, &paths.home.to_string_lossy()));
-        }
-        return Ok(md);
-    }
     let mut out = serde_json::json!({
         "version": 1,
         "session": {
@@ -2688,26 +2654,36 @@ pub fn export_session(
 
 /// Redact secrets, the home prefix, and obvious `KEY=value` environment lines.
 pub fn sanitize_value(value: &mut serde_json::Value, home: &std::path::Path) {
-    *value = freedas_core::redact::redact_value(value);
+    freedas_core::redact::redact_value_in_place(value);
     scrub_value(value, &home.to_string_lossy());
 }
 
 pub fn scrub_value(value: &mut serde_json::Value, home: &str) {
     match value {
-        serde_json::Value::String(s) => *s = scrub_text(s, home),
+        serde_json::Value::String(s) => {
+            if let std::borrow::Cow::Owned(next) = scrub_text_cow(s, home) {
+                *s = next;
+            }
+        }
         serde_json::Value::Array(a) => a.iter_mut().for_each(|v| scrub_value(v, home)),
         serde_json::Value::Object(o) => o.values_mut().for_each(|v| scrub_value(v, home)),
         _ => {}
     }
 }
 
+pub fn scrub_text_cow<'a>(text: &'a str, home: &str) -> std::borrow::Cow<'a, str> {
+    if home.is_empty() || !text.contains(home) {
+        return scrub_env_assignments_cow(text);
+    }
+    let replaced = text.replace(home, "~");
+    match scrub_env_assignments_cow(&replaced) {
+        std::borrow::Cow::Owned(cleaned) => std::borrow::Cow::Owned(cleaned),
+        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Owned(replaced),
+    }
+}
+
 pub fn scrub_text(text: &str, home: &str) -> String {
-    let replaced: std::borrow::Cow<'_, str> = if home.is_empty() || !text.contains(home) {
-        std::borrow::Cow::Borrowed(text)
-    } else {
-        std::borrow::Cow::Owned(text.replace(home, "~"))
-    };
-    scrub_env_assignments(&replaced)
+    scrub_text_cow(text, home).into_owned()
 }
 
 /// A key that names a credential: an environment variable shape (`API_KEY`,
@@ -2720,7 +2696,7 @@ fn sensitive_env_key(key: &str) -> bool {
             .any(|w| freedas_core::contains_ascii_ci(key, w))
 }
 
-fn scrub_env_line(line: &str) -> Option<String> {
+fn scrub_env_line_parts(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim_start();
     let eq = trimmed.find('=')?;
     let key = &trimmed[..eq];
@@ -2744,13 +2720,13 @@ fn scrub_env_line(line: &str) -> Option<String> {
             ))
     {
         let indent = &line[..line.len() - trimmed.len()];
-        Some(format!("{indent}{key}=[REDACTED]"))
+        Some((indent, key))
     } else {
         None
     }
 }
 
-pub fn scrub_env_assignments(text: &str) -> String {
+pub fn scrub_env_assignments_cow<'a>(text: &'a str) -> std::borrow::Cow<'a, str> {
     let mut out: Option<String> = None;
     let mut byte_pos = 0usize;
     for seg in text.split_inclusive('\n') {
@@ -2758,20 +2734,29 @@ pub fn scrub_env_assignments(text: &str) -> String {
             Some(l) => (l, "\n"),
             None => (seg, ""),
         };
-        if let Some(redacted_line) = scrub_env_line(line) {
+        if let Some((indent, key)) = scrub_env_line_parts(line) {
             let buf = out.get_or_insert_with(|| {
                 let mut s = String::with_capacity(text.len());
                 s.push_str(&text[..byte_pos]);
                 s
             });
-            buf.push_str(&redacted_line);
+            buf.push_str(indent);
+            buf.push_str(key);
+            buf.push_str("=[REDACTED]");
             buf.push_str(nl);
         } else if let Some(buf) = out.as_mut() {
             buf.push_str(seg);
         }
         byte_pos += seg.len();
     }
-    out.unwrap_or_else(|| text.to_string())
+    match out {
+        Some(s) => std::borrow::Cow::Owned(s),
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+pub fn scrub_env_assignments(text: &str) -> String {
+    scrub_env_assignments_cow(text).into_owned()
 }
 
 #[cfg(test)]
@@ -4002,5 +3987,59 @@ mod tests {
             scrub_env_assignments("registry=https://example.com\n"),
             "registry=https://example.com\n"
         );
+    }
+
+    #[test]
+    fn export_markdown_sanitizes_parts_and_preserves_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+        let sid = db.create_session(&pid, "build", "md-test", None).unwrap();
+        let mid = db
+            .add_message(&sid, "assistant", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &mid,
+            0,
+            "text",
+            &serde_json::json!({"text": "/Users/alice/repo\nAPI_KEY=secret123"}),
+        )
+        .unwrap();
+        db.add_part(
+            &sid,
+            &mid,
+            1,
+            "tool",
+            &serde_json::json!({"name": "bash", "cmd": "ls"}),
+        )
+        .unwrap();
+        db.add_part(
+            &sid,
+            &mid,
+            2,
+            "compaction",
+            &serde_json::json!({"summary": "kept key facts"}),
+        )
+        .unwrap();
+        db.record_usage(Some(&sid), "openai", "gpt-5", 10, 5, 0, 0, 0.001, "chat")
+            .unwrap();
+
+        let mut paths = freedas_core::paths::Paths::resolve(dir.path().to_path_buf());
+        paths.home = std::path::PathBuf::from("/Users/alice");
+        let md = export_session(&db, &paths, dir.path(), Some(&sid), true, "markdown").unwrap();
+        assert!(md.contains("# md-test"), "{md}");
+        assert!(md.contains("~/repo"), "{md}");
+        assert!(md.contains("API_KEY=[REDACTED]"), "{md}");
+        assert!(!md.contains("secret123"), "{md}");
+        assert!(md.contains("```json\n"), "{md}");
+        assert!(md.contains("> compaction: kept key facts"), "{md}");
+        assert!(md.contains("## Usage"), "{md}");
+        assert!(md.contains("- openai / gpt-5: in 10 out 5"), "{md}");
+
+        let json_out = export_session(&db, &paths, dir.path(), Some(&sid), true, "json").unwrap();
+        assert!(json_out.contains("~/repo"), "{json_out}");
+        assert!(json_out.contains("API_KEY=[REDACTED]"), "{json_out}");
+        assert!(!json_out.contains("secret123"), "{json_out}");
     }
 }

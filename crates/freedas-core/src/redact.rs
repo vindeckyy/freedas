@@ -125,6 +125,19 @@ fn is_secret_key(key: &str) -> bool {
         || crate::ends_with_ascii_ci(key, "_auth")
 }
 
+fn is_secret_entry(key: &str, value: &serde_json::Value) -> bool {
+    // `session`/`sessionID` keys hold session *records* in
+    // exports; only a scalar value can carry a credential.
+    if crate::contains_ascii_ci(key, "session") {
+        !matches!(
+            value,
+            serde_json::Value::Object(_) | serde_json::Value::Array(_)
+        )
+    } else {
+        is_secret_key(key)
+    }
+}
+
 pub fn redact_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(s) => serde_json::Value::String(redact(s)),
@@ -134,17 +147,7 @@ pub fn redact_value(value: &serde_json::Value) -> serde_json::Value {
         serde_json::Value::Object(o) => serde_json::Value::Object(
             o.iter()
                 .map(|(k, v)| {
-                    // `session`/`sessionID` keys hold session *records* in
-                    // exports; only a scalar value can carry a credential.
-                    let secret = if crate::contains_ascii_ci(k, "session") {
-                        !matches!(
-                            v,
-                            serde_json::Value::Object(_) | serde_json::Value::Array(_)
-                        )
-                    } else {
-                        is_secret_key(k)
-                    };
-                    if secret {
+                    if is_secret_entry(k, v) {
                         (k.clone(), serde_json::Value::String("[REDACTED]".into()))
                     } else {
                         (k.clone(), redact_value(v))
@@ -153,6 +156,32 @@ pub fn redact_value(value: &serde_json::Value) -> serde_json::Value {
                 .collect(),
         ),
         other => other.clone(),
+    }
+}
+
+/// Redact secrets in place without cloning unaffected objects, arrays, keys, or strings.
+pub fn redact_value_in_place(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            if let std::borrow::Cow::Owned(next) = redact_cow(s) {
+                *s = next;
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for item in a {
+                redact_value_in_place(item);
+            }
+        }
+        serde_json::Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                if is_secret_entry(k, v) {
+                    *v = serde_json::Value::String("[REDACTED]".into());
+                } else {
+                    redact_value_in_place(v);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -217,5 +246,26 @@ mod tests {
             redact("src/components/session_transcript_panel.rs"),
             "src/components/session_transcript_panel.rs"
         );
+    }
+
+    #[test]
+    fn redact_value_in_place_matches_redact_value() {
+        let orig = serde_json::json!({
+            "author": "Jane Doe",
+            "authorization": "Bearer abc",
+            "session": {"id": "ses_1", "token": "secret123"},
+            "sessionToken": "tok_xyz",
+            "nested": [
+                "clean string",
+                "api_key=supersecret",
+                42,
+                true,
+                null
+            ]
+        });
+        let expected = redact_value(&orig);
+        let mut actual = orig;
+        redact_value_in_place(&mut actual);
+        assert_eq!(actual, expected);
     }
 }
