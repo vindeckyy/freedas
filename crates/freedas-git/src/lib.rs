@@ -12,12 +12,28 @@ fn is_valid_commit(s: &str) -> bool {
     (4..=64).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+const INHERITED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
+fn strip_inherited_git_env(cmd: &mut std::process::Command) {
+    for key in INHERITED_GIT_ENV_VARS {
+        cmd.env_remove(key);
+    }
+}
+
 pub async fn git(args: &[&str], cwd: &Path) -> Result<std::process::Output, std::io::Error> {
-    tokio::process::Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .await
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args).current_dir(cwd);
+    strip_inherited_git_env(cmd.as_std_mut());
+    cmd.output().await
 }
 
 /// Directories excluded from snapshots. Written to `core.excludesFile` and
@@ -33,6 +49,36 @@ const SNAPSHOT_EXCLUDE_DIRS: &[&str] = &[
     "__pycache__",
     ".pytest_cache",
 ];
+
+/// Walk `project` skipping `.git`, excluded build/cache directories, and nested
+/// git submodules (detected via `.git` file/dir inside subdirectories).
+fn walk_project_tree(project: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(project)
+        .hidden(false)
+        .git_ignore(true)
+        .require_git(false)
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if !e.file_type().is_some_and(|t| t.is_dir()) {
+                return true;
+            }
+            if e.file_name().to_str().is_some_and(|n| n == ".git") {
+                return false;
+            }
+            if std::fs::symlink_metadata(e.path().join(".git")).is_ok() {
+                return false;
+            }
+            if let Some(name) = e.file_name().to_str()
+                && SNAPSHOT_EXCLUDE_DIRS.contains(&name)
+            {
+                return false;
+            }
+            true
+        })
+        .build()
+}
 
 /// `git add -A` hashes every unignored file; over these caps hashing alone
 /// stalls a run for minutes while looking hung, so the snapshot is skipped.
@@ -73,22 +119,7 @@ pub fn snapshot_blocker(data_dir: &Path, project: &Path) -> Option<String> {
     }
     let mut files = 0u64;
     let mut bytes = 0u64;
-    for entry in ignore::WalkBuilder::new(&project)
-        .hidden(false)
-        .git_ignore(true)
-        .require_git(false)
-        .filter_entry(|e| {
-            e.depth() == 0
-                || !e.file_type().is_some_and(|t| t.is_dir())
-                || (e.file_name().to_str() != Some(".git")
-                    && !e
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|n| SNAPSHOT_EXCLUDE_DIRS.contains(&n)))
-        })
-        .build()
-        .flatten()
-    {
+    for entry in walk_project_tree(&project).flatten() {
         let is_entry = entry
             .file_type()
             .is_some_and(|t| t.is_file() || t.is_symlink());
@@ -130,7 +161,7 @@ pub async fn create_worktree(
         return Err(format!("invalid project id: {project_id}"));
     }
     let dest = data_dir.join("worktrees").join(project_id).join(name);
-    if dest.exists() {
+    if dest.symlink_metadata().is_ok() {
         return Err(format!("worktree exists: {}", dest.display()));
     }
     if let Some(parent) = dest.parent() {
@@ -151,6 +182,7 @@ pub async fn create_worktree(
             "add",
             "-b",
             &branch,
+            "--",
             &dest.to_string_lossy(),
             "HEAD",
         ],
@@ -186,14 +218,10 @@ impl SnapshotStore {
             .await
             .map_err(|e| e.to_string())?;
         if !repo.exists() {
-            tokio::process::Command::new("git")
-                .args(["init", "--bare", &repo.to_string_lossy()])
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .output()
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.args(["init", "--bare", &repo.to_string_lossy()]);
+            strip_inherited_git_env(cmd.as_std_mut());
+            cmd.output().await.map_err(|e| e.to_string())?;
         }
         // Build artifacts are never worth restoring, and a checkout without a
         // .gitignore can hold gigabytes of them. The project's own .gitignore
@@ -214,6 +242,7 @@ impl SnapshotStore {
     }
 
     fn env(&self, project: &Path, cmd: &mut tokio::process::Command) {
+        strip_inherited_git_env(cmd.as_std_mut());
         cmd.env("GIT_DIR", self.dir.join("repo.git"))
             .env("GIT_WORK_TREE", project)
             .env("GIT_INDEX_FILE", &self.index)
@@ -311,6 +340,18 @@ impl SnapshotStore {
         (!sha.is_empty()).then_some(sha)
     }
 
+    async fn clear_stale_index_lock(&self) {
+        if let Ok(meta) = tokio::fs::metadata(&self.index_lock()).await
+            && meta
+                .modified()
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 600)
+        {
+            let _ = tokio::fs::remove_file(self.index_lock()).await;
+        }
+    }
+
     /// Snapshot the project tree and return the commit SHA.
     ///
     /// Callers must gate this with [`snapshot_blocker`] first: the `add -A`
@@ -323,15 +364,7 @@ impl SnapshotStore {
     ) -> Result<String, String> {
         // A run killed mid-add leaves index.lock behind and would wedge every
         // later snapshot. Older than ten minutes means the writer is gone.
-        if let Ok(meta) = tokio::fs::metadata(&self.index_lock()).await
-            && meta
-                .modified()
-                .ok()
-                .and_then(|at| at.elapsed().ok())
-                .is_some_and(|age| age.as_secs() > 600)
-        {
-            let _ = tokio::fs::remove_file(self.index_lock()).await;
-        }
+        self.clear_stale_index_lock().await;
         self.run_bounded(project, &["add", "-A"], cancel).await?;
         if cancel.is_cancelled() {
             return Err("cancelled".into());
@@ -361,6 +394,7 @@ impl SnapshotStore {
         if !is_valid_commit(commit) {
             return Err(format!("invalid commit: {commit}"));
         }
+        self.clear_stale_index_lock().await;
         self.run_ok(project, &["read-tree", "--", commit]).await?;
         self.run_ok(project, &["checkout-index", "-a", "-f"])
             .await?;
@@ -402,80 +436,55 @@ impl SnapshotStore {
                 gitlinks.push(path.to_owned());
             }
         }
-        for entry in ignore::WalkBuilder::new(project)
-            .hidden(false)
-            .git_ignore(true)
-            // Same dirs `open()` excludes from snapshots via core.excludesFile;
-            // pruning here keeps /undo from deleting pre-existing build output
-            // that was never snapshotted. Submodule checkouts (a dir holding a
-            // `.git` file/dir) are pruned too: /undo never snapshotted their
-            // contents and must not delete them.
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
+        let project_buf = project.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            for entry in walk_project_tree(&project_buf).flatten() {
+                let path = entry.path();
+                // symlink_metadata (not entry.file_type) so a dangling link
+                // created after the snapshot is still seen and removed.
+                let meta = match std::fs::symlink_metadata(path) {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                };
+                if !(meta.file_type().is_file() || meta.file_type().is_symlink()) {
+                    continue;
                 }
-                if !e.file_type().is_some_and(|t| t.is_dir()) {
-                    return true;
+                let rel = match path.strip_prefix(&project_buf) {
+                    Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+                    Err(_) => continue,
+                };
+                let first = rel.split('/').next().unwrap_or("");
+                if first == ".git" || first == ".freedas" {
+                    continue;
                 }
-                if e.file_name().to_str().is_some_and(|n| n == ".git") {
-                    return false;
+                // The snapshot holds only the gitlink itself, not the submodule's
+                // files; belt-and-braces alongside the `.git` prune above.
+                if gitlinks.iter().any(|g| {
+                    rel == *g
+                        || rel
+                            .strip_prefix(g.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                }) {
+                    continue;
                 }
-                // symlink_metadata so a dangling `.git` file still prunes.
-                if std::fs::symlink_metadata(e.path().join(".git")).is_ok() {
-                    return false;
+                if !tracked.contains(&rel) {
+                    let _ = std::fs::remove_file(path);
                 }
-                if let Some(name) = e.file_name().to_str()
-                    && SNAPSHOT_EXCLUDE_DIRS.contains(&name)
-                {
-                    return false;
-                }
-                true
-            })
-            .build()
-            .flatten()
-        {
-            let path = entry.path();
-            // symlink_metadata (not entry.file_type) so a dangling link
-            // created after the snapshot is still seen and removed.
-            let meta = match std::fs::symlink_metadata(path) {
-                Ok(meta) => meta,
-                Err(_) => continue,
-            };
-            if !(meta.file_type().is_file() || meta.file_type().is_symlink()) {
-                continue;
             }
-            let rel = match path.strip_prefix(project) {
-                Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
-            };
-            let first = rel.split('/').next().unwrap_or("");
-            if first == ".git" || first == ".freedas" {
-                continue;
-            }
-            // The snapshot holds only the gitlink itself, not the submodule's
-            // files; belt-and-braces alongside the `.git` prune above.
-            if gitlinks.iter().any(|g| {
-                rel == *g
-                    || rel
-                        .strip_prefix(g.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            }) {
-                continue;
-            }
-            if !tracked.contains(&rel) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 }
 
 /// Current git branch for a project, or empty when not a repository.
 pub fn branch(cwd: &Path) -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd);
+    strip_inherited_git_env(&mut cmd);
+    cmd.output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
 }
@@ -494,7 +503,13 @@ impl TempIndexDir {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let dir = base.join(format!("freedas-shadow-idx-{pid}-{nanos}-{seq}"));
-            match std::fs::create_dir(&dir) {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -543,9 +558,9 @@ pub fn shadow_diff_against_worktree(
         if excludes.is_file() {
             cmd.args(["-c", &format!("core.excludesFile={}", excludes.display())]);
         }
-        cmd.args(args)
-            .current_dir(work_tree)
-            .env("GIT_DIR", repo_git)
+        cmd.args(args).current_dir(work_tree);
+        strip_inherited_git_env(&mut cmd);
+        cmd.env("GIT_DIR", repo_git)
             .env("GIT_WORK_TREE", work_tree)
             .env("GIT_INDEX_FILE", &idx)
             .output()
@@ -649,6 +664,11 @@ pub fn format_untracked_file_diff(
     Some(lines)
 }
 
+fn is_safe_rel_path(rel: &str) -> bool {
+    let mut parts = std::path::Path::new(rel).components().peekable();
+    parts.peek().is_some() && parts.all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 /// Format diffs for NUL-separated `git ls-files --others --exclude-standard -z` output,
 /// returning `(untracked_paths, formatted_diff_lines)` within `max_lines`.
 pub fn collect_untracked_diffs(
@@ -663,6 +683,9 @@ pub fn collect_untracked_diffs(
             continue;
         }
         let rel = String::from_utf8_lossy(raw_rel).to_string();
+        if !is_safe_rel_path(&rel) {
+            continue;
+        }
         if lines_out.len() < max_lines {
             let budget = max_lines - lines_out.len();
             if let Some(lines) = format_untracked_file_diff(&rel, &root.join(&rel), budget) {
@@ -1158,5 +1181,74 @@ mod restore_tests {
                 .iter()
                 .any(|l| l.contains("Binary files /dev/null and b/blob.bin differ"))
         );
+    }
+
+    #[test]
+    fn walk_project_tree_skips_submodule_git_trees() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        let sub = project.join("vendor/sub");
+        std::fs::create_dir_all(sub.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(sub.join("nested.txt"), "inside submodule").unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
+
+        let paths: Vec<_> = walk_project_tree(&project)
+            .flatten()
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .map(|e| e.path().strip_prefix(&project).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(paths, vec![PathBuf::from("src/main.rs")]);
+    }
+
+    #[test]
+    fn collect_untracked_diffs_rejects_traversal_and_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&outside, "secret\n").unwrap();
+        std::fs::write(root.join("safe.txt"), "ok\n").unwrap();
+
+        let (paths, lines) =
+            collect_untracked_diffs(&root, b"safe.txt\0../outside.txt\0/etc/passwd\0", 50);
+        assert_eq!(paths, vec!["safe.txt".to_string()]);
+        let joined = lines.join("\n");
+        assert!(joined.contains("+++ b/safe.txt"), "{joined}");
+        assert!(!joined.contains("secret"), "{joined}");
+    }
+
+    #[test]
+    fn temp_index_dir_is_private_and_removed_on_drop() {
+        let dir = TempIndexDir::create().expect("create temp index dir");
+        let path = dir.0.clone();
+        assert!(path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700 temp index dir, got {mode:o}");
+        }
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn strip_inherited_git_env_clears_redirect_variables() {
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_DIR", "/tmp/other.git")
+            .env("GIT_COMMON_DIR", "/tmp/common.git");
+        strip_inherited_git_env(&mut cmd);
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "{key} must be explicitly removed"
+            );
+        }
     }
 }
