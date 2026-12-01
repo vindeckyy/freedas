@@ -2967,6 +2967,82 @@ fn tab_cycles_agent(draft: &str) -> bool {
     !draft.trim_start().starts_with('/')
 }
 
+fn user_prompt_display(prompt: &str, image_count: usize) -> String {
+    if !prompt.trim().is_empty() {
+        prompt.to_string()
+    } else if image_count <= 1 {
+        "[image]".to_string()
+    } else {
+        format!("[{image_count} images]")
+    }
+}
+
+/// Resolve a slash-command session argument by exact ID, unique title
+/// (case-sensitive then case-insensitive), or unique ID prefix.
+fn resolve_tui_session(
+    db: &Db,
+    project_id: &str,
+    query: &str,
+    archived_only: Option<bool>,
+) -> Result<freedas_db::SessionSummary, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("missing session id or title".to_string());
+    }
+    if let Ok(Some(sess)) = db.get_session_any_project(q) {
+        if archived_only == Some(true) && !sess.archived {
+            return Err(format!("session is not archived: {}", sess.id));
+        }
+        return Ok(sess);
+    }
+    let query_scope = |scope| {
+        db.query_sessions(&freedas_db::SessionListFilter {
+            scope,
+            include_archived: archived_only != Some(false),
+            only_archived: archived_only == Some(true),
+            include_non_interactive: true,
+            search: Some(q.to_string()),
+            limit: 500,
+            offset: 0,
+        })
+        .unwrap_or_default()
+    };
+    let mut rows = query_scope(freedas_db::SessionScope::Project(project_id.to_string()));
+    if rows.is_empty() {
+        rows = query_scope(freedas_db::SessionScope::All);
+    }
+    let pick_unique =
+        |mut matches: Vec<freedas_db::SessionSummary>, label: &str| match matches.len() {
+            0 => None,
+            1 => Some(Ok(matches.pop().expect("len == 1"))),
+            n => Some(Err(format!(
+                "ambiguous session {label} `{q}` ({n} matches); specify session ID"
+            ))),
+        };
+    if let Some(res) = pick_unique(
+        rows.iter().filter(|s| s.title == q).cloned().collect(),
+        "title",
+    ) {
+        return res;
+    }
+    if let Some(res) = pick_unique(
+        rows.iter()
+            .filter(|s| s.title.eq_ignore_ascii_case(q))
+            .cloned()
+            .collect(),
+        "title",
+    ) {
+        return res;
+    }
+    if let Some(res) = pick_unique(
+        rows.into_iter().filter(|s| s.id.starts_with(q)).collect(),
+        "id prefix",
+    ) {
+        return res;
+    }
+    Err(format!("unknown session: {q}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_picker(
     kind: popup::Kind,
@@ -8358,11 +8434,7 @@ fn event_loop(
                 if !next.text.is_empty() {
                     last_prompt = Some(next.text.clone());
                 }
-                let user_display = if next.text.is_empty() {
-                    "[image]".to_string()
-                } else {
-                    next.text.clone()
-                };
+                let user_display = user_prompt_display(&next.text, next.images.len());
                 transcript.push_user(user_display);
                 let cmds_slice = if next.text.contains('$') {
                     ensure_commands(
@@ -10868,10 +10940,13 @@ fn event_loop(
                                         transcript.push("new session".into());
                                     }
                                     "sessions" | "resume" | "continue" => {
-                                        let mut it = args.split_whitespace();
-                                        let verb = it.next().unwrap_or("");
-                                        let target = it.next().unwrap_or("");
-                                        if args.is_empty() {
+                                        let trimmed = args.trim();
+                                        let (verb, verb_rest) =
+                                            match trimmed.split_once(char::is_whitespace) {
+                                                Some((v, r)) => (v, r.trim()),
+                                                None => (trimmed, ""),
+                                            };
+                                        if trimmed.is_empty() {
                                             if running {
                                                 transcript.push(
                                                     "session switching waits for the current run"
@@ -10893,9 +10968,10 @@ fn event_loop(
                                                         },
                                                     ));
                                             }
-                                        } else if let Some(sess) =
-                                            db.get_session_any_project(args).ok().flatten()
+                                        } else if let Ok(sess) =
+                                            resolve_tui_session(&db, &project_id, trimmed, None)
                                         {
+                                            let sid = sess.id.clone();
                                             let sess_cwd = std::path::PathBuf::from(&sess.cwd);
                                             if onboarding::cwds_differ(&sess_cwd, &project_root) {
                                                 cwd_mismatch_exit_on_cancel = false;
@@ -10910,16 +10986,16 @@ fn event_loop(
                                                     PendingCwdResolution::Resume(sess),
                                                 ));
                                             } else {
-                                                current_session = Some(args.to_string());
+                                                current_session = Some(sid.clone());
                                                 last_message = load_session(
                                                     &db,
                                                     &mut transcript,
-                                                    args,
+                                                    &sid,
                                                     show_thinking,
                                                 );
                                                 context_pct = context_used_pct_with_config(
                                                     &db,
-                                                    Some(args),
+                                                    Some(&sid),
                                                     model.as_deref(),
                                                     runner
                                                         .as_ref()
@@ -10931,143 +11007,178 @@ fn event_loop(
                                                 tail_mark = transcript.len();
                                                 history_pos = None;
                                                 let dropped =
-                                                    drop_queued_for_session(&mut queue, Some(args));
+                                                    drop_queued_for_session(&mut queue, Some(&sid));
                                                 if dropped > 0 {
                                                     transcript.push(format!(
                                                         "· dropped {dropped} queued prompt(s) for previous session"
                                                     ));
                                                 }
-                                                transcript.push(format!("session -> {args}"));
+                                                transcript.push(format!("session -> {sid}"));
                                             }
-                                        } else if !target.is_empty()
-                                            && let Some(sess) =
-                                                db.get_session_any_project(target).ok().flatten()
+                                        } else if !verb_rest.is_empty()
+                                            && matches!(verb, "fork" | "delete" | "export")
                                         {
-                                            match verb {
-                                                "fork" => {
-                                                    let sess_cwd =
-                                                        std::path::PathBuf::from(&sess.cwd);
-                                                    if onboarding::cwds_differ(
-                                                        &sess_cwd,
-                                                        &project_root,
-                                                    ) {
-                                                        cwd_mismatch_exit_on_cancel = false;
-                                                        cwd_mismatch = Some((
-                                                            onboarding::CwdMismatchState::new(
-                                                                &sess.id,
-                                                                &sess.title,
-                                                                sess_cwd,
-                                                                project_root.clone(),
-                                                                true,
-                                                            ),
-                                                            PendingCwdResolution::Fork(sess),
-                                                        ));
-                                                    } else {
-                                                        match db.fork_session(
-                                                            &project_id,
-                                                            target,
-                                                            None,
-                                                        ) {
-                                                            Ok(new) => {
-                                                                last_message = load_session(
-                                                                    &db,
-                                                                    &mut transcript,
-                                                                    &new,
-                                                                    show_thinking,
-                                                                );
-                                                                context_pct =
-                                                                    context_used_pct_with_config(
-                                                                        &db,
-                                                                        Some(new.as_str()),
-                                                                        model.as_deref(),
-                                                                        runner
-                                                                            .as_ref()
-                                                                            .map(|r| r.catalog())
-                                                                            .unwrap_or(&[]),
-                                                                        Some(&cfg),
-                                                                    );
-                                                                scroll = 0;
-                                                                tail_mark = transcript.len();
-                                                                history_pos = None;
-                                                                current_session = Some(new.clone());
-                                                                let dropped =
-                                                                    drop_queued_for_session(
-                                                                        &mut queue,
-                                                                        Some(new.as_str()),
-                                                                    );
-                                                                if dropped > 0 {
-                                                                    transcript.push(format!(
-                                                                        "· dropped {dropped} queued prompt(s) for previous session"
-                                                                    ));
+                                            match resolve_tui_session(
+                                                &db,
+                                                &project_id,
+                                                verb_rest,
+                                                None,
+                                            ) {
+                                                Ok(sess) => {
+                                                    let sid = sess.id.clone();
+                                                    match verb {
+                                                        "fork" => {
+                                                            let sess_cwd =
+                                                                std::path::PathBuf::from(&sess.cwd);
+                                                            if onboarding::cwds_differ(
+                                                                &sess_cwd,
+                                                                &project_root,
+                                                            ) {
+                                                                cwd_mismatch_exit_on_cancel = false;
+                                                                cwd_mismatch = Some((
+                                                                    onboarding::CwdMismatchState::new(
+                                                                        &sess.id,
+                                                                        &sess.title,
+                                                                        sess_cwd,
+                                                                        project_root.clone(),
+                                                                        true,
+                                                                    ),
+                                                                    PendingCwdResolution::Fork(sess),
+                                                                ));
+                                                            } else {
+                                                                match db.fork_session(
+                                                                    &project_id,
+                                                                    &sid,
+                                                                    None,
+                                                                ) {
+                                                                    Ok(new) => {
+                                                                        last_message = load_session(
+                                                                            &db,
+                                                                            &mut transcript,
+                                                                            &new,
+                                                                            show_thinking,
+                                                                        );
+                                                                        context_pct =
+                                                                            context_used_pct_with_config(
+                                                                                &db,
+                                                                                Some(new.as_str()),
+                                                                                model.as_deref(),
+                                                                                runner
+                                                                                    .as_ref()
+                                                                                    .map(|r| r.catalog())
+                                                                                    .unwrap_or(&[]),
+                                                                                Some(&cfg),
+                                                                            );
+                                                                        scroll = 0;
+                                                                        tail_mark =
+                                                                            transcript.len();
+                                                                        history_pos = None;
+                                                                        current_session =
+                                                                            Some(new.clone());
+                                                                        slash_arg_cache
+                                                                            .invalidate();
+                                                                        let dropped =
+                                                                            drop_queued_for_session(
+                                                                                &mut queue,
+                                                                                Some(new.as_str()),
+                                                                            );
+                                                                        if dropped > 0 {
+                                                                            transcript.push(format!(
+                                                                                "· dropped {dropped} queued prompt(s) for previous session"
+                                                                            ));
+                                                                        }
+                                                                        transcript.push(format!(
+                                                                            "forked -> {new}"
+                                                                        ));
+                                                                    }
+                                                                    Err(e) => transcript.push(
+                                                                        format!("fork failed: {e}"),
+                                                                    ),
                                                                 }
-                                                                transcript.push(format!(
-                                                                    "forked -> {new}"
-                                                                ));
-                                                            }
-                                                            Err(e) => transcript
-                                                                .push(format!("fork failed: {e}")),
-                                                        }
-                                                    }
-                                                }
-                                                "delete" => match db.delete_session(target) {
-                                                    Ok(_) => {
-                                                        if current_session.as_deref()
-                                                            == Some(target)
-                                                        {
-                                                            current_session = None;
-                                                            transcript.clear();
-                                                            last_message = None;
-                                                            context_pct = None;
-                                                            let dropped = drop_queued_for_session(
-                                                                &mut queue, None,
-                                                            );
-                                                            if dropped > 0 {
-                                                                transcript.push(format!(
-                                                                    "· dropped {dropped} queued prompt(s) for previous session"
-                                                                ));
                                                             }
                                                         }
-                                                        transcript
-                                                            .push(format!("deleted {target}"));
-                                                    }
-                                                    Err(e) => transcript
-                                                        .push(format!("delete failed: {e}")),
-                                                },
-                                                "export" => {
-                                                    match freedas_db::export_session(
-                                                        &db,
-                                                        &paths,
-                                                        &project_root,
-                                                        Some(target),
-                                                        true,
-                                                        "json",
-                                                    ) {
-                                                        Ok(json) => {
-                                                            let dir =
-                                                                paths.data_dir.join("exports");
-                                                            let _ = std::fs::create_dir_all(&dir);
-                                                            let path =
-                                                                dir.join(format!("{target}.json"));
-                                                            match std::fs::write(&path, json) {
-                                                                Ok(()) => transcript.push(format!(
-                                                                    "exported {}",
-                                                                    path.display()
-                                                                )),
+                                                        "delete" => match db.delete_session(&sid) {
+                                                            Ok(_) => {
+                                                                if current_session.as_deref()
+                                                                    == Some(sid.as_str())
+                                                                {
+                                                                    current_session = None;
+                                                                    transcript.clear();
+                                                                    last_message = None;
+                                                                    context_pct = None;
+                                                                    let dropped =
+                                                                        drop_queued_for_session(
+                                                                            &mut queue, None,
+                                                                        );
+                                                                    if dropped > 0 {
+                                                                        transcript.push(format!(
+                                                                            "· dropped {dropped} queued prompt(s) for previous session"
+                                                                        ));
+                                                                    }
+                                                                }
+                                                                slash_arg_cache.invalidate();
+                                                                transcript
+                                                                    .push(format!("deleted {sid}"));
+                                                            }
+                                                            Err(e) => transcript.push(format!(
+                                                                "delete failed: {e}"
+                                                            )),
+                                                        },
+                                                        "export" => {
+                                                            match freedas_db::export_session(
+                                                                &db,
+                                                                &paths,
+                                                                &project_root,
+                                                                Some(&sid),
+                                                                true,
+                                                                "json",
+                                                            ) {
+                                                                Ok(json) => {
+                                                                    let dir = paths
+                                                                        .data_dir
+                                                                        .join("exports");
+                                                                    let _ = std::fs::create_dir_all(
+                                                                        &dir,
+                                                                    );
+                                                                    let path = dir.join(format!(
+                                                                        "{sid}.json"
+                                                                    ));
+                                                                    match std::fs::write(
+                                                                        &path, json,
+                                                                    ) {
+                                                                        Ok(()) => transcript.push(
+                                                                            format!(
+                                                                                "exported {}",
+                                                                                path.display()
+                                                                            ),
+                                                                        ),
+                                                                        Err(e) => transcript.push(
+                                                                            format!(
+                                                                                "export failed: {e}"
+                                                                            ),
+                                                                        ),
+                                                                    }
+                                                                }
                                                                 Err(e) => transcript.push(format!(
                                                                     "export failed: {e}"
                                                                 )),
                                                             }
                                                         }
-                                                        Err(e) => transcript
-                                                            .push(format!("export failed: {e}")),
+                                                        _ => {}
                                                     }
                                                 }
-                                                _ => transcript.push(format!(
-                                                    "unknown action: {verb} (fork|delete|export)"
-                                                )),
+                                                Err(msg) => transcript.push(msg),
                                             }
                                         } else {
-                                            transcript.push(format!("unknown session: {args}"));
+                                            match resolve_tui_session(
+                                                &db,
+                                                &project_id,
+                                                trimmed,
+                                                None,
+                                            ) {
+                                                Ok(_) => {}
+                                                Err(msg) => transcript.push(msg),
+                                            }
                                         }
                                     }
                                     "rename" => {
@@ -11151,73 +11262,84 @@ fn event_loop(
                                                     "session switching waits for the current run"
                                                         .into(),
                                                 );
-                                            } else if let Some(sess) =
-                                                db.get_session_any_project(target).ok().flatten()
-                                            {
-                                                let sess_cwd = std::path::PathBuf::from(&sess.cwd);
-                                                if onboarding::cwds_differ(&sess_cwd, &project_root)
-                                                {
-                                                    cwd_mismatch_exit_on_cancel = false;
-                                                    cwd_mismatch = Some((
-                                                        onboarding::CwdMismatchState::new(
-                                                            &sess.id,
-                                                            &sess.title,
-                                                            sess_cwd,
-                                                            project_root.clone(),
-                                                            true,
-                                                        ),
-                                                        PendingCwdResolution::Fork(sess),
-                                                    ));
-                                                } else {
-                                                    match db.fork_session(
-                                                        &project_id,
-                                                        &sess.id,
-                                                        None,
-                                                    ) {
-                                                        Ok(id) => {
-                                                            last_message = load_session(
-                                                                &db,
-                                                                &mut transcript,
-                                                                &id,
-                                                                show_thinking,
-                                                            );
-                                                            context_pct =
-                                                                context_used_pct_with_config(
-                                                                    &db,
-                                                                    Some(id.as_str()),
-                                                                    model.as_deref(),
-                                                                    runner
-                                                                        .as_ref()
-                                                                        .map(|r| r.catalog())
-                                                                        .unwrap_or(&[]),
-                                                                    Some(&cfg),
-                                                                );
-                                                            scroll = 0;
-                                                            tail_mark = transcript.len();
-                                                            history_pos = None;
-                                                            transcript.push(format!(
-                                                                "forked {} -> {id}",
-                                                                sess.id
+                                            } else {
+                                                match resolve_tui_session(
+                                                    &db,
+                                                    &project_id,
+                                                    target,
+                                                    None,
+                                                ) {
+                                                    Ok(sess) => {
+                                                        let sess_cwd =
+                                                            std::path::PathBuf::from(&sess.cwd);
+                                                        if onboarding::cwds_differ(
+                                                            &sess_cwd,
+                                                            &project_root,
+                                                        ) {
+                                                            cwd_mismatch_exit_on_cancel = false;
+                                                            cwd_mismatch = Some((
+                                                                onboarding::CwdMismatchState::new(
+                                                                    &sess.id,
+                                                                    &sess.title,
+                                                                    sess_cwd,
+                                                                    project_root.clone(),
+                                                                    true,
+                                                                ),
+                                                                PendingCwdResolution::Fork(sess),
                                                             ));
-                                                            current_session = Some(id.clone());
-                                                            slash_arg_cache.invalidate();
-                                                            let dropped = drop_queued_for_session(
-                                                                &mut queue,
-                                                                Some(id.as_str()),
-                                                            );
-                                                            if dropped > 0 {
-                                                                transcript.push(format!(
-                                                                    "· dropped {dropped} queued prompt(s) for previous session"
-                                                                ));
+                                                        } else {
+                                                            match db.fork_session(
+                                                                &project_id,
+                                                                &sess.id,
+                                                                None,
+                                                            ) {
+                                                                Ok(id) => {
+                                                                    last_message = load_session(
+                                                                        &db,
+                                                                        &mut transcript,
+                                                                        &id,
+                                                                        show_thinking,
+                                                                    );
+                                                                    context_pct =
+                                                                    context_used_pct_with_config(
+                                                                        &db,
+                                                                        Some(id.as_str()),
+                                                                        model.as_deref(),
+                                                                        runner
+                                                                            .as_ref()
+                                                                            .map(|r| r.catalog())
+                                                                            .unwrap_or(&[]),
+                                                                        Some(&cfg),
+                                                                    );
+                                                                    scroll = 0;
+                                                                    tail_mark = transcript.len();
+                                                                    history_pos = None;
+                                                                    transcript.push(format!(
+                                                                        "forked {} -> {id}",
+                                                                        sess.id
+                                                                    ));
+                                                                    current_session =
+                                                                        Some(id.clone());
+                                                                    slash_arg_cache.invalidate();
+                                                                    let dropped =
+                                                                        drop_queued_for_session(
+                                                                            &mut queue,
+                                                                            Some(id.as_str()),
+                                                                        );
+                                                                    if dropped > 0 {
+                                                                        transcript.push(format!(
+                                                                        "· dropped {dropped} queued prompt(s) for previous session"
+                                                                    ));
+                                                                    }
+                                                                }
+                                                                Err(e) => transcript.push(format!(
+                                                                    "fork failed: {e}"
+                                                                )),
                                                             }
                                                         }
-                                                        Err(e) => transcript
-                                                            .push(format!("fork failed: {e}")),
                                                     }
+                                                    Err(msg) => transcript.push(msg),
                                                 }
-                                            } else {
-                                                transcript
-                                                    .push(format!("unknown session: {target}"));
                                             }
                                         } else if let Some(sid) = &current_session {
                                             match db.fork_session(&project_id, sid, None) {
@@ -12896,13 +13018,16 @@ fn event_loop(
                                         }
                                     }
                                     "archive" => {
-                                        let target = if args.is_empty() {
-                                            current_session.clone()
+                                        let target = if args.trim().is_empty() {
+                                            current_session.clone().ok_or_else(|| {
+                                                "no active session to archive".to_string()
+                                            })
                                         } else {
-                                            Some(args.to_string())
+                                            resolve_tui_session(&db, &project_id, args, None)
+                                                .map(|s| s.id)
                                         };
-                                        if let Some(sid) = target {
-                                            match db.set_session_archived(&sid, true) {
+                                        match target {
+                                            Ok(sid) => match db.set_session_archived(&sid, true) {
                                                 Ok(true) => {
                                                     if current_session.as_deref()
                                                         == Some(sid.as_str())
@@ -12916,6 +13041,7 @@ fn event_loop(
                                                             &mut queue, None,
                                                         );
                                                     }
+                                                    slash_arg_cache.invalidate();
                                                     transcript.push(format!(
                                                         "archived {sid} (restore with `freedas session unarchive {sid}`)"
                                                     ));
@@ -12924,40 +13050,44 @@ fn event_loop(
                                                     .push(format!("session not found: {sid}")),
                                                 Err(e) => transcript
                                                     .push_error(format!("archive failed: {e}")),
-                                            }
-                                        } else {
-                                            transcript.push("no active session to archive".into());
+                                            },
+                                            Err(msg) => transcript.push(msg),
                                         }
                                     }
                                     "unarchive" => {
-                                        let target = if args.is_empty() {
-                                            current_session.clone()
+                                        let target = if args.trim().is_empty() {
+                                            current_session.clone().ok_or_else(|| {
+                                                "usage: /unarchive <session-id|title>".to_string()
+                                            })
                                         } else {
-                                            Some(args.to_string())
+                                            resolve_tui_session(&db, &project_id, args, Some(true))
+                                                .map(|s| s.id)
                                         };
-                                        if let Some(sid) = target {
-                                            match db.unarchive_session(&sid) {
+                                        match target {
+                                            Ok(sid) => match db.unarchive_session(&sid) {
                                                 Ok(true) => {
+                                                    slash_arg_cache.invalidate();
                                                     transcript.push(format!("unarchived {sid}"))
                                                 }
                                                 Ok(false) => transcript
                                                     .push(format!("session not found: {sid}")),
                                                 Err(e) => transcript
                                                     .push_error(format!("unarchive failed: {e}")),
-                                            }
-                                        } else {
-                                            transcript
-                                                .push("usage: /unarchive <session-id>".into());
+                                            },
+                                            Err(msg) => transcript.push(msg),
                                         }
                                     }
                                     "delete" => {
-                                        let target = if args.is_empty() {
-                                            current_session.clone()
+                                        let target = if args.trim().is_empty() {
+                                            current_session.clone().ok_or_else(|| {
+                                                "no active session to delete".to_string()
+                                            })
                                         } else {
-                                            Some(args.to_string())
+                                            resolve_tui_session(&db, &project_id, args, None)
+                                                .map(|s| s.id)
                                         };
-                                        if let Some(sid) = target {
-                                            match db.delete_session(&sid) {
+                                        match target {
+                                            Ok(sid) => match db.delete_session(&sid) {
                                                 Ok(_) => {
                                                     if current_session.as_deref()
                                                         == Some(sid.as_str())
@@ -12971,13 +13101,13 @@ fn event_loop(
                                                             &mut queue, None,
                                                         );
                                                     }
+                                                    slash_arg_cache.invalidate();
                                                     transcript.push(format!("deleted {sid}"));
                                                 }
                                                 Err(e) => transcript
                                                     .push_error(format!("delete failed: {e}")),
-                                            }
-                                        } else {
-                                            transcript.push("no active session to delete".into());
+                                            },
+                                            Err(msg) => transcript.push(msg),
                                         }
                                     }
                                     "worktree" => {
@@ -13344,7 +13474,8 @@ fn event_loop(
                             for warn in check_at_mention_warnings(&project_root, &prompt) {
                                 transcript.push(warn);
                             }
-                            transcript.push_user(prompt.clone());
+                            transcript
+                                .push_user(user_prompt_display(&prompt, pending_run_images.len()));
                             let cmds_slice = if prompt.contains('$') {
                                 ensure_commands(
                                     &mut commands,
@@ -18960,6 +19091,64 @@ mod keymap_tests {
         assert!(transcript.text().contains("turn one"));
         assert!(!transcript.text().contains("turn two"));
         assert!(!transcript.text().contains("turn three"));
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn resolve_tui_session_supports_titles_prefixes_and_image_display_labels() {
+        let paths = temp_paths("resolve-session");
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let s1 = db
+            .create_session(&pid, "build", "Quokka Plan", None)
+            .unwrap();
+        let s2 = db
+            .create_session(&pid, "build", "Archived Alpha", None)
+            .unwrap();
+        db.set_session_archived(&s2, true).unwrap();
+        let _dup1 = db
+            .create_session(&pid, "build", "Repeated Title", None)
+            .unwrap();
+        let _dup2 = db
+            .create_session(&pid, "build", "Repeated Title", None)
+            .unwrap();
+
+        // Exact and case-insensitive title match.
+        assert_eq!(
+            resolve_tui_session(&db, &pid, "Quokka Plan", None)
+                .unwrap()
+                .id,
+            s1
+        );
+        assert_eq!(
+            resolve_tui_session(&db, &pid, "quokka plan", None)
+                .unwrap()
+                .id,
+            s1
+        );
+        // Archived session excluded or included according to `archived_only`.
+        assert!(resolve_tui_session(&db, &pid, "Quokka Plan", Some(true)).is_err());
+        assert_eq!(
+            resolve_tui_session(&db, &pid, "Archived Alpha", Some(true))
+                .unwrap()
+                .id,
+            s2
+        );
+        // Ambiguous titles error instead of picking arbitrarily.
+        let amb = resolve_tui_session(&db, &pid, "Repeated Title", None).unwrap_err();
+        assert!(amb.contains("ambiguous session title"), "{amb}");
+        // Exact ID works for both active and archived sessions.
+        assert_eq!(resolve_tui_session(&db, &pid, &s1, None).unwrap().id, s1);
+        assert_eq!(
+            resolve_tui_session(&db, &pid, &s2, Some(true)).unwrap().id,
+            s2
+        );
+
+        // Image-only turns keep a visible transcript label instead of empty line.
+        assert_eq!(user_prompt_display("", 1), "[image]");
+        assert_eq!(user_prompt_display("   ", 2), "[2 images]");
+        assert_eq!(user_prompt_display("inspect ui", 1), "inspect ui");
 
         std::fs::remove_dir_all(&paths.project_root).ok();
     }

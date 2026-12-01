@@ -736,6 +736,45 @@ pub fn model_info_for_discovered(provider: &str, id: &str) -> ModelInfo {
     model_info_for_discovered_with_context(provider, id, None)
 }
 
+fn has_model_token(lower: &str, token: &str) -> bool {
+    let is_sep = |b: u8| matches!(b, b'-' | b'_' | b'/' | b'.' | b':');
+    let bytes = lower.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let left_ok = idx == 0 || is_sep(bytes[idx - 1]);
+        let right_ok = end == bytes.len() || is_sep(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn discovered_model_supports_reasoning(lower: &str) -> bool {
+    lower.contains("r1")
+        || lower.contains("think")
+        || lower.contains("reasoner")
+        || lower.contains("qwq")
+        || lower.contains("qwen3")
+        || lower.contains("gpt-5")
+        || lower.contains("gpt-oss")
+        || has_model_token(lower, "o1")
+        || has_model_token(lower, "o3")
+        || has_model_token(lower, "o4")
+        || lower.contains("claude-3.7")
+        || lower.contains("claude-3-7")
+        || lower.contains("claude-sonnet-4")
+        || lower.contains("claude-opus-4")
+        || lower.contains("claude-haiku-4")
+        || lower.contains("claude-sonnet-5")
+        || lower.contains("claude-opus-5")
+        || lower.contains("gemini-2.5")
+        || lower.contains("gemini-3")
+}
+
 /// Build a [`ModelInfo`] entry for a dynamically discovered local or custom model,
 /// honoring an optional positive context window override instead of `128_000`.
 pub fn model_info_for_discovered_with_context(
@@ -744,12 +783,7 @@ pub fn model_info_for_discovered_with_context(
     context_override: Option<u64>,
 ) -> ModelInfo {
     let lower = id.to_ascii_lowercase();
-    let reasoning = lower.contains("r1")
-        || lower.contains("think")
-        || lower.contains("qwq")
-        || lower.contains("qwen3")
-        || lower.contains("gpt-5")
-        || lower.contains("gpt-oss");
+    let reasoning = discovered_model_supports_reasoning(&lower);
     let vision = lower.contains("vl")
         || lower.contains("vision")
         || lower.contains("llava")
@@ -1084,5 +1118,26 @@ mod tests {
         let builtin_overridden =
             model_info_for_discovered_with_context("openai", "gpt-4o", Some(256_000));
         assert_eq!(builtin_overridden.context, 256_000);
+    }
+
+    #[test]
+    fn discovered_reasoning_models_expose_variants_without_false_positives() {
+        for id in [
+            "o1",
+            "o3-mini",
+            "openai/o4-mini",
+            "deepseek-reasoner",
+            "anthropic/claude-sonnet-4-5",
+            "google/gemini-2.5-pro",
+        ] {
+            let m = model_info_for_discovered("custom", id);
+            assert!(m.reasoning, "{id} should enable reasoning");
+            assert!(!m.variants.is_empty(), "{id} should expose variants");
+        }
+        for id in ["gpt-4o-mini", "llama3.2", "mistral-foo1", "co3-chat"] {
+            let m = model_info_for_discovered("custom", id);
+            assert!(!m.reasoning, "{id} should not enable reasoning");
+            assert!(m.variants.is_empty(), "{id} should have empty variants");
+        }
     }
 }
