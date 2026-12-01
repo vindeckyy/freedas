@@ -505,13 +505,20 @@ async fn refuse_request(conn: &mut Conn, id: &Value) -> Result<(), String> {
 }
 
 fn uri(path: &Path) -> String {
-    let mut out = String::from("file://");
-    for b in path.to_string_lossy().bytes() {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(7 + raw.len());
+    out.push_str("file://");
+    for b in raw.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
                 out.push(b as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
         }
     }
     out
@@ -540,6 +547,10 @@ mod tests {
     #[test]
     fn uri_encodes_spaces() {
         assert_eq!(uri(Path::new("/tmp/a b.rs")), "file:///tmp/a%20b.rs");
+        assert_eq!(
+            uri(Path::new("/tmp/café#1.rs")),
+            "file:///tmp/caf%C3%A9%231.rs"
+        );
     }
 
     #[test]

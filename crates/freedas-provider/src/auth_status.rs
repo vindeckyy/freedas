@@ -5,7 +5,6 @@
 //! perform zero network calls so TUI, CLI, server, and session share one source
 //! of truth without affecting startup latency or RSS.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -397,42 +396,39 @@ fn active_auth_status_from_maps(
     }
 
     // Build candidate provider set from core providers, OAuth roster, creds, oauth, and custom cfg.
-    let mut candidates: BTreeSet<Cow<'static, str>> = known_provider_ids()
-        .into_iter()
-        .map(Cow::Borrowed)
-        .collect();
+    let mut candidates: BTreeSet<&str> = known_provider_ids().into_iter().collect();
     for p in oauth_providers() {
-        candidates.insert(Cow::Borrowed(normalize_provider_id(p.id)));
+        candidates.insert(normalize_provider_id(p.id));
     }
     for k in creds.keys() {
         let custom_has = config.is_some_and(|c| c.providers.contains_key(k));
         if custom_has || !is_auxiliary_credential_key(k) {
-            candidates.insert(Cow::Owned(normalize_provider_id(k).to_string()));
+            candidates.insert(normalize_provider_id(k));
         }
     }
     for k in oauth_map.keys() {
-        candidates.insert(Cow::Owned(normalize_provider_id(k).to_string()));
+        candidates.insert(normalize_provider_id(k));
     }
     if let Some(cfg) = config {
         for k in cfg.providers.keys() {
-            candidates.insert(Cow::Owned(k.clone()));
+            candidates.insert(k.as_str());
         }
     }
 
     // 1. Ambient env vars (API keys and local endpoint hosts).
-    for id in &candidates {
+    for &id in &candidates {
         if let Some((var_name, val)) = env_api_key_for(id) {
             let preview = masked_key_preview(&val);
             let acc = ensure_acc(&mut by_provider, id);
-            acc.sources.push(AuthSource::EnvVar(var_name.clone()));
-            if acc.masked_preview.is_none() && !preview.is_empty() {
-                acc.masked_preview = Some(preview.clone());
-            }
             acc.details.push(if preview.is_empty() {
                 format!("env {var_name}")
             } else {
                 format!("env {var_name} ({preview})")
             });
+            acc.sources.push(AuthSource::EnvVar(var_name));
+            if acc.masked_preview.is_none() && !preview.is_empty() {
+                acc.masked_preview = Some(preview);
+            }
             acc.usable = true;
         }
         if let Some((_, var_name)) = local_provider_env_url(id) {

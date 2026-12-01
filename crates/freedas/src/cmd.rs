@@ -2697,7 +2697,7 @@ pub async fn run(
                 };
                 let mut bench_cfg = config::load(&p, false)?;
                 if let Some(m) = &model
-                    && freedas_catalog::get_model(&freedas_catalog::builtin_catalog(), m).is_none()
+                    && freedas_catalog::get_model(freedas_catalog::builtin(), m).is_none()
                 {
                     eprintln!(
                         "freedas: --model {m:?} is not in the catalog;                          an unknown pin runs unpriced and unfiltered"

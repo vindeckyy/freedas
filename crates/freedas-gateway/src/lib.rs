@@ -76,9 +76,10 @@ impl AppState {
 
     /// Providers with a configured upstream credential.
     fn authenticated_catalog(&self) -> Vec<ModelInfo> {
-        freedas_catalog::builtin_catalog()
-            .into_iter()
+        freedas_catalog::builtin()
+            .iter()
             .filter(|m| self.key_for(&m.provider).is_some())
+            .cloned()
             .collect()
     }
 }

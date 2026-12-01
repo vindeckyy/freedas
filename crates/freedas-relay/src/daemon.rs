@@ -558,12 +558,7 @@ fn spawn_prompt(
                 return;
             };
             let config = freedas_core::config::load(&paths, false).unwrap_or_default();
-            let runner = Runner::new(
-                Arc::new(db),
-                paths.clone(),
-                config,
-                freedas_catalog::builtin_catalog(),
-            );
+            let runner = Runner::with_builtin_catalog(Arc::new(db), paths.clone(), config);
             let progress: ProgressSink = {
                 let sender = sender.clone();
                 let seqs = seqs.clone();

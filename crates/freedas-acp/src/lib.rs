@@ -605,7 +605,7 @@ impl AcpServer {
                 eprintln!("config: {e}");
                 Default::default()
             });
-            let runner = Runner::new(db, paths, config, freedas_catalog::builtin_catalog());
+            let runner = Runner::with_builtin_catalog(db, paths, config);
             let approver: Arc<dyn PermissionApprover> = Arc::new(AcpApprover {
                 session_id: session_id.clone(),
                 next_perm: next_perm.clone(),
