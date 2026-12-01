@@ -474,22 +474,25 @@ impl Db {
     pub fn latest_root_session(&self, project_id: &str) -> Result<Option<SessionRow>> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 AND parent_id IS NULL AND archived = 0 ORDER BY updated_at DESC LIMIT 1",
+            "SELECT id, title, agent, status, parent_id, created_at, updated_at, archived FROM sessions WHERE project_id = ?1 AND parent_id IS NULL AND archived = 0 ORDER BY updated_at DESC LIMIT 1",
             params![project_id],
-            |r| {
-                Ok(SessionRow {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    agent: r.get(2)?,
-                    status: r.get(3)?,
-                    parent_id: r.get(4)?,
-                    created_at: r.get(5)?,
-                    updated_at: r.get(6)?,
-                })
-            },
+            Self::row_to_session,
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    fn row_to_session(r: &rusqlite::Row<'_>) -> std::result::Result<SessionRow, SqlError> {
+        Ok(SessionRow {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            agent: r.get(2)?,
+            status: r.get(3)?,
+            parent_id: r.get(4)?,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+            archived: r.get::<_, i64>(7)? != 0,
+        })
     }
 
     pub fn list_sessions(&self, project_id: &str, limit: usize) -> Result<Vec<SessionRow>> {
@@ -505,25 +508,15 @@ impl Db {
     ) -> Result<Vec<SessionRow>> {
         let conn = self.lock();
         let sql = if only_archived {
-            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 AND archived = 1 ORDER BY updated_at DESC LIMIT ?2"
+            "SELECT id, title, agent, status, parent_id, created_at, updated_at, archived FROM sessions WHERE project_id = ?1 AND archived = 1 ORDER BY updated_at DESC LIMIT ?2"
         } else if include_archived {
-            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2"
+            "SELECT id, title, agent, status, parent_id, created_at, updated_at, archived FROM sessions WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2"
         } else {
-            "SELECT id, title, agent, status, parent_id, created_at, updated_at FROM sessions WHERE project_id = ?1 AND archived = 0 ORDER BY updated_at DESC LIMIT ?2"
+            "SELECT id, title, agent, status, parent_id, created_at, updated_at, archived FROM sessions WHERE project_id = ?1 AND archived = 0 ORDER BY updated_at DESC LIMIT ?2"
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt
-            .query_map(params![project_id, limit_i64(limit)], |r| {
-                Ok(SessionRow {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    agent: r.get(2)?,
-                    status: r.get(3)?,
-                    parent_id: r.get(4)?,
-                    created_at: r.get(5)?,
-                    updated_at: r.get(6)?,
-                })
-            })?
+            .query_map(params![project_id, limit_i64(limit)], Self::row_to_session)?
             .collect::<std::result::Result<Vec<_>, SqlError>>()?;
         Ok(rows)
     }
@@ -537,25 +530,14 @@ impl Db {
     ) -> Result<Vec<(SessionRow, String)>> {
         let conn = self.lock();
         let sql = if include_archived {
-            "SELECT s.id, s.title, s.agent, s.status, s.parent_id, s.created_at, s.updated_at, p.root FROM sessions s JOIN projects p ON p.id = s.project_id ORDER BY s.updated_at DESC LIMIT ?1"
+            "SELECT s.id, s.title, s.agent, s.status, s.parent_id, s.created_at, s.updated_at, s.archived, p.root FROM sessions s JOIN projects p ON p.id = s.project_id ORDER BY s.updated_at DESC LIMIT ?1"
         } else {
-            "SELECT s.id, s.title, s.agent, s.status, s.parent_id, s.created_at, s.updated_at, p.root FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.archived = 0 ORDER BY s.updated_at DESC LIMIT ?1"
+            "SELECT s.id, s.title, s.agent, s.status, s.parent_id, s.created_at, s.updated_at, s.archived, p.root FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.archived = 0 ORDER BY s.updated_at DESC LIMIT ?1"
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt
             .query_map(params![limit_i64(limit)], |r| {
-                Ok((
-                    SessionRow {
-                        id: r.get(0)?,
-                        title: r.get(1)?,
-                        agent: r.get(2)?,
-                        status: r.get(3)?,
-                        parent_id: r.get(4)?,
-                        created_at: r.get(5)?,
-                        updated_at: r.get(6)?,
-                    },
-                    r.get::<_, String>(7)?,
-                ))
+                Ok((Self::row_to_session(r)?, r.get::<_, String>(8)?))
             })?
             .collect::<std::result::Result<Vec<_>, SqlError>>()?;
         Ok(rows)
@@ -2245,6 +2227,7 @@ pub struct SessionRow {
     pub agent: String,
     pub status: String,
     pub parent_id: Option<String>,
+    pub archived: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }

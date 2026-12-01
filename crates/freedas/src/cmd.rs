@@ -3085,6 +3085,7 @@ fn format_session_list_json(rows: &[freedas_db::SessionRow]) -> Result<String, s
                 "status": s.status,
                 "kind": if s.parent_id.is_some() { "sub" } else { "main" },
                 "parent_id": s.parent_id,
+                "archived": s.archived,
                 "created_at": s.created_at,
                 "updated_at": s.updated_at,
             })

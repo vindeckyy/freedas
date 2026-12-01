@@ -90,6 +90,8 @@ mod tests {
         }
         // Accessibility & motion rules
         assert!(INDEX_HTML.contains("prefers-reduced-motion: reduce"));
+        assert!(INDEX_HTML.contains("@media (pointer: coarse)"));
+        assert!(INDEX_HTML.contains("min-height: 44px"));
         assert!(INDEX_HTML.contains(":focus-visible"));
         assert!(INDEX_HTML.contains("cursor: pointer"));
         assert_eq!(
@@ -123,7 +125,9 @@ mod tests {
             "fork-session",
             "rename-session",
             "export-session",
+            "archive-session",
             "delete-session",
+            "show-archived",
             "rename-dialog",
             "delete-dialog",
             "export-dialog",
@@ -347,7 +351,7 @@ function runSpa() {
       syncComposerModelForSession, renderToolPart, renderToolResultPart, loadSessionModels, createSession,
       selectSession, revertLastTurn, redoLastTurn, askQuestion, setStatus,
       refreshAll, controlToken, renameSession, forkSession, deleteSession,
-      compactSession, buildSessionExport, stopRun, apiErrorMessage, loadSessions,
+      compactSession, buildSessionExport, archiveSession, syncArchiveButton, stopRun, apiErrorMessage, loadSessions,
       renderMarkdown, parseImageDataUrl, addPendingImageItem, renderImageChips,
       setSessionMode, getSessionMode, renderPlanBar, loadMessages, handleSseMessage, loadModels
     };`)();
@@ -1624,7 +1628,81 @@ function runSpa() {
   await reloaded.submitPrompt("/clear");
   assert(!slashCalls.some((c) => c.u.includes("/steer")), "running /clear must not steer");
   assert(collectAllText(element("banners")).includes("Wait for or stop the active run before running /clear."), "expected busy guard for /clear while running");
+  await reloaded.submitPrompt("/archive");
+  assert(collectAllText(element("banners")).includes("Wait for or stop the active run before running /archive."), "expected busy guard for /archive while running");
   reloaded.setStatus("idle");
+
+  // 38. Archive/unarchive workflow, archived filter toggle, and local status/help/route slash commands.
+  const archCalls = [];
+  let archivedSet = new Set();
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    const method = options.method || "GET";
+    archCalls.push({ u, method });
+    if (u === "/session/ses_1/archive" && method === "POST") {
+      archivedSet.add("ses_1");
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ id: "ses_1", archived: true }) };
+    }
+    if (u === "/session/ses_1/unarchive" && method === "POST") {
+      archivedSet.delete("ses_1");
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ id: "ses_1", archived: false }) };
+    }
+    if (u === "/session?limit=40&archived=true") {
+      const list = archivedSet.has("ses_1")
+        ? [{ id: "ses_1", title: "One", agent: "build", status: "idle", archived: true }]
+        : [];
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => list };
+    }
+    if (u === "/session?limit=40" || u === "/session") {
+      const list = [];
+      if (!archivedSet.has("ses_1")) list.push({ id: "ses_1", title: "One", agent: "build", status: "idle", archived: false });
+      list.push({ id: "ses_2", title: "Two", agent: "build", status: "idle", archived: false });
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => list };
+    }
+    if (u === "/session/ses_1") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ id: "ses_1", title: "One", agent: "build", status: "idle", archived: archivedSet.has("ses_1") }) };
+    }
+    if (u === "/session/ses_2") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ id: "ses_2", title: "Two", agent: "build", status: "idle", archived: false }) };
+    }
+    if (u.includes("/message") || u.includes("/usage")) {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => (u.includes("/message") ? [] : { inputTokens: 0, outputTokens: 0, costUsd: 0 }) };
+    }
+    return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({}) };
+  };
+  await reloaded.loadSessions();
+  await reloaded.selectSession("ses_1");
+  assert(element("archive-session").textContent === "Archive", "active session must show Archive button");
+
+  await reloaded.submitPrompt("/status");
+  assert(collectAllText(element("banners")).includes("Session ses_1"), "expected /status banner for ses_1");
+  await reloaded.submitPrompt("/help");
+  assert(collectAllText(element("banners")).includes("/archive") && collectAllText(element("banners")).includes("/usage"), "expected /help command summary");
+
+  await reloaded.submitPrompt("/archive");
+  assert(archCalls.some((c) => c.u === "/session/ses_1/archive" && c.method === "POST"), "expected POST /session/ses_1/archive");
+  assert(reloaded.state.current === "ses_2", "archiving ses_1 should select next active session ses_2, got " + reloaded.state.current);
+  assert(collectAllText(element("banners")).includes("Archived session ses_1."), "expected archive confirmation banner");
+
+  element("show-archived").checked = true;
+  element("show-archived").dispatchEvent("change", {});
+  await new Promise((r) => setTimeout(r, 0));
+  assert(archCalls.some((c) => c.u === "/session?limit=40&archived=true"), "expected show-archived toggle to query ?archived=true");
+  const railText = collectAllText(element("session-list"));
+  assert(railText.includes("One") && railText.includes("archived"), "expected archived ses_1 in rail: " + railText);
+
+  await reloaded.selectSession("ses_1");
+  assert(element("archive-session").textContent === "Unarchive", "archived session must flip header action to Unarchive");
+  await reloaded.submitPrompt("/unarchive");
+  assert(archCalls.some((c) => c.u === "/session/ses_1/unarchive" && c.method === "POST"), "expected POST /session/ses_1/unarchive");
+  element("show-archived").checked = false;
+  element("show-archived").dispatchEvent("change", {});
+  await new Promise((r) => setTimeout(r, 0));
+
+  globalThis.location.hash = "#/";
+  await reloaded.submitPrompt("/usage");
+  assert(globalThis.location.hash === "#/usage", "expected /usage slash command to navigate to #/usage");
+  assert(!archCalls.some((c) => c.u.includes("/command")), "local /status, /help, /archive, /unarchive, and /usage must not hit /command");
 
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
   else delete globalThis.navigator;

@@ -1187,6 +1187,7 @@ async fn list_sessions(State(s): State<AppState>, Query(q): Query<PageQuery>) ->
         items.push(json!({
             "id": r.id, "title": r.title, "agent": r.agent, "status": status,
             "parentID": r.parent_id,
+            "archived": r.archived,
             "can_redo": can_redo,
             "createdAt": r.created_at, "updatedAt": r.updated_at
         }));
@@ -5882,6 +5883,33 @@ for line in sys.stdin:
         assert_eq!(status, StatusCode::OK, "{arch_body}");
         assert!(arch_body.get(&s_arch).is_some());
         assert!(arch_body.get(&s1).is_none());
+
+        let (status, list_default) = send(&server, "GET", "/session", None, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{list_default}");
+        let items_default = list_default.as_array().unwrap();
+        assert!(items_default.iter().all(|s| s["archived"] == false));
+        assert!(items_default.iter().all(|s| s["id"] != s_arch));
+
+        let (status, list_arch) = send(&server, "GET", "/session?archived=true", None, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{list_arch}");
+        let items_arch = list_arch.as_array().unwrap();
+        assert_eq!(items_arch.len(), 1);
+        assert_eq!(items_arch[0]["id"], s_arch);
+        assert_eq!(items_arch[0]["archived"], true);
+
+        let (status, list_all) = send(&server, "GET", "/session?all=true", None, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{list_all}");
+        let items_all = list_all.as_array().unwrap();
+        assert!(
+            items_all
+                .iter()
+                .any(|s| s["id"] == s1 && s["archived"] == false)
+        );
+        assert!(
+            items_all
+                .iter()
+                .any(|s| s["id"] == s_arch && s["archived"] == true)
+        );
     }
 
     #[tokio::test]

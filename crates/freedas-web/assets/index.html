@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-DLeRW3VIWVXkMj9vr8SEiCpRkxyaki4AVaL0KbbZdTg='; script-src 'self' 'sha256-cyUdML9SSQ7LG7RN6BSLLdatufSWmPoH7KPKn4zvCBU='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-8RVoXvf4FPQoKm54C2tNjRVJD1uHWp3Lat5+dYmRfYQ='; script-src 'self' 'sha256-M+m9Iiou7uMMelX5gtfB1QRngVWXm8naUiTdJANXSkc='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -149,6 +149,11 @@
     padding: 12px 14px;
     border-bottom: 1px solid var(--line);
   }
+  .rail-filter {
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
   .rail-list { overflow-y: auto; padding: 6px; min-height: 0; }
   .rail-empty { padding: 16px 10px; color: var(--muted); font-size: 13px; }
   .rail-empty p { margin: 0 0 10px; }
@@ -174,6 +179,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .session-item.archived .title { color: var(--muted); }
   .session-item .meta {
     display: block;
     color: var(--muted);
@@ -1022,10 +1028,36 @@
     .banner { margin-top: 6px; padding: 6px 10px; font-size: 12px; }
     .session-head .usage { margin-left: 0; }
     .live { grid-template-columns: 56px minmax(0, 1fr); gap: 10px; padding: 6px 12px; }
+    .rail-filter { padding: 4px 12px; }
     .diff-drawer { inset: 0; width: 100%; border-left: 0; }
   }
   @media (max-width: 640px) {
     .composer-foot .hint { display: none; }
+  }
+  @media (pointer: coarse) {
+    button,
+    .copy-btn,
+    .theme-btn,
+    .rail-head button,
+    .head-actions button,
+    .picker-group select,
+    .mode-toggle button,
+    .attach-btn,
+    .plan-bar-actions button,
+    .session-item,
+    .rail-filter .check {
+      min-height: 44px;
+    }
+    button,
+    .copy-btn,
+    .theme-btn {
+      min-width: 44px;
+    }
+    .routes a {
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+    }
   }
 </style>
 </head>
@@ -1064,6 +1096,11 @@
       <h2 id="rail-title">Sessions</h2>
       <button type="button" id="new-session" aria-describedby="rail-title">New session</button>
     </div>
+    <div class="rail-filter">
+      <label class="check" for="show-archived">
+        <input type="checkbox" id="show-archived"> Show archived
+      </label>
+    </div>
     <nav class="rail-list" id="session-list" aria-label="Recent sessions"></nav>
   </aside>
 
@@ -1082,6 +1119,7 @@
         <button type="button" id="fork-session" hidden>Fork</button>
         <button type="button" id="rename-session" hidden>Rename</button>
         <button type="button" id="export-session" hidden>Export</button>
+        <button type="button" id="archive-session" hidden>Archive</button>
         <button type="button" id="delete-session" class="danger" hidden>Delete</button>
       </div>
     </div>
@@ -1388,12 +1426,14 @@ function setSessionMode(id, mode) {
 const state = {
   sessions: [],
   sessionsError: "",
+  showArchived: false,
   agents: [],
   models: [],
   config: null,
   sessionModels: loadSessionModels(),
   sessionModes: loadSessionModes(),
   sessionNonPlanAgents: {},
+  sessionArchived: {},
   pendingImages: [],
   pendingPlanBySession: {},
   lastTurnPlanBySession: {},
@@ -1477,6 +1517,9 @@ function setStatus(status) {
   $("redo").disabled = isRunning || !state.current || !state.sessionCanRedo[state.current];
   if ($("compact-session")) {
     $("compact-session").disabled = isRunning || !state.hasMessages;
+  }
+  if ($("archive-session")) {
+    $("archive-session").disabled = isRunning && !isSessionArchived(state.current);
   }
   $("model-select").disabled = isRunning;
   $("variant-select").disabled = isRunning || $("variant-select").options.length <= 1;
@@ -1933,7 +1976,9 @@ function renderSessions() {
     const box = document.createElement("div");
     box.className = "rail-empty";
     const p = document.createElement("p");
-    p.textContent = "No sessions yet. Start one to see the transcript here.";
+    p.textContent = state.showArchived
+      ? "No archived sessions in this workspace."
+      : "No sessions yet. Start one to see the transcript here.";
     box.append(p);
     list.append(box);
     return;
@@ -1942,6 +1987,7 @@ function renderSessions() {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "session-item";
+    if (s.archived) b.classList.add("archived");
     b.dataset.id = s.id;
     if (s.id === state.current) b.setAttribute("aria-current", "true");
     const title = document.createElement("span");
@@ -1949,7 +1995,7 @@ function renderSessions() {
     title.textContent = s.title || "(untitled)";
     const meta = document.createElement("span");
     meta.className = "meta";
-    meta.textContent = [s.parentID ? "sub" : null, s.agent, s.status, relTime(s.updatedAt)].filter(Boolean).join(" · ");
+    meta.textContent = [s.parentID ? "sub" : null, s.archived ? "archived" : null, s.agent, s.status, relTime(s.updatedAt)].filter(Boolean).join(" · ");
     b.append(title, meta);
     b.addEventListener("click", () => { location.hash = "#/session/" + s.id; });
     list.append(b);
@@ -1965,17 +2011,21 @@ async function loadSessions() {
     $("session-list").replaceChildren(loading);
   }
   try {
-    const rows = await api("/session?limit=40");
+    const query = state.showArchived ? "/session?limit=40&archived=true" : "/session?limit=40";
+    const rows = await api(query);
     state.sessions = Array.isArray(rows) ? rows : [];
     for (const s of state.sessions) {
-      if (s && s.id && typeof s.can_redo === "boolean") {
+      if (!s || !s.id) continue;
+      if (typeof s.can_redo === "boolean") {
         if (s.can_redo) state.sessionCanRedo[s.id] = true;
         else delete state.sessionCanRedo[s.id];
       }
+      state.sessionArchived[s.id] = typeof s.archived === "boolean" ? s.archived : Boolean(state.showArchived);
     }
     if (state.current && $("redo")) {
       $("redo").disabled = state.sessionStatus === "running" || !state.sessionCanRedo[state.current];
     }
+    syncArchiveButton(state.current);
     renderSessions();
   } catch (err) {
     if (err && err.authGen !== undefined && err.authGen !== authGeneration) return;
@@ -3142,10 +3192,27 @@ function renderLiveStream() {
   }
 }
 
+function isSessionArchived(id) {
+  if (!id) return false;
+  if (typeof state.sessionArchived[id] === "boolean") return state.sessionArchived[id];
+  const s = state.sessions.find((x) => x.id === id);
+  return Boolean(s && s.archived);
+}
+
+function syncArchiveButton(id) {
+  const btn = $("archive-session");
+  if (!btn) return;
+  const archived = isSessionArchived(id);
+  btn.textContent = archived ? "Unarchive" : "Archive";
+  btn.dataset.archived = archived ? "true" : "false";
+  btn.setAttribute("aria-label", archived ? "Unarchive session" : "Archive session");
+  btn.disabled = state.sessionStatus === "running" && !archived;
+}
+
 function setSessionHeaderActionsVisible(visible) {
   for (const id of [
     "show-diff", "undo", "redo", "compact-session",
-    "fork-session", "rename-session", "export-session", "delete-session"
+    "fork-session", "rename-session", "export-session", "archive-session", "delete-session"
   ]) {
     const btn = $(id);
     if (btn) btn.hidden = !visible;
@@ -3194,6 +3261,10 @@ async function selectSession(id) {
     if (s.can_redo) state.sessionCanRedo[id] = true;
     else delete state.sessionCanRedo[id];
   }
+  if (s && typeof s.archived === "boolean") {
+    state.sessionArchived[id] = s.archived;
+  }
+  syncArchiveButton(id);
   $("session-title").textContent = s ? s.title || "(untitled)" : id;
   $("session-id").textContent = id;
   const agentBadge = $("session-agent");
@@ -3220,6 +3291,10 @@ async function selectSession(id) {
       if (typeof detail.can_redo === "boolean") {
         if (detail.can_redo) state.sessionCanRedo[id] = true;
         else delete state.sessionCanRedo[id];
+      }
+      if (typeof detail.archived === "boolean") {
+        state.sessionArchived[id] = detail.archived;
+        syncArchiveButton(id);
       }
       if (detail.status === "busy" || detail.status === "running") {
         setStatus("running");
@@ -3394,8 +3469,90 @@ async function sendPrompt(event) {
   await submitPrompt(text);
 }
 
+const LOCAL_PAGE_SLASH_ROUTES = {
+  sessions: "#/",
+  resume: "#/",
+  history: "#/history",
+  settings: "#/settings",
+  config: "#/settings",
+  usage: "#/usage",
+  cost: "#/usage",
+  agents: "#/agents",
+  skills: "#/skills",
+  mcp: "#/mcp",
+  mcps: "#/mcp",
+  plugins: "#/plugins",
+  plugin: "#/plugins",
+  memory: "#/memory",
+  memories: "#/memory",
+  reviews: "#/reviews",
+  sandboxes: "#/sandboxes",
+  workspaces: "#/workspaces",
+  relay: "#/relay",
+};
+
+async function archiveSession(targetId, archived = true) {
+  const id = String(targetId || state.current || "").trim();
+  if (!id) {
+    banner("note", "Select a session first.");
+    return false;
+  }
+  if (archived && id === state.current && state.sessionStatus === "running") {
+    banner("note", "Wait for or stop the active run before archiving.");
+    return false;
+  }
+  clearBanners();
+  try {
+    await api(`/session/${encodeURIComponent(id)}/${archived ? "archive" : "unarchive"}`, {
+      method: "POST",
+    });
+    state.sessionArchived[id] = Boolean(archived);
+    syncArchiveButton(state.current);
+    await loadSessions();
+    if (archived && !state.showArchived && state.current === id) {
+      if (state.sessions.length) {
+        await navigateToSession(state.sessions[0].id);
+      } else {
+        clearSelectedSessionView();
+        if (location.hash !== "#/") {
+          suppressHashRoute = "#/";
+          location.hash = "#/";
+        }
+      }
+    }
+    if (archived) {
+      banner("note", "Archived session " + id + ".", "Unarchive", () => archiveSession(id, false));
+    } else if (state.showArchived) {
+      banner("note", "Unarchived session " + id + ".", "Show active", async () => {
+        state.showArchived = false;
+        if ($("show-archived")) $("show-archived").checked = false;
+        await loadSessions();
+        await navigateToSession(id);
+      });
+    } else {
+      banner("note", "Unarchived session " + id + ".");
+    }
+    return true;
+  } catch (err) {
+    banner("error", (archived ? "Archive" : "Unarchive") + " failed: " + apiErrorMessage(err));
+    return false;
+  }
+}
+
 async function handleLocalSlashCommand(slash, text, isRunning) {
-  switch (slash.name) {
+  const cmd = String(slash.name || "").toLowerCase();
+  if (!slash.args && Object.prototype.hasOwnProperty.call(LOCAL_PAGE_SLASH_ROUTES, cmd)) {
+    const dest = LOCAL_PAGE_SLASH_ROUTES[cmd];
+    $("prompt").value = "";
+    if (location.hash !== dest) {
+      location.hash = dest;
+    } else if (dest === "#/") {
+      await route();
+      if ($("session-list")) $("session-list").focus();
+    }
+    return true;
+  }
+  switch (cmd) {
     case "stop":
       $("prompt").value = "";
       if (isRunning) await stopRun();
@@ -3404,6 +3561,38 @@ async function handleLocalSlashCommand(slash, text, isRunning) {
     case "diff":
       $("prompt").value = "";
       await loadDiff();
+      return true;
+    case "status": {
+      $("prompt").value = "";
+      if (!state.current) {
+        banner("note", "No active session selected.");
+        return true;
+      }
+      const title = ($("session-title") && $("session-title").textContent) || state.current;
+      const agent = ($("session-agent") && $("session-agent").textContent) || "build";
+      const model = ($("model-select") && $("model-select").value) || "auto (router)";
+      const variant = ($("variant-select") && !$("variant-select").disabled && $("variant-select").value) || "";
+      const mode = getSessionMode(state.current);
+      const usageText = ($("usage") && $("usage").textContent) || "no token usage recorded";
+      const archLabel = isSessionArchived(state.current) ? " · archived" : "";
+      banner(
+        "note",
+        "Session " + state.current + " (" + title + ")" + archLabel +
+          " · agent: " + agent +
+          " · mode: " + mode +
+          " · model: " + model + (variant ? " (" + variant + ")" : "") +
+          " · usage: " + usageText,
+        "Open usage",
+        () => { location.hash = "#/usage"; }
+      );
+      return true;
+    }
+    case "help":
+      $("prompt").value = "";
+      banner(
+        "note",
+        "Local commands: /diff, /undo, /redo, /compact [focus], /fork, /rename <title>, /export [md|json], /archive, /unarchive [id], /delete, /new, /plan, /default, /model [name], /status, /settings, /usage, /history, /skills, /mcp, /plugins, /memory, /agents, /reviews, /sandboxes, /workspaces, /relay, /stop. Type / for hints or @ for files."
+      );
       return true;
     case "model":
     case "models":
@@ -3423,6 +3612,18 @@ async function handleLocalSlashCommand(slash, text, isRunning) {
       $("prompt").value = "";
       await handleExportCommand(slash.args);
       return true;
+    case "archive":
+      if (isRunning && (!slash.args || slash.args === state.current)) {
+        banner("note", "Wait for or stop the active run before running /archive.");
+        return true;
+      }
+      $("prompt").value = "";
+      await archiveSession(slash.args || state.current, true);
+      return true;
+    case "unarchive":
+      $("prompt").value = "";
+      await archiveSession(slash.args || state.current, false);
+      return true;
     case "undo":
     case "redo":
     case "compact":
@@ -3433,22 +3634,22 @@ async function handleLocalSlashCommand(slash, text, isRunning) {
     case "plan":
     case "default":
       if (isRunning) {
-        banner("note", "Wait for or stop the active run before running /" + slash.name + ".");
+        banner("note", "Wait for or stop the active run before running /" + cmd + ".");
         return true;
       }
       $("prompt").value = "";
-      if (slash.name === "plan" || slash.name === "default") {
-        setSessionMode(state.current, slash.name);
-        banner("note", slash.name === "plan" ? "Switched to Plan mode." : "Switched to Default mode.");
-      } else if (slash.name === "undo") {
+      if (cmd === "plan" || cmd === "default") {
+        setSessionMode(state.current, cmd);
+        banner("note", cmd === "plan" ? "Switched to Plan mode." : "Switched to Default mode.");
+      } else if (cmd === "undo") {
         await revertLastTurn();
-      } else if (slash.name === "redo") {
+      } else if (cmd === "redo") {
         await redoLastTurn();
-      } else if (slash.name === "new" || slash.name === "clear") {
+      } else if (cmd === "new" || cmd === "clear") {
         openNewDialog();
-      } else if (slash.name === "compact" || slash.name === "summarize") {
+      } else if (cmd === "compact" || cmd === "summarize") {
         await compactSession(state.current, slash.args);
-      } else if (slash.name === "delete") {
+      } else if (cmd === "delete") {
         await deleteSession(slash.args || state.current);
       }
       return true;
@@ -3696,6 +3897,7 @@ async function deleteSession(id) {
   try {
     await api(`/session/${encodeURIComponent(id)}`, { method: "DELETE" });
     delete state.sessionCanRedo[id];
+    delete state.sessionArchived[id];
     delete state.pendingPlanBySession[id];
     delete state.lastTurnPlanBySession[id];
     if (state.sessionModes[id]) {
@@ -4130,9 +4332,14 @@ async function handleSseMessage(rawData) {
   ) {
     if (event.type === "session.deleted" && event.sessionID) {
       delete state.sessionCanRedo[event.sessionID];
+      delete state.sessionArchived[event.sessionID];
       if (state.current === event.sessionID && !deletingSessionIds.has(event.sessionID)) {
         clearSelectedSessionView();
       }
+    }
+    if (event.type === "session.updated" && event.sessionID && typeof event.archived === "boolean") {
+      state.sessionArchived[event.sessionID] = event.archived;
+      if (state.current === event.sessionID) syncArchiveButton(event.sessionID);
     }
     await loadSessions();
     return;
@@ -4427,6 +4634,8 @@ const BUILTIN_SLASH_HINTS = [
   { name: "rename", desc: "rename current session", arg: "<title>" },
   { name: "title", desc: "rename current session", arg: "<title>" },
   { name: "export", desc: "export markdown or json", arg: "[md|json]" },
+  { name: "archive", desc: "archive current or specified session", arg: "[session-id]" },
+  { name: "unarchive", desc: "unarchive current or specified session", arg: "[session-id]" },
   { name: "delete", desc: "delete current session", arg: "" },
   { name: "new", desc: "start a new session", arg: "" },
   { name: "clear", desc: "start a new session", arg: "" },
@@ -4434,6 +4643,21 @@ const BUILTIN_SLASH_HINTS = [
   { name: "default", desc: "switch to Default mode", arg: "" },
   { name: "model", desc: "switch model", arg: "<provider/model>" },
   { name: "models", desc: "switch model", arg: "<provider/model>" },
+  { name: "status", desc: "show active session, model, mode, and usage", arg: "" },
+  { name: "help", desc: "list local commands and shortcuts", arg: "" },
+  { name: "sessions", desc: "open sessions workspace", arg: "" },
+  { name: "history", desc: "open session history page", arg: "" },
+  { name: "settings", desc: "open settings page", arg: "" },
+  { name: "usage", desc: "open usage page", arg: "" },
+  { name: "agents", desc: "open agents page", arg: "" },
+  { name: "skills", desc: "open skills page", arg: "" },
+  { name: "mcp", desc: "open MCP servers page", arg: "" },
+  { name: "plugins", desc: "open plugins page", arg: "" },
+  { name: "memory", desc: "open memory page", arg: "" },
+  { name: "reviews", desc: "open reviews page", arg: "" },
+  { name: "sandboxes", desc: "open sandboxes page", arg: "" },
+  { name: "workspaces", desc: "open workspaces page", arg: "" },
+  { name: "relay", desc: "open relay page", arg: "" },
   { name: "stop", desc: "stop active run", arg: "" },
 ];
 let slashMatches = [];
@@ -5178,7 +5402,14 @@ $("compact-session").addEventListener("click", () => compactSession(state.curren
 $("fork-session").addEventListener("click", () => forkSession(state.current));
 $("rename-session").addEventListener("click", openRenameDialog);
 $("export-session").addEventListener("click", openExportDialog);
+$("archive-session").addEventListener("click", () => archiveSession(state.current, !isSessionArchived(state.current)));
 $("delete-session").addEventListener("click", openDeleteDialog);
+if ($("show-archived")) {
+  $("show-archived").addEventListener("change", () => {
+    state.showArchived = Boolean($("show-archived").checked);
+    loadSessions();
+  });
+}
 
 $("rename-cancel").addEventListener("click", () => $("rename-dialog").close());
 $("rename-form").addEventListener("submit", async (event) => {
