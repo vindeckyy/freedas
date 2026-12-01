@@ -2,15 +2,16 @@
 //! interaction, and TUI `/ps` / `/stop` management.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use freedas_core::{FreedasError, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 /// Maximum concurrent live background processes across the process.
 const MAX_BG_PROCESSES: usize = 16;
@@ -52,23 +53,33 @@ impl OutputRing {
     }
 
     fn push(&mut self, data: &[u8]) {
-        for &b in data {
-            if self.buf.len() >= BG_BUFFER_CAP {
-                self.buf.pop_front();
-                self.dropped += 1;
-            }
-            self.buf.push_back(b);
+        if data.is_empty() {
+            return;
         }
+        if data.len() >= BG_BUFFER_CAP {
+            let skip = data.len() - BG_BUFFER_CAP;
+            self.dropped += self.buf.len() + skip;
+            self.buf.clear();
+            self.buf.extend(&data[skip..]);
+            return;
+        }
+        let overflow = (self.buf.len() + data.len()).saturating_sub(BG_BUFFER_CAP);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+            self.dropped += overflow;
+        }
+        self.buf.extend(data);
     }
 
     fn drain_text(&mut self) -> String {
         let mut out = String::new();
         if self.dropped > 0 {
-            out.push_str(&format!("[... {} bytes truncated ...]\n", self.dropped));
+            let _ = writeln!(out, "[... {} bytes truncated ...]", self.dropped);
             self.dropped = 0;
         }
-        let bytes: Vec<u8> = self.buf.drain(..).collect();
-        out.push_str(&String::from_utf8_lossy(&bytes));
+        let slice = self.buf.make_contiguous();
+        out.push_str(&String::from_utf8_lossy(slice));
+        self.buf.clear();
         out
     }
 }
@@ -82,15 +93,80 @@ struct BgEntry {
     child: Arc<AsyncMutex<Child>>,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     output: Arc<Mutex<OutputRing>>,
+    open_pipes: Arc<AtomicU8>,
+    notify: Arc<Notify>,
     exit_code: Arc<Mutex<Option<i32>>>,
     private_tmp: Option<PathBuf>,
     mount_guard: Mutex<Option<freedas_sandbox::SyntheticMountGuard>>,
 }
 
 impl BgEntry {
-    fn release_mounts(&self) {
+    fn cleanup_resources(&self) {
+        if let Some(tmp) = &self.private_tmp {
+            let _ = std::fs::remove_dir_all(tmp);
+        }
         if let Ok(mut guard) = self.mount_guard.lock() {
             guard.take();
+        }
+    }
+
+    fn has_output(&self) -> bool {
+        self.output
+            .lock()
+            .map(|g| !g.buf.is_empty())
+            .unwrap_or(false)
+    }
+
+    async fn wait_pipes_flush(&self) {
+        if self.open_pipes.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let flush_deadline = tokio::time::Instant::now() + Duration::from_millis(25);
+        loop {
+            let notified = self.notify.notified();
+            if self.open_pipes.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(flush_deadline, notified)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    async fn wait_until(
+        &self,
+        deadline: tokio::time::Instant,
+        stop_on_output: bool,
+    ) -> Option<i32> {
+        loop {
+            if let Some(code) = self.refresh_exit().await {
+                self.wait_pipes_flush().await;
+                return Some(code);
+            }
+            if stop_on_output && self.has_output() {
+                return None;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let notified = self.notify.notified();
+            // Re-check after registering `notified` so an edge firing before select is not missed.
+            if let Some(code) = self.refresh_exit().await {
+                self.wait_pipes_flush().await;
+                return Some(code);
+            }
+            if stop_on_output && self.has_output() {
+                return None;
+            }
+            let step = deadline.min(now + Duration::from_millis(25));
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep_until(step) => {}
+            }
         }
     }
 
@@ -106,10 +182,7 @@ impl BgEntry {
             if let Ok(mut guard) = self.exit_code.lock() {
                 *guard = Some(code);
             }
-            if let Some(tmp) = &self.private_tmp {
-                let _ = std::fs::remove_dir_all(tmp);
-            }
-            self.release_mounts();
+            self.cleanup_resources();
             return Some(code);
         }
         None
@@ -160,10 +233,8 @@ impl BgEntry {
         {
             *guard = Some(-1);
         }
-        if let Some(tmp) = &self.private_tmp {
-            let _ = std::fs::remove_dir_all(tmp);
-        }
-        self.release_mounts();
+        self.cleanup_resources();
+        self.notify.notify_waiters();
     }
 }
 
@@ -171,7 +242,12 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static TABLE: LazyLock<Mutex<HashMap<String, Arc<BgEntry>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-async fn pump_pipe<R: AsyncRead + Unpin>(mut reader: R, ring: Arc<Mutex<OutputRing>>) {
+async fn pump_pipe<R: AsyncRead + Unpin>(
+    mut reader: R,
+    ring: Arc<Mutex<OutputRing>>,
+    open_pipes: Arc<AtomicU8>,
+    notify: Arc<Notify>,
+) {
     let mut chunk = [0u8; 8192];
     while let Ok(n) = reader.read(&mut chunk).await {
         if n == 0 {
@@ -180,7 +256,10 @@ async fn pump_pipe<R: AsyncRead + Unpin>(mut reader: R, ring: Arc<Mutex<OutputRi
         if let Ok(mut g) = ring.lock() {
             g.push(&chunk[..n]);
         }
+        notify.notify_waiters();
     }
+    open_pipes.fetch_sub(1, Ordering::AcqRel);
+    notify.notify_waiters();
 }
 
 /// Spawn a prepared `tokio::process::Command` in background mode, wait up to
@@ -221,11 +300,25 @@ pub async fn spawn_background(
     let stderr = child.stderr.take();
 
     let ring = Arc::new(Mutex::new(OutputRing::new()));
+    let open_pipes = Arc::new(AtomicU8::new(
+        u8::from(stdout.is_some()) + u8::from(stderr.is_some()),
+    ));
+    let notify = Arc::new(Notify::new());
     if let Some(out) = stdout {
-        tokio::spawn(pump_pipe(out, ring.clone()));
+        tokio::spawn(pump_pipe(
+            out,
+            ring.clone(),
+            open_pipes.clone(),
+            notify.clone(),
+        ));
     }
     if let Some(err) = stderr {
-        tokio::spawn(pump_pipe(err, ring.clone()));
+        tokio::spawn(pump_pipe(
+            err,
+            ring.clone(),
+            open_pipes.clone(),
+            notify.clone(),
+        ));
     }
 
     let id = format!("bg_{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
@@ -238,6 +331,8 @@ pub async fn spawn_background(
         child: Arc::new(AsyncMutex::new(child)),
         stdin: Arc::new(AsyncMutex::new(stdin)),
         output: ring,
+        open_pipes,
+        notify,
         exit_code: Arc::new(Mutex::new(None)),
         private_tmp,
         mount_guard: Mutex::new(mount_guard),
@@ -245,16 +340,7 @@ pub async fn spawn_background(
 
     let wait = Duration::from_millis(yield_ms.clamp(50, 30_000));
     let deadline = tokio::time::Instant::now() + wait;
-    let mut exit_code = None;
-    while tokio::time::Instant::now() < deadline {
-        if let Some(code) = entry.refresh_exit().await {
-            exit_code = Some(code);
-            // Allow pipe reader tasks one tick to flush remaining bytes.
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let exit_code = entry.wait_until(deadline, false).await;
 
     let output = entry
         .output
@@ -340,22 +426,8 @@ pub async fn interact(
 
     let wait = Duration::from_millis(wait_ms.min(30_000));
     let deadline = tokio::time::Instant::now() + wait;
-    let mut exit_code = entry.refresh_exit().await;
-    while exit_code.is_none() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        exit_code = entry.refresh_exit().await;
-        if entry
-            .output
-            .lock()
-            .map(|g| !g.buf.is_empty())
-            .unwrap_or(false)
-            && input.is_none()
-        {
-            break;
-        }
-    }
+    let exit_code = entry.wait_until(deadline, input.is_none()).await;
     if exit_code.is_some() {
-        tokio::time::sleep(Duration::from_millis(25)).await;
         TABLE.lock().expect("bg table").remove(id);
     }
 
@@ -391,17 +463,19 @@ pub fn list_processes(session_id: Option<&str>) -> Vec<BackgroundProcessInfo> {
     list
 }
 
+fn take_session_entries(session_id: Option<&str>) -> Vec<Arc<BgEntry>> {
+    let mut table = TABLE.lock().expect("bg table");
+    let keys: Vec<String> = table
+        .iter()
+        .filter(|(_, e)| session_id.is_none_or(|sid| e.session_id == sid))
+        .map(|(k, _)| k.clone())
+        .collect();
+    keys.into_iter().filter_map(|k| table.remove(&k)).collect()
+}
+
 /// Terminate all tracked background processes (or those belonging to `session_id`).
 pub async fn stop_all(session_id: Option<&str>) -> usize {
-    let victims: Vec<Arc<BgEntry>> = {
-        let mut table = TABLE.lock().expect("bg table");
-        let keys: Vec<String> = table
-            .iter()
-            .filter(|(_, e)| session_id.is_none_or(|sid| e.session_id == sid))
-            .map(|(k, _)| k.clone())
-            .collect();
-        keys.into_iter().filter_map(|k| table.remove(&k)).collect()
-    };
+    let victims = take_session_entries(session_id);
     let count = victims.len();
     for entry in victims {
         entry.terminate().await;
@@ -411,33 +485,51 @@ pub async fn stop_all(session_id: Option<&str>) -> usize {
 
 /// Blocking wrapper for TUI `/stop` when running outside an async context.
 pub fn stop_all_blocking(session_id: Option<&str>) -> usize {
-    let victims: Vec<Arc<BgEntry>> = {
-        let mut table = TABLE.lock().expect("bg table");
-        let keys: Vec<String> = table
-            .iter()
-            .filter(|(_, e)| session_id.is_none_or(|sid| e.session_id == sid))
-            .map(|(k, _)| k.clone())
-            .collect();
-        keys.into_iter().filter_map(|k| table.remove(&k)).collect()
-    };
+    let victims = take_session_entries(session_id);
     let count = victims.len();
-    for entry in victims {
-        #[cfg(unix)]
+    if victims.is_empty() {
+        return 0;
+    }
+    #[cfg(unix)]
+    for entry in &victims {
         if let Some(pid) = entry.pid {
             unsafe {
                 crate::killpg(pid as i32, 15);
             }
         }
-        std::thread::sleep(Duration::from_millis(150));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(150);
+    while std::time::Instant::now() < deadline {
+        let any_alive = victims.iter().any(|entry| {
+            entry
+                .child
+                .try_lock()
+                .is_ok_and(|mut c| c.try_wait().ok().flatten().is_none())
+        });
+        if !any_alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for entry in &victims {
         #[cfg(unix)]
-        if let Some(pid) = entry.pid {
+        if let Some(pid) = entry.pid
+            && entry
+                .child
+                .try_lock()
+                .is_ok_and(|mut c| c.try_wait().ok().flatten().is_none())
+        {
             unsafe {
                 crate::killpg(pid as i32, 9);
             }
         }
-        if let Some(tmp) = &entry.private_tmp {
-            let _ = std::fs::remove_dir_all(tmp);
+        if let Ok(mut guard) = entry.exit_code.lock()
+            && guard.is_none()
+        {
+            *guard = Some(-1);
         }
+        entry.cleanup_resources();
+        entry.notify.notify_waiters();
     }
     count
 }
@@ -504,5 +596,52 @@ mod tests {
                 .unwrap()
                 .running
         );
+    }
+
+    #[tokio::test]
+    async fn fast_exit_flushes_output_and_exits_promptly_via_notify() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo flushed"]);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let started = std::time::Instant::now();
+        let poll = spawn_background("ses_fast_exit", "echo flushed", cmd, None, None, 2_000)
+            .await
+            .unwrap();
+        assert!(!poll.running);
+        assert_eq!(poll.exit_code, Some(0));
+        assert_eq!(poll.output.trim(), "flushed");
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "fast exit took {:?}, expected notify wakeup before 2s yield",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn output_ring_tracks_truncation_across_multi_chunk_overflow() {
+        let mut ring = OutputRing::new();
+        ring.push(&vec![b'a'; BG_BUFFER_CAP - 10]);
+        ring.push(&[b'b'; 30]);
+        let drained = ring.drain_text();
+        assert!(
+            drained.starts_with("[... 20 bytes truncated ...]\n"),
+            "missing truncation header: {:?}",
+            &drained[..64.min(drained.len())]
+        );
+        assert!(drained.ends_with(&"b".repeat(30)));
+        assert_eq!(
+            drained.len(),
+            "[... 20 bytes truncated ...]\n".len() + BG_BUFFER_CAP
+        );
+
+        let mut big = OutputRing::new();
+        big.push(b"prefix");
+        let mut huge = vec![b'x'; BG_BUFFER_CAP + 5];
+        huge[BG_BUFFER_CAP + 4] = b'z';
+        big.push(&huge);
+        let out = big.drain_text();
+        assert!(out.starts_with("[... 11 bytes truncated ...]\n"));
+        assert!(out.ends_with("xz"));
     }
 }
