@@ -28,7 +28,8 @@ reqwest.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 
-glob = "0.3"
+globset.workspace = true
+ignore.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

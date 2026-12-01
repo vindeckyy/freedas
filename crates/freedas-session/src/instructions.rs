@@ -208,6 +208,66 @@ pub fn truncation_marker(max_bytes: usize) -> String {
     )
 }
 
+fn resolve_instruction_matches(project_root: &Path, cwd: &Path, spec: &str) -> Vec<PathBuf> {
+    if !spec.contains('*') && !spec.contains('?') {
+        let p = project_root.join(spec);
+        return if p.exists() { vec![p] } else { Vec::new() };
+    }
+    let rel_spec = if Path::new(spec).is_absolute() {
+        let raw = Path::new(spec);
+        let Ok(stripped) = raw
+            .strip_prefix(project_root)
+            .or_else(|_| raw.strip_prefix(cwd))
+        else {
+            return Vec::new();
+        };
+        stripped.to_string_lossy().replace('\\', "/")
+    } else {
+        spec.replace('\\', "/").trim_start_matches("./").to_string()
+    };
+    if Path::new(&rel_spec)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Vec::new();
+    }
+    let Ok(glob) = globset::GlobBuilder::new(&rel_spec)
+        .literal_separator(true)
+        .build()
+    else {
+        return Vec::new();
+    };
+    let matcher = glob.compile_matcher();
+    let mut matches = Vec::new();
+    for entry in ignore::WalkBuilder::new(cwd)
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .follow_links(false)
+        .filter_entry(|e| e.depth() == 0 || e.file_name() != std::ffi::OsStr::new(".git"))
+        .build()
+        .flatten()
+    {
+        let is_file_or_symlink = entry
+            .file_type()
+            .is_some_and(|ft| ft.is_file() || ft.is_symlink());
+        if !is_file_or_symlink {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(cwd) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if matcher.is_match(rel_str.as_str()) {
+            matches.push(path.to_path_buf());
+        }
+    }
+    matches.sort();
+    matches
+}
+
 /// Gather instruction files: the hierarchical project walk, the global file,
 /// then `config.instructions` paths/globs (URLs are left as markers for the
 /// caller to fetch).
@@ -351,14 +411,7 @@ pub fn collect_instructions_detailed(
             });
             continue;
         }
-        let matches: Vec<PathBuf> = if spec.contains('*') || spec.contains('?') {
-            glob::glob(&project_root.join(spec).to_string_lossy())
-                .map(|paths| paths.flatten().collect())
-                .unwrap_or_default()
-        } else {
-            let p = project_root.join(spec);
-            if p.exists() { vec![p] } else { Vec::new() }
-        };
+        let matches = resolve_instruction_matches(project_root, &cwd, spec);
         for m in matches {
             // Reject absolute/.. escapes: only files inside the project root load.
             let canon = m.canonicalize().unwrap_or_else(|_| m.clone());
@@ -550,5 +603,40 @@ mod tests {
         let b = collect_instructions_detailed(&repo, &paths, &Config::default());
         assert!(!b.text.contains("TOP SECRET"));
         assert!(b.warnings.iter().any(|w| w.contains("outside the project")));
+    }
+
+    #[test]
+    fn config_instructions_glob_matches_sorted_and_rejects_escapes() {
+        let (dir, repo, paths) = fixture();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::create_dir_all(repo.join("notes/nested")).unwrap();
+        std::fs::create_dir_all(repo.join(".hidden")).unwrap();
+        std::fs::write(repo.join("docs/b.md"), "doc b").unwrap();
+        std::fs::write(repo.join("docs/a.md"), "doc a").unwrap();
+        std::fs::write(repo.join("notes/nested/c.md"), "note c").unwrap();
+        std::fs::write(repo.join(".hidden/extra.md"), "hidden extra").unwrap();
+        let outside = dir.path().join("outside.md");
+        std::fs::write(&outside, "OUTSIDE SECRET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, repo.join("docs/escape.md")).unwrap();
+
+        let cfg = Config {
+            instructions: vec![
+                "docs/*.md".into(),
+                "notes/**/*.md".into(),
+                "./.hidden/*.md".into(),
+                "../outside.md".into(),
+                "../*.md".into(),
+                format!("{}/*.md", dir.path().display()),
+            ],
+            ..Config::default()
+        };
+        let b = collect_instructions_detailed(&repo, &paths, &cfg);
+        let pos_a = b.text.find("doc a").expect("docs/a.md");
+        let pos_b = b.text.find("doc b").expect("docs/b.md");
+        assert!(pos_a < pos_b, "sorted order expected: {}", b.text);
+        assert!(b.text.contains("note c"), "{}", b.text);
+        assert!(b.text.contains("hidden extra"), "{}", b.text);
+        assert!(!b.text.contains("OUTSIDE SECRET"), "{}", b.text);
     }
 }

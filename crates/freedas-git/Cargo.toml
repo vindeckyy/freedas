@@ -9,7 +9,7 @@ repository.workspace = true
 freedas-core = { path = "../freedas-core" }
 tokio.workspace = true
 tokio-util.workspace = true
-ignore = "0.4"
+ignore.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
