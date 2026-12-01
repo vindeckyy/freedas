@@ -1280,19 +1280,14 @@ impl Runner {
         // when none are configured so local dev keeps working.
 
         let plugins: Vec<freedas_plugin::ConfiguredPlugin> = if self.config.plugin.is_empty() {
-            freedas_plugin::discover(&project_root)
-                .into_iter()
-                .map(|info| freedas_plugin::ConfiguredPlugin {
-                    plugin: freedas_plugin::Plugin::from(info),
-                    options: serde_json::json!({}),
-                })
-                .collect()
+            freedas_plugin::discover_configured(&project_root, self.config.trust_project_code)
         } else {
-            freedas_plugin::discover_from_config(
+            freedas_plugin::discover_from_config_with_approval(
                 &self.config.plugin,
                 &self.paths.data_dir,
                 &project_root,
                 &self.paths.config_dir,
+                self.config.trust_project_code,
             )
         };
         let hook_reg = hooks::HookRegistry::load(
@@ -1323,6 +1318,9 @@ impl Runner {
             ));
         }
 
+        for plugin in &plugins {
+            let _ = plugin.initialize();
+        }
         for plugin in &plugins {
             let _ = plugin.plugin.hook(
                 "session.start",
@@ -1574,9 +1572,6 @@ impl Runner {
             has_skills,
         );
         // MCP bridge: connect configured servers and expose their tools.
-        for plugin in &plugins {
-            let _ = plugin.initialize();
-        }
         // MCP elicitation prompts reach the user through the run's approvers
         // (and the event sink); with nobody to answer, servers see no
         // elicitation capability.

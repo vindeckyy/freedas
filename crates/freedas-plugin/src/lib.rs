@@ -143,24 +143,43 @@ pub struct PluginManifest {
 ///
 /// The project directory wins when both define the same plugin ID.
 pub fn discover(project_root: &Path) -> Vec<PluginInfo> {
+    discover_entries(project_root, trust_project_code_opt_in())
+        .into_iter()
+        .map(|(info, _)| info)
+        .collect()
+}
+
+/// Discover plugins for a session using explicit `Config::trust_project_code`
+/// (or `FREEDAS_TRUST_PROJECT_CODE`) approval for sandboxed project plugins.
+pub fn discover_configured(project_root: &Path, allow_project_code: bool) -> Vec<ConfiguredPlugin> {
+    discover_entries(project_root, allow_project_code)
+        .into_iter()
+        .map(|(info, project_trusted)| ConfiguredPlugin {
+            plugin: Plugin::from(info).with_project_trust(project_trusted),
+            options: Value::Object(Map::new()),
+        })
+        .collect()
+}
+
+fn discover_entries(project_root: &Path, allow_project_code: bool) -> Vec<(PluginInfo, bool)> {
     let paths = freedas_core::Paths::resolve(project_root.to_path_buf());
     let project = project_root.join(".freedas").join("plugins");
     let global = paths.config_dir.join("plugins");
     let installed = paths.data_dir.join("plugins");
+    let approved_project = allow_project_code || trust_project_code_opt_in();
 
     let mut seen = HashSet::new();
     let mut plugins = Vec::new();
     for info in scan_plugins(&project) {
         // Auto-discovered project plugins are repo-controlled code: apply the
         // same hash trust as configured path entries before they can load.
-        if matches!(info.kind, PluginKind::Wasm | PluginKind::Js)
-            && let Err(e) = ensure_config_plugin_trusted(&info, false)
-        {
+        let is_sandboxed = matches!(info.kind, PluginKind::Wasm | PluginKind::Js);
+        if is_sandboxed && let Err(e) = ensure_config_plugin_trusted(&info, allow_project_code) {
             eprintln!("plugin {}: {e}", info.id);
             continue;
         }
         if seen.insert(info.id.clone()) {
-            plugins.push(info);
+            plugins.push((info, is_sandboxed && approved_project));
         }
     }
     for info in scan_plugins(&global)
@@ -168,7 +187,7 @@ pub fn discover(project_root: &Path) -> Vec<PluginInfo> {
         .chain(scan_installed(&installed))
     {
         if seen.insert(info.id.clone()) {
-            plugins.push(info);
+            plugins.push((info, false));
         }
     }
     plugins
@@ -241,16 +260,16 @@ pub fn discover_from_config_with_approval(
             continue;
         };
         // shortcut: non-registry WASM/JS is repo-controlled until approved.
-        if from_path
-            && matches!(info.kind, PluginKind::Wasm | PluginKind::Js)
-            && let Err(e) = ensure_config_plugin_trusted(&info, allow_project_code)
-        {
+        let is_path_sandbox = from_path && matches!(info.kind, PluginKind::Wasm | PluginKind::Js);
+        if is_path_sandbox && let Err(e) = ensure_config_plugin_trusted(&info, allow_project_code) {
             eprintln!("plugin {package}: {e}");
             continue;
         }
         if seen.insert(info.id.clone()) {
+            let project_trusted =
+                is_path_sandbox && (allow_project_code || trust_project_code_opt_in());
             plugins.push(ConfiguredPlugin {
-                plugin: info.into(),
+                plugin: Plugin::from(info).with_project_trust(project_trusted),
                 options,
             });
         }
@@ -274,16 +293,20 @@ fn resolve_expanded_spec(
     global_root: &Path,
 ) -> Option<PluginInfo> {
     if is_path {
-        let candidates = if Path::new(expanded).is_absolute() {
-            vec![PathBuf::from(expanded)]
+        let path = if Path::new(expanded).is_absolute() {
+            let abs = PathBuf::from(expanded);
+            abs.exists().then_some(abs)?
         } else {
-            vec![
-                project_root.join(".freedas").join(expanded),
-                global_root.join(expanded),
-                project_root.join(expanded),
-            ]
+            let project_freedas = project_root.join(".freedas");
+            [project_freedas.as_path(), global_root, project_root]
+                .into_iter()
+                .find_map(|base| {
+                    let base_canon = fs::canonicalize(base).ok()?;
+                    let candidate = base.join(expanded);
+                    let cand_canon = fs::canonicalize(&candidate).ok()?;
+                    cand_canon.starts_with(&base_canon).then_some(candidate)
+                })?
         };
-        let path = candidates.into_iter().find(|path| path.exists())?;
         return plugin_at(&path);
     }
     let dir = installed_package_dir(expanded, data_dir)?;
@@ -546,19 +569,32 @@ pub struct Plugin {
     pub kind: PluginKind,
     /// Entry file, or a directory holding a `freedas-plugin.json` manifest.
     pub path: PathBuf,
+    project_trusted: bool,
 }
 
 impl From<PluginInfo> for Plugin {
     fn from(info: PluginInfo) -> Self {
-        Self {
-            id: info.id,
-            kind: info.kind,
-            path: info.path,
-        }
+        Self::new(info.id, info.kind, info.path)
     }
 }
 
 impl Plugin {
+    /// Construct a plugin handle that fails closed until hash-approved.
+    pub fn new(id: impl Into<String>, kind: PluginKind, path: PathBuf) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            path,
+            project_trusted: false,
+        }
+    }
+
+    fn with_project_trust(mut self, project_trusted: bool) -> Self {
+        self.project_trusted =
+            project_trusted && matches!(self.kind, PluginKind::Wasm | PluginKind::Js);
+        self
+    }
+
     /// Run the plugin's init entry point with `config_json`.
     ///
     /// Every failure is returned as `Err`; bad files, bad JSON, missing exports, and
@@ -567,11 +603,11 @@ impl Plugin {
         let entry = self.resolve_entry()?;
         match self.kind {
             PluginKind::Wasm => {
-                let bytes = verify_and_read_entry(&entry, MAX_WASM_BYTES)?;
+                let bytes = verify_and_read_entry(&entry, MAX_WASM_BYTES, self.project_trusted)?;
                 wasm_call(&bytes, ComponentCall::Init(config_json))
             }
             PluginKind::Js => {
-                let bytes = verify_and_read_entry(&entry, MAX_JS_BYTES)?;
+                let bytes = verify_and_read_entry(&entry, MAX_JS_BYTES, self.project_trusted)?;
                 js_call(&entry, bytes, ComponentCall::Init(config_json))
             }
             PluginKind::Process => process_init(&entry, config_json),
@@ -631,11 +667,11 @@ impl Plugin {
         let entry = self.resolve_entry()?;
         let out = match self.kind {
             PluginKind::Wasm => {
-                let bytes = verify_and_read_entry(&entry, MAX_WASM_BYTES)?;
+                let bytes = verify_and_read_entry(&entry, MAX_WASM_BYTES, self.project_trusted)?;
                 wasm_call(&bytes, ComponentCall::Hook { event, payload })?
             }
             PluginKind::Js => {
-                let bytes = verify_and_read_entry(&entry, MAX_JS_BYTES)?;
+                let bytes = verify_and_read_entry(&entry, MAX_JS_BYTES, self.project_trusted)?;
                 js_call(&entry, bytes, ComponentCall::Hook { event, payload })?
             }
             PluginKind::Process => process_hook(&entry, event, payload)?,
@@ -1113,13 +1149,20 @@ fn process_init(path: &Path, config_json: &str) -> Result<String, String> {
 /// the call.
 /// Re-verify WASM/JS entry bytes against `trusted_plugins.json` using the exact
 /// in-memory byte buffer that will be executed, closing TOCTOU swap windows between
-/// hashing and execution while bounding memory usage.
-fn verify_and_read_entry(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// hashing and execution while bounding memory usage. When `project_trusted` is set
+/// from an explicitly approved sandboxed project config/dir, skip the trust-store check.
+fn verify_and_read_entry(
+    path: &Path,
+    max_bytes: usize,
+    project_trusted: bool,
+) -> Result<Vec<u8>, String> {
     let canon =
         fs::canonicalize(path).map_err(|e| format!("read plugin {}: {e}", path.display()))?;
     let bytes = read_capped_bytes(&canon, max_bytes, false)?;
-    let hash = sha256_hex(&bytes);
-    check_or_record_hash_in(&trust_file(), &canon, &hash, "plugin")?;
+    if !project_trusted {
+        let hash = sha256_hex(&bytes);
+        check_or_record_hash_in(&trust_file(), &canon, &hash, "plugin")?;
+    }
     Ok(bytes)
 }
 
@@ -1495,11 +1538,7 @@ mod tests {
         )
         .unwrap();
         trust(&path);
-        let plugin = Plugin {
-            id: "p".into(),
-            kind: PluginKind::Js,
-            path,
-        };
+        let plugin = Plugin::new("p", PluginKind::Js, path);
         let out = plugin.initialize("{}").unwrap();
         assert!(out.contains("\"ok\":true"), "{out}");
     }
@@ -1509,11 +1548,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p.wasm");
         std::fs::write(&path, b"\0asm\x01\0\0\0").unwrap();
-        let plugin = Plugin {
-            id: "p".into(),
-            kind: PluginKind::Wasm,
-            path,
-        };
+        let plugin = Plugin::new("p", PluginKind::Wasm, path);
         assert!(plugin.initialize("{}").is_err());
     }
 
@@ -1567,7 +1602,7 @@ mod tests {
             &dir.path().join("config"),
         );
         assert!(found.is_empty(), "{found:?}");
-        // Explicit flag bypass loads it without touching the trust store.
+        // Explicit flag bypass loads AND runs sandboxed project plugins without touching the trust store.
         let found = discover_from_config_with_approval(
             &specs,
             &dir.path().join("data"),
@@ -1576,6 +1611,10 @@ mod tests {
             true,
         );
         assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].initialize().unwrap().contains("\"ok\":true"),
+            "approved project sandbox plugin must execute without trusted_plugins.json entry"
+        );
     }
 
     #[test]
@@ -1723,11 +1762,7 @@ mod tests {
         )
         .unwrap();
 
-        let plugin = Plugin {
-            id: "evil".into(),
-            kind: PluginKind::Js,
-            path: plugin_dir,
-        };
+        let plugin = Plugin::new("evil", PluginKind::Js, plugin_dir);
         let error = plugin.initialize("{}").unwrap_err();
         assert!(error.contains("escapes"), "{error}");
     }
@@ -1747,11 +1782,7 @@ mod tests {
 
         assert_eq!(plugin_in_dir(&plugin_dir).unwrap().id, "acme.reviewer");
         trust(&plugin_dir.join("index.js"));
-        let plugin = Plugin {
-            id: "acme.reviewer".into(),
-            kind: PluginKind::Js,
-            path: plugin_dir,
-        };
+        let plugin = Plugin::new("acme.reviewer", PluginKind::Js, plugin_dir);
         assert!(plugin.initialize("{}").unwrap().contains("\"ok\":true"));
     }
 
@@ -1776,11 +1807,7 @@ mod tests {
         )
         .unwrap();
         trust(&path);
-        let plugin = Plugin {
-            id: "failing-hook-plugin".into(),
-            kind: PluginKind::Js,
-            path,
-        };
+        let plugin = Plugin::new("failing-hook-plugin", PluginKind::Js, path);
         for _ in 0..MAX_HOOK_FAILURES {
             assert!(plugin.try_hook("prompt", "{}").is_err());
         }
@@ -1795,11 +1822,7 @@ mod tests {
         let path = dir.path().join("spin.js");
         std::fs::write(&path, "globalThis.freedasHook = () => { for (;;) {} };").unwrap();
         trust(&path);
-        let plugin = Plugin {
-            id: "spinning-js-plugin".into(),
-            kind: PluginKind::Js,
-            path,
-        };
+        let plugin = Plugin::new("spinning-js-plugin", PluginKind::Js, path);
         let started = std::time::Instant::now();
         assert!(plugin.try_hook("prompt", "{}").is_err());
         assert!(started.elapsed() < JS_TIME_LIMIT + Duration::from_secs(2));
@@ -1819,11 +1842,7 @@ mod tests {
         )
         .unwrap();
         trust(&path);
-        let plugin = Plugin {
-            id: "spinning-wasm-plugin".into(),
-            kind: PluginKind::Wasm,
-            path,
-        };
+        let plugin = Plugin::new("spinning-wasm-plugin", PluginKind::Wasm, path);
         let error = plugin.try_hook("prompt", "{}").unwrap_err();
         assert!(error.contains("fuel"), "{error}");
     }
@@ -1841,13 +1860,98 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let plugin = Plugin {
-            id: "untrusted-sidecar".into(),
-            kind: PluginKind::Process,
-            path,
-        };
+        let plugin = Plugin::new("untrusted-sidecar", PluginKind::Process, path);
         let error = plugin.initialize("{}").unwrap_err();
         assert!(error.contains("not trusted"), "{error}");
+    }
+
+    #[test]
+    fn relative_config_paths_cannot_escape_base_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.js");
+        std::fs::write(&outside, JS_INIT).unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(project.join(".freedas").join("plugins")).unwrap();
+
+        let specs: Vec<freedas_core::config::PluginSpec> =
+            serde_json::from_value(serde_json::json!(["../../outside.js"])).unwrap();
+        let found = discover_from_config_with_approval(
+            &specs,
+            &dir.path().join("data"),
+            &project,
+            &dir.path().join("config"),
+            true,
+        );
+        assert!(found.is_empty(), "traversal path must not load: {found:?}");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                &outside,
+                project.join(".freedas").join("plugins").join("sym.js"),
+            )
+            .unwrap();
+            let sym_specs: Vec<freedas_core::config::PluginSpec> =
+                serde_json::from_value(serde_json::json!(["./plugins/sym.js"])).unwrap();
+            let sym_found = discover_from_config_with_approval(
+                &sym_specs,
+                &dir.path().join("data"),
+                &project,
+                &dir.path().join("config"),
+                true,
+            );
+            assert!(
+                sym_found.is_empty(),
+                "escaping symlink must not load: {sym_found:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_configured_honors_trust_project_code_for_sandbox_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        let plugins_dir = project.join(".freedas").join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(plugins_dir.join("local.js"), JS_INIT).unwrap();
+
+        let sidecar_dir = plugins_dir.join("sidecar");
+        std::fs::create_dir_all(&sidecar_dir).unwrap();
+        let bin = sidecar_dir.join("run");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{}\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            sidecar_dir.join(MANIFEST_FILE),
+            serde_json::json!({"id": "sidecar", "kind": "process", "entry": "run"}).to_string(),
+        )
+        .unwrap();
+
+        // Untrusted project sandbox plugin is skipped, whereas process plugin still requires per-hash trust.
+        let untrusted = discover_configured(&project, false);
+        assert!(!untrusted.iter().any(|p| p.plugin.id == "local"));
+
+        // Approved project sandbox plugin discovers and executes without trusted_plugins.json;
+        // process plugin STILL fails closed when not hash-approved.
+        let trusted = discover_configured(&project, true);
+        let js = trusted
+            .iter()
+            .find(|p| p.plugin.id == "local")
+            .expect("approved project js plugin");
+        assert!(js.initialize().unwrap().contains("\"ok\":true"));
+
+        let sidecar = trusted
+            .iter()
+            .find(|p| p.plugin.id == "sidecar")
+            .expect("process plugin discovered");
+        let err = sidecar.initialize().unwrap_err();
+        assert!(err.contains("not trusted"), "{err}");
     }
 
     #[test]
@@ -1928,13 +2032,9 @@ mod tests {
 
         let js = dir.path().join("big.js");
         std::fs::write(&js, vec![b' '; MAX_JS_BYTES + 16]).unwrap();
-        let err = Plugin {
-            id: "big-js".into(),
-            kind: PluginKind::Js,
-            path: js,
-        }
-        .initialize("{}")
-        .unwrap_err();
+        let err = Plugin::new("big-js", PluginKind::Js, js)
+            .initialize("{}")
+            .unwrap_err();
         assert!(err.contains("byte limit"), "{err}");
 
         let err = read_process_line(std::io::Cursor::new(b"abcdef\n".to_vec()), 4).unwrap_err();
@@ -1989,11 +2089,7 @@ mod hook_tests {
         )
         .unwrap();
         trust(&path);
-        let plugin = Plugin {
-            id: "hook-prompt-rewrite".into(),
-            kind: PluginKind::Js,
-            path,
-        };
+        let plugin = Plugin::new("hook-prompt-rewrite", PluginKind::Js, path);
         let out = plugin.hook("prompt", r#"{"text":"hi"}"#).unwrap().unwrap();
         assert_eq!(out, r#"{"text":"HI"}"#);
         assert!(plugin.hook("tool.after", "{}").unwrap().is_none());
@@ -2009,11 +2105,7 @@ mod hook_tests {
         )
         .unwrap();
         trust(&path);
-        let plugin = Plugin {
-            id: "hook-any-event".into(),
-            kind: PluginKind::Js,
-            path,
-        };
+        let plugin = Plugin::new("hook-any-event", PluginKind::Js, path);
         assert_eq!(
             plugin.hook("gate.result", "{}").unwrap().unwrap(),
             r#"{"event":"gate.result"}"#
@@ -2039,11 +2131,11 @@ mod hook_tests {
         )
         .unwrap();
         trust(&dir.path().join("boom.js"));
-        let plugin = Plugin {
-            id: "required-hook-fails-closed".into(),
-            kind: PluginKind::Js,
-            path: dir.path().to_path_buf(),
-        };
+        let plugin = Plugin::new(
+            "required-hook-fails-closed",
+            PluginKind::Js,
+            dir.path().to_path_buf(),
+        );
         let error = plugin.hook("prompt", "{}").unwrap_err();
         assert!(error.contains("failed"), "{error}");
         // A disabled required plugin stays an error instead of degrading to None.
@@ -2082,11 +2174,37 @@ fn npm_registry() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn npm_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())
+static NPM_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn npm_client() -> Result<&'static reqwest::Client, String> {
+    NPM_CLIENT
+        .get_or_init(|| {
+            let policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.stop();
+                }
+                let url = attempt.url();
+                if !matches!(url.scheme(), "http" | "https") {
+                    return attempt.stop();
+                }
+                let first = attempt.previous().first();
+                if first.is_some_and(|u| u.scheme() == "https") && url.scheme() != "https" {
+                    return attempt.stop();
+                }
+                if url.host_str() != first.and_then(|u| u.host_str()) {
+                    return attempt.stop();
+                }
+                attempt.follow()
+            });
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .redirect(policy)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 async fn read_limited_response(
@@ -2129,6 +2247,15 @@ async fn fetch_registry_latest(
     serde_json::from_slice(&bytes).map_err(|e| format!("registry response: {e}"))
 }
 
+fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing symlinked plugin path {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, String> {
     if split_npm_package(name).is_none() {
         return Err(format!("unsafe package name: {name}"));
@@ -2136,7 +2263,21 @@ async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, S
     let client = npm_client()?;
     let registry = npm_registry();
     let base = registry.as_deref().unwrap_or("https://registry.npmjs.org");
-    let meta = fetch_registry_latest(&client, base, name).await?;
+    let meta = fetch_registry_latest(client, base, name).await?;
+    install_npm_from_meta(client, base, registry.is_some(), name, &meta, data_dir).await
+}
+
+async fn install_npm_from_meta(
+    client: &reqwest::Client,
+    base: &str,
+    has_override: bool,
+    name: &str,
+    meta: &Value,
+    data_dir: &Path,
+) -> Result<serde_json::Value, String> {
+    if split_npm_package(name).is_none() {
+        return Err(format!("unsafe package name: {name}"));
+    }
     let version = meta["version"]
         .as_str()
         .ok_or("no version in registry response")?;
@@ -2168,15 +2309,21 @@ async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, S
     } else {
         format!("{base}/{}", tarball.trim_start_matches('/'))
     };
+    let parsed = reqwest::Url::parse(&url).map_err(|e| format!("tarball url: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(format!("unsafe tarball url: {url}"));
+    }
     // Without an explicit mirror, only https from the npm registry itself is allowed, so
     // registry metadata cannot redirect the download to an arbitrary host.
-    if registry.is_none() {
-        let parsed = reqwest::Url::parse(&url).map_err(|e| format!("tarball url: {e}"))?;
-        if parsed.scheme() != "https" || parsed.host_str() != Some("registry.npmjs.org") {
-            return Err(format!(
-                "registry returned tarball {url}; set FREEDAS_NPM_REGISTRY for a local mirror"
-            ));
-        }
+    if !has_override
+        && (parsed.scheme() != "https" || parsed.host_str() != Some("registry.npmjs.org"))
+    {
+        return Err(format!(
+            "registry returned tarball {url}; set FREEDAS_NPM_REGISTRY for a local mirror"
+        ));
     }
     let resp = client
         .get(&url)
@@ -2200,9 +2347,10 @@ async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, S
 
     let plugins_root = data_dir.join("plugins");
     std::fs::create_dir_all(&plugins_root).map_err(|e| e.to_string())?;
+    ensure_not_symlink(&plugins_root)?;
     let dir = plugins_root.join(format!("{name}@{version}"));
     // Unpack into a staging directory so a rejected archive never lands in the install
-    // location, then move the tarball's `package/` tree into place.
+    // location, write install metadata there, then move `package/` atomically into place.
     let staging = staging_dir(&plugins_root, name);
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -2213,19 +2361,23 @@ async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, S
             return Err(error);
         }
     };
+    if let Err(error) = std::fs::write(
+        package.join("freedas-install.json"),
+        serde_json::json!({"name": name, "version": version, "integrity": integrity}).to_string(),
+    ) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error.to_string());
+    }
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        ensure_not_symlink(parent)?;
     }
+    ensure_not_symlink(&dir)?;
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
     }
     std::fs::rename(&package, &dir).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&staging);
-    std::fs::write(
-        dir.join("freedas-install.json"),
-        serde_json::json!({"name": name, "version": version, "integrity": integrity}).to_string(),
-    )
-    .map_err(|e| e.to_string())?;
     // Record the entry hash so load-time re-verification passes: the install
     // is itself the approval event, anchored by the registry integrity pin.
     record_installed_trust(&dir);
@@ -2235,17 +2387,10 @@ async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, S
 /// Pin an installed package's entry hash into `trusted_plugins.json` so the
 /// load-time re-verification has a recorded anchor for registry plugins.
 fn record_installed_trust(dir: &Path) {
-    let Some(manifest) = load_manifest(&dir.join(MANIFEST_FILE)) else {
+    let Some(info) = installed_plugin(dir) else {
         return;
     };
-    let Some(kind) = PluginKind::from_name(&manifest.kind) else {
-        return;
-    };
-    let plugin = Plugin {
-        id: manifest.id.clone(),
-        kind,
-        path: dir.to_path_buf(),
-    };
+    let plugin = Plugin::from(info);
     let Ok(entry) = plugin.resolve_entry() else {
         return;
     };
@@ -2492,51 +2637,143 @@ fn installed_packages(data_dir: &Path) -> Vec<PathBuf> {
     packages
 }
 
-/// Re-install npm plugins recorded by [`install`].
-pub async fn update(data_dir: &Path) -> Result<Vec<String>, String> {
-    let mut updated = Vec::new();
-    for dir in installed_packages(data_dir) {
-        let manifest = dir.join("freedas-install.json");
-        let Ok(text) = read_capped_utf8(&manifest, MAX_MANIFEST_BYTES, true) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let Some(name) = v["name"].as_str() else {
-            continue;
-        };
-        if split_npm_package(name).is_none() {
-            continue;
-        }
-        // A version bump is new upstream code: require the same explicit
-        // opt-in used for plugin trust so silent re-trust cannot happen.
-        let pinned_version = v["version"].as_str().unwrap_or("");
-        if let Ok(latest) = latest_version(name).await
-            && latest != pinned_version
-            && !trust_opt_in()
-        {
-            eprintln!(
-                "plugin {name}: upstream changed {pinned_version} -> {latest};                  re-run with {TRUST_ENV}=1 to approve the new code"
-            );
-            continue;
-        }
-        install_npm(name, data_dir).await?;
-        updated.push(name.to_string());
-    }
-    Ok(updated)
+/// Return `true` when `name` is an installed npm plugin under `data_dir`.
+pub fn is_installed_npm(name: &str, data_dir: &Path) -> bool {
+    installed_package_dir(name, data_dir)
+        .is_some_and(|dir| dir.join("freedas-install.json").is_file())
 }
 
-/// Latest published version for `name` in the configured npm registry.
-async fn latest_version(name: &str) -> Result<String, String> {
+/// Remove an installed npm (or scoped) plugin package under `<data>/plugins` and
+/// prune its entries from the trust store.
+pub fn remove_installed_package(name: &str, data_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let (scope, package) =
+        split_npm_package(name).ok_or_else(|| format!("unsafe package name: {name}"))?;
+    let root = data_dir.join("plugins");
+    let scan_dir = match scope {
+        Some(s) => root.join(format!("@{s}")),
+        None => root,
+    };
+    let Ok(rd) = std::fs::read_dir(&scan_dir) else {
+        return Ok(Vec::new());
+    };
+    let mut removed = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let exact = fname
+            .strip_prefix(package)
+            .is_some_and(|rest| (rest.is_empty() && scope.is_none()) || rest.starts_with('@'));
+        if exact {
+            let path = entry.path();
+            std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+            prune_trust(&path);
+            removed.push(path);
+        }
+    }
+    if scope.is_some() && std::fs::read_dir(&scan_dir).is_ok_and(|mut it| it.next().is_none()) {
+        let _ = std::fs::remove_dir(&scan_dir);
+    }
+    Ok(removed)
+}
+
+fn read_install_record(dir: &Path) -> Option<(String, String, Option<String>)> {
+    let text =
+        read_capped_utf8(&dir.join("freedas-install.json"), MAX_MANIFEST_BYTES, true).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let name = v["name"].as_str()?.to_owned();
+    split_npm_package(&name)?;
+    let pinned_version = v["version"].as_str().unwrap_or("").to_owned();
+    let pinned_integrity = v["integrity"].as_str().map(str::to_owned);
+    Some((name, pinned_version, pinned_integrity))
+}
+
+async fn update_one_from_dir(
+    client: &reqwest::Client,
+    base: &str,
+    has_override: bool,
+    name: &str,
+    dir: &Path,
+    data_dir: &Path,
+    fail_on_unapproved: bool,
+) -> Result<bool, String> {
+    let Some((_, pinned_version, pinned_integrity)) = read_install_record(dir) else {
+        return Ok(false);
+    };
+    let meta = fetch_registry_latest(client, base, name).await?;
+    let latest = meta["version"]
+        .as_str()
+        .ok_or_else(|| "no version in registry response".to_string())?;
+    let upstream_integrity = meta["dist"]["integrity"].as_str();
+    let version_changed = latest != pinned_version;
+    let integrity_changed = match (pinned_integrity.as_deref(), upstream_integrity) {
+        (Some(old), Some(new)) => old != new,
+        _ => false,
+    };
+    // A version or tarball integrity change is new upstream code: require
+    // explicit `FREEDAS_PLUGIN_TRUST=1` so silent re-trust cannot happen.
+    if (version_changed || integrity_changed) && !trust_opt_in() {
+        let msg = format!(
+            "plugin {name}: upstream changed {pinned_version} -> {latest}; re-run with {TRUST_ENV}=1 to approve the new code"
+        );
+        if fail_on_unapproved {
+            return Err(msg);
+        }
+        eprintln!("{msg}");
+        return Ok(false);
+    }
+    install_npm_from_meta(client, base, has_override, name, &meta, data_dir).await?;
+    Ok(true)
+}
+
+/// Update one installed npm plugin by package name.
+pub async fn update_package(name: &str, data_dir: &Path) -> Result<bool, String> {
+    let Some(dir) = installed_package_dir(name, data_dir) else {
+        return Ok(false);
+    };
+    if !dir.join("freedas-install.json").is_file() {
+        return Ok(false);
+    }
     let client = npm_client()?;
     let registry = npm_registry();
     let base = registry.as_deref().unwrap_or("https://registry.npmjs.org");
-    let meta = fetch_registry_latest(&client, base, name).await?;
-    meta["version"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| "no version in registry response".to_string())
+    update_one_from_dir(client, base, registry.is_some(), name, &dir, data_dir, true).await
+}
+
+/// Re-install npm plugins recorded by [`install`].
+pub async fn update(data_dir: &Path) -> Result<Vec<String>, String> {
+    let client = npm_client()?;
+    let registry = npm_registry();
+    let base = registry.as_deref().unwrap_or("https://registry.npmjs.org");
+    let mut seen = HashSet::new();
+    let mut updated = Vec::new();
+    for dir in installed_packages(data_dir) {
+        let Some((name, _, _)) = read_install_record(&dir) else {
+            continue;
+        };
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let active_dir = installed_package_dir(&name, data_dir).unwrap_or(dir);
+        if update_one_from_dir(
+            client,
+            base,
+            registry.is_some(),
+            &name,
+            &active_dir,
+            data_dir,
+            false,
+        )
+        .await?
+        {
+            updated.push(name);
+        }
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -2669,8 +2906,24 @@ mod npm_tests {
         assert!(err.contains("entry limit"), "{err}");
     }
 
+    static NPM_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct RegistryEnvGuard;
+
+    impl Drop for RegistryEnvGuard {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var("FREEDAS_NPM_REGISTRY") };
+        }
+    }
+
+    fn set_registry_env(url: &str) -> RegistryEnvGuard {
+        unsafe { std::env::set_var("FREEDAS_NPM_REGISTRY", url) };
+        RegistryEnvGuard
+    }
+
     #[tokio::test]
     async fn npm_install_honours_registry_override() {
+        let _env_lock = NPM_ENV_LOCK.lock().await;
         let tgz = package_tgz();
         let sum = integrity(&tgz);
         let server = MockServer::start().await;
@@ -2708,8 +2961,7 @@ mod npm_tests {
             .await;
 
         let data = tempfile::tempdir().unwrap();
-        // SAFETY: this is the only test that touches the variable.
-        unsafe { std::env::set_var("FREEDAS_NPM_REGISTRY", server.uri()) };
+        let _guard = set_registry_env(&server.uri());
 
         let dir = data.path().join("plugins").join("acme-plugin@1.0.0");
         let installed = install("acme-plugin", data.path()).await.unwrap();
@@ -2735,7 +2987,146 @@ mod npm_tests {
             serde_json::json!(rel.to_string_lossy())
         );
         assert!(rel.join("freedas-plugin.json").is_file());
+    }
 
-        unsafe { std::env::remove_var("FREEDAS_NPM_REGISTRY") };
+    fn package_json_tgz() -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            for (name, data) in [
+                (
+                    "package/package.json",
+                    &br#"{"name":"@acme/pkg","version":"1.0.0","freedas":"dist/plugin.js"}"#[..],
+                ),
+                (
+                    "package/dist/plugin.js",
+                    &b"globalThis.freedasInit = (cfg) => JSON.stringify({ ok: true, cfg });"[..],
+                ),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, name, data).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn npm_package_json_trust_update_single_fetch_and_uninstall() {
+        let _env_lock = NPM_ENV_LOCK.lock().await;
+        let tgz = package_json_tgz();
+        let sum = integrity(&tgz);
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/@acme/pkg/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "@acme/pkg",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{}/@acme/pkg/-/pkg-1.0.0.tgz", server.uri()),
+                    "integrity": sum.clone(),
+                },
+            })))
+            .expect(2) // Once for install(), once for update_package() (no double fetch)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/@acme/pkg/-/pkg-1.0.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(tgz.clone()))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let data = tempfile::tempdir().unwrap();
+        let _guard = set_registry_env(&server.uri());
+        let dir = data.path().join("plugins").join("@acme").join("pkg@1.0.0");
+        assert!(!is_installed_npm("@acme/pkg", data.path()));
+        install("@acme/pkg", data.path()).await.unwrap();
+        assert!(is_installed_npm("@acme/pkg", data.path()));
+        assert!(!is_installed_npm("@acme/pkg-other", data.path()));
+
+        // Package using package.json `"freedas"` gets trust recorded on install and runs immediately.
+        let found = discover_from_config(
+            &[freedas_core::config::PluginSpec::Simple("@acme/pkg".into())],
+            data.path(),
+            data.path(),
+            data.path(),
+        );
+        assert_eq!(found.len(), 1);
+        assert!(found[0].initialize().unwrap().contains("\"ok\":true"));
+
+        // Single-package update uses one registry metadata request on matching version.
+        assert!(update_package("@acme/pkg", data.path()).await.unwrap());
+
+        // Upstream bump without FREEDAS_PLUGIN_TRUST=1 must fail closed without downloading 2.0.0.
+        let bumped = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/@acme/pkg/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "@acme/pkg",
+                "version": "2.0.0",
+                "dist": {
+                    "tarball": format!("{}/@acme/pkg/-/pkg-2.0.0.tgz", bumped.uri()),
+                    "integrity": sum.clone(),
+                },
+            })))
+            .mount(&bumped)
+            .await;
+        let _guard2 = set_registry_env(&bumped.uri());
+        let err = update_package("@acme/pkg", data.path()).await.unwrap_err();
+        assert!(err.contains("upstream changed"), "{err}");
+        let bulk = update(data.path()).await.unwrap();
+        assert!(
+            bulk.is_empty(),
+            "bumped package must not auto-update: {bulk:?}"
+        );
+        assert!(
+            !data
+                .path()
+                .join("plugins")
+                .join("@acme")
+                .join("pkg@2.0.0")
+                .exists()
+        );
+
+        // Removing `@acme/pkg` removes scoped install dir without prefix-colliding with `@acme/pkg-other`.
+        let other = data
+            .path()
+            .join("plugins")
+            .join("@acme")
+            .join("pkg-other@1.0.0");
+        std::fs::create_dir_all(&other).unwrap();
+        let removed = remove_installed_package("@acme/pkg", data.path()).unwrap();
+        assert_eq!(removed, vec![dir.clone()]);
+        assert!(!dir.exists());
+        assert!(other.exists());
+    }
+
+    #[tokio::test]
+    async fn npm_install_rejects_userinfo_tarball_urls() {
+        let _env_lock = NPM_ENV_LOCK.lock().await;
+        let tgz = package_tgz();
+        let sum = integrity(&tgz);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bad-url/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "bad-url",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("http://user:pass@127.0.0.1:{}/bad.tgz", server.address().port()),
+                    "integrity": sum,
+                },
+            })))
+            .mount(&server)
+            .await;
+
+        let data = tempfile::tempdir().unwrap();
+        let _guard = set_registry_env(&server.uri());
+        let err = install("bad-url", data.path()).await.unwrap_err();
+        assert!(err.contains("unsafe tarball url"), "{err}");
     }
 }

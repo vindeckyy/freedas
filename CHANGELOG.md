@@ -138,7 +138,14 @@
   response cap, cleared env allowlist, Unix process groups), single-read
   hash-to-execution verification eliminating entry TOCTOU, symlink skipping,
   npm segment validation, bounded tarball (`32 MiB`) and unpack (`64 MiB` /
-  `4,096` entries), and component-safe trust pruning.
+  `4,096` entries), component-safe trust pruning, end-to-end
+  `trust_project_code` plumbing for sandboxed JS/WASM plugins (keeping
+  `Process` sidecars fail-closed), canonical root containment for relative
+  config plugin paths, shared npm HTTP client (`10s` connect / `30s` timeout,
+  same-host redirects without HTTPS downgrade, userinfo rejection, atomic
+  `freedas-install.json` staging, and trust pinning for `package.json` `freedas`
+  entries), single-fetch npm updates with version/integrity trust gates, and
+  scoped `@scope/pkg` CLI `plugin remove` and `plugin update` handling.
 
 ### Local server, ACP, and relay
 

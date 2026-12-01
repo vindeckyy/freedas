@@ -2310,19 +2310,14 @@ pub async fn run(
                 println!("installed plugin {m}");
             } else if let Some(r) = &remove {
                 // Specs are stored as installed paths like
-                // `<data>/plugins/<name>@<ver>` or `[<path>, {opts}]`; match the
-                // name either way so `plugin remove <name>` works.
+                // `<data>/plugins/<name>@<ver>`, `<data>/plugins/@scope/<name>@<ver>`,
+                // or `[<path>, {opts}]`; match both unscoped and scoped forms cleanly.
                 let matches = |v: &serde_json::Value| {
                     let spec = v
                         .as_str()
                         .or_else(|| v.get("package").and_then(|p| p.as_str()));
                     let Some(spec) = spec else { return false };
-                    spec == r
-                        || spec == format!("{r}.ts")
-                        || spec
-                            .rsplit('/')
-                            .next()
-                            .is_some_and(|base| base == *r || base.starts_with(&format!("{r}@")))
+                    config_plugin_spec_matches(spec, r)
                 };
                 let mut found = false;
                 for path in [
@@ -2343,19 +2338,12 @@ pub async fn run(
                         std::fs::write(&path, serde_json::to_string_pretty(&root)?)?;
                     }
                 }
-                // Delete the installed package dir if it lives under the
-                // managed plugins dir.
-                let dir = p.data_dir.join("plugins");
-                if let Ok(rd) = std::fs::read_dir(&dir) {
-                    for e in rd.flatten() {
-                        let base = e.file_name().to_string_lossy().to_string();
-                        if base == *r || base.starts_with(&format!("{r}@")) {
-                            let path = e.path();
-                            let _ = std::fs::remove_dir_all(&path);
-                            freedas_plugin::prune_trust(&path);
-                            found = true;
-                        }
-                    }
+                // Delete the installed package dir(s) under the managed plugins dir
+                // (including `@scope/<name>@<ver>`) and prune trust entries.
+                if let Ok(removed_dirs) = freedas_plugin::remove_installed_package(r, &p.data_dir)
+                    && !removed_dirs.is_empty()
+                {
+                    found = true;
                 }
                 if found {
                     println!("removed plugin {r}");
@@ -2364,18 +2352,8 @@ pub async fn run(
                 }
             } else if let Some(update_name) = update {
                 if let Some(only) = &update_name {
-                    // Update just this npm package when it has a manifest.
-                    let installed = std::fs::read_dir(p.data_dir.join("plugins"))
-                        .ok()
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .any(|e| {
-                            e.file_name().to_string_lossy().starts_with(only.as_str())
-                                && e.path().join("freedas-install.json").exists()
-                        });
-                    if installed {
-                        freedas_plugin::install(only, &p.data_dir).await?;
+                    if freedas_plugin::is_installed_npm(only, &p.data_dir) {
+                        freedas_plugin::update_package(only, &p.data_dir).await?;
                         println!("updated {only}");
                     } else {
                         println!("plugin {only} is not an installed npm plugin");
@@ -6469,6 +6447,32 @@ model or vendor is not a reason to prefer a model.
 - If a run fails, retry it or narrow the task. Do not add a model flag.
 ";
 
+/// Match a configured plugin entry (path, npm name, or scoped path like
+/// `<data>/plugins/@acme/reviewer@1.0.0`) against `freedas plugin remove <name>`
+/// without matching a different scope or prefix-similar package name.
+fn config_plugin_spec_matches(spec: &str, target: &str) -> bool {
+    if spec == target || spec == format!("{target}.ts") {
+        return true;
+    }
+    if target.starts_with('@') {
+        return spec.ends_with(&format!("/{target}"))
+            || spec
+                .strip_prefix(target)
+                .is_some_and(|rest| rest.starts_with('@') && !rest[1..].contains('/'))
+            || spec
+                .rsplit_once(&format!("/{target}@"))
+                .is_some_and(|(_, ver)| !ver.contains('/'));
+    }
+    let mut parts = spec.rsplit('/');
+    let Some(base) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some_and(|parent| parent.starts_with('@')) {
+        return false;
+    }
+    base == target || base == format!("{target}.ts") || base.starts_with(&format!("{target}@"))
+}
+
 /// Strip control characters so an untrusted string cannot forge output lines.
 fn flat(text: &str) -> String {
     text.chars()
@@ -9147,5 +9151,30 @@ mod tests {
         let merged_rev =
             resolve_review_cli_args(&cli_rev, None, None, false, false, false).unwrap();
         assert_eq!(merged_rev.model.as_deref(), Some("freedas/auto-cheap"));
+    }
+
+    #[test]
+    fn config_plugin_spec_matches_scoped_and_unscoped_without_collisions() {
+        assert!(config_plugin_spec_matches(
+            "/data/plugins/@acme/reviewer@1.2.0",
+            "@acme/reviewer"
+        ));
+        assert!(config_plugin_spec_matches(
+            "@acme/reviewer",
+            "@acme/reviewer"
+        ));
+        assert!(!config_plugin_spec_matches(
+            "/data/plugins/@acme/reviewer@1.2.0",
+            "reviewer"
+        ));
+        assert!(!config_plugin_spec_matches(
+            "/data/plugins/reviewer-extra@1.2.0",
+            "reviewer"
+        ));
+        assert!(config_plugin_spec_matches(
+            "/data/plugins/reviewer@1.2.0",
+            "reviewer"
+        ));
+        assert!(config_plugin_spec_matches("./plugins/local.ts", "local"));
     }
 }
