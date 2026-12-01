@@ -256,10 +256,6 @@ pub(crate) fn allowed_values(path: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn eq_any_ascii_ci(s: &str, candidates: &[&str]) -> bool {
-    candidates.iter().any(|c| s.eq_ignore_ascii_case(c))
-}
-
 /// Step to the next (or previous) value in [`allowed_values`] for `path`.
 pub(crate) fn cycle_allowed_value(path: &str, current: &str, back: bool) -> Option<&'static str> {
     let vals = allowed_values(path)?;
@@ -283,9 +279,9 @@ pub(crate) fn parse_edit_value(row: &Row, raw: &str) -> Result<Value, String> {
     match row.kind {
         Kind::ReadOnly => Err("read-only setting; edit freedas.jsonc directly".to_string()),
         Kind::Bool => {
-            if eq_any_ascii_ci(text, &["on", "true", "1", "yes"]) {
+            if crate::eq_any_ascii_ci(text, &["on", "true", "1", "yes"]) {
                 Ok(json!(true))
-            } else if eq_any_ascii_ci(text, &["off", "false", "0", "no"]) {
+            } else if crate::eq_any_ascii_ci(text, &["off", "false", "0", "no"]) {
                 Ok(json!(false))
             } else {
                 Err(format!("expected on/off or true/false, got `{text}`"))
@@ -336,9 +332,9 @@ pub(crate) fn parse_edit_value(row: &Row, raw: &str) -> Result<Value, String> {
             "sandbox.mode" => {
                 if text.eq_ignore_ascii_case("auto") {
                     Ok(json!("auto"))
-                } else if eq_any_ascii_ci(text, &["on", "true", "enabled"]) {
+                } else if crate::eq_any_ascii_ci(text, &["on", "true", "enabled"]) {
                     Ok(json!("on"))
-                } else if eq_any_ascii_ci(text, &["off", "false", "disabled"]) {
+                } else if crate::eq_any_ascii_ci(text, &["off", "false", "disabled"]) {
                     Ok(json!("off"))
                 } else {
                     Err(format!(

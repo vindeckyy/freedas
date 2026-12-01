@@ -59,10 +59,19 @@ impl CollaborationMode {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" | "build" | "code" | "normal" => Some(Self::Default),
-            "plan" | "planning" | "read-only" | "readonly" => Some(Self::Plan),
-            _ => None,
+        let trimmed = raw.trim();
+        if ["default", "build", "code", "normal"]
+            .iter()
+            .any(|v| trimmed.eq_ignore_ascii_case(v))
+        {
+            Some(Self::Default)
+        } else if ["plan", "planning", "read-only", "readonly"]
+            .iter()
+            .any(|v| trimmed.eq_ignore_ascii_case(v))
+        {
+            Some(Self::Plan)
+        } else {
+            None
         }
     }
 
@@ -719,11 +728,21 @@ fn coerce_schema_scalar(
 ) -> serde_json::Value {
     let trimmed = raw.trim();
     match schema_property_type(requested_schema, key) {
-        Some("boolean") => match trimmed.to_ascii_lowercase().as_str() {
-            "true" | "yes" | "1" => serde_json::json!(true),
-            "false" | "no" | "0" => serde_json::json!(false),
-            _ => serde_json::Value::String(raw.to_string()),
-        },
+        Some("boolean") => {
+            if ["true", "yes", "1"]
+                .iter()
+                .any(|v| trimmed.eq_ignore_ascii_case(v))
+            {
+                serde_json::json!(true)
+            } else if ["false", "no", "0"]
+                .iter()
+                .any(|v| trimmed.eq_ignore_ascii_case(v))
+            {
+                serde_json::json!(false)
+            } else {
+                serde_json::Value::String(raw.to_string())
+            }
+        }
         Some("integer") => trimmed
             .parse::<i64>()
             .map(serde_json::Value::from)
