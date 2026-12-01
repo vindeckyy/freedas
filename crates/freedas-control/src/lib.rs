@@ -708,14 +708,10 @@ async fn register(State(state): State<AppState>, Json(body): Json<LoginBody>) ->
     let user_id = new_id("usr");
     let workspace_id = new_id("ws");
     let token = random_hex(32);
-    let salt = {
-        use argon2::password_hash::{SaltString, rand_core::OsRng};
-        SaltString::generate(&mut OsRng)
-    };
     let hash = {
         use argon2::PasswordHasher;
         Argon2::default()
-            .hash_password(body.password_hash.as_bytes(), &salt)
+            .hash_password(body.password_hash.as_bytes())
             .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
             .to_string()
     };
@@ -1478,10 +1474,8 @@ fn verify_password(password: &str, phc: &str) -> bool {
 fn dummy_verify(password: &str) {
     static DUMMY_PHC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         use argon2::PasswordHasher;
-        use argon2::password_hash::{SaltString, rand_core::OsRng};
-        let salt = SaltString::generate(&mut OsRng);
         Argon2::default()
-            .hash_password(b"freedas-dummy-password", &salt)
+            .hash_password(b"freedas-dummy-password")
             .expect("dummy hash")
             .to_string()
     });
@@ -1559,10 +1553,8 @@ mod tests {
     #[test]
     fn password_verification_matches_argon2_phc() {
         use argon2::PasswordHasher;
-        use argon2::password_hash::{SaltString, rand_core::OsRng};
-        let salt = SaltString::generate(&mut OsRng);
         let phc = Argon2::default()
-            .hash_password(b"hunter2", &salt)
+            .hash_password(b"hunter2")
             .expect("hash")
             .to_string();
         assert!(verify_password("hunter2", &phc));
@@ -1585,10 +1577,8 @@ mod tests {
         migrate(&pool, crate::MIGRATIONS).await.expect("schema");
         // Seed owner + workspace, log in, and read the wallet back.
         use argon2::PasswordHasher;
-        use argon2::password_hash::{SaltString, rand_core::OsRng};
-        let salt = SaltString::generate(&mut OsRng);
         let phc = Argon2::default()
-            .hash_password(b"hunter2", &salt)
+            .hash_password(b"hunter2")
             .expect("hash")
             .to_string();
         let now = now_ms();
@@ -6223,10 +6213,8 @@ mod api_tests {
         let _ = migrate(&pool, SCHEMA).await;
 
         use argon2::PasswordHasher;
-        use argon2::password_hash::{SaltString, rand_core::OsRng};
-        let salt = SaltString::generate(&mut OsRng);
         let phc = Argon2::default()
-            .hash_password(b"hunter2hunter2", &salt)
+            .hash_password(b"hunter2hunter2")
             .expect("hash")
             .to_string();
         let now = now_ms();
