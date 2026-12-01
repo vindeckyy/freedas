@@ -23,6 +23,7 @@ mod shortcuts;
 mod style;
 mod view;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -2020,7 +2021,8 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
             "sandbox",
             "inspect or change sandbox policy (read-only, workspace-write, full-access)",
         ),
-        ("variants", "switch the model variant"),
+        ("variants", "switch the model variant (alias: variant)"),
+        ("variant", "alias for /variants"),
         ("mcp", "toggle MCP servers (alias: mcps)"),
         ("mcps", "alias for /mcp"),
         ("login", "sign in to a provider"),
@@ -3089,15 +3091,6 @@ fn open_review_picker(kind: popup::Kind, root: &std::path::Path) -> popup::Picke
         }
         _ => unreachable!("non-review picker kind"),
     }
-}
-
-fn configured_catalog_for_tui(
-    auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
-    paths: &Paths,
-    cfg: &Config,
-    active_model: Option<&str>,
-) -> Vec<freedas_catalog::ModelInfo> {
-    configured_catalog_for_tui_with_extras(auth_snapshot, paths, cfg, active_model, &[])
 }
 
 fn merged_custom_history_models(cfg: &Config, db: &Db, seen: &[String]) -> Vec<String> {
@@ -4388,6 +4381,42 @@ fn model_supports_variant(
         .is_some_and(|variants| variants.iter().any(|v| v == variant))
 }
 
+fn normalize_model_arg(arg: &str) -> Cow<'_, str> {
+    let trimmed = arg.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "auto" | "default" | "clear" | "reset" => Cow::Borrowed("freedas/auto"),
+        "auto-cheap" => Cow::Borrowed("freedas/auto-cheap"),
+        _ => Cow::Borrowed(trimmed),
+    }
+}
+
+fn sync_active_session_model(
+    db: &Db,
+    current_session: Option<&str>,
+    model: Option<&str>,
+    variant: Option<&str>,
+) {
+    let Some(sid) = current_session else {
+        return;
+    };
+    let Some((prov, id)) = model.and_then(|m| m.split_once('/')) else {
+        return;
+    };
+    let clean_variant = variant.map(str::trim).filter(|v| !v.is_empty());
+    let _ = db.set_session_model(sid, prov, id, clean_variant);
+}
+
+fn active_session_label(db: &Db, current_session: Option<&str>) -> Option<String> {
+    let sid = current_session?;
+    Some(
+        db.session_full(sid)
+            .ok()
+            .flatten()
+            .map(|meta| format_session_ref(&meta.title, sid))
+            .unwrap_or_else(|| sid.to_string()),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_model_command(
     arg: &str,
@@ -4403,6 +4432,8 @@ fn apply_model_command(
     variant: &mut Option<String>,
     transcript: &mut Transcript,
 ) {
+    let resolved_arg = normalize_model_arg(arg);
+    let arg = resolved_arg.as_ref();
     if let Err(e) = freedas_core::config::check_model(arg) {
         transcript.push(format!("invalid model: {e}"));
         return;
@@ -10426,6 +10457,12 @@ fn event_loop(
                                                 }
                                             }
                                             if !failed {
+                                                sync_active_session_model(
+                                                    &db,
+                                                    current_session.as_deref(),
+                                                    model.as_deref(),
+                                                    variant.as_deref(),
+                                                );
                                                 slash_arg_cache.invalidate();
                                                 let suffix = picked_variant
                                                     .map(|v| format!(" ({v})"))
@@ -11677,8 +11714,10 @@ fn event_loop(
                                             );
                                         let relay = relay_state(&paths);
                                         let perm_mode = view::permission_mode_label(auto, manual);
+                                        let status_session =
+                                            active_session_label(&db, current_session.as_deref());
                                         for line in format_status_lines(&StatusSummaryInput {
-                                            session: current_session.as_deref(),
+                                            session: status_session.as_deref(),
                                             project_root: &project_root,
                                             branch: &branch,
                                             agent: &agent,
@@ -11875,6 +11914,12 @@ fn event_loop(
                                                 &mut variant,
                                                 &mut transcript,
                                             );
+                                            sync_active_session_model(
+                                                &db,
+                                                current_session.as_deref(),
+                                                model.as_deref(),
+                                                variant.as_deref(),
+                                            );
                                             if let Some(cur) = model.as_deref()
                                                 && !seen_custom_models.iter().any(|m| m == cur)
                                             {
@@ -11965,12 +12010,18 @@ fn event_loop(
                                             );
                                         }
                                     }
-                                    "variants" => {
-                                        let catalog = configured_catalog_for_tui(
+                                    "variant" | "variants" => {
+                                        let history = merged_custom_history_models(
+                                            &cfg,
+                                            &db,
+                                            &seen_custom_models,
+                                        );
+                                        let catalog = configured_catalog_for_tui_with_extras(
                                             Some(&auth_snapshot),
                                             &paths,
                                             &cfg,
                                             model.as_deref(),
+                                            &history,
                                         );
                                         apply_variant_command(
                                             args,
@@ -11985,6 +12036,12 @@ fn event_loop(
                                             model.as_deref(),
                                             &mut variant,
                                             &mut transcript,
+                                        );
+                                        sync_active_session_model(
+                                            &db,
+                                            current_session.as_deref(),
+                                            model.as_deref(),
+                                            variant.as_deref(),
                                         );
                                         slash_arg_cache.invalidate();
                                     }
@@ -12580,10 +12637,12 @@ fn event_loop(
                                             "config {}",
                                             paths.global_config().display()
                                         ));
+                                        let debug_session =
+                                            active_session_label(&db, current_session.as_deref());
                                         transcript.push(format!(
                                             "agent={agent} model={} session={}",
                                             model.clone().unwrap_or_else(|| "auto".into()),
-                                            current_session.clone().unwrap_or_else(|| "new".into())
+                                            debug_session.as_deref().unwrap_or("new")
                                         ));
                                         transcript.push(format!(
                                             "last_error={}",
@@ -17852,7 +17911,8 @@ mod keymap_tests {
         db.set_message_usage(&sid, &a1, &serde_json::json!({ "input": 32_000 }))
             .unwrap();
 
-        let catalog = configured_catalog_for_tui(Some(&auth_snapshot), &paths, &cfg, None);
+        let catalog =
+            configured_catalog_for_tui_with_extras(Some(&auth_snapshot), &paths, &cfg, None, &[]);
         let pct = context_used_pct_with_config(&db, Some(&sid), None, &catalog, Some(&cfg));
         assert_eq!(pct, Some(25));
 
@@ -19422,5 +19482,33 @@ mod keymap_tests {
         let listed = prepare_skills_command("list", &rows).unwrap_err();
         assert_eq!(listed.len(), 2);
         assert!(listed[1].contains("$tidy"));
+    }
+
+    #[test]
+    fn model_auto_normalization_and_session_model_sync_work() {
+        assert_eq!(normalize_model_arg("auto").as_ref(), "freedas/auto");
+        assert_eq!(normalize_model_arg(" default ").as_ref(), "freedas/auto");
+        assert_eq!(normalize_model_arg("clear").as_ref(), "freedas/auto");
+        assert_eq!(
+            normalize_model_arg("auto-cheap").as_ref(),
+            "freedas/auto-cheap"
+        );
+        assert_eq!(normalize_model_arg("openai/o3").as_ref(), "openai/o3");
+        assert!(builtin_commands().iter().any(|(n, _)| *n == "variant"));
+
+        let paths = temp_paths("sync-model");
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let sid = db.create_session(&pid, "build", "Foxtrot", None).unwrap();
+        sync_active_session_model(&db, Some(&sid), Some("openai/o3"), Some("high"));
+        let full = db.session_full(&sid).unwrap().unwrap();
+        assert_eq!(full.model_provider.as_deref(), Some("openai"));
+        assert_eq!(full.model_id.as_deref(), Some("o3"));
+        assert_eq!(full.model_variant.as_deref(), Some("high"));
+        assert_eq!(
+            active_session_label(&db, Some(&sid)).as_deref(),
+            Some(format!("Foxtrot ({sid})").as_str())
+        );
+        std::fs::remove_dir_all(&paths.project_root).ok();
     }
 }

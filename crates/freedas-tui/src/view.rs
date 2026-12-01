@@ -2281,7 +2281,7 @@ pub(crate) fn draw_config(f: &mut Frame, area: Rect, panel: &config_panel::Panel
             "Left/Right/Home/End move · Enter save · Esc cancel".to_string()
         }
     } else if panel.searching {
-        "Type to filter · Enter select · Esc clear".to_string()
+        "Type to filter · Tab cycle · Enter select · Esc clear".to_string()
     } else if rows
         .get(selected)
         .is_some_and(|row| row.kind == config_panel::Kind::ReadOnly)
@@ -2749,6 +2749,12 @@ mod tests {
 
         panel.query = "quality_floor".to_string();
         panel.select(0);
+        panel.searching = true;
+        let searching_cfg = render(&mut |f, a| {
+            let _ = draw_config(f, a, &panel);
+        });
+        assert!(searching_cfg.contains("Tab cycle"), "{searching_cfg}");
+        panel.searching = false;
         let float_cfg = render(&mut |f, a| {
             let _ = draw_config(f, a, &panel);
         });
