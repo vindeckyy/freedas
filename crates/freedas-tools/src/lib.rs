@@ -1161,6 +1161,24 @@ pub(crate) fn check_perm_with_preview(
         false,
     )
 }
+fn resolve_pair(
+    config: &Config,
+    action: &str,
+    primary: &str,
+    canonical: &str,
+    rules: &[freedas_core::config::PermissionRule],
+) -> Effect {
+    let first = freedas_permission::resolve(config, action, primary, rules);
+    if first == Effect::Deny || canonical == primary {
+        return first;
+    }
+    match freedas_permission::resolve(config, action, canonical, rules) {
+        Effect::Deny => Effect::Deny,
+        Effect::Ask => Effect::Ask,
+        Effect::Allow => first,
+    }
+}
+
 /// Check both the user-supplied spelling and the canonical absolute path, so a
 /// rule matching either form (`*.env`, an absolute allow, `..` tricks) still
 /// applies after `resolve_path` normalization.
@@ -1181,29 +1199,8 @@ pub(crate) fn check_perm_path(
         });
     }
     let canon = abs.to_string_lossy();
-    if canon.as_ref() == input {
-        let effect = combine(
-            &[(action.to_string(), input.to_string())],
-            &ctx.config,
-            &rules_for(ctx),
-        );
-        return finish(
-            ctx,
-            effect,
-            (action.to_string(), input.to_string()),
-            preview,
-            false,
-            false,
-        );
-    }
-    let effect = combine(
-        &[
-            (action.to_string(), input.to_string()),
-            (action.to_string(), canon.into_owned()),
-        ],
-        &ctx.config,
-        &rules_for(ctx),
-    );
+    let rules = rules_for(ctx);
+    let effect = resolve_pair(&ctx.config, action, input, canon.as_ref(), rules.as_ref());
     finish(
         ctx,
         effect,
@@ -2943,10 +2940,9 @@ impl Bash {
 
 fn is_sandbox_permission_error(stdout: &str, stderr: &str) -> bool {
     let matches_marker = |s: &str| {
-        let lower = s.to_ascii_lowercase();
-        lower.contains("operation not permitted")
-            || lower.contains("permission denied")
-            || lower.contains("eperm")
+        freedas_core::contains_ascii_ci(s, "operation not permitted")
+            || freedas_core::contains_ascii_ci(s, "permission denied")
+            || freedas_core::contains_ascii_ci(s, "eperm")
     };
     matches_marker(stderr) || matches_marker(stdout)
 }
@@ -3064,16 +3060,47 @@ fn walk_entry_rel(entry: &ignore::DirEntry, root: &Path) -> Option<(PathBuf, Str
     Some((canon, rel))
 }
 
-fn perm_allows_walk_entry(ctx: &ToolContext, rel: &str, canon: &Path) -> bool {
-    if has_git_component(canon) {
-        return false;
+struct WalkPermGuard<'a> {
+    ctx: &'a ToolContext,
+    bypassed: bool,
+    rules: std::borrow::Cow<'a, [freedas_core::config::PermissionRule]>,
+}
+
+impl<'a> WalkPermGuard<'a> {
+    fn new(ctx: &'a ToolContext) -> Self {
+        let bypassed = bypassed(ctx, "read");
+        let rules = if bypassed {
+            std::borrow::Cow::Borrowed(&[][..])
+        } else {
+            rules_for(ctx)
+        };
+        Self {
+            ctx,
+            bypassed,
+            rules,
+        }
     }
-    let mut entry_ctx = ctx.clone();
-    // Skip denied/sensitive entries per-path without prompting interactively or
-    // failing `--manual` walks after the tool call itself was approved.
-    entry_ctx.approver = None;
-    entry_ctx.manual = false;
-    check_perm_path(&entry_ctx, "read", rel, canon, None).is_ok()
+
+    fn allows(&self, rel: &str, canon: &Path) -> bool {
+        if has_git_component(canon) {
+            return false;
+        }
+        if self.bypassed {
+            return true;
+        }
+        let canon_str = canon.to_string_lossy();
+        match resolve_pair(
+            &self.ctx.config,
+            "read",
+            rel,
+            canon_str.as_ref(),
+            self.rules.as_ref(),
+        ) {
+            Effect::Allow => true,
+            Effect::Deny => false,
+            Effect::Ask => self.ctx.auto,
+        }
+    }
 }
 
 pub struct Glob;
@@ -3108,8 +3135,10 @@ impl Tool for Glob {
             .compile_matcher();
         let root = canonical_root(ctx);
         let ctx_bg = ctx.clone();
-        let (out, truncated) = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
+        let (content, count, truncated) = tokio::task::spawn_blocking(move || {
+            let perm = WalkPermGuard::new(&ctx_bg);
+            let mut out = String::new();
+            let mut count = 0usize;
             let mut truncated = false;
             let mut visited = 0usize;
             for entry in ignore::WalkBuilder::new(&root)
@@ -3130,26 +3159,26 @@ impl Tool for Glob {
                 }
                 if let Some((canon, rel)) = walk_entry_rel(&entry, &root)
                     && matcher.is_match(&rel)
-                    && perm_allows_walk_entry(&ctx_bg, &rel, &canon)
+                    && perm.allows(&rel, &canon)
                 {
-                    out.push(rel);
-                    if out.len() >= MAX_WALK_MATCHES {
+                    if count > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(escape_path(&rel).as_ref());
+                    count += 1;
+                    if count >= MAX_WALK_MATCHES {
                         truncated = true;
                         break;
                     }
                 }
             }
-            (out, truncated)
+            (out, count, truncated)
         })
         .await
         .map_err(|e| FreedasError::Tool(format!("glob task: {e}")))?;
         Ok(ToolOutput {
-            content: out
-                .iter()
-                .map(|p| escape_path(p))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            metadata: json!({"count": out.len()}),
+            content,
+            metadata: json!({"count": count}),
             truncated,
         })
     }
@@ -3159,10 +3188,20 @@ impl Tool for Glob {
 /// lines and let a crafted name look like another file (or another grep
 /// hit) in the model's context. Escape the control characters that break
 /// line-oriented output.
-fn escape_path(path: &str) -> String {
-    path.replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+fn escape_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.bytes().any(|b| matches!(b, b'\\' | b'\n' | b'\r')) {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut out = String::with_capacity(path.len() + 4);
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 pub struct Grep;
@@ -3234,10 +3273,16 @@ impl Tool for Grep {
             None => root.clone(),
         };
         let ctx_bg = ctx.clone();
-        let (lines, truncated) = tokio::task::spawn_blocking(move || {
-            let mut lines = Vec::new();
+        let (content, count, truncated) = tokio::task::spawn_blocking(move || {
+            use std::fmt::Write as _;
+            use std::io::Read as _;
+
+            let perm = WalkPermGuard::new(&ctx_bg);
+            let mut out = String::new();
+            let mut count = 0usize;
             let mut truncated = false;
             let mut visited = 0usize;
+            let mut bytes = Vec::with_capacity(64 * 1024);
             for entry in ignore::WalkBuilder::new(&search_root)
                 .hidden(false)
                 .filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"))
@@ -3263,28 +3308,39 @@ impl Tool for Grep {
                             continue;
                         }
                     }
-                    if !perm_allows_walk_entry(&ctx_bg, &rel, &canon) {
+                    if !perm.allows(&rel, &canon) {
                         continue;
                     }
                     // Size cap before reading: skip huge files instead of loading
                     // them fully; `read` streams slices on demand.
-                    if std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
+                    let Ok(mut file) = std::fs::File::open(&canon) else {
+                        continue;
+                    };
+                    if file.metadata().map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
                         continue;
                     }
-                    if let Ok(bytes) = std::fs::read(&canon) {
+                    bytes.clear();
+                    if file.read_to_end(&mut bytes).is_ok() {
                         if bytes.iter().take(8192).any(|&b| b == 0) {
                             continue;
                         }
                         let text = String::from_utf8_lossy(&bytes);
+                        let mut escaped_rel: Option<std::borrow::Cow<'_, str>> = None;
                         for (i, line) in text.lines().enumerate() {
                             if re.is_match(line) {
-                                lines.push(format!(
+                                let rel_esc = escaped_rel.get_or_insert_with(|| escape_path(&rel));
+                                if count > 0 {
+                                    out.push('\n');
+                                }
+                                let _ = write!(
+                                    &mut out,
                                     "{}:{}: {}",
-                                    escape_path(&rel),
+                                    rel_esc,
                                     i + 1,
                                     cap_grep_line(line)
-                                ));
-                                if lines.len() >= MAX_WALK_MATCHES {
+                                );
+                                count += 1;
+                                if count >= MAX_WALK_MATCHES {
                                     truncated = true;
                                     break;
                                 }
@@ -3292,18 +3348,18 @@ impl Tool for Grep {
                         }
                     }
                 }
-                if lines.len() >= MAX_WALK_MATCHES {
+                if count >= MAX_WALK_MATCHES {
                     truncated = true;
                     break;
                 }
             }
-            (lines, truncated)
+            (out, count, truncated)
         })
         .await
         .map_err(|e| FreedasError::Tool(format!("grep task: {e}")))?;
         Ok(ToolOutput {
-            content: lines.join("\n"),
-            metadata: json!({"count": lines.len()}),
+            content,
+            metadata: json!({"count": count}),
             truncated,
         })
     }
@@ -6851,5 +6907,39 @@ EOF\n";
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn escape_path_borrows_clean_paths_and_escapes_control_chars() {
+        assert!(matches!(
+            escape_path("src/lib.rs"),
+            std::borrow::Cow::Borrowed("src/lib.rs")
+        ));
+        assert_eq!(escape_path("a\\b\nc\rd").as_ref(), r"a\\b\nc\rd");
+    }
+
+    #[tokio::test]
+    async fn walk_perm_guard_skips_sensitive_files_without_prompting() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ok.rs"), "let marker = 1;\n").unwrap();
+        std::fs::write(dir.path().join(".env"), "API_KEY=marker\n").unwrap();
+        let c = ctx(dir.path());
+        let glob_out = Glob
+            .execute(&serde_json::json!({"pattern": "*"}), &c)
+            .await
+            .unwrap();
+        assert!(glob_out.content.contains("ok.rs"), "{}", glob_out.content);
+        assert!(!glob_out.content.contains(".env"), "{}", glob_out.content);
+
+        let grep_out = Grep
+            .execute(&serde_json::json!({"pattern": "marker"}), &c)
+            .await
+            .unwrap();
+        assert!(
+            grep_out.content.contains("ok.rs:1:"),
+            "{}",
+            grep_out.content
+        );
+        assert!(!grep_out.content.contains(".env"), "{}", grep_out.content);
     }
 }
