@@ -86,20 +86,25 @@ pub fn find_project_root(cwd: &Path, markers: &[String]) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Directories searched for project instruction files, top-down from the
-/// project root to `cwd`. Without a root only `cwd` itself is searched.
-pub fn project_doc_dirs(cwd: &Path, markers: &[String]) -> Vec<PathBuf> {
-    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let Some(root) = find_project_root(&cwd, markers) else {
-        return vec![cwd];
+fn project_doc_dirs_with_root(cwd: &Path, root: Option<&Path>) -> Vec<PathBuf> {
+    let Some(root) = root else {
+        return vec![cwd.to_path_buf()];
     };
     let mut dirs: Vec<PathBuf> = cwd
         .ancestors()
-        .take_while(|d| d.starts_with(&root))
+        .take_while(|d| d.starts_with(root))
         .map(Path::to_path_buf)
         .collect();
     dirs.reverse();
     dirs
+}
+
+/// Directories searched for project instruction files, top-down from the
+/// project root to `cwd`. Without a root only `cwd` itself is searched.
+pub fn project_doc_dirs(cwd: &Path, markers: &[String]) -> Vec<PathBuf> {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let root = find_project_root(&cwd, markers);
+    project_doc_dirs_with_root(&cwd, root.as_deref())
 }
 
 /// File names tried in each directory, in priority order: the override, the
@@ -286,9 +291,9 @@ pub fn collect_instructions_detailed(
 
     // Project files: one per directory, root first so deeper files (closer
     // to the work) come later and read as refinements.
+    let dirs = project_doc_dirs_with_root(&cwd, root.as_deref());
     let max = config.project_doc_max_bytes;
     if bundle.trust == ProjectTrust::Untrusted {
-        let dirs = project_doc_dirs(&cwd, &config.project_root_markers);
         let candidates = project_doc_candidates(config);
         let found = dirs
             .iter()
@@ -305,13 +310,15 @@ pub fn collect_instructions_detailed(
         let candidates = project_doc_candidates(config);
         let mut remaining = max;
         let mut skipped = 0usize;
-        for dir in project_doc_dirs(&cwd, &config.project_root_markers) {
+        for dir in &dirs {
             let Some(path) = candidates.iter().map(|n| dir.join(n)).find(|p| p.is_file()) else {
                 continue;
             };
             // A symlinked instruction file must stay inside the project: a
             // link to ~/.ssh/... would otherwise ship secrets to a provider.
-            let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let Ok(canon) = path.canonicalize() else {
+                continue;
+            };
             if !canon.starts_with(&base) {
                 bundle.warnings.push(format!(
                     "ignored {}: it resolves outside the project",
@@ -323,7 +330,7 @@ pub fn collect_instructions_detailed(
                 skipped += 1;
                 continue;
             }
-            let Some((text, cut)) = read_capped(&path, remaining) else {
+            let Some((text, cut)) = read_capped(&canon, remaining) else {
                 continue;
             };
             let label = path
@@ -412,17 +419,20 @@ pub fn collect_instructions_detailed(
             continue;
         }
         let matches = resolve_instruction_matches(project_root, &cwd, spec);
+        let cap = config.project_doc_max_bytes.max(256 * 1024);
         for m in matches {
-            // Reject absolute/.. escapes: only files inside the project root load.
-            let canon = m.canonicalize().unwrap_or_else(|_| m.clone());
+            // Reject broken links and external escapes; read canonicalized path.
+            let Ok(canon) = m.canonicalize() else {
+                continue;
+            };
             if !canon.starts_with(&cwd) {
                 continue;
             }
-            if let Ok(t) = std::fs::read_to_string(&m) {
+            if let Some((t, _)) = read_capped(&canon, cap) {
                 let label = m.to_string_lossy().into_owned();
                 if push_block(&mut bundle.text, &label, &t) {
                     bundle.sources.push(InstructionSource {
-                        path: m.clone(),
+                        path: canon,
                         label,
                         scope: "config".into(),
                         bytes: t.len(),
@@ -638,5 +648,31 @@ mod tests {
         assert!(b.text.contains("note c"), "{}", b.text);
         assert!(b.text.contains("hidden extra"), "{}", b.text);
         assert!(!b.text.contains("OUTSIDE SECRET"), "{}", b.text);
+
+        // Oversized config.instructions file is capped cleanly and broken symlinks skipped.
+        let big = "a".repeat(300 * 1024);
+        std::fs::write(repo.join("docs/big.md"), &big).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            repo.join("docs/does-not-exist.md"),
+            repo.join("docs/broken.md"),
+        )
+        .unwrap();
+        let cfg2 = Config {
+            instructions: vec!["docs/*.md".into()],
+            ..Config::default()
+        };
+        let b2 = collect_instructions_detailed(&repo, &paths, &cfg2);
+        let big_src = b2
+            .sources
+            .iter()
+            .find(|s| s.label.ends_with("docs/big.md"))
+            .expect("big.md source");
+        assert!(big_src.bytes <= 256 * 1024, "{}", big_src.bytes);
+        assert!(
+            !b2.sources.iter().any(|s| s.label.ends_with("broken.md")),
+            "{:?}",
+            b2.sources
+        );
     }
 }

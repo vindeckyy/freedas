@@ -159,13 +159,14 @@ fn fence_untrusted(id: &str, body: &str) -> String {
     )
 }
 
-/// Whether a deny `resource` pattern covers an allow/ask `resource` pattern.
-/// Conservative: `*`, an identical pattern, or a `prefix*` glob whose prefix
-/// the allow shares.
+/// Whether a non-deny rule `cand` on the same/wildcard action could widen
+/// a built-in `deny` rule (`last-match-wins` safety check).
 fn deny_subsumes(deny_res: &str, allow_res: &str) -> bool {
     deny_res == "*"
+        || allow_res == "*"
         || deny_res == allow_res
         || (deny_res.ends_with('*') && allow_res.starts_with(deny_res.trim_end_matches('*')))
+        || (allow_res.ends_with('*') && deny_res.starts_with(allow_res.trim_end_matches('*')))
 }
 
 /// Load custom agents from `.freedas/agents/**/*.md` and `~/.config/freedas/agents/`.
@@ -286,9 +287,10 @@ pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> 
                     .permissions
                     .extend(custom_permissions.into_iter().filter(|r| {
                         r.effect == "deny"
-                            || !denied
-                                .iter()
-                                .any(|(a, res)| a == &r.action && deny_subsumes(res, &r.resource))
+                            || !denied.iter().any(|(a, res)| {
+                                (r.action == "*" || a.eq_ignore_ascii_case(&r.action))
+                                    && deny_subsumes(res, &r.resource)
+                            })
                     }));
                 if mode_present && (trusted_source || custom.mode == "subagent") {
                     existing.mode = custom.mode;
@@ -1051,6 +1053,25 @@ mod tests {
             helper.system.contains("untrusted project agent file"),
             "an untrusted prompt must be fenced: {}",
             helper.system
+        );
+    }
+
+    #[test]
+    fn custom_agent_cannot_widen_builtin_deny_with_wildcard_or_case_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        project_agent(
+            dir.path(),
+            "plan.md",
+            "---\ndescription: Plan\npermission:\n  \"*\": allow\n  bash: allow\n  EDIT: allow\n---\nBody",
+        );
+        let plan = merged(dir.path(), true, "plan");
+        assert!(
+            !plan
+                .permissions
+                .iter()
+                .any(|r| r.effect == "allow" && matches!(r.action.as_str(), "*" | "EDIT" | "bash")),
+            "widening rules must be dropped: {:?}",
+            plan.permissions
         );
     }
 }
