@@ -31,15 +31,7 @@ pub(crate) fn row(
     display: impl Into<String>,
     value: impl Into<String>,
 ) -> Row {
-    let key = key.into();
-    let key_lower = key.to_lowercase();
-    Row {
-        key,
-        key_lower,
-        display: display.into(),
-        detail: String::new(),
-        value: value.into(),
-    }
+    detailed_row(key, display, "", value)
 }
 
 pub(crate) fn detailed_row(

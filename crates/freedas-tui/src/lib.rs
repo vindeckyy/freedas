@@ -490,7 +490,8 @@ impl Transcript {
 
     #[cfg(test)]
     fn find_lines(&self, query: &str) -> Vec<String> {
-        let needle = query.trim().to_lowercase();
+        let q = query.trim();
+        let unicode_q = (!q.is_ascii()).then(|| q.to_lowercase());
         let rendered = self.render();
         let lines: Vec<&str> = rendered.lines().collect();
         lines
@@ -498,8 +499,7 @@ impl Transcript {
             .enumerate()
             .rev()
             .filter(|(_, line)| {
-                !line.trim().is_empty()
-                    && (needle.is_empty() || line.to_lowercase().contains(&needle))
+                !line.trim().is_empty() && contains_query_ci(line, q, unicode_q.as_deref())
             })
             .take(100)
             .map(|(i, line)| format!("L{}: {}", i + 1, one_line(line, 100)))
@@ -509,19 +509,42 @@ impl Transcript {
     /// Find matching rendered display line indices (bottom-up) for transcript search
     /// so `Ctrl+F` can scroll directly to the selected match.
     fn find_display_hits(&mut self, query: &str, width: usize) -> Vec<(usize, String)> {
-        let needle = query.trim().to_lowercase();
+        let q = query.trim();
+        let unicode_q = (!q.is_ascii()).then(|| q.to_lowercase());
         let [flat_lines, _, _] = self.display_segments("", width);
         let mut hits = Vec::new();
         for (idx, line) in flat_lines.iter().enumerate().rev() {
-            let flat: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            if flat.trim().is_empty() {
+            if line.spans.iter().all(|s| s.content.trim().is_empty()) {
                 continue;
             }
-            if needle.is_empty() || flat.to_lowercase().contains(&needle) {
-                hits.push((idx, format!("L{}: {}", idx + 1, one_line(&flat, 100))));
-                if hits.len() >= 100 {
-                    break;
+            let span_hit = q.is_empty()
+                || line
+                    .spans
+                    .iter()
+                    .any(|s| contains_query_ci(&s.content, q, unicode_q.as_deref()));
+            let matched_flat = if span_hit {
+                None
+            } else if line.spans.len() > 1 {
+                let flat: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                if contains_query_ci(&flat, q, unicode_q.as_deref()) {
+                    Some(flat)
+                } else {
+                    continue;
                 }
+            } else {
+                continue;
+            };
+            let hit_text = if let Some(flat) = matched_flat {
+                one_line(&flat, 100)
+            } else if line.spans.len() == 1 {
+                one_line(&line.spans[0].content, 100)
+            } else {
+                let flat: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                one_line(&flat, 100)
+            };
+            hits.push((idx, format!("L{}: {hit_text}", idx + 1)));
+            if hits.len() >= 100 {
+                break;
             }
         }
         hits
@@ -1258,13 +1281,23 @@ fn format_status_lines(input: &StatusSummaryInput<'_>) -> Vec<String> {
     ]
 }
 
+fn contains_query_ci(haystack: &str, trimmed_q: &str, unicode_q: Option<&str>) -> bool {
+    if trimmed_q.is_empty() {
+        return true;
+    }
+    match unicode_q {
+        Some(uq) => haystack.to_lowercase().contains(uq),
+        None => contains_ascii_ci(haystack, trimmed_q),
+    }
+}
+
 /// Most recent unique submitted prompts matching `query`, newest first.
 fn search_matches(history: &[String], query: &str) -> Vec<String> {
-    let needle = query.to_lowercase();
+    let unicode_q = (!query.is_ascii()).then(|| query.to_lowercase());
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for entry in history.iter().rev() {
-        if entry.to_lowercase().contains(&needle) && seen.insert(entry.as_str()) {
+        if contains_query_ci(entry, query, unicode_q.as_deref()) && seen.insert(entry.as_str()) {
             out.push(entry.clone());
             if out.len() >= 50 {
                 break;
@@ -5153,7 +5186,11 @@ fn cd_arg_rows(root: &std::path::Path, home: &std::path::Path, arg: &str) -> Vec
             }
         }
     }
-    names.sort_by_key(|a| a.to_ascii_lowercase());
+    names.sort_by(|a, b| {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    });
     let mut rows = Vec::with_capacity(names.len() + 2);
     if dir_prefix.is_empty() && typed_leaf.starts_with('.') {
         rows.push(popup::detailed_row("../", "../", "parent directory", "../"));
@@ -5617,30 +5654,27 @@ fn poll_timeout_for_state(
 fn resolve_sandbox_arg(arg: &str, current_policy: &str) -> Result<(String, String), String> {
     let normalized_current = freedas_core::config::normalize_sandbox_policy(current_policy)
         .unwrap_or_else(|_| "workspace-write".to_string());
-    match arg.trim().to_ascii_lowercase().as_str() {
-        "on" => {
-            let policy = if normalized_current == "full-access" {
-                "workspace-write".to_string()
-            } else {
-                normalized_current
-            };
-            Ok(("on".to_string(), policy))
-        }
-        "auto" => {
-            let policy = if normalized_current == "full-access" {
-                "workspace-write".to_string()
-            } else {
-                normalized_current
-            };
-            Ok(("auto".to_string(), policy))
-        }
-        "off" => Ok(("off".to_string(), "full-access".to_string())),
-        _ => freedas_core::config::normalize_sandbox_policy(arg)
+    let trimmed = arg.trim();
+    if let Some(mode) = trimmed
+        .eq_ignore_ascii_case("on")
+        .then_some("on")
+        .or_else(|| trimmed.eq_ignore_ascii_case("auto").then_some("auto"))
+    {
+        let policy = if normalized_current == "full-access" {
+            "workspace-write".to_string()
+        } else {
+            normalized_current
+        };
+        Ok((mode.to_string(), policy))
+    } else if trimmed.eq_ignore_ascii_case("off") {
+        Ok(("off".to_string(), "full-access".to_string()))
+    } else {
+        freedas_core::config::normalize_sandbox_policy(arg)
             .map(|policy| {
                 let mode = if policy == "full-access" { "off" } else { "on" };
                 (mode.to_string(), policy)
             })
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -5853,27 +5887,28 @@ fn copy_transcript_target_with<F>(transcript: &mut Transcript, arg: &str, copy_f
 where
     F: FnOnce(&str) -> std::io::Result<()>,
 {
-    let target = arg.trim().to_ascii_lowercase();
-    let (toast, payload) = match target.as_str() {
-        "" | "last" => match transcript.last_assistant() {
+    let target = arg.trim();
+    let (toast, payload) = if target.is_empty() || target.eq_ignore_ascii_case("last") {
+        match transcript.last_assistant() {
             Some(text) => ("copied last response", Some(text.to_string())),
             None => {
                 transcript.push("no assistant response to copy".into());
                 ("", None)
             }
-        },
-        "code" => match transcript.last_code_block() {
+        }
+    } else if target.eq_ignore_ascii_case("code") {
+        match transcript.last_code_block() {
             Some(code) => ("last code block copied to clipboard", Some(code)),
             None => {
                 transcript.push("no fenced code block found in assistant responses".into());
                 ("", None)
             }
-        },
-        "all" => ("transcript copied to clipboard", Some(transcript.render())),
-        _ => {
-            transcript.push("usage: /copy [last|all|code]".into());
-            ("", None)
         }
+    } else if target.eq_ignore_ascii_case("all") {
+        ("transcript copied to clipboard", Some(transcript.render()))
+    } else {
+        transcript.push("usage: /copy [last|all|code]".into());
+        ("", None)
     };
     if let Some(raw) = payload {
         match copy_fn(&freedas_core::redact::redact(&raw)) {

@@ -749,26 +749,22 @@ impl LoginPickerState {
     }
 
     pub(crate) fn filtered_indices(&self) -> Vec<usize> {
-        let q = self.filter.text.trim().to_ascii_lowercase();
+        let q = self.filter.text.trim();
         if q.is_empty() {
             return (0..self.providers.len()).collect();
         }
         let mut prefix = Vec::new();
         let mut contains = Vec::new();
         for (i, entry) in self.providers.iter().enumerate() {
-            let id_low = entry.id.to_ascii_lowercase();
-            let methods_low = entry.methods_summary().to_ascii_lowercase();
-            let detail_low = entry
-                .status_detail
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if id_low.starts_with(&q) {
+            if freedas_core::starts_with_ascii_ci(&entry.id, q) {
                 prefix.push(i);
-            } else if id_low.contains(&q)
-                || methods_low.contains(&q)
-                || detail_low.contains(&q)
-                || entry.status_badge().contains(&q)
+            } else if freedas_core::contains_ascii_ci(&entry.id, q)
+                || freedas_core::contains_ascii_ci(entry.methods_summary(), q)
+                || entry
+                    .status_detail
+                    .as_deref()
+                    .is_some_and(|d| freedas_core::contains_ascii_ci(d, q))
+                || freedas_core::contains_ascii_ci(entry.status_badge(), q)
             {
                 contains.push(i);
             }
@@ -1496,6 +1492,21 @@ mod tests {
         assert_eq!(
             picker.handle_key(key(KeyCode::Esc)),
             Some(LoginPickerAction::Cancel)
+        );
+        let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
+    }
+
+    #[test]
+    fn login_picker_filters_case_insensitively_across_id_and_badge() {
+        let paths = temp_paths("login-filter-ci");
+        let mut picker = LoginPickerState::load(&paths.data_dir, None);
+        picker.filter.text = "OPEN".into();
+        let by_id = picker.filtered_indices();
+        assert!(!by_id.is_empty());
+        assert!(
+            by_id
+                .iter()
+                .any(|&idx| freedas_core::contains_ascii_ci(&picker.providers[idx].id, "open"))
         );
         let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
     }
