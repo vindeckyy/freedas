@@ -252,12 +252,14 @@ pub fn merged_agents(project_root: &Path, trust_project: bool) -> Vec<AgentDef> 
                     existing.label = custom.label;
                 }
                 if !custom.system.trim().is_empty() {
-                    let appended = if trusted_source {
-                        custom.system.clone()
+                    existing.system.push_str("\n\n");
+                    if trusted_source {
+                        existing.system.push_str(&custom.system);
                     } else {
-                        fence_untrusted(&custom.id, &custom.system)
-                    };
-                    existing.system = format!("{}\n\n{}", existing.system, appended);
+                        existing
+                            .system
+                            .push_str(&fence_untrusted(&custom.id, &custom.system));
+                    }
                 }
                 // Built-in denies are a security boundary: a same-id custom
                 // override may add rules but must never widen a built-in deny,

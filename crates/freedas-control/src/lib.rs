@@ -4360,25 +4360,22 @@ fn scim_active_patch(body: &Value) -> Option<bool> {
         let op = operation
             .get("op")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+            .unwrap_or_default();
         let path = operation.get("path").and_then(Value::as_str).unwrap_or("");
         let value = &operation["value"];
         let targets_active = path.is_empty() || path.eq_ignore_ascii_case("active");
         if !targets_active {
             continue;
         }
-        match op.as_str() {
-            "replace" | "add" => {
-                if let Some(flag) = value
-                    .as_bool()
-                    .or_else(|| value.get("active").and_then(Value::as_bool))
-                {
-                    active = Some(flag);
-                }
+        if op.eq_ignore_ascii_case("replace") || op.eq_ignore_ascii_case("add") {
+            if let Some(flag) = value
+                .as_bool()
+                .or_else(|| value.get("active").and_then(Value::as_bool))
+            {
+                active = Some(flag);
             }
-            "remove" => active = Some(false),
-            _ => {}
+        } else if op.eq_ignore_ascii_case("remove") {
+            active = Some(false);
         }
     }
     active

@@ -812,6 +812,17 @@ fn kimi_headers(data_dir: &std::path::Path) -> Vec<(String, String)> {
     ]
 }
 
+fn is_valid_xai_token_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    host.eq_ignore_ascii_case("auth.x.ai") || freedas_core::ends_with_ascii_ci(host, ".x.ai")
+}
+
 /// xAI OIDC discovery resolves the token endpoint.
 async fn xai_token_endpoint() -> Result<String, String> {
     let resp = crate::http_client()
@@ -835,11 +846,7 @@ async fn xai_token_endpoint() -> Result<String, String> {
     if endpoint.is_empty() {
         return Err("xAI OIDC discovery response was missing token_endpoint".into());
     }
-    let host = reqwest::Url::parse(&endpoint)
-        .ok()
-        .map(|u| u.host_str().unwrap_or_default().to_lowercase())
-        .unwrap_or_default();
-    if !(host == "auth.x.ai" || host.ends_with(".x.ai")) {
+    if !is_valid_xai_token_endpoint(&endpoint) {
         return Err(format!(
             "xAI OIDC discovery returned an unexpected token_endpoint: {endpoint}"
         ));
@@ -850,24 +857,30 @@ async fn xai_token_endpoint() -> Result<String, String> {
 // ---------------------------------------------------------------------------
 /// URLSearchParams (application/x-www-form-urlencoded) encoding.
 fn form_encode(pairs: &[(String, String)]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::new();
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {
             out.push('&');
         }
-        for s in [k, v] {
+        for (idx, s) in [k.as_str(), v.as_str()].into_iter().enumerate() {
+            if idx > 0 {
+                out.push('=');
+            }
             for b in s.bytes() {
                 match b {
                     b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
                         out.push(b as char)
                     }
                     b' ' => out.push('+'),
-                    _ => out.push_str(&format!("%{b:02X}")),
+                    _ => {
+                        out.push('%');
+                        out.push(HEX[(b >> 4) as usize] as char);
+                        out.push(HEX[(b & 0x0F) as usize] as char);
+                    }
                 }
             }
-            out.push('=');
         }
-        out.pop();
     }
     out
 }
@@ -1485,7 +1498,10 @@ async fn exchange_code<'a>(
             ),
             None,
         )?;
-        if !matches!(confirm.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+        let trimmed_confirm = confirm.trim();
+        if !(trimmed_confirm.eq_ignore_ascii_case("yes")
+            || trimmed_confirm.eq_ignore_ascii_case("y"))
+        {
             return Err(format!(
                 "{} paste-key login cancelled; not storing the pasted key",
                 provider.id
@@ -3938,6 +3954,16 @@ async fn login_snowflake(host: &mut LoginHost<'_>) -> Result<OAuthCredentials, S
     })
 }
 
+fn push_snowflake_norm(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        if ch == '_' {
+            out.push('-');
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+}
+
 fn normalize_snowflake_account(input: &str) -> Result<String, String> {
     let value = input.trim();
     if value.is_empty() {
@@ -3946,47 +3972,58 @@ fn normalize_snowflake_account(input: &str) -> Result<String, String> {
     if value.contains('\\') {
         return Err("invalid Snowflake account".into());
     }
-    let (host, tail) = if freedas_core::starts_with_ascii_ci(value, "https://") {
+    let (raw_host, tail) = if freedas_core::starts_with_ascii_ci(value, "https://") {
         let rest = &value["https://".len()..];
         let mut parts = rest.splitn(2, '/');
         (
-            parts.next().unwrap_or_default().to_ascii_lowercase(),
-            parts.next().unwrap_or_default().to_string(),
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
         )
     } else if freedas_core::starts_with_ascii_ci(value, "http://") {
         return Err("Snowflake account URL must use https".into());
     } else {
-        (value.to_ascii_lowercase(), String::new())
+        (value, "")
     };
-    let host = host.replace('_', "-");
-    let host = host
-        .trim_end_matches('/')
-        .trim_end_matches(":443")
-        .to_string();
-    if host == "app.snowflake.com" {
+    let raw_host = raw_host.trim_end_matches('/').trim_end_matches(":443");
+    if raw_host.eq_ignore_ascii_case("app.snowflake.com") {
         // app.snowflake.com/<org>/<account> style URL.
-        let segs: Vec<&str> = tail
-            .split(['/', '?', '#'])
-            .filter(|s| !s.is_empty())
-            .collect();
-        if segs.len() >= 2 {
-            let org = segs[0].to_lowercase().replace('_', "-");
-            let acct = segs[1].to_lowercase().replace('_', "-");
-            return Ok(format!("https://{org}-{acct}.snowflakecomputing.com"));
+        let mut segs = tail.split(['/', '?', '#']).filter(|s| !s.is_empty());
+        let is_seg_valid = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        };
+        if let (Some(org), Some(acct)) = (segs.next(), segs.next())
+            && is_seg_valid(org)
+            && is_seg_valid(acct)
+        {
+            let mut out = String::with_capacity(
+                "https://.snowflakecomputing.com".len() + org.len() + 1 + acct.len(),
+            );
+            out.push_str("https://");
+            push_snowflake_norm(org, &mut out);
+            out.push('-');
+            push_snowflake_norm(acct, &mut out);
+            out.push_str(".snowflakecomputing.com");
+            return Ok(out);
         }
         return Err("invalid Snowflake account".into());
     }
-    if host.is_empty()
-        || !host
+    if raw_host.is_empty()
+        || !raw_host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
         return Err("invalid Snowflake account".into());
     }
-    if !host.contains('.') {
-        return Ok(format!("https://{host}.snowflakecomputing.com"));
+    let mut out =
+        String::with_capacity("https://".len() + raw_host.len() + ".snowflakecomputing.com".len());
+    out.push_str("https://");
+    push_snowflake_norm(raw_host, &mut out);
+    if !raw_host.contains('.') {
+        out.push_str(".snowflakecomputing.com");
     }
-    Ok(format!("https://{host}"))
+    Ok(out)
 }
 
 async fn snowflake_token(
@@ -7561,6 +7598,15 @@ mod tests {
             normalize_snowflake_account("HTTPS://MyOrg-Acct.snowflakecomputing.com").unwrap(),
             "https://myorg-acct.snowflakecomputing.com"
         );
+        assert_eq!(
+            normalize_snowflake_account("HTTPS://app.snowflake.com/My_Org/My_Acct").unwrap(),
+            "https://my-org-my-acct.snowflakecomputing.com"
+        );
         assert!(normalize_snowflake_account("HTTP://myorg.snowflakecomputing.com").is_err());
+        assert!(normalize_snowflake_account("https://app.snowflake.com/bad@org/acct").is_err());
+        assert!(is_valid_xai_token_endpoint("https://AUTH.X.AI./v1/token"));
+        assert!(!is_valid_xai_token_endpoint("http://auth.x.ai/v1/token"));
+        assert!(!is_valid_xai_token_endpoint("https://evil.com/token"));
+        assert_eq!(form_encode(&[("a b".into(), "1/2".into())]), "a+b=1%2F2");
     }
 }
