@@ -454,10 +454,12 @@ impl SnapshotStore {
             }
             // The snapshot holds only the gitlink itself, not the submodule's
             // files; belt-and-braces alongside the `.git` prune above.
-            if gitlinks
-                .iter()
-                .any(|g| rel == *g || rel.starts_with(&format!("{g}/")))
-            {
+            if gitlinks.iter().any(|g| {
+                rel == *g
+                    || rel
+                        .strip_prefix(g.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }) {
                 continue;
             }
             if !tracked.contains(&rel) {

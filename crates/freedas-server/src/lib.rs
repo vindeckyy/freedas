@@ -4028,6 +4028,40 @@ mod tests {
         assert_eq!(files.len(), 2);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn find_and_file_content_return_relative_paths_through_symlink_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_root = dir.path().join("real_root");
+        let link_root = dir.path().join("link_root");
+        std::fs::create_dir_all(real_root.join("src")).expect("dirs");
+        std::fs::write(real_root.join("src/main.rs"), "let needle = 42;\n").expect("write");
+        std::fs::write(real_root.join("src/bin.dat"), b"needle\x00binary").expect("bin");
+        std::os::unix::fs::symlink(&real_root, &link_root).expect("root symlink");
+
+        let db = std::sync::Arc::new(freedas_db::Db::memory().expect("mem db"));
+        let paths = freedas_core::paths::Paths::resolve(link_root);
+        let server = app_with_auth(db, paths, Auth::default());
+
+        let (status, find_res) = send(&server, "GET", "/find?pattern=needle", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let hits = find_res.as_array().expect("hits array");
+        assert_eq!(hits.len(), 1, "{find_res}");
+        assert_eq!(hits[0]["path"], "src/main.rs");
+
+        let (status, file_hits) = send(&server, "GET", "/find/file?query=MAIN", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let files = file_hits.as_array().expect("file hits");
+        assert_eq!(files.len(), 1, "{file_hits}");
+        assert_eq!(files[0]["path"], "src/main.rs");
+
+        let (status, body) =
+            send(&server, "GET", "/file/content?path=src/main.rs", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["path"], "src/main.rs");
+        assert_eq!(body["content"], "let needle = 42;\n");
+    }
+
     #[test]
     fn init_markers_must_balance() {
         let section = "<!-- freedas:init:begin -->\nnew\n<!-- freedas:init:end -->\n";
@@ -6617,15 +6651,18 @@ struct PathQuery {
     path: Option<String>,
 }
 
-/// Regular files under `root`, skipping hidden entries, build directories,
-/// symlinks, and already-visited directories. Symlinks are never followed, so
-/// a link cannot pull in files outside the project or create a walk loop.
-fn walk_files(root: &std::path::Path, max: usize) -> Vec<std::path::PathBuf> {
+/// Stream regular files under `root`, skipping hidden entries, build directories,
+/// symlinks, and already-visited directories. Stops as soon as `visit` returns `Break(())`.
+fn walk_files_visit(
+    root: &std::path::Path,
+    max: usize,
+    mut visit: impl FnMut(&std::path::Path, &std::path::Path) -> std::ops::ControlFlow<()>,
+) {
     use std::collections::HashSet;
     let Ok(canon_root) = root.canonicalize() else {
-        return Vec::new();
+        return;
     };
-    let mut out = Vec::new();
+    let mut visited_files = 0usize;
     let mut seen = HashSet::new();
     let mut stack = vec![canon_root.clone()];
     while let Some(dir) = stack.pop() {
@@ -6636,8 +6673,9 @@ fn walk_files(root: &std::path::Path, max: usize) -> Vec<std::path::PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist")
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules" | "dist")
             {
                 continue;
             }
@@ -6656,14 +6694,36 @@ fn walk_files(root: &std::path::Path, max: usize) -> Vec<std::path::PathBuf> {
                     _ => continue,
                 }
             } else if file_type.is_file() {
-                out.push(path);
-                if out.len() >= max {
-                    return out;
+                if visit(&canon_root, &path).is_break() {
+                    return;
+                }
+                visited_files += 1;
+                if visited_files >= max {
+                    return;
                 }
             }
         }
     }
+}
+
+#[cfg(test)]
+fn walk_files(root: &std::path::Path, max: usize) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    walk_files_visit(root, max, |_, path| {
+        out.push(path.to_path_buf());
+        std::ops::ControlFlow::Continue(())
+    });
     out
+}
+
+fn cap_line_chars(line: &str, max_chars: usize) -> &str {
+    if line.len() <= max_chars {
+        return line;
+    }
+    match line.char_indices().nth(max_chars) {
+        Some((idx, _)) => &line[..idx],
+        None => line,
+    }
 }
 
 fn relative(root: &std::path::Path, path: &std::path::Path) -> String {
@@ -6680,19 +6740,28 @@ async fn find_text(State(s): State<AppState>, Query(q): Query<FindQuery>) -> Jso
     }
     let root = s.paths.project_root.clone();
     let hits = tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
         let ascii = raw_pattern.is_ascii();
         let unicode_pattern = (!ascii).then(|| raw_pattern.to_lowercase());
         let mut hits = Vec::new();
-        for path in walk_files(&root, 5000) {
-            if !std::fs::metadata(&path).is_ok_and(|m| m.len() <= 1024 * 1024) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
+        let mut bytes = Vec::with_capacity(64 * 1024);
+        walk_files_visit(&root, 5000, |canon_root, path| {
+            let Ok(mut file) = std::fs::File::open(path) else {
+                return std::ops::ControlFlow::Continue(());
             };
-            if text.len() > 1024 * 1024 {
-                continue;
+            if !file.metadata().is_ok_and(|m| m.len() <= 1024 * 1024) {
+                return std::ops::ControlFlow::Continue(());
             }
+            bytes.clear();
+            if file.read_to_end(&mut bytes).is_err() || bytes.len() > 1024 * 1024 {
+                return std::ops::ControlFlow::Continue(());
+            }
+            if bytes[..bytes.len().min(8192)].contains(&0) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return std::ops::ControlFlow::Continue(());
+            };
             let mut rel: Option<String> = None;
             for (idx, line) in text.lines().enumerate() {
                 let matched = if ascii {
@@ -6703,16 +6772,17 @@ async fn find_text(State(s): State<AppState>, Query(q): Query<FindQuery>) -> Jso
                 };
                 if matched {
                     hits.push(json!({
-                        "path": rel.get_or_insert_with(|| relative(&root, &path)).clone(),
+                        "path": rel.get_or_insert_with(|| relative(canon_root, path)).clone(),
                         "line": idx + 1,
-                        "text": line.chars().take(240).collect::<String>(),
+                        "text": cap_line_chars(line, 240),
                     }));
                     if hits.len() >= 100 {
-                        return hits;
+                        return std::ops::ControlFlow::Break(());
                     }
                 }
             }
-        }
+            std::ops::ControlFlow::Continue(())
+        });
         hits
     })
     .await
@@ -6732,8 +6802,8 @@ async fn find_file(State(s): State<AppState>, Query(q): Query<FileFindQuery>) ->
         let ascii = raw_query.is_ascii();
         let unicode_query = (!ascii).then(|| raw_query.to_lowercase());
         let mut hits = Vec::new();
-        for path in walk_files(&root, walk_cap) {
-            let rel = relative(&root, &path);
+        walk_files_visit(&root, walk_cap, |canon_root, path| {
+            let rel = relative(canon_root, path);
             let matched = raw_query.is_empty()
                 || if ascii {
                     freedas_core::contains_ascii_ci(&rel, &raw_query)
@@ -6747,10 +6817,11 @@ async fn find_file(State(s): State<AppState>, Query(q): Query<FileFindQuery>) ->
                     "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
                 }));
                 if hits.len() >= hit_cap {
-                    break;
+                    return std::ops::ControlFlow::Break(());
                 }
             }
-        }
+            std::ops::ControlFlow::Continue(())
+        });
         hits
     })
     .await
@@ -6766,7 +6837,10 @@ async fn find_symbol() -> Json<Value> {
 }
 
 /// Canonicalize `rel` under the project root; `None` when it escapes.
-fn resolve_in_project(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+fn resolve_in_project_with_root(
+    root: &std::path::Path,
+    rel: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let canon_root = root.canonicalize().ok()?;
     let joined = if rel.is_empty() {
         canon_root.clone()
@@ -6774,7 +6848,9 @@ fn resolve_in_project(root: &std::path::Path, rel: &str) -> Option<std::path::Pa
         canon_root.join(rel)
     };
     let canon = joined.canonicalize().ok()?;
-    canon.starts_with(&canon_root).then_some(canon)
+    canon
+        .starts_with(&canon_root)
+        .then_some((canon_root, canon))
 }
 
 fn not_found(error: &str) -> axum::response::Response {
@@ -6785,7 +6861,8 @@ async fn list_files(
     State(s): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> axum::response::Response {
-    let Some(dir) = resolve_in_project(&s.paths.project_root, q.path.as_deref().unwrap_or(""))
+    let Some((_, dir)) =
+        resolve_in_project_with_root(&s.paths.project_root, q.path.as_deref().unwrap_or(""))
     else {
         return not_found("path outside project");
     };
@@ -6798,9 +6875,19 @@ async fn list_files(
     let mut out = entries
         .flatten()
         .map(|e| {
+            let is_dir = e
+                .file_type()
+                .map(|ft| {
+                    if ft.is_symlink() {
+                        e.path().is_dir()
+                    } else {
+                        ft.is_dir()
+                    }
+                })
+                .unwrap_or_else(|_| e.path().is_dir());
             json!({
                 "name": e.file_name().to_string_lossy(),
-                "isDir": e.path().is_dir(),
+                "isDir": is_dir,
             })
         })
         .collect::<Vec<_>>();
@@ -6812,11 +6899,15 @@ async fn file_content(
     State(s): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> axum::response::Response {
-    let Some(path) = resolve_in_project(&s.paths.project_root, q.path.as_deref().unwrap_or(""))
+    let Some((canon_root, path)) =
+        resolve_in_project_with_root(&s.paths.project_root, q.path.as_deref().unwrap_or(""))
     else {
         return not_found("path outside project");
     };
-    let Ok(meta) = std::fs::metadata(&path) else {
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return not_found("file not found");
+    };
+    let Ok(meta) = file.metadata() else {
         return not_found("file not found");
     };
     if meta.len() > 1024 * 1024 {
@@ -6826,9 +6917,11 @@ async fn file_content(
         )
             .into_response();
     }
-    match std::fs::read_to_string(&path) {
-        Ok(content) => Json(json!({
-            "path": relative(&s.paths.project_root, &path),
+    use std::io::Read as _;
+    let mut content = String::new();
+    match file.read_to_string(&mut content) {
+        Ok(_) => Json(json!({
+            "path": relative(&canon_root, &path),
             "content": content,
         }))
         .into_response(),
