@@ -39,7 +39,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/theme [dark|light|high-contrast|mono]` - Switch the TUI color theme.
 - `/statusline [items|default|off]` - Inspect or configure footer statusline segments.
 - `/vim` - Toggle Vim modal editing in the composer.
-- `/status` - Session id, project, agent, mode, model, policy, usage, and auth status.
+- `/status` - Session id, project, agent, mode, model, policy, usage, rolling quota summary (when configured or active), and auth status.
 - `/warnings [clear]` - Inspect or clear retained session warnings and errors.
 - `/debug` - Paths, providers, MCP, and the last error.
 - `/debug-config` - Show loaded config layers, profile, overrides, sandbox, hooks, and rules.
@@ -52,7 +52,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/keymap` - Show the keyboard shortcuts overlay. Alias: `/shortcuts`.
 - `/changelog` - Read the changelog.
 - `/help` - Commands, keybindings, version, paths.
-- `/config` - Open the settings browser (grouped config rows, search, inline edit).
+- `/config` - Open the settings browser (grouped config rows including router quota caps, search, inline edit).
 - `/exit` - Exit Freedas. Aliases: `/quit`, `/q`.
 
 ## Model, sandbox, and permissions
@@ -71,7 +71,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/login [provider]` - Open the interactive provider/method picker (or sign in to a named provider).
 - `/logout [provider|all]` - Remove stored credentials and OAuth tokens for a provider or all providers.
 - `/credits` - Show the workspace credit balance.
-- `/usage` - Tokens and cost by model. Alias: `/cost`.
+- `/usage` - Tokens, cost, and rolling 5h/7d quota windows. Aliases: `/cost`, `/quota`.
 - `/workspace` - Choose which workspace new requests bill. Alias: `/billing`.
 - `/org` - Switch organization. Aliases: `/orgs`, `/switch-org`.
 - `/remote` - Share this session for remote control. Alias: `/rc`.
@@ -97,7 +97,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/credits`, `/usage`, `/org`, `/workspace`, and `/remote` use the control plane and relay when reachable; without them they print the stored state or an error.
 - `/mcps <name>` toggles one server without editing config.
 - `/sync` lists the detected sources and applies them on Enter; the first session in a workspace offers the import once.
-- While a turn is running, `Enter` on plain text queues a steer message for the next step boundary; `/diff`, `/ps`, `/stop`, `/clean`, `/status`, `/usage`, `/cost`, `/pwd`, `/hooks`, `/memories`, `/memory`, `/plugins`, `/plugin`, `/keymap`, `/shortcuts`, `/debug`, `/debug-config`, `/copy`, `/raw`, `/theme`, `/statusline`, `/presets`, `/preset`, `/warnings`, `/vim`, `/goal`, `/search`, `/help`, `/timestamps`, `/thinking`, `/btw`, `/side`, and `/image` still run immediately.
+- While a turn is running, `Enter` on plain text queues a steer message for the next step boundary; `/diff`, `/ps`, `/stop`, `/clean`, `/status`, `/usage`, `/cost`, `/quota`, `/pwd`, `/hooks`, `/memories`, `/memory`, `/plugins`, `/plugin`, `/keymap`, `/shortcuts`, `/debug`, `/debug-config`, `/copy`, `/raw`, `/theme`, `/statusline`, `/presets`, `/preset`, `/warnings`, `/vim`, `/goal`, `/search`, `/help`, `/timestamps`, `/thinking`, `/btw`, `/side`, and `/image` still run immediately.
 
 Built-in commands reserve these names in `BUILTIN_COMMANDS`, so custom
 definitions or skills with the same name are ignored: `new`, `clear`,
@@ -114,5 +114,5 @@ definitions or skills with the same name are ignored: `new`, `clear`,
 `quick-plan`, `plan-quick`, `deep-plan`, `plan-deep`. Additional TUI built-in
 aliases and overlays (`/title`, `/mention`, `/image`, `/warnings`, `/memories`,
 `/memory`, `/plugins`, `/plugin`, `/skills`, `/skill`, `/keymap`, `/shortcuts`,
-`/agent`, `/variant`, `/mcp`, `/cost`) also resolve inside the TUI command
+`/agent`, `/variant`, `/mcp`, `/cost`, `/quota`) also resolve inside the TUI command
 handler before custom commands or skills.

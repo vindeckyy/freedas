@@ -19,6 +19,11 @@ pub struct Db {
 /// (scope, kind, text, confidence, project_id) columns of one memory row.
 pub type MemoryRow = (String, String, String, String, Option<String>);
 
+/// Rolling 5-hour quota window duration in milliseconds.
+pub const WINDOW_5H_MS: i64 = 5 * 3_600 * 1_000;
+/// Rolling 7-day quota window duration in milliseconds.
+pub const WINDOW_7D_MS: i64 = 7 * 86_400 * 1_000;
+
 impl std::fmt::Debug for Db {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Db").finish_non_exhaustive()
@@ -45,6 +50,8 @@ CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, session_id TEXT NOT N
 CREATE INDEX IF NOT EXISTS snapshots_session_message ON snapshots(session_id, message_id);
 CREATE TABLE IF NOT EXISTS usage (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, workspace_id TEXT, provider TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS usage_session ON usage(session_id);
+CREATE INDEX IF NOT EXISTS usage_created_at ON usage(created_at);
+CREATE INDEX IF NOT EXISTS usage_provider_created ON usage(provider, created_at);
 CREATE TABLE IF NOT EXISTS tool_usage (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, tool TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 1, duration_ms INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS tool_usage_session_created ON tool_usage(session_id, created_at);
 CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, scope TEXT NOT NULL, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, text TEXT NOT NULL, source_session TEXT, confidence REAL NOT NULL DEFAULT 0.8, embedding BLOB, created_at INTEGER NOT NULL, last_used_at INTEGER);
@@ -69,6 +76,8 @@ CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, session_id TEXT NOT N
 CREATE INDEX IF NOT EXISTS snapshots_session_message ON snapshots(session_id, message_id);
 CREATE TABLE IF NOT EXISTS usage (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, workspace_id TEXT, provider TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS usage_session ON usage(session_id);
+CREATE INDEX IF NOT EXISTS usage_created_at ON usage(created_at);
+CREATE INDEX IF NOT EXISTS usage_provider_created ON usage(provider, created_at);
 CREATE TABLE IF NOT EXISTS tool_usage (id TEXT PRIMARY KEY, session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL, tool TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 1, duration_ms INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS tool_usage_session_created ON tool_usage(session_id, created_at);
 CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, scope TEXT NOT NULL, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, text TEXT NOT NULL, source_session TEXT, confidence REAL NOT NULL DEFAULT 0.8, embedding BLOB, created_at INTEGER NOT NULL, last_used_at INTEGER);
@@ -122,6 +131,8 @@ CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN INSERT I
 const SCHEMA_V4_SESSIONS: &str = "
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_parts_session_msg ON parts(session_id, message_id, idx);
+CREATE INDEX IF NOT EXISTS usage_created_at ON usage(created_at);
+CREATE INDEX IF NOT EXISTS usage_provider_created ON usage(provider, created_at);
 ";
 
 fn ensure_memories_fts_conn(conn: &Connection) -> Result<()> {
@@ -161,7 +172,9 @@ fn ensure_memories_fts_conn(conn: &Connection) -> Result<()> {
 fn ensure_parts_session_msg_index(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_parts_session_msg ON parts(session_id, message_id, idx);
-         CREATE INDEX IF NOT EXISTS sessions_created ON sessions(created_at DESC, id DESC);",
+         CREATE INDEX IF NOT EXISTS sessions_created ON sessions(created_at DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS usage_created_at ON usage(created_at);
+         CREATE INDEX IF NOT EXISTS usage_provider_created ON usage(provider, created_at);",
     )?;
     Ok(())
 }
@@ -1129,6 +1142,147 @@ impl Db {
             )?
             .query_row(params![session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(row)
+    }
+
+    fn build_usage_window_sql(
+        group_by_provider: bool,
+        has_provider: bool,
+        has_project: bool,
+    ) -> String {
+        use std::fmt::Write as _;
+
+        let select_provider = if group_by_provider {
+            "provider"
+        } else {
+            "NULL"
+        };
+        let mut sql = format!(
+            "SELECT {select_provider}, COUNT(*), COALESCE(SUM(input_tokens), 0), \
+             COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), \
+             COALESCE(SUM(cost_usd), 0.0), MIN(created_at) \
+             FROM usage WHERE created_at >= ?1 AND created_at <= ?2"
+        );
+        let mut next_param = 3usize;
+        if has_provider {
+            let _ = write!(&mut sql, " AND provider = ?{next_param}");
+            next_param += 1;
+        }
+        if has_project {
+            let _ = write!(
+                &mut sql,
+                " AND session_id IN (SELECT id FROM sessions WHERE project_id = ?{next_param})"
+            );
+        }
+        if group_by_provider {
+            sql.push_str(
+                " GROUP BY provider \
+                 ORDER BY (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC, \
+                 COUNT(*) DESC, provider ASC",
+            );
+        }
+        sql
+    }
+
+    fn query_usage_window(
+        &self,
+        now_ms: i64,
+        window_ms: i64,
+        provider: Option<&str>,
+        project_id: Option<&str>,
+        group_by_provider: bool,
+    ) -> Result<Vec<UsageWindowSummary>> {
+        let window_ms = window_ms.max(0);
+        let cutoff = now_ms.saturating_sub(window_ms).max(0);
+        let sql = Self::build_usage_window_sql(
+            group_by_provider,
+            provider.is_some(),
+            project_id.is_some(),
+        );
+        let mut bind: Vec<&dyn rusqlite::ToSql> = vec![&cutoff, &now_ms];
+        if let Some(ref p) = provider {
+            bind.push(p);
+        }
+        if let Some(ref pid) = project_id {
+            bind.push(pid);
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind), |r| {
+                let row_provider: Option<String> = r.get(0)?;
+                Ok(UsageWindowSummary {
+                    window_ms,
+                    provider: row_provider.or_else(|| provider.map(str::to_string)),
+                    turns: r.get::<_, i64>(1)?.max(0) as u64,
+                    input: r.get::<_, i64>(2)?.max(0) as u64,
+                    output: r.get::<_, i64>(3)?.max(0) as u64,
+                    cache_read: r.get::<_, i64>(4)?.max(0) as u64,
+                    cost: r.get(5)?,
+                    oldest_at_ms: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, SqlError>>()?;
+        Ok(rows)
+    }
+
+    /// Aggregate rolling usage inside `[now_ms - window_ms, now_ms]` for an
+    /// optional provider and/or project.
+    pub fn usage_window_at(
+        &self,
+        now_ms: i64,
+        window_ms: i64,
+        provider: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<UsageWindowSummary> {
+        let window_ms = window_ms.max(0);
+        Ok(self
+            .query_usage_window(now_ms, window_ms, provider, project_id, false)?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| UsageWindowSummary {
+                window_ms,
+                provider: provider.map(str::to_string),
+                ..Default::default()
+            }))
+    }
+
+    /// Aggregate rolling usage up to the current system timestamp.
+    pub fn usage_window(
+        &self,
+        window_ms: i64,
+        provider: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<UsageWindowSummary> {
+        self.usage_window_at(
+            freedas_core::paths::now_ms(),
+            window_ms,
+            provider,
+            project_id,
+        )
+    }
+
+    /// Per-provider rolling usage breakdown inside `[now_ms - window_ms, now_ms]`,
+    /// ordered by `(input + output) DESC, turns DESC`.
+    pub fn usage_window_providers_at(
+        &self,
+        now_ms: i64,
+        window_ms: i64,
+        project_id: Option<&str>,
+    ) -> Result<Vec<(String, UsageWindowSummary)>> {
+        let rows = self.query_usage_window(now_ms, window_ms, None, project_id, true)?;
+        Ok(rows
+            .into_iter()
+            .map(|summary| (summary.provider.clone().unwrap_or_default(), summary))
+            .collect())
+    }
+
+    /// Per-provider rolling usage breakdown up to the current system timestamp.
+    pub fn usage_window_providers(
+        &self,
+        window_ms: i64,
+        project_id: Option<&str>,
+    ) -> Result<Vec<(String, UsageWindowSummary)>> {
+        self.usage_window_providers_at(freedas_core::paths::now_ms(), window_ms, project_id)
     }
 
     /// Tool call counts and time, honoring the same `--days`/`--project`
@@ -2498,6 +2652,38 @@ pub struct UsageTotal {
     pub cache_read: i64,
     pub cost: f64,
     pub calls: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct UsageWindowSummary {
+    pub window_ms: i64,
+    pub provider: Option<String>,
+    pub turns: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cost: f64,
+    pub oldest_at_ms: Option<i64>,
+}
+
+impl UsageWindowSummary {
+    /// Total non-cached tokens (`input + output`) consumed in this window.
+    pub fn tokens(&self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    /// Milliseconds until the oldest recorded turn rolls out of the window.
+    pub fn resets_in_ms(&self, now_ms: i64) -> Option<i64> {
+        if self.turns == 0 {
+            return None;
+        }
+        self.oldest_at_ms.map(|oldest| {
+            oldest
+                .saturating_add(self.window_ms)
+                .saturating_sub(now_ms)
+                .max(0)
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4138,5 +4324,273 @@ mod tests {
             db.session_antigravity_id(&sid).unwrap().as_deref(),
             Some("agy-sid-123")
         );
+    }
+
+    fn insert_usage_at(
+        db: &Db,
+        session_id: Option<&str>,
+        provider: &str,
+        metrics: (i64, i64, i64, f64),
+        created_at: i64,
+    ) {
+        let (input, output, cache_read, cost) = metrics;
+        let id = format!("u_{}", ulid::Ulid::new());
+        db.lock()
+            .execute(
+                "INSERT INTO usage (id, session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at) \
+                 VALUES (?1, ?2, ?3, 'test-model', ?4, ?5, ?6, 0, ?7, 'chat', ?8)",
+                params![id, session_id, provider, input, output, cache_read, cost, created_at],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn usage_window_empty_and_rolling_5h_expiry_and_resets_in() {
+        let db = Db::memory().unwrap();
+        let now = 1_000_000_000i64;
+
+        let empty = db.usage_window_at(now, WINDOW_5H_MS, None, None).unwrap();
+        assert_eq!(
+            empty,
+            UsageWindowSummary {
+                window_ms: WINDOW_5H_MS,
+                provider: None,
+                turns: 0,
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cost: 0.0,
+                oldest_at_ms: None,
+            }
+        );
+        assert_eq!(empty.tokens(), 0);
+        assert_eq!(empty.resets_in_ms(now), None);
+        assert!(
+            db.usage_window_providers_at(now, WINDOW_5H_MS, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+        let sid = db.create_session(&pid, "build", "quota-5h", None).unwrap();
+
+        // Excluded: 1ms older than the 5h cutoff.
+        insert_usage_at(
+            &db,
+            Some(&sid),
+            "openai",
+            (999, 111, 50, 9.0),
+            now - WINDOW_5H_MS - 1,
+        );
+        // Included: 1ms inside the 5h cutoff.
+        let oldest_in_5h = now - WINDOW_5H_MS + 1;
+        insert_usage_at(&db, Some(&sid), "openai", (100, 40, 10, 0.25), oldest_in_5h);
+        // Included: at now.
+        insert_usage_at(&db, Some(&sid), "openai", (200, 60, 20, 0.75), now);
+        // Excluded: future timestamp beyond now_ms.
+        insert_usage_at(&db, Some(&sid), "openai", (500, 500, 0, 5.0), now + 1);
+
+        let summary = db
+            .usage_window_at(now, WINDOW_5H_MS, Some("openai"), Some(&pid))
+            .unwrap();
+        assert_eq!(summary.window_ms, WINDOW_5H_MS);
+        assert_eq!(summary.provider.as_deref(), Some("openai"));
+        assert_eq!(summary.turns, 2);
+        assert_eq!(summary.input, 300);
+        assert_eq!(summary.output, 100);
+        assert_eq!(summary.tokens(), 400);
+        assert_eq!(summary.cache_read, 30);
+        assert!((summary.cost - 1.0).abs() < 1e-12);
+        assert_eq!(summary.oldest_at_ms, Some(oldest_in_5h));
+        assert_eq!(summary.resets_in_ms(now), Some(1));
+
+        // Exact boundary `now - WINDOW_5H_MS` is included (`created_at >= cutoff`).
+        insert_usage_at(
+            &db,
+            Some(&sid),
+            "openai",
+            (50, 25, 5, 0.1),
+            now - WINDOW_5H_MS,
+        );
+        let at_cutoff = db
+            .usage_window_at(now, WINDOW_5H_MS, Some("openai"), None)
+            .unwrap();
+        assert_eq!(at_cutoff.turns, 3);
+        assert_eq!(at_cutoff.tokens(), 475);
+        assert_eq!(at_cutoff.oldest_at_ms, Some(now - WINDOW_5H_MS));
+        assert_eq!(at_cutoff.resets_in_ms(now), Some(0));
+
+        // Direct resets_in_ms guard: turns == 0 returns None even if oldest_at_ms is set,
+        // and past expiry clamps to 0.
+        let zero_turns = UsageWindowSummary {
+            window_ms: WINDOW_5H_MS,
+            turns: 0,
+            oldest_at_ms: Some(now),
+            ..Default::default()
+        };
+        assert_eq!(zero_turns.resets_in_ms(now), None);
+        let past_expiry = UsageWindowSummary {
+            window_ms: WINDOW_5H_MS,
+            turns: 1,
+            oldest_at_ms: Some(now - WINDOW_5H_MS - 500),
+            ..Default::default()
+        };
+        assert_eq!(past_expiry.resets_in_ms(now), Some(0));
+    }
+
+    #[test]
+    fn usage_window_7d_providers_and_project_filter_and_index_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-usage-index.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(BASE_SCHEMA).unwrap();
+            conn.execute("DROP INDEX usage_created_at", []).unwrap();
+            conn.execute("DROP INDEX usage_provider_created", [])
+                .unwrap();
+            conn.pragma_update(None, "user_version", 4).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        {
+            let conn = db.lock();
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 4);
+
+            let plan_all_sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                Db::build_usage_window_sql(false, false, false)
+            );
+            let plan_all = conn
+                .prepare(&plan_all_sql)
+                .unwrap()
+                .query_map(params![0i64, 1_000_000i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" | ");
+            assert!(
+                plan_all.contains("usage_created_at"),
+                "expected usage_created_at in query plan: {plan_all}"
+            );
+
+            let plan_prov_sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                Db::build_usage_window_sql(false, true, false)
+            );
+            let plan_prov = conn
+                .prepare(&plan_prov_sql)
+                .unwrap()
+                .query_map(params![0i64, 1_000_000i64, "openai"], |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" | ");
+            assert!(
+                plan_prov.contains("usage_provider_created"),
+                "expected usage_provider_created in query plan: {plan_prov}"
+            );
+        }
+
+        let p1_dir = tempfile::tempdir().unwrap();
+        let p2_dir = tempfile::tempdir().unwrap();
+        let p1 = db.ensure_project(p1_dir.path()).unwrap();
+        let p2 = db.ensure_project(p2_dir.path()).unwrap();
+        let s1 = db.create_session(&p1, "build", "s1", None).unwrap();
+        let s2 = db.create_session(&p2, "build", "s2", None).unwrap();
+
+        let now = 2_000_000_000i64;
+        // Outside 7d window: excluded.
+        insert_usage_at(
+            &db,
+            Some(&s1),
+            "anthropic",
+            (5_000, 1_000, 0, 5.0),
+            now - WINDOW_7D_MS - 10,
+        );
+        // Inside 7d: anthropic has 300 tokens across 2 turns in p1.
+        insert_usage_at(
+            &db,
+            Some(&s1),
+            "anthropic",
+            (100, 50, 12, 0.4),
+            now - 3 * 86_400_000,
+        );
+        insert_usage_at(&db, Some(&s1), "anthropic", (100, 50, 8, 0.6), now - 1_000);
+        // Inside 7d: openai has 300 tokens across 1 turn in p1 (ties tokens, fewer turns).
+        insert_usage_at(&db, Some(&s1), "openai", (220, 80, 0, 0.9), now - 5_000);
+        // Inside 7d: gemini has 900 tokens in p2.
+        insert_usage_at(&db, Some(&s2), "gemini", (600, 300, 40, 1.2), now - 2_000);
+        // Inside 7d: session-less usage row (included when project_id is None).
+        insert_usage_at(&db, None, "anthropic", (70, 30, 0, 0.1), now - 500);
+
+        let all_7d = db.usage_window_at(now, WINDOW_7D_MS, None, None).unwrap();
+        assert_eq!(all_7d.turns, 5);
+        assert_eq!(all_7d.input, 1_090);
+        assert_eq!(all_7d.output, 510);
+        assert_eq!(all_7d.tokens(), 1_600);
+        assert_eq!(all_7d.cache_read, 60);
+        assert!((all_7d.cost - 3.2).abs() < 1e-12);
+        assert_eq!(all_7d.oldest_at_ms, Some(now - 3 * 86_400_000));
+
+        let providers_all = db
+            .usage_window_providers_at(now, WINDOW_7D_MS, None)
+            .unwrap();
+        assert_eq!(providers_all.len(), 3);
+        assert_eq!(providers_all[0].0, "gemini");
+        assert_eq!(providers_all[0].1.tokens(), 900);
+        assert_eq!(providers_all[0].1.provider.as_deref(), Some("gemini"));
+        assert_eq!(providers_all[1].0, "anthropic");
+        assert_eq!(providers_all[1].1.tokens(), 400);
+        assert_eq!(providers_all[1].1.turns, 3);
+        assert_eq!(providers_all[2].0, "openai");
+        assert_eq!(providers_all[2].1.tokens(), 300);
+
+        // Project p1 excludes gemini (p2) and orphan (None), and tests tie-break
+        // (anthropic 300 tokens / 2 turns before openai 300 tokens / 1 turn).
+        let providers_p1 = db
+            .usage_window_providers_at(now, WINDOW_7D_MS, Some(&p1))
+            .unwrap();
+        assert_eq!(providers_p1.len(), 2);
+        assert_eq!(providers_p1[0].0, "anthropic");
+        assert_eq!(providers_p1[0].1.tokens(), 300);
+        assert_eq!(providers_p1[0].1.turns, 2);
+        assert_eq!(providers_p1[1].0, "openai");
+        assert_eq!(providers_p1[1].1.tokens(), 300);
+        assert_eq!(providers_p1[1].1.turns, 1);
+
+        // Live convenience wrappers capture rows created via record_usage.
+        let live_db = Db::memory().unwrap();
+        let live_pid = live_db.ensure_project(p1_dir.path()).unwrap();
+        let live_sid = live_db
+            .create_session(&live_pid, "build", "live", None)
+            .unwrap();
+        live_db
+            .record_usage(
+                Some(&live_sid),
+                "openai",
+                "gpt-5",
+                12,
+                8,
+                2,
+                0,
+                0.05,
+                "chat",
+            )
+            .unwrap();
+        let live_sum = live_db
+            .usage_window(WINDOW_5H_MS, None, Some(&live_pid))
+            .unwrap();
+        assert_eq!(live_sum.turns, 1);
+        assert_eq!(live_sum.tokens(), 20);
+        let live_provs = live_db
+            .usage_window_providers(WINDOW_5H_MS, Some(&live_pid))
+            .unwrap();
+        assert_eq!(live_provs.len(), 1);
+        assert_eq!(live_provs[0].0, "openai");
     }
 }

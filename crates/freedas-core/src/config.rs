@@ -411,6 +411,10 @@ pub struct RouterConfig {
     pub max_escalations: u8,
     pub learn: bool,
     pub budget_usd: Option<f64>,
+    pub window_5h_tokens: Option<u64>,
+    pub weekly_tokens: Option<u64>,
+    pub window_5h_turns: Option<u64>,
+    pub weekly_turns: Option<u64>,
 }
 
 impl Default for RouterConfig {
@@ -421,6 +425,10 @@ impl Default for RouterConfig {
             max_escalations: 2,
             learn: true,
             budget_usd: None,
+            window_5h_tokens: None,
+            weekly_tokens: None,
+            window_5h_turns: None,
+            weekly_turns: None,
         }
     }
 }
@@ -4061,5 +4069,71 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[test]
+    fn router_quota_fields_default_jsonc_and_strict_overrides() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let defaults = RouterConfig::default();
+        assert_eq!(defaults.window_5h_tokens, None);
+        assert_eq!(defaults.weekly_tokens, None);
+        assert_eq!(defaults.window_5h_turns, None);
+        assert_eq!(defaults.weekly_turns, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{
+                // Rolling quota caps (0 pauses spend cleanly)
+                "router": {
+                    "window_5h_tokens": 120000,
+                    "weekly_tokens": 1500000,
+                    "window_5h_turns": 0,
+                    "weekly_turns": 400
+                }
+            }"#,
+        )
+        .unwrap();
+        let (cfg, layers) = load_detailed_strict(&paths, &LoadOptions::default()).unwrap();
+        assert_eq!(cfg.router.window_5h_tokens, Some(120_000));
+        assert_eq!(cfg.router.weekly_tokens, Some(1_500_000));
+        assert_eq!(cfg.router.window_5h_turns, Some(0));
+        assert_eq!(cfg.router.weekly_turns, Some(400));
+        assert!(
+            layers.iter().all(|l| l.warnings.is_empty()),
+            "unexpected config warnings: {layers:?}"
+        );
+
+        let opts = LoadOptions {
+            disable_project: true,
+            profile: None,
+            overrides: vec![
+                "router.window_5h_tokens=50000".into(),
+                "router.weekly_tokens=null".into(),
+                "router.window_5h_turns=15".into(),
+                "router.weekly_turns=0".into(),
+            ],
+        };
+        let (overridden, ov_layers) = load_detailed_strict(&paths, &opts).unwrap();
+        assert_eq!(overridden.router.window_5h_tokens, Some(50_000));
+        assert_eq!(overridden.router.weekly_tokens, None);
+        assert_eq!(overridden.router.window_5h_turns, Some(15));
+        assert_eq!(overridden.router.weekly_turns, Some(0));
+        assert!(
+            ov_layers.iter().all(|l| l.warnings.is_empty()),
+            "unexpected override warnings: {ov_layers:?}"
+        );
+
+        let bad_opts = LoadOptions {
+            disable_project: true,
+            profile: None,
+            overrides: vec!["router.window_5h_tokens=-1".into()],
+        };
+        assert!(load_detailed_strict(&paths, &bad_opts).is_err());
     }
 }

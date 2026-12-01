@@ -27,7 +27,10 @@
   `instructions.loaded`, `collaboration_mode.changed`, `tool.started`,
   `session.marker`, `tool.result`, `permission.asked`/`replied`, `usage`, and
   `session.error`, while normalizing exit codes (`2` usage/non-TTY, `3` blocked
-  permission, `4` budget exceeded, `5` sandbox unavailable).
+  permission, `4` budget or quota exceeded, `5` sandbox unavailable).
+- Added `freedas stats --quota` and `--json` for rolling 5h/7d account usage
+  windows, configured cap headroom, reset countdowns, and per-provider
+  breakdowns while preserving default tab-separated output.
 - Hardened `freedas attach`, `run --attach`, and `freedas upgrade`:
   cross-project/unknown `--session` preflight checks, keeping subagent child
   sessions out of `--continue`, parked permission route hints, usage totals,
@@ -48,6 +51,11 @@
   (`Alt+Up` pop), `Esc-Esc` backtrack, Vim modal editing, Emacs `TextField`
   bindings, `/config` settings panel with search and `0600` JSONC save, and
   terminal notifications (`tui.notifications`, `tui.notification_method`).
+- Added rolling 5h/7d quota surfaces across TUI `/usage` (`/quota`), `/status`,
+  and `/config` (`router.budget_usd`, `router.window_5h_tokens`,
+  `router.weekly_tokens`, `router.window_5h_turns`, `router.weekly_turns`),
+  and fixed live `\u{1}warning: ` events to render as transcript warnings
+  instead of stuck running tool cards.
 - Added `/archive`, `/unarchive`, `/delete`, `/recap`, `/btw` (`/side`), `/goal`,
   `/ps`, `/stop` (`/clean`), `/theme`, `/vim`, `/raw`, `/status`,
   `/debug-config`, `/presets` (`/preset` persisted in `tui.presets`),
@@ -100,8 +108,13 @@
   (`freedas/auto-cheap`) normalization across config, CLI, TUI, and server, and
   retained active catalog/session-history/custom models with discovered
   reasoning variants.
-- Added workspace budget enforcement (`router.budget_usd`, exit 4 headless) and
-  fail-closed checks for non-finite remaining budgets.
+- Added workspace budget enforcement (`router.budget_usd`, exit 4 headless),
+  fail-closed checks for non-finite remaining budgets, and rolling 5h/7d account
+  quota tracking and caps (`router.window_5h_tokens`, `router.weekly_tokens`,
+  `router.window_5h_turns`, `router.weekly_turns`) backed by indexed SQLite
+  `usage` window queries (`WINDOW_5H_MS`, `WINDOW_7D_MS`), pre-turn
+  `QuotaExceeded` enforcement across standard turns, Antigravity ACP turns, and
+  helper calls with reset countdowns and once-per-window `>=80%` soft warnings.
 
 ### Security, permissions, and OS sandbox
 

@@ -710,10 +710,12 @@ complete -c 'freedas' -n '__fish_seen_subcommand_from import; and not __fish_see
 complete -c 'freedas' -n '__fish_seen_subcommand_from import; and not __fish_seen_subcommand_from help' -l strict-config -d 'Fail when config files or overrides contain unknown keys'
 complete -c 'freedas' -n '__fish_seen_subcommand_from import; and not __fish_seen_subcommand_from help' -l agent -d 'Primary agent for the session' -x
 complete -c 'freedas' -n '__fish_seen_subcommand_from import; and not __fish_seen_subcommand_from help' -s h -l help -d 'Print help'
-complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l days -r
-complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l tools
-complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l models
-complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l project -r
+complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l days -d 'Filter to usage within the last N days' -r
+complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l tools -d 'List tool call counts and cumulative duration'
+complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l models -d 'Group by recorded model with 6-decimal cost'
+complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l project -d 'Filter to one project path or directory' -r
+complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l quota -d 'Show rolling 5h and 7d quota windows and configured caps'
+complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l json -d 'Emit machine-readable JSON output'
 complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -s C -l cd -d 'Working directory override' -r
 complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -s p -l profile -d 'Named configuration profile from freedas.jsonc' -x
 complete -c 'freedas' -n '__fish_seen_subcommand_from stats; and not __fish_seen_subcommand_from help router' -l config -d 'Inline config override as `key=value` (repeatable, dot-separated paths)' -x

@@ -6,9 +6,12 @@ use crate::codex_cmds::{
     read_stdin_prompt, should_color,
 };
 use crate::{Cli, Commands, ExecCommands, ResumeForkArgs, ReviewTargetArgs};
-use freedas_core::config::{self, CustomProviderConfig, PermissionMode};
+use freedas_core::config::{self, CustomProviderConfig, PermissionMode, RouterConfig};
 use freedas_core::paths::Paths;
-use freedas_db::{Db, SessionListFilter, SessionScope, SessionSummary};
+use freedas_db::{
+    Db, SessionListFilter, SessionScope, SessionSummary, UsageWindowSummary, WINDOW_5H_MS,
+    WINDOW_7D_MS,
+};
 
 fn paths_ro(project_root: PathBuf) -> Paths {
     Paths::resolve(project_root)
@@ -761,11 +764,339 @@ fn is_sync_db_command(cmd: &Commands) -> bool {
     )
 }
 
+fn format_reset_duration(ms: i64) -> String {
+    if ms <= 0 {
+        return "<1m".to_string();
+    }
+    let total_mins = (ms as u64) / 60_000;
+    if total_mins == 0 {
+        return "<1m".to_string();
+    }
+    let days = total_mins / (24 * 60);
+    let hours = (total_mins % (24 * 60)) / 60;
+    let mins = total_mins % 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn format_cap_progress(label: &str, used: u64, cap: Option<u64>) -> String {
+    match cap {
+        Some(cap) => format!("{label}={used}/{cap} ({} left)", cap.saturating_sub(used)),
+        None => format!("{label}={used}"),
+    }
+}
+
+fn format_quota_window_line(
+    label: &str,
+    summary: &UsageWindowSummary,
+    turns_cap: Option<u64>,
+    tokens_cap: Option<u64>,
+    now_ms: i64,
+) -> String {
+    let turns = format_cap_progress("turns", summary.turns, turns_cap);
+    let tokens = format_cap_progress("tokens", summary.tokens(), tokens_cap);
+    let mut line = format!(
+        "{label}: {turns} {tokens} in={} out={} cache_read={} cost=${:.4}",
+        summary.input, summary.output, summary.cache_read, summary.cost
+    );
+    if let Some(reset_ms) = summary.resets_in_ms(now_ms) {
+        line.push_str(&format!(" resets_in={}", format_reset_duration(reset_ms)));
+    }
+    line
+}
+
+fn format_quota_provider_line(
+    window_label: &str,
+    provider: &str,
+    summary: &UsageWindowSummary,
+    now_ms: i64,
+) -> String {
+    let mut line = format!(
+        "  {window_label} provider {}: turns={} tokens={} in={} out={} cache_read={} cost=${:.4}",
+        flat(provider),
+        summary.turns,
+        summary.tokens(),
+        summary.input,
+        summary.output,
+        summary.cache_read,
+        summary.cost
+    );
+    if let Some(reset_ms) = summary.resets_in_ms(now_ms) {
+        line.push_str(&format!(" resets_in={}", format_reset_duration(reset_ms)));
+    }
+    line
+}
+
+fn quota_window_json(
+    summary: &UsageWindowSummary,
+    turns_cap: Option<u64>,
+    tokens_cap: Option<u64>,
+    providers: &[(String, UsageWindowSummary)],
+    now_ms: i64,
+) -> serde_json::Value {
+    let resets_in_ms = summary.resets_in_ms(now_ms);
+    let prov_json: Vec<serde_json::Value> = providers
+        .iter()
+        .map(|(provider, item)| {
+            let item_resets_in_ms = item.resets_in_ms(now_ms);
+            serde_json::json!({
+                "provider": provider,
+                "turns": item.turns,
+                "tokens": item.tokens(),
+                "input": item.input,
+                "output": item.output,
+                "cache_read": item.cache_read,
+                "cost_usd": item.cost,
+                "oldest_at_ms": item.oldest_at_ms,
+                "resets_in_ms": item_resets_in_ms,
+                "resets_in": item_resets_in_ms.map(format_reset_duration),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "window_ms": summary.window_ms,
+        "turns": summary.turns,
+        "tokens": summary.tokens(),
+        "input": summary.input,
+        "output": summary.output,
+        "cache_read": summary.cache_read,
+        "cost_usd": summary.cost,
+        "oldest_at_ms": summary.oldest_at_ms,
+        "resets_in_ms": resets_in_ms,
+        "resets_in": resets_in_ms.map(format_reset_duration),
+        "turns_cap": turns_cap,
+        "turns_remaining": turns_cap.map(|cap| cap.saturating_sub(summary.turns)),
+        "tokens_cap": tokens_cap,
+        "tokens_remaining": tokens_cap.map(|cap| cap.saturating_sub(summary.tokens())),
+        "providers": prov_json,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stats_lines(
+    d: &Db,
+    project_root: &Path,
+    router: &RouterConfig,
+    days: Option<i64>,
+    tools: bool,
+    models: bool,
+    project: Option<&str>,
+    quota: bool,
+    json: bool,
+    now_ms: i64,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let project_id = match project {
+        Some(proj) if !proj.is_empty() => {
+            let root = if Path::new(proj).is_absolute() {
+                PathBuf::from(proj)
+            } else {
+                project_root.join(proj)
+            };
+            Some(d.ensure_project(&root)?)
+        }
+        Some(_) => Some(d.ensure_project(project_root)?),
+        None => None,
+    };
+
+    if !quota && !json {
+        if tools {
+            return Ok(d
+                .tool_usage_totals(days, project_id.as_deref())?
+                .into_iter()
+                .map(|t| {
+                    format!(
+                        "{}\tcalls={}\tduration_ms={}",
+                        t.tool, t.calls, t.duration_ms
+                    )
+                })
+                .collect());
+        }
+        let totals = d.usage_totals(days, project_id.as_deref(), None)?;
+        return Ok(totals
+            .into_iter()
+            .map(|t| {
+                if models {
+                    format!(
+                        "{}\t{}\tin={}\tout={}\tcost=${:.6}",
+                        flat(&t.provider),
+                        flat(&t.model),
+                        t.input,
+                        t.output,
+                        t.cost
+                    )
+                } else {
+                    format!(
+                        "{}\t{}\tin={}\tout={}\tcost=${:.4}",
+                        flat(&t.provider),
+                        flat(&t.model),
+                        t.input,
+                        t.output,
+                        t.cost
+                    )
+                }
+            })
+            .collect());
+    }
+
+    if json {
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "scope".to_string(),
+            serde_json::json!(if project_id.is_some() {
+                "project"
+            } else {
+                "global"
+            }),
+        );
+        if let Some(days_val) = days {
+            root.insert("days".to_string(), serde_json::json!(days_val));
+        }
+        if tools {
+            let tool_rows: Vec<serde_json::Value> = d
+                .tool_usage_totals(days, project_id.as_deref())?
+                .into_iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "tool": t.tool,
+                        "calls": t.calls,
+                        "duration_ms": t.duration_ms,
+                    })
+                })
+                .collect();
+            root.insert("tools".to_string(), serde_json::Value::Array(tool_rows));
+        }
+        if !tools || models {
+            let usage_rows: Vec<serde_json::Value> = d
+                .usage_totals(days, project_id.as_deref(), None)?
+                .into_iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "provider": t.provider,
+                        "model": t.model,
+                        "input": t.input,
+                        "output": t.output,
+                        "cache_read": t.cache_read,
+                        "tokens": t.input.saturating_add(t.output),
+                        "cost_usd": t.cost,
+                        "calls": t.calls,
+                    })
+                })
+                .collect();
+            root.insert(
+                "project_usage".to_string(),
+                serde_json::Value::Array(usage_rows),
+            );
+        }
+        if quota {
+            let w5 = d.usage_window_at(now_ms, WINDOW_5H_MS, None, project_id.as_deref())?;
+            let w7 = d.usage_window_at(now_ms, WINDOW_7D_MS, None, project_id.as_deref())?;
+            let p5 = d.usage_window_providers_at(now_ms, WINDOW_5H_MS, project_id.as_deref())?;
+            let p7 = d.usage_window_providers_at(now_ms, WINDOW_7D_MS, project_id.as_deref())?;
+            root.insert(
+                "windows".to_string(),
+                serde_json::json!({
+                    "window_5h": quota_window_json(
+                        &w5,
+                        router.window_5h_turns,
+                        router.window_5h_tokens,
+                        &p5,
+                        now_ms,
+                    ),
+                    "window_7d": quota_window_json(
+                        &w7,
+                        router.weekly_turns,
+                        router.weekly_tokens,
+                        &p7,
+                        now_ms,
+                    ),
+                }),
+            );
+            root.insert(
+                "caps".to_string(),
+                serde_json::json!({
+                    "budget_usd": router.budget_usd,
+                    "window_5h_tokens": router.window_5h_tokens,
+                    "weekly_tokens": router.weekly_tokens,
+                    "window_5h_turns": router.window_5h_turns,
+                    "weekly_turns": router.weekly_turns,
+                }),
+            );
+        }
+        return Ok(vec![serde_json::to_string_pretty(
+            &serde_json::Value::Object(root),
+        )?]);
+    }
+
+    let mut lines = Vec::new();
+    if tools {
+        for t in d.tool_usage_totals(days, project_id.as_deref())? {
+            lines.push(format!(
+                "{}\tcalls={}\tduration_ms={}",
+                t.tool, t.calls, t.duration_ms
+            ));
+        }
+    }
+    if models {
+        for t in d.usage_totals(days, project_id.as_deref(), None)? {
+            lines.push(format!(
+                "{}\t{}\tin={}\tout={}\tcost=${:.6}",
+                flat(&t.provider),
+                flat(&t.model),
+                t.input,
+                t.output,
+                t.cost
+            ));
+        }
+    }
+    let w5 = d.usage_window_at(now_ms, WINDOW_5H_MS, None, project_id.as_deref())?;
+    let w7 = d.usage_window_at(now_ms, WINDOW_7D_MS, None, project_id.as_deref())?;
+    let p5 = d.usage_window_providers_at(now_ms, WINDOW_5H_MS, project_id.as_deref())?;
+    let p7 = d.usage_window_providers_at(now_ms, WINDOW_7D_MS, project_id.as_deref())?;
+    lines.push(format_quota_window_line(
+        "quota 5h",
+        &w5,
+        router.window_5h_turns,
+        router.window_5h_tokens,
+        now_ms,
+    ));
+    for (prov, sum) in &p5 {
+        lines.push(format_quota_provider_line("5h", prov, sum, now_ms));
+    }
+    lines.push(format_quota_window_line(
+        "quota 7d",
+        &w7,
+        router.weekly_turns,
+        router.weekly_tokens,
+        now_ms,
+    ));
+    for (prov, sum) in &p7 {
+        lines.push(format_quota_provider_line("7d", prov, sum, now_ms));
+    }
+    if let Some(budget) = router.budget_usd {
+        lines.push(format!("quota budget_usd: cap=${budget:.4}"));
+    }
+    Ok(lines)
+}
+
 fn dispatch_sync_db_command(
     cmd: &Commands,
     p: &Paths,
     d: &Arc<Db>,
     project_root: &Path,
+    router: &RouterConfig,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     match cmd {
         Commands::Apply {
@@ -903,53 +1234,22 @@ fn dispatch_sync_db_command(
             tools,
             models,
             project,
+            quota,
+            json,
         } => {
-            let project_id = match project.as_deref() {
-                Some(proj) if !proj.is_empty() => {
-                    let root = if std::path::Path::new(proj).is_absolute() {
-                        PathBuf::from(proj)
-                    } else {
-                        project_root.join(proj)
-                    };
-                    Some(d.ensure_project(&root)?)
-                }
-                Some(_) => Some(d.ensure_project(project_root)?),
-                None => None,
-            };
-            if *tools {
-                for t in d.tool_usage_totals(*days, project_id.as_deref())? {
-                    println!(
-                        "{}\tcalls={}\tduration_ms={}",
-                        t.tool, t.calls, t.duration_ms
-                    );
-                }
-                return Ok(0);
-            }
-            // Group by recorded provider/model; `--models` keeps
-            // `freedas/auto` as its own row because that is what was recorded.
-            let totals = d.usage_totals(*days, project_id.as_deref(), None)?;
-            if *models {
-                for t in totals {
-                    println!(
-                        "{}\t{}\tin={}\tout={}\tcost=${:.6}",
-                        flat(&t.provider),
-                        flat(&t.model),
-                        t.input,
-                        t.output,
-                        t.cost
-                    );
-                }
-            } else {
-                for t in totals {
-                    println!(
-                        "{}\t{}\tin={}\tout={}\tcost=${:.4}",
-                        flat(&t.provider),
-                        flat(&t.model),
-                        t.input,
-                        t.output,
-                        t.cost
-                    );
-                }
+            for line in render_stats_lines(
+                d,
+                project_root,
+                router,
+                *days,
+                *tools,
+                *models,
+                project.as_deref(),
+                *quota,
+                *json,
+                freedas_core::paths::now_ms(),
+            )? {
+                println!("{line}");
             }
             Ok(0)
         }
@@ -1350,7 +1650,7 @@ fn dispatch_sync_subcommand_with_paths(
         if is_sync_db_command(cmd) {
             p.ensure_dirs()?;
             let d = Arc::new(db(p)?);
-            return dispatch_sync_db_command(cmd, p, &d, project_root);
+            return dispatch_sync_db_command(cmd, p, &d, project_root, &cfg.router);
         }
         match cmd {
             Commands::Doctor { json, summary } => {
@@ -4267,22 +4567,11 @@ async fn execute_headless_run(
     let r = match run {
         Ok(r) => r,
         Err(e) => {
-            emit_json_error(
+            return handle_headless_run_error(
+                e,
                 json_mode,
                 session_id.as_deref().unwrap_or_default(),
-                &e.to_string(),
             );
-            match e {
-                freedas_core::FreedasError::BudgetExceeded => {
-                    eprintln!("freedas: token/cost budget exceeded");
-                    return Ok(4);
-                }
-                freedas_core::FreedasError::SandboxUnavailable(m) => {
-                    eprintln!("sandbox unavailable: {m}");
-                    return Ok(5);
-                }
-                _ => return Err(e.into()),
-            }
         }
     };
 
@@ -4615,22 +4904,11 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
     let r = match res {
         Ok(r) => r,
         Err(e) => {
-            emit_json_error(
+            return handle_headless_run_error(
+                e,
                 json_mode,
                 session_id.as_deref().unwrap_or_default(),
-                &e.to_string(),
             );
-            match e {
-                freedas_core::FreedasError::BudgetExceeded => {
-                    eprintln!("freedas: token/cost budget exceeded");
-                    return Ok(4);
-                }
-                freedas_core::FreedasError::SandboxUnavailable(m) => {
-                    eprintln!("sandbox unavailable: {m}");
-                    return Ok(5);
-                }
-                _ => return Err(e.into()),
-            }
         }
     };
 
@@ -4643,6 +4921,29 @@ async fn execute_review(params: ReviewRunParams<'_>) -> Result<i32, Box<dyn std:
         println!("{}", r.text);
     }
     Ok(blocked_exit_code(&r.blocked))
+}
+
+fn handle_headless_run_error(
+    e: freedas_core::FreedasError,
+    json_mode: bool,
+    session_id: &str,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    emit_json_error(json_mode, session_id, &e.to_string());
+    match e {
+        freedas_core::FreedasError::BudgetExceeded => {
+            eprintln!("freedas: token/cost budget exceeded");
+            Ok(4)
+        }
+        freedas_core::FreedasError::QuotaExceeded(msg) => {
+            eprintln!("freedas: quota exceeded: {msg}");
+            Ok(4)
+        }
+        freedas_core::FreedasError::SandboxUnavailable(m) => {
+            eprintln!("sandbox unavailable: {m}");
+            Ok(5)
+        }
+        _ => Err(e.into()),
+    }
 }
 
 fn format_models_text(cat: &[freedas_catalog::ModelInfo]) -> String {
@@ -9373,5 +9674,134 @@ mod tests {
             "reviewer"
         ));
         assert!(config_plugin_spec_matches("./plugins/local.ts", "local"));
+    }
+
+    #[test]
+    fn stats_quota_and_json_preserve_default_output_and_report_windows() {
+        let dir = temp_dir("stats-quota");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let d = Db::memory().unwrap();
+        let pid = d.ensure_project(&proj).unwrap();
+        let sid = d.create_session(&pid, "build", "stats", None).unwrap();
+        d.record_usage(
+            Some(&sid),
+            "anthropic",
+            "claude-sonnet-4-5",
+            600,
+            200,
+            50,
+            0,
+            0.045,
+            "chat",
+        )
+        .unwrap();
+        d.record_usage(
+            Some(&sid),
+            "openai",
+            "gpt-4o",
+            300,
+            100,
+            10,
+            0,
+            0.015,
+            "chat",
+        )
+        .unwrap();
+        d.record_tool_usage(&sid, "read", 42).unwrap();
+
+        let router = RouterConfig {
+            budget_usd: Some(5.0),
+            window_5h_tokens: Some(10_000),
+            weekly_tokens: Some(100_000),
+            window_5h_turns: Some(5),
+            weekly_turns: Some(50),
+            ..Default::default()
+        };
+        let now_ms = freedas_core::paths::now_ms();
+
+        // Default tab-separated output stays untouched.
+        let default_lines = render_stats_lines(
+            &d, &proj, &router, None, false, false, None, false, false, now_ms,
+        )
+        .unwrap();
+        assert_eq!(
+            default_lines,
+            vec![
+                "anthropic\tclaude-sonnet-4-5\tin=600\tout=200\tcost=$0.0450",
+                "openai\tgpt-4o\tin=300\tout=100\tcost=$0.0150",
+            ]
+        );
+
+        let quota_lines = render_stats_lines(
+            &d, &proj, &router, None, false, false, None, true, false, now_ms,
+        )
+        .unwrap()
+        .join("\n");
+        assert!(
+            quota_lines.contains(
+                "quota 5h: turns=2/5 (3 left) tokens=1200/10000 (8800 left) in=900 out=300 cache_read=60 cost=$0.0600 resets_in="
+            ),
+            "{quota_lines}"
+        );
+        assert!(
+            quota_lines.contains("  5h provider anthropic: turns=1"),
+            "{quota_lines}"
+        );
+        assert!(
+            quota_lines.contains("  5h provider openai: turns=1"),
+            "{quota_lines}"
+        );
+        assert!(
+            quota_lines.contains("quota 7d: turns=2/50 (48 left) tokens=1200/100000 (98800 left)"),
+            "{quota_lines}"
+        );
+        assert!(
+            quota_lines.contains("quota budget_usd: cap=$5.0000"),
+            "{quota_lines}"
+        );
+
+        let json_out = render_stats_lines(
+            &d, &proj, &router, None, false, false, None, true, true, now_ms,
+        )
+        .unwrap();
+        assert_eq!(json_out.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&json_out[0]).unwrap();
+        assert_eq!(parsed["project_usage"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["windows"]["window_5h"]["turns"], 2);
+        assert_eq!(parsed["windows"]["window_5h"]["turns_cap"], 5);
+        assert_eq!(parsed["windows"]["window_5h"]["turns_remaining"], 3);
+        assert_eq!(parsed["windows"]["window_5h"]["tokens"], 1200);
+        assert_eq!(parsed["windows"]["window_5h"]["tokens_remaining"], 8800);
+        assert_eq!(
+            parsed["windows"]["window_5h"]["providers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(parsed["caps"]["window_5h_turns"], 5);
+
+        let tools_json = render_stats_lines(
+            &d, &proj, &router, None, true, false, None, false, true, now_ms,
+        )
+        .unwrap();
+        let parsed_tools: serde_json::Value = serde_json::from_str(&tools_json[0]).unwrap();
+        assert_eq!(parsed_tools["tools"][0]["tool"], "read");
+        assert_eq!(parsed_tools["tools"][0]["calls"], 1);
+        assert!(parsed_tools.get("windows").is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn handle_headless_run_error_maps_quota_exceeded_to_exit_4() {
+        let err = freedas_core::FreedasError::QuotaExceeded("5h rolling turns 5/5".into());
+        assert_eq!(handle_headless_run_error(err, false, "ses_1").unwrap(), 4);
+        let err_json = freedas_core::FreedasError::QuotaExceeded("7d weekly tokens 100/100".into());
+        assert_eq!(
+            handle_headless_run_error(err_json, true, "ses_1").unwrap(),
+            4
+        );
     }
 }

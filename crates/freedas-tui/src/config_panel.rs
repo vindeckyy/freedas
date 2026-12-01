@@ -72,6 +72,11 @@ const KEYS: [(&str, &[(&str, &str)]); 9] = [
             ("quality_floor", "router.quality_floor"),
             ("max_escalations", "router.max_escalations"),
             ("learn", "router.learn"),
+            ("budget_usd", "router.budget_usd"),
+            ("window_5h_tokens", "router.window_5h_tokens"),
+            ("weekly_tokens", "router.weekly_tokens"),
+            ("window_5h_turns", "router.window_5h_turns"),
+            ("weekly_turns", "router.weekly_turns"),
         ],
     ),
     (
@@ -169,14 +174,30 @@ pub(crate) fn flatten(cfg: &Config) -> Vec<Row> {
     rows
 }
 
+fn is_nullable_router_u64(path: &str) -> bool {
+    matches!(
+        path,
+        "router.window_5h_tokens"
+            | "router.weekly_tokens"
+            | "router.window_5h_turns"
+            | "router.weekly_turns"
+    )
+}
+
+fn is_nullable_router_number(path: &str) -> bool {
+    path == "router.budget_usd" || is_nullable_router_u64(path)
+}
+
 fn kind_for(path: &str, value: &Value) -> Kind {
     match value {
         Value::Bool(_) => Kind::Bool,
         Value::Number(_) => Kind::Number,
         Value::Array(_) => Kind::List,
-        // Nullable list fields serialize as null when unset; treat them as lists
-        // so inline editing produces JSON arrays rather than bare strings.
+        // Nullable list/number fields serialize as null when unset; treat them
+        // with their target kind so inline editing writes arrays/numbers rather
+        // than bare strings.
         Value::Null if matches!(path, "notify" | "tui.statusline") => Kind::List,
+        Value::Null if is_nullable_router_number(path) => Kind::Number,
         _ => Kind::Text,
     }
 }
@@ -286,6 +307,25 @@ pub(crate) fn parse_edit_value(row: &Row, raw: &str) -> Result<Value, String> {
             } else {
                 Err(format!("expected on/off or true/false, got `{text}`"))
             }
+        }
+        Kind::Number if is_nullable_router_number(&row.path) => {
+            if text.is_empty()
+                || text.eq_ignore_ascii_case("null")
+                || text.eq_ignore_ascii_case("none")
+            {
+                return Ok(Value::Null);
+            }
+            if row.path == "router.budget_usd" {
+                return match text.parse::<f64>() {
+                    Ok(n) if n.is_finite() && n >= 0.0 => Ok(json!(n)),
+                    _ => Err(format!(
+                        "invalid router.budget_usd `{text}` (expected non-negative finite number or null)"
+                    )),
+                };
+            }
+            text.parse::<u64>()
+                .map(|n| json!(n))
+                .map_err(|_| format!("not a non-negative integer: {text}"))
         }
         Kind::Number if row.value.is_u64() => text
             .parse::<u64>()
@@ -1111,5 +1151,91 @@ mod tests {
         };
         let err = parse_edit_value(&readonly, "allow").unwrap_err();
         assert!(err.contains("freedas.jsonc"), "{err}");
+    }
+
+    #[test]
+    fn router_quota_keys_flatten_filter_parse_and_clear() {
+        let rows = flatten(&Config::default());
+        let expected_paths = [
+            ("budget_usd", "router.budget_usd"),
+            ("window_5h_tokens", "router.window_5h_tokens"),
+            ("weekly_tokens", "router.weekly_tokens"),
+            ("window_5h_turns", "router.window_5h_turns"),
+            ("weekly_turns", "router.weekly_turns"),
+        ];
+        let filtered = filter("router", &rows);
+        for (key, path) in expected_paths {
+            let row = rows
+                .iter()
+                .find(|r| r.path == path)
+                .unwrap_or_else(|| panic!("missing config row for {path}"));
+            assert_eq!(row.category, "router");
+            assert_eq!(row.key, key);
+            assert_eq!(row.kind, Kind::Number);
+            assert_eq!(value_text(row), "-");
+            assert!(
+                filtered.iter().any(|r| r.path == path),
+                "router filter missed {path}"
+            );
+        }
+
+        let row = |path: &str| rows.iter().find(|r| r.path == path).unwrap();
+        assert_eq!(
+            parse_edit_value(row("router.budget_usd"), "12.5").unwrap(),
+            json!(12.5)
+        );
+        assert_eq!(
+            parse_edit_value(row("router.budget_usd"), "0").unwrap(),
+            json!(0.0)
+        );
+        assert_eq!(
+            parse_edit_value(row("router.budget_usd"), "").unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            parse_edit_value(row("router.budget_usd"), "null").unwrap(),
+            Value::Null
+        );
+        assert!(parse_edit_value(row("router.budget_usd"), "-0.5").is_err());
+        assert!(parse_edit_value(row("router.budget_usd"), "NaN").is_err());
+
+        for path in [
+            "router.window_5h_tokens",
+            "router.weekly_tokens",
+            "router.window_5h_turns",
+            "router.weekly_turns",
+        ] {
+            let r = row(path);
+            assert_eq!(parse_edit_value(r, "0").unwrap(), json!(0));
+            assert_eq!(parse_edit_value(r, "120000").unwrap(), json!(120_000));
+            assert_eq!(parse_edit_value(r, "").unwrap(), Value::Null);
+            assert_eq!(parse_edit_value(r, "none").unwrap(), Value::Null);
+            assert!(parse_edit_value(r, "-1").is_err());
+            assert!(parse_edit_value(r, "1.5").is_err());
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("freedas-config-quota-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let paths = Paths {
+            home: root.join("home"),
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            cache_dir: root.join("cache"),
+            bin_dir: root.join("bin"),
+            project_root: root.clone(),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.global_config(), "// router\n{}\n").unwrap();
+        save(&paths, "router.window_5h_turns", json!(0)).unwrap();
+        save(&paths, "router.budget_usd", json!(2.5)).unwrap();
+        let loaded = freedas_core::config::load(&paths, true).unwrap();
+        assert_eq!(loaded.router.window_5h_turns, Some(0));
+        assert_eq!(loaded.router.budget_usd, Some(2.5));
+        save(&paths, "router.window_5h_turns", Value::Null).unwrap();
+        let cleared = freedas_core::config::load(&paths, true).unwrap();
+        assert_eq!(cleared.router.window_5h_turns, None);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

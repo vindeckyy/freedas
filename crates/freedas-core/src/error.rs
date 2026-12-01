@@ -22,6 +22,8 @@ pub enum FreedasError {
     StaleRead(String),
     #[error("budget exceeded")]
     BudgetExceeded,
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
     #[error("sandbox unavailable: {0}")]
     SandboxUnavailable(String),
     #[error("cancelled")]

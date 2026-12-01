@@ -24,7 +24,7 @@ use freedas_catalog::ModelInfo;
 use freedas_core::config::Config;
 use freedas_core::paths::Paths;
 use freedas_core::{FreedasError, Result};
-use freedas_db::Db;
+use freedas_db::{Db, UsageWindowSummary, WINDOW_5H_MS, WINDOW_7D_MS};
 use freedas_provider::{
     ChatEvent, ChatMessage, ChatRequest, ModelRef, Provider, ProviderError, ToolCallRef, ToolSchema,
 };
@@ -1257,16 +1257,7 @@ impl Runner {
         // Warnings go to the structured sink and, as markers, to legacy
         // progress subscribers.
         let warn = |message: String, source: &str| {
-            if let Some(p) = &progress {
-                p(format!("\u{1}warning: {message}"));
-            }
-            interactive::emit(
-                &events,
-                RunEvent::Warning {
-                    message,
-                    source: Some(source.to_string()),
-                },
-            );
+            self.warn(&progress, &events, source, message);
         };
         // Attached image files load here, within the run's image budget, so
         // CLI `-i` and TUI `[Image #N]` share one path.
@@ -1781,6 +1772,7 @@ impl Runner {
         // lock right before the first mutating tool call, so a read-only run
         // pays no `git add -A` at all. One capture per message.
         let mut snapshot_done = false;
+        let mut quota_warned = QuotaWarnState::default();
 
         'run: for step in 0..self.config.max_steps {
             if cancel.is_cancelled() {
@@ -1815,14 +1807,12 @@ impl Runner {
                     .collect()
             };
             let router_off = self.config.router.mode == "off";
-            let spent_usd = self
-                .db
-                .session_usage(&session_id)
-                .map(|(_, _, cost)| cost)
-                .unwrap_or(0.0);
-            if remaining_budget_usd(&self.config.router, spent_usd).is_some_and(|rem| rem <= 0.0) {
-                return Err(FreedasError::BudgetExceeded);
-            }
+            let spent_usd = self.enforce_quota_and_budget(
+                Some(&session_id),
+                &progress,
+                &events,
+                &mut quota_warned,
+            )?;
             // Gateway mode: signed into the self-hosted gateway, the request
             // carries the full `freedas/...` id and the gateway routes it. A
             // concrete pin from config or agent frontmatter uses its provider.
@@ -3446,7 +3436,27 @@ impl Runner {
             } else {
                 split_id
             };
-            if self.ensure_provider_credential(&provider_id).await.is_ok() {
+            if antigravity_acp::is_antigravity_provider(&provider_id) && !fake_without_agy_override
+            {
+                self.warn(
+                    &progress,
+                    &events,
+                    "quota",
+                    "step-exhausted summary skipped for Antigravity provider".into(),
+                );
+            } else if let Err(err) = self.enforce_quota_and_budget(
+                Some(&session_id),
+                &progress,
+                &events,
+                &mut quota_warned,
+            ) {
+                self.warn(
+                    &progress,
+                    &events,
+                    "quota",
+                    format!("step-exhausted summary skipped: {err}"),
+                );
+            } else if self.ensure_provider_credential(&provider_id).await.is_ok() {
                 let request = ChatRequest {
                     model: ModelRef {
                         provider: provider_id.clone(),
@@ -3749,6 +3759,8 @@ impl Runner {
                     .into(),
             ));
         }
+        let mut quota_warned = QuotaWarnState::default();
+        self.enforce_quota_and_budget(session_id, &None, &None, &mut quota_warned)?;
         self.ensure_provider_credential(&provider_id).await?;
         let req = ChatRequest {
             model: ModelRef {
@@ -3825,6 +3837,8 @@ impl Runner {
                     .into(),
             ));
         }
+        let mut quota_warned = QuotaWarnState::default();
+        self.enforce_quota_and_budget(Some(session_id), &None, &None, &mut quota_warned)?;
         self.ensure_provider_credential(&provider_id).await?;
         let req = ChatRequest {
             model: ModelRef {
@@ -3924,15 +3938,20 @@ impl Runner {
     /// Name a fresh session from its first exchange using `small_model`.
     /// Leaves the title alone when the provider fails.
     pub async fn generate_title(&self, session_id: &str) -> Result<String> {
-        let spent_usd = self
-            .db
-            .session_usage(session_id)
-            .map(|(_, _, cost)| cost)
-            .unwrap_or(0.0);
-        let remaining_usd = remaining_budget_usd(&self.config.router, spent_usd);
-        if remaining_usd.is_some_and(|rem| rem <= 0.0) {
-            return Err(FreedasError::BudgetExceeded);
-        }
+        let remaining_usd = if self.config.router.budget_usd.is_some() {
+            let spent_usd = self
+                .db
+                .session_usage(session_id)
+                .map(|(_, _, cost)| cost)
+                .unwrap_or(0.0);
+            let rem = remaining_budget_usd(&self.config.router, spent_usd);
+            if rem.is_some_and(|r| r <= 0.0) {
+                return Err(FreedasError::BudgetExceeded);
+            }
+            rem
+        } else {
+            None
+        };
         let messages = self.db.list_messages(session_id)?;
         let text_of = |m: &freedas_db::MessageRow| -> String {
             let mut out = String::new();
@@ -4008,6 +4027,8 @@ impl Runner {
                 return Err(FreedasError::BudgetExceeded);
             }
         }
+        let mut quota_warned = QuotaWarnState::default();
+        self.enforce_quota_and_budget(Some(session_id), &None, &None, &mut quota_warned)?;
         self.ensure_provider_credential(&provider_id).await?;
         let request = ChatRequest {
             model: ModelRef {
@@ -4516,6 +4537,223 @@ fn remaining_budget_usd(
         .budget_usd
         .filter(|b| b.is_finite())
         .map(|b| (b - spent_usd).max(0.0))
+}
+
+/// Per-run deduplication flags so each rolling quota window emits at most one
+/// soft warning per run.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct QuotaWarnState {
+    pub(crate) warned_5h: bool,
+    pub(crate) warned_7d: bool,
+}
+
+/// Format a millisecond reset countdown concisely (e.g. `2d 4h`, `3h 15m`, `42m`, `<1m`).
+fn format_reset_duration(ms: i64) -> String {
+    if ms <= 0 {
+        return "<1m".to_string();
+    }
+    let total_mins = (ms as u64) / 60_000;
+    if total_mins == 0 {
+        return "<1m".to_string();
+    }
+    let days = total_mins / (24 * 60);
+    let hours = (total_mins % (24 * 60)) / 60;
+    let mins = total_mins % 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn is_soft_warning_level(used: u64, cap: u64) -> bool {
+    cap > 0 && used < cap && u128::from(used) * 5 >= u128::from(cap) * 4
+}
+
+fn quota_percent_used(used: u64, cap: u64) -> u64 {
+    if cap == 0 {
+        return 100;
+    }
+    ((u128::from(used) * 100) / u128::from(cap)) as u64
+}
+
+/// Evaluate one rolling usage window against configured turn/token caps,
+/// returning `QuotaExceeded` on hard limit or an optional soft-warning message.
+fn evaluate_window_quota(
+    summary: &UsageWindowSummary,
+    now_ms: i64,
+    label: &str,
+    turns_cap: Option<u64>,
+    tokens_cap: Option<u64>,
+) -> Result<Option<String>> {
+    let turns = summary.turns;
+    let tokens = summary.tokens();
+    let reset_note = || match summary.resets_in_ms(now_ms) {
+        Some(ms) => format!("resets in {}", format_reset_duration(ms)),
+        None => "cap is 0".to_string(),
+    };
+
+    if let Some(cap) = turns_cap
+        && turns >= cap
+    {
+        return Err(FreedasError::QuotaExceeded(format!(
+            "{label} turn quota reached ({turns}/{cap} turns, {tokens} tokens; {})",
+            reset_note()
+        )));
+    }
+    if let Some(cap) = tokens_cap
+        && tokens >= cap
+    {
+        return Err(FreedasError::QuotaExceeded(format!(
+            "{label} token quota reached ({tokens}/{cap} tokens, {turns} turns; {})",
+            reset_note()
+        )));
+    }
+
+    let mut triggered = Vec::new();
+    let mut max_pct = 0u64;
+    if let Some(cap) = turns_cap
+        && is_soft_warning_level(turns, cap)
+    {
+        max_pct = max_pct.max(quota_percent_used(turns, cap));
+        triggered.push(format!("{turns}/{cap} turns"));
+    }
+    if let Some(cap) = tokens_cap
+        && is_soft_warning_level(tokens, cap)
+    {
+        max_pct = max_pct.max(quota_percent_used(tokens, cap));
+        triggered.push(format!("{tokens}/{cap} tokens"));
+    }
+    if triggered.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{label} quota at {max_pct}% ({}; {})",
+        triggered.join(", "),
+        reset_note()
+    )))
+}
+
+impl Runner {
+    /// Emit a warning to both legacy progress subscribers and structured run events.
+    pub(crate) fn warn(
+        &self,
+        progress: &Option<ProgressSink>,
+        events: &Option<RunEventSink>,
+        source: &str,
+        message: String,
+    ) {
+        if let Some(p) = progress {
+            p(format!("\u{1}warning: {message}"));
+        }
+        interactive::emit(
+            events,
+            RunEvent::Warning {
+                message,
+                source: Some(source.to_string()),
+            },
+        );
+    }
+
+    /// Enforce per-session USD budget and global 5h/7d rolling quota limits at
+    /// the current wall-clock time, emitting >=80% warnings once per window.
+    pub(crate) fn enforce_quota_and_budget(
+        &self,
+        session_id: Option<&str>,
+        progress: &Option<ProgressSink>,
+        events: &Option<RunEventSink>,
+        warned: &mut QuotaWarnState,
+    ) -> Result<f64> {
+        self.enforce_quota_and_budget_at(
+            freedas_core::paths::now_ms(),
+            session_id,
+            progress,
+            events,
+            warned,
+        )
+    }
+
+    /// Timestamp-parameterized implementation of `enforce_quota_and_budget`
+    /// for deterministic window-rollover testing.
+    pub(crate) fn enforce_quota_and_budget_at(
+        &self,
+        now_ms: i64,
+        session_id: Option<&str>,
+        progress: &Option<ProgressSink>,
+        events: &Option<RunEventSink>,
+        warned: &mut QuotaWarnState,
+    ) -> Result<f64> {
+        let router = &self.config.router;
+        let spent_usd = match session_id {
+            Some(sid) if router.budget_usd.is_some() => self
+                .db
+                .session_usage(sid)
+                .map(|(_, _, cost)| cost)
+                .unwrap_or(0.0),
+            _ => 0.0,
+        };
+        if session_id.is_some()
+            && remaining_budget_usd(router, spent_usd).is_some_and(|rem| rem <= 0.0)
+        {
+            return Err(FreedasError::BudgetExceeded);
+        }
+
+        let has_5h = router.window_5h_turns.is_some() || router.window_5h_tokens.is_some();
+        let has_7d = router.weekly_turns.is_some() || router.weekly_tokens.is_some();
+        if !has_5h && !has_7d {
+            return Ok(spent_usd);
+        }
+
+        let specs = [
+            (
+                "5h rolling",
+                WINDOW_5H_MS,
+                router.window_5h_turns,
+                router.window_5h_tokens,
+                warned.warned_5h,
+            ),
+            (
+                "7d weekly",
+                WINDOW_7D_MS,
+                router.weekly_turns,
+                router.weekly_tokens,
+                warned.warned_7d,
+            ),
+        ];
+        let mut pending: [Option<String>; 2] = [None, None];
+        for (idx, (label, window_ms, turns_cap, tokens_cap, already_warned)) in
+            specs.into_iter().enumerate()
+        {
+            if turns_cap.is_none() && tokens_cap.is_none() {
+                continue;
+            }
+            let summary = self.db.usage_window_at(now_ms, window_ms, None, None)?;
+            if let Some(msg) =
+                evaluate_window_quota(&summary, now_ms, label, turns_cap, tokens_cap)?
+                && !already_warned
+            {
+                pending[idx] = Some(msg);
+            }
+        }
+        let flags = [&mut warned.warned_5h, &mut warned.warned_7d];
+        for (flag, maybe_msg) in flags.into_iter().zip(pending) {
+            if let Some(msg) = maybe_msg {
+                *flag = true;
+                self.warn(progress, events, "quota", msg);
+            }
+        }
+        Ok(spent_usd)
+    }
 }
 
 #[cfg(test)]
@@ -5462,6 +5700,13 @@ impl Runner {
         if provider_id == "fake"
             || antigravity_acp::is_antigravity_provider(&provider_id)
             || !self.config.provider_enabled(&provider_id)
+        {
+            return None;
+        }
+        let mut quota_warned = QuotaWarnState::default();
+        if self
+            .enforce_quota_and_budget(None, &None, &None, &mut quota_warned)
+            .is_err()
         {
             return None;
         }
@@ -12620,5 +12865,847 @@ for line in sys.stdin:
             Some(v) => unsafe { std::env::set_var("FREEDAS_AGY_BIN", v) },
             None => unsafe { std::env::remove_var("FREEDAS_AGY_BIN") },
         }
+    }
+
+    fn setup_mock_quota_runner(
+        dir: &std::path::Path,
+        base: &str,
+        configure: impl FnOnce(&mut Config),
+    ) -> (std::path::PathBuf, Arc<Db>, Paths, Runner) {
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config {
+            small_model: Some("mockprov/mock-small".into()),
+            trust_project_code: true,
+            ..Default::default()
+        };
+        cfg.standards.enabled = false;
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        configure(&mut cfg);
+
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.join("home");
+        paths.config_dir = dir.join("config");
+        paths.cache_dir = dir.join("cache");
+        paths.data_dir = dir.join("data");
+        paths.state_dir = dir.join("state");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        freedas_provider::credentials::store(&paths.data_dir, "mockprov", "sk-quota").unwrap();
+
+        let db = Arc::new(Db::memory().unwrap());
+        let runner = Runner::new(
+            db.clone(),
+            paths.clone(),
+            cfg,
+            freedas_catalog::builtin_catalog(),
+        );
+        (root, db, paths, runner)
+    }
+
+    #[test]
+    fn format_reset_duration_formats_concisely() {
+        assert_eq!(format_reset_duration(-500), "<1m");
+        assert_eq!(format_reset_duration(0), "<1m");
+        assert_eq!(format_reset_duration(59_999), "<1m");
+        assert_eq!(format_reset_duration(42 * 60_000), "42m");
+        assert_eq!(format_reset_duration(3 * 3_600_000), "3h");
+        assert_eq!(format_reset_duration((3 * 60 + 15) * 60_000), "3h 15m");
+        assert_eq!(format_reset_duration(2 * 86_400_000), "2d");
+        assert_eq!(
+            format_reset_duration(2 * 86_400_000 + 4 * 3_600_000),
+            "2d 4h"
+        );
+    }
+
+    #[tokio::test]
+    async fn rolling_5h_turns_and_tokens_reject_with_quota_exceeded_and_reset_eta() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        let (base, log) = start_mock_http(|_req| {
+            (
+                200,
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_string(),
+            )
+        })
+        .await;
+
+        // 1. window_5h_turns = Some(0) blocks immediately before any HTTP call.
+        let dir0 = tempfile::tempdir().unwrap();
+        let (root0, _, _, runner0) = setup_mock_quota_runner(dir0.path(), &base, |cfg| {
+            cfg.router.window_5h_turns = Some(0);
+        });
+        let err0 = runner0
+            .run_task_opts(
+                RunOpts {
+                    project_root: root0,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-small".into()),
+                    prompt: "hello".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("expected 5h cap=0 QuotaExceeded");
+        match &err0 {
+            FreedasError::QuotaExceeded(msg) => {
+                assert!(msg.contains("5h rolling"), "{msg}");
+                assert!(msg.contains("0/0 turns"), "{msg}");
+                assert!(msg.contains("0 tokens"), "{msg}");
+            }
+            other => panic!("expected QuotaExceeded, got {other:?}"),
+        }
+        assert!(log.lock().unwrap().is_empty());
+
+        // 2. window_5h_turns = Some(2): usage in another workspace/session enforces account-wide.
+        let dir = tempfile::tempdir().unwrap();
+        let (root, db, paths, runner) = setup_mock_quota_runner(dir.path(), &base, |cfg| {
+            cfg.router.window_5h_turns = Some(2);
+        });
+        let other_proj = dir.path().join("other-proj");
+        std::fs::create_dir_all(&other_proj).unwrap();
+        let other_pid = db.ensure_project(&other_proj).unwrap();
+        let other_sid = db
+            .create_session(&other_pid, "build", "other", None)
+            .unwrap();
+        db.record_usage(
+            Some(&other_sid),
+            "mockprov",
+            "mock-small",
+            120,
+            80,
+            0,
+            0,
+            0.0,
+            "primary",
+        )
+        .unwrap();
+        db.record_usage(
+            Some(&other_sid),
+            "mockprov",
+            "mock-small",
+            60,
+            40,
+            0,
+            0,
+            0.0,
+            "primary",
+        )
+        .unwrap();
+
+        let err_turns = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-small".into()),
+                    prompt: "blocked by 5h turns".into(),
+                    auto: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("expected 5h turns QuotaExceeded");
+        match &err_turns {
+            FreedasError::QuotaExceeded(msg) => {
+                assert!(msg.contains("5h rolling"), "{msg}");
+                assert!(msg.contains("2/2 turns"), "{msg}");
+                assert!(msg.contains("300 tokens"), "{msg}");
+                assert!(msg.contains("resets in "), "{msg}");
+            }
+            other => panic!("expected QuotaExceeded, got {other:?}"),
+        }
+        assert!(log.lock().unwrap().is_empty());
+
+        // 3. window_5h_tokens counts non-cached input+output tokens only; cache_read does not trip it.
+        let dir_tok = tempfile::tempdir().unwrap();
+        let (root_tok, db_tok, _, runner_tok) =
+            setup_mock_quota_runner(dir_tok.path(), &base, |cfg| {
+                cfg.router.window_5h_tokens = Some(1_000);
+            });
+        let pid_tok = db_tok.ensure_project(&root_tok).unwrap();
+        let sid_tok = db_tok
+            .create_session(&pid_tok, "build", "tok", None)
+            .unwrap();
+        // 500 + 300 = 800 non-cached tokens (< 1000), plus 5000 cache_read -> allowed!
+        db_tok
+            .record_usage(
+                Some(&sid_tok),
+                "mockprov",
+                "mock-small",
+                500,
+                300,
+                5_000,
+                0,
+                0.0,
+                "primary",
+            )
+            .unwrap();
+        let ok_res = runner_tok
+            .run_task_opts(
+                RunOpts {
+                    project_root: root_tok.clone(),
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-small".into()),
+                    prompt: "still under token cap".into(),
+                    auto: true,
+                    session_id: Some(sid_tok.clone()),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(ok_res.completed);
+        assert_eq!(log.lock().unwrap().len(), 1);
+        log.lock().unwrap().clear();
+
+        // Pushing non-cached tokens to 1100 (>= 1000) blocks the next turn with reset ETA.
+        db_tok
+            .record_usage(
+                Some(&sid_tok),
+                "mockprov",
+                "mock-small",
+                200,
+                100,
+                0,
+                0,
+                0.0,
+                "primary",
+            )
+            .unwrap();
+        let before_tok = db_tok.usage_window(WINDOW_5H_MS, None, None).unwrap();
+        assert!(before_tok.tokens() >= 1_100, "{before_tok:?}");
+        let err_tok = runner_tok
+            .run_task_opts(
+                RunOpts {
+                    project_root: root_tok,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-small".into()),
+                    prompt: "over token cap".into(),
+                    auto: true,
+                    session_id: Some(sid_tok),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("expected 5h tokens QuotaExceeded");
+        match &err_tok {
+            FreedasError::QuotaExceeded(msg) => {
+                assert!(msg.contains("5h rolling"), "{msg}");
+                assert!(
+                    msg.contains(&format!("{}/1000 tokens", before_tok.tokens())),
+                    "{msg}"
+                );
+                assert!(
+                    msg.contains(&format!("{} turns", before_tok.turns)),
+                    "{msg}"
+                );
+                assert!(msg.contains("resets in "), "{msg}");
+            }
+            other => panic!("expected QuotaExceeded, got {other:?}"),
+        }
+        assert!(log.lock().unwrap().is_empty());
+
+        // Fast path: when all 4 caps are None, existing DB usage never blocks.
+        let mut uncapped_cfg = Config {
+            trust_project_code: true,
+            ..Default::default()
+        };
+        uncapped_cfg.standards.enabled = false;
+        uncapped_cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: format!("{base}/v1"),
+                wire_api: "chat".into(),
+                ..Default::default()
+            },
+        );
+        let uncapped_runner =
+            Runner::new(db, paths, uncapped_cfg, freedas_catalog::builtin_catalog());
+        let mut warned = QuotaWarnState::default();
+        assert!(
+            uncapped_runner
+                .enforce_quota_and_budget(None, &None, &None, &mut warned)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn entries_older_than_5h_drop_out_of_5h_but_count_toward_weekly_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let (db, paths, _) = test_isolated_runner(dir.path(), &root);
+        let pid = db.ensure_project(&root).unwrap();
+        let sid = db.create_session(&pid, "build", "rollover", None).unwrap();
+
+        let recorded_at = freedas_core::paths::now_ms();
+        db.record_usage(
+            Some(&sid),
+            "openai",
+            "gpt-4o",
+            1_000,
+            500,
+            0,
+            0,
+            0.0,
+            "primary",
+        )
+        .unwrap();
+        db.record_usage(
+            Some(&sid),
+            "openai",
+            "gpt-4o",
+            300,
+            200,
+            0,
+            0,
+            0.0,
+            "primary",
+        )
+        .unwrap();
+
+        // Helper to run quota evaluation at a simulated timestamp with custom caps.
+        let check_at = |now_ms: i64, mut router: freedas_core::config::RouterConfig| {
+            let cfg = Config {
+                router: std::mem::take(&mut router),
+                ..Default::default()
+            };
+            let runner = Runner::new(
+                db.clone(),
+                paths.clone(),
+                cfg,
+                freedas_catalog::builtin_catalog(),
+            );
+            let mut warned = QuotaWarnState::default();
+            runner.enforce_quota_and_budget_at(now_ms, Some(&sid), &None, &None, &mut warned)
+        };
+
+        // Inside 5h: both 5h caps reject.
+        let inside_5h = recorded_at + 60_000;
+        let err_5h = check_at(
+            inside_5h,
+            freedas_core::config::RouterConfig {
+                window_5h_turns: Some(2),
+                weekly_turns: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err_5h, FreedasError::QuotaExceeded(m) if m.contains("5h rolling") && m.contains("2/2 turns")),
+            "got {err_5h:?}"
+        );
+
+        // After 5h has elapsed (+5s safety margin for DB record_usage wall clock),
+        // those entries drop out of 5h window completely.
+        let past_5h = recorded_at + WINDOW_5H_MS + 5_000;
+        assert!(
+            check_at(
+                past_5h,
+                freedas_core::config::RouterConfig {
+                    window_5h_turns: Some(2),
+                    window_5h_tokens: Some(2_000),
+                    ..Default::default()
+                },
+            )
+            .is_ok(),
+            "entries older than 5h must drop out of 5h quota window"
+        );
+
+        // Yet at the exact same past_5h timestamp, they still count toward weekly_turns and weekly_tokens.
+        let err_weekly_turns = check_at(
+            past_5h,
+            freedas_core::config::RouterConfig {
+                window_5h_turns: Some(2),
+                weekly_turns: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        match &err_weekly_turns {
+            FreedasError::QuotaExceeded(msg) => {
+                assert!(msg.contains("7d weekly"), "{msg}");
+                assert!(msg.contains("2/2 turns"), "{msg}");
+                assert!(msg.contains("2000 tokens"), "{msg}");
+                assert!(msg.contains("resets in 6d"), "{msg}");
+            }
+            other => panic!("expected 7d weekly turns QuotaExceeded, got {other:?}"),
+        }
+
+        let err_weekly_tokens = check_at(
+            past_5h,
+            freedas_core::config::RouterConfig {
+                window_5h_tokens: Some(2_000),
+                weekly_tokens: Some(2_000),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        match &err_weekly_tokens {
+            FreedasError::QuotaExceeded(msg) => {
+                assert!(msg.contains("7d weekly"), "{msg}");
+                assert!(msg.contains("2000/2000 tokens"), "{msg}");
+                assert!(msg.contains("2 turns"), "{msg}");
+                assert!(msg.contains("resets in 6d"), "{msg}");
+            }
+            other => panic!("expected 7d weekly tokens QuotaExceeded, got {other:?}"),
+        }
+
+        // After 7d has elapsed, weekly window clears too.
+        let past_7d = recorded_at + WINDOW_7D_MS + 5_000;
+        assert!(
+            check_at(
+                past_7d,
+                freedas_core::config::RouterConfig {
+                    weekly_turns: Some(2),
+                    weekly_tokens: Some(2_000),
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn soft_warning_fires_once_via_run_event_at_80_percent() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+
+        // Part 1: 4/5 turns triggers one RunEvent::Warning and one legacy progress marker.
+        let (base1, _log1) = start_mock_http(|_req| {
+            (
+                200,
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_string(),
+            )
+        })
+        .await;
+        let dir1 = tempfile::tempdir().unwrap();
+        let (root1, db1, _, runner1) = setup_mock_quota_runner(dir1.path(), &base1, |cfg| {
+            cfg.router.window_5h_turns = Some(5);
+        });
+        let pid1 = db1.ensure_project(&root1).unwrap();
+        let sid1 = db1
+            .create_session(&pid1, "build", "warn-4-5", None)
+            .unwrap();
+        for _ in 0..4 {
+            db1.record_usage(
+                Some(&sid1),
+                "mockprov",
+                "mock-small",
+                50,
+                25,
+                0,
+                0,
+                0.0,
+                "primary",
+            )
+            .unwrap();
+        }
+        let (seen1, sink1) = event_log();
+        let chunks1: Arc<Mutex<Vec<String>>> = Arc::default();
+        let chunks1_sink = chunks1.clone();
+        let progress1: ProgressSink = Arc::new(move |s| chunks1_sink.lock().unwrap().push(s));
+        let res1 = runner1
+            .run_task_opts(
+                RunOpts {
+                    project_root: root1,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-small".into()),
+                    prompt: "say hi".into(),
+                    auto: true,
+                    session_id: Some(sid1),
+                    events: Some(sink1),
+                    progress: Some(progress1),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res1.completed);
+        let quota_warnings1: Vec<_> = seen1
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::Warning { message, source } if source.as_deref() == Some("quota") => {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(quota_warnings1.len(), 1, "{quota_warnings1:?}");
+        assert!(
+            quota_warnings1[0].contains("5h rolling"),
+            "{quota_warnings1:?}"
+        );
+        assert!(quota_warnings1[0].contains("80%"), "{quota_warnings1:?}");
+        assert!(
+            quota_warnings1[0].contains("4/5 turns"),
+            "{quota_warnings1:?}"
+        );
+        assert!(
+            quota_warnings1[0].contains("resets in "),
+            "{quota_warnings1:?}"
+        );
+        let legacy_warnings: Vec<_> = chunks1
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("\u{1}warning: ") && c.contains("5h rolling"))
+            .cloned()
+            .collect();
+        assert_eq!(legacy_warnings.len(), 1, "{legacy_warnings:?}");
+
+        // Part 2: Across a 2-step run staying between 80% and <100% of window_5h_tokens,
+        // RunEvent::Warning for the 5h window fires only ONCE for the whole run.
+        let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_srv = step_counter.clone();
+        let (base2, log2) = start_mock_http(move |_req| {
+            let n = step_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let tool_chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_read_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read",
+                                    "arguments": "{\"path\":\"note.txt\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                let usage_chunk = serde_json::json!({
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 20}
+                });
+                (
+                    200,
+                    "text/event-stream",
+                    format!("data: {tool_chunk}\n\ndata: {usage_chunk}\n\ndata: [DONE]\n\n"),
+                )
+            } else {
+                (
+                    200,
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"read complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_string(),
+                )
+            }
+        })
+        .await;
+        let dir2 = tempfile::tempdir().unwrap();
+        let (root2, db2, _, runner2) = setup_mock_quota_runner(dir2.path(), &base2, |cfg| {
+            cfg.router.window_5h_tokens = Some(1_000);
+        });
+        std::fs::write(root2.join("note.txt"), "hello").unwrap();
+        let pid2 = db2.ensure_project(&root2).unwrap();
+        let sid2 = db2
+            .create_session(&pid2, "build", "warn-multi-step", None)
+            .unwrap();
+        db2.record_usage(
+            Some(&sid2),
+            "mockprov",
+            "mock-small",
+            500,
+            320,
+            0,
+            0,
+            0.0,
+            "primary",
+        )
+        .unwrap();
+        let (seen2, sink2) = event_log();
+        let res2 = runner2
+            .run_task_opts(
+                RunOpts {
+                    project_root: root2,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-small".into()),
+                    prompt: "read note".into(),
+                    auto: true,
+                    session_id: Some(sid2),
+                    events: Some(sink2),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res2.completed);
+        assert_eq!(log2.lock().unwrap().len(), 2);
+        let quota_warnings2: Vec<_> = seen2
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::Warning { message, source } if source.as_deref() == Some("quota") => {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            quota_warnings2.len(),
+            1,
+            "5h soft warning must fire only once across multi-step run: {quota_warnings2:?}"
+        );
+        assert!(
+            quota_warnings2[0].contains("820/1000 tokens"),
+            "{quota_warnings2:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_acp_refuses_before_spawning_agy_when_quota_reached() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut paths = Paths::resolve(root.clone());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        freedas_provider::antigravity::mark_linked(&paths.data_dir).unwrap();
+
+        let rpc_log = dir.path().join("agy-spawned.log");
+        let mock_bin = dir.path().join("agy");
+        let script = format!(
+            "#!/bin/sh\necho spawned >> {log:?}\nexit 1\n",
+            log = rpc_log.to_string_lossy()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env_guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_AGY_BIN", Some(&mock_bin.to_string_lossy())),
+            ("FREEDAS_TEST_PROVIDER", None),
+        ]);
+
+        let db = Arc::new(Db::open(&paths.db_path()).unwrap());
+        let pid = db.ensure_project(&root).unwrap();
+        let sid = db.create_session(&pid, "build", "agy-quota", None).unwrap();
+        db.record_usage(
+            Some(&sid),
+            "antigravity",
+            "gemini-4-neon",
+            200,
+            50,
+            0,
+            0,
+            0.0,
+            "primary",
+        )
+        .unwrap();
+
+        let mut cfg_5h = Config {
+            trust_project_code: true,
+            ..Default::default()
+        };
+        cfg_5h.standards.enabled = false;
+        cfg_5h.router.window_5h_turns = Some(1);
+        let runner_5h = Runner::with_configured_catalog(db.clone(), paths.clone(), cfg_5h);
+        let err_5h = runner_5h
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("antigravity/gemini-4-neon".into()),
+                    prompt: "blocked 5h".into(),
+                    manual: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("expected antigravity 5h QuotaExceeded");
+        match &err_5h {
+            FreedasError::QuotaExceeded(msg) => {
+                assert!(msg.contains("5h rolling"), "{msg}");
+                assert!(msg.contains("1/1 turns"), "{msg}");
+                assert!(msg.contains("250 tokens"), "{msg}");
+                assert!(msg.contains("resets in "), "{msg}");
+            }
+            other => panic!("expected QuotaExceeded, got {other:?}"),
+        }
+        assert!(
+            !rpc_log.exists(),
+            "5h quota limit must refuse before spawning agy"
+        );
+
+        let mut cfg_7d = Config {
+            trust_project_code: true,
+            ..Default::default()
+        };
+        cfg_7d.standards.enabled = false;
+        cfg_7d.router.weekly_tokens = Some(250);
+        let runner_7d = Runner::with_configured_catalog(db, paths, cfg_7d);
+        let err_7d = runner_7d
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("antigravity/gemini-4-neon".into()),
+                    prompt: "blocked 7d".into(),
+                    manual: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("expected antigravity 7d QuotaExceeded");
+        match &err_7d {
+            FreedasError::QuotaExceeded(msg) => {
+                assert!(msg.contains("7d weekly"), "{msg}");
+                assert!(msg.contains("250/250 tokens"), "{msg}");
+            }
+            other => panic!("expected QuotaExceeded, got {other:?}"),
+        }
+        assert!(
+            !rpc_log.exists(),
+            "7d quota limit must refuse before spawning agy"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_side_recap_generate_title_and_step_exhausted_enforce_quota() {
+        let _guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+        let (base, log) = start_mock_http(|_req| {
+            let tool_chunk = serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_step_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": "{\"path\":\"note.txt\"}"
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            });
+            let usage_chunk = serde_json::json!({
+                "usage": {"prompt_tokens": 40, "completion_tokens": 10}
+            });
+            (
+                200,
+                "text/event-stream",
+                format!("data: {tool_chunk}\n\ndata: {usage_chunk}\n\ndata: [DONE]\n\n"),
+            )
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _db, _, runner) = setup_mock_quota_runner(dir.path(), &base, |cfg| {
+            cfg.max_steps = 1;
+            cfg.router.window_5h_turns = Some(1);
+        });
+        std::fs::write(root.join("note.txt"), "hello").unwrap();
+
+        // Step 0 uses the 1 allowed turn and hits max_steps = 1; step-exhausted summary
+        // must skip its extra LLM call once quota is reached.
+        let (seen, sink) = event_log();
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-small".into()),
+                    prompt: "read note".into(),
+                    auto: true,
+                    events: Some(sink),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!res.completed);
+        assert!(res.blocked.iter().any(|b| b.contains("max_steps")));
+        assert_eq!(
+            log.lock().unwrap().len(),
+            1,
+            "step-exhausted summary must not send a second LLM request over quota"
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, RunEvent::Warning { message, source } if source.as_deref() == Some("quota") && message.contains("step-exhausted summary skipped"))),
+            "expected quota warning when summary call is skipped"
+        );
+        log.lock().unwrap().clear();
+
+        // Now quota is at 1/1: ask_side, recap, and generate_title must all refuse
+        // with QuotaExceeded and send 0 HTTP requests.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let err_side = runner
+            .ask_side(
+                Some(&res.session_id),
+                &root,
+                Some("mockprov/mock-small"),
+                None,
+                "what happened?",
+                cancel.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err_side, FreedasError::QuotaExceeded(m) if m.contains("5h rolling")),
+            "got {err_side:?}"
+        );
+
+        let err_recap = runner
+            .recap(&res.session_id, Some("mockprov/mock-small"), cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err_recap, FreedasError::QuotaExceeded(m) if m.contains("5h rolling")),
+            "got {err_recap:?}"
+        );
+
+        let err_title = runner.generate_title(&res.session_id).await.unwrap_err();
+        assert!(
+            matches!(&err_title, FreedasError::QuotaExceeded(m) if m.contains("5h rolling")),
+            "got {err_title:?}"
+        );
+        assert!(log.lock().unwrap().is_empty());
     }
 }

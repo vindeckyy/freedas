@@ -27,8 +27,8 @@ use crate::interactive::{
     self, ApprovalDecision, InteractiveApprover, PermissionRequest, RunEventSink,
 };
 use crate::{
-    ProgressSink, RunResult, Runner, StepBuffer, UsageTotals, actionable_provider_error,
-    build_tool_event, report_tool_started, tool_event_chunk,
+    ProgressSink, QuotaWarnState, RunResult, Runner, StepBuffer, UsageTotals,
+    actionable_provider_error, build_tool_event, report_tool_started, tool_event_chunk,
 };
 
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -458,6 +458,8 @@ impl Runner {
         if cancel.is_cancelled() {
             return Err(FreedasError::Cancelled);
         }
+        let mut quota_warned = QuotaWarnState::default();
+        self.enforce_quota_and_budget(Some(session_id), progress, events, &mut quota_warned)?;
 
         self.ensure_provider_credential("antigravity").await?;
         let bin =

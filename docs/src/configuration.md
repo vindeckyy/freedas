@@ -66,6 +66,10 @@ Every top-level key, with its type and default:
 | `router.max_escalations` | number | `2` | Floor raises on consecutive failures |
 | `router.learn` | bool | `true` | Blend learned outcomes, allow exploration |
 | `router.budget_usd` | number | none | Optional workspace USD spend cap; negative or non-finite values fail config load, and exceeding it exits 4 headless |
+| `router.window_5h_tokens` | number | none | Optional rolling 5-hour non-cached token cap (`input + output`) across all sessions; `0` pauses turns, >=80% warns, and exceeding it exits 4 headless |
+| `router.weekly_tokens` | number | none | Optional rolling 7-day non-cached token cap (`input + output`) across all sessions; `0` pauses turns, >=80% warns, and exceeding it exits 4 headless |
+| `router.window_5h_turns` | number | none | Optional rolling 5-hour turn cap across all sessions; `0` pauses turns, >=80% warns, and exceeding it exits 4 headless |
+| `router.weekly_turns` | number | none | Optional rolling 7-day turn cap across all sessions; `0` pauses turns, >=80% warns, and exceeding it exits 4 headless |
 | `standards.enabled` | bool | `true` | Run the gate after edit batches |
 | `standards.commands` | array | detected | Gate commands; read only from system/global config so a repo cannot inject them |
 | `standards.max_attempts` | number | `3` | Gate retry cap |

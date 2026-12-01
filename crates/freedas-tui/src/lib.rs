@@ -38,9 +38,9 @@ use crossterm::event::{
     MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
-use freedas_core::config::{Config, PermissionMode};
+use freedas_core::config::{Config, PermissionMode, RouterConfig};
 use freedas_core::paths::Paths;
-use freedas_db::Db;
+use freedas_db::{Db, UsageWindowSummary, WINDOW_5H_MS, WINDOW_7D_MS};
 use ratatui::backend::{Backend as RatatuiBackend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::prelude::*;
 use view::FooterState;
@@ -1192,6 +1192,155 @@ struct StatusSummaryInput<'a> {
     disabled_mcps: &'a [String],
     relay_running: bool,
     bg_jobs_count: usize,
+    quota_windows: Option<(i64, UsageWindowSummary, UsageWindowSummary)>,
+}
+
+fn format_reset_duration(ms: i64) -> String {
+    if ms <= 0 {
+        return "<1m".to_string();
+    }
+    let total_mins = (ms as u64) / 60_000;
+    if total_mins == 0 {
+        return "<1m".to_string();
+    }
+    let days = total_mins / (24 * 60);
+    let hours = (total_mins % (24 * 60)) / 60;
+    let mins = total_mins % 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn format_quota_cap(label: &str, used: u64, cap: Option<u64>) -> String {
+    match cap {
+        Some(cap) => format!("{label}={used}/{cap} ({} left)", cap.saturating_sub(used)),
+        None => format!("{label}={used}"),
+    }
+}
+
+fn format_quota_window_line(
+    label: &str,
+    summary: &UsageWindowSummary,
+    turns_cap: Option<u64>,
+    tokens_cap: Option<u64>,
+    now_ms: i64,
+) -> String {
+    let turns = format_quota_cap("turns", summary.turns, turns_cap);
+    let tokens = format_quota_cap("tokens", summary.tokens(), tokens_cap);
+    let mut line = format!(
+        "{label}: {turns} {tokens} in={} out={} cache_read={} ${:.4}",
+        summary.input, summary.output, summary.cache_read, summary.cost
+    );
+    if let Some(reset_ms) = summary.resets_in_ms(now_ms) {
+        line.push_str(&format!(" resets in {}", format_reset_duration(reset_ms)));
+    }
+    line
+}
+
+fn format_quota_provider_line(
+    window_label: &str,
+    provider: &str,
+    summary: &UsageWindowSummary,
+    now_ms: i64,
+) -> String {
+    let mut line = format!(
+        "  {window_label} {provider}: turns={} in={} out={} cache_read={} ${:.4}",
+        summary.turns, summary.input, summary.output, summary.cache_read, summary.cost
+    );
+    if let Some(reset_ms) = summary.resets_in_ms(now_ms) {
+        line.push_str(&format!(" resets in {}", format_reset_duration(reset_ms)));
+    }
+    line
+}
+
+fn format_usage_lines(
+    db: &Db,
+    project_id: &str,
+    router: &RouterConfig,
+    now_ms: i64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    match db.usage_totals(None, Some(project_id), None) {
+        Ok(rows) if rows.is_empty() => {
+            lines.push("project usage: no recorded requests".into());
+        }
+        Ok(rows) => {
+            for t in rows {
+                lines.push(format!(
+                    "{} {} in={} out={} ${:.4}",
+                    t.provider, t.model, t.input, t.output, t.cost
+                ));
+            }
+        }
+        Err(e) => {
+            lines.push(format!("usage failed: {e}"));
+            return lines;
+        }
+    }
+    match (
+        db.usage_window_at(now_ms, WINDOW_5H_MS, None, None),
+        db.usage_window_at(now_ms, WINDOW_7D_MS, None, None),
+        db.usage_window_providers_at(now_ms, WINDOW_5H_MS, None),
+        db.usage_window_providers_at(now_ms, WINDOW_7D_MS, None),
+    ) {
+        (Ok(w5), Ok(w7), Ok(p5), Ok(p7)) => {
+            lines.push(format_quota_window_line(
+                "quota 5h",
+                &w5,
+                router.window_5h_turns,
+                router.window_5h_tokens,
+                now_ms,
+            ));
+            for (prov, sum) in &p5 {
+                lines.push(format_quota_provider_line("5h", prov, sum, now_ms));
+            }
+            lines.push(format_quota_window_line(
+                "quota 7d",
+                &w7,
+                router.weekly_turns,
+                router.weekly_tokens,
+                now_ms,
+            ));
+            for (prov, sum) in &p7 {
+                lines.push(format_quota_provider_line("7d", prov, sum, now_ms));
+            }
+            if let Some(budget) = router.budget_usd {
+                lines.push(format!("quota budget: cap=${budget:.4}"));
+            }
+        }
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+            lines.push(format!("quota failed: {e}"));
+        }
+    }
+    lines
+}
+
+fn format_status_quota_segment(
+    label: &str,
+    summary: &UsageWindowSummary,
+    turns_cap: Option<u64>,
+    tokens_cap: Option<u64>,
+    now_ms: i64,
+) -> String {
+    let turns = format_quota_cap("turns", summary.turns, turns_cap);
+    let tok = format_quota_cap("tok", summary.tokens(), tokens_cap);
+    let mut part = format!("{label} {turns} {tok} ${:.4}", summary.cost);
+    if let Some(reset_ms) = summary.resets_in_ms(now_ms) {
+        part.push_str(&format!(" (resets {})", format_reset_duration(reset_ms)));
+    }
+    part
 }
 
 fn format_status_lines(input: &StatusSummaryInput<'_>) -> Vec<String> {
@@ -1253,7 +1402,7 @@ fn format_status_lines(input: &StatusSummaryInput<'_>) -> Vec<String> {
         )
     };
 
-    vec![
+    let mut lines = vec![
         "── Status ──".into(),
         format!(
             "  session     : {} | agent={} | mode={} | project={} ({})",
@@ -1288,7 +1437,44 @@ fn format_status_lines(input: &StatusSummaryInput<'_>) -> Vec<String> {
             if input.cfg.snapshots { "on" } else { "off" },
             input.bg_jobs_count,
         ),
-    ]
+    ];
+    let router = &input.cfg.router;
+    let has_rolling_caps = router.window_5h_turns.is_some()
+        || router.window_5h_tokens.is_some()
+        || router.weekly_turns.is_some()
+        || router.weekly_tokens.is_some();
+    let (now_ms, w5, w7) = match input.quota_windows.as_ref() {
+        Some((now_ms, w5, w7)) => (*now_ms, w5.clone(), w7.clone()),
+        None => (
+            freedas_core::paths::now_ms(),
+            UsageWindowSummary {
+                window_ms: WINDOW_5H_MS,
+                ..Default::default()
+            },
+            UsageWindowSummary {
+                window_ms: WINDOW_7D_MS,
+                ..Default::default()
+            },
+        ),
+    };
+    if has_rolling_caps || w5.turns > 0 || w7.turns > 0 {
+        let p5 = format_status_quota_segment(
+            "5h",
+            &w5,
+            router.window_5h_turns,
+            router.window_5h_tokens,
+            now_ms,
+        );
+        let p7 = format_status_quota_segment(
+            "7d",
+            &w7,
+            router.weekly_turns,
+            router.weekly_tokens,
+            now_ms,
+        );
+        lines.push(format!("  quota       : {p5} | {p7}"));
+    }
+    lines
 }
 
 pub(crate) fn contains_query_ci(haystack: &str, trimmed_q: &str, unicode_q: Option<&str>) -> bool {
@@ -2147,8 +2333,12 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
         ("login", "sign in to a provider"),
         ("logout", "remove stored credentials for a provider"),
         ("credits", "show the workspace balance"),
-        ("usage", "tokens and cost by model (alias: cost)"),
+        (
+            "usage",
+            "tokens, cost, and 5h/7d quota windows (aliases: cost, quota)",
+        ),
         ("cost", "alias for /usage"),
+        ("quota", "alias for /usage"),
         ("workspace", "choose the billing workspace (alias: billing)"),
         ("org", "switch organization (aliases: orgs, switch-org)"),
         ("remote", "share the session for remote control (alias: rc)"),
@@ -6681,6 +6871,71 @@ fn ensure_slash_rows<'a>(
 /// streamed assistant text of the step that just ended (as a `\u{4}` marker
 /// ahead of it, atomically with taking `live_text`), so that text is kept in
 /// the transcript before the steered user cell instead of vanishing.
+/// Drain streamed progress markers from `live_events` into `transcript`
+/// and `retained_warnings`, returning `true` when at least one marker was processed.
+fn drain_live_events(
+    live_events: &Mutex<Vec<String>>,
+    transcript: &mut Transcript,
+    activity: &mut String,
+    file_index_started: &mut bool,
+    slash_arg_cache: &mut SlashArgCache,
+    retained_warnings: &mut Vec<String>,
+) -> bool {
+    let drained: Vec<String> = {
+        let mut events = live_events.lock().unwrap();
+        if events.is_empty() {
+            return false;
+        }
+        events.drain(..).collect()
+    };
+    for marker in drained {
+        if let Some(json) = marker.strip_prefix('\u{2}') {
+            let event: serde_json::Value =
+                serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+            let kind = event["kind"].as_str().map(str::to_string);
+            let files: Vec<String> = event["files"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tool_name = event["tool"].as_str().unwrap_or("tool");
+            transcript.complete_tool_with(
+                tool_name,
+                event["ok"].as_bool().unwrap_or(true),
+                event["output"].as_str().unwrap_or(""),
+                event["diff"].as_str().map(str::to_string),
+                kind.clone(),
+                files.clone(),
+            );
+            if tool_may_mutate_files(
+                tool_name,
+                kind.as_deref(),
+                &files,
+                event["diff"].is_string(),
+            ) {
+                hyperlinks::invalidate_file_cache();
+                *file_index_started = false;
+                slash_arg_cache.invalidate();
+            }
+        } else if let Some(committed) = marker.strip_prefix('\u{4}') {
+            // Streamed assistant text from a step that ended in a steer.
+            transcript.push_assistant(committed.to_string());
+        } else if let Some(steered_preview) = marker.strip_prefix("steered: ") {
+            transcript.push_user(steered_preview.to_string());
+        } else if marker.starts_with("warning: ") {
+            push_retained_warning(retained_warnings, marker.clone());
+            transcript.push(marker);
+        } else {
+            *activity = marker.clone();
+            transcript.push_tool(cell::Tool::running(marker));
+        }
+    }
+    true
+}
+
 fn push_live_marker(
     live_text: &std::sync::Mutex<String>,
     events: &std::sync::Mutex<Vec<String>>,
@@ -6994,6 +7249,7 @@ fn is_safe_mid_run_slash(draft: &str) -> bool {
                     | "status"
                     | "usage"
                     | "cost"
+                    | "quota"
                     | "pwd"
                     | "hooks"
                     | "memories"
@@ -9247,53 +9503,15 @@ fn event_loop(
         }
         // Drain streamed markers: `\u{1}name` starts a tool card, `\u{2}<json>`
         // completes it with status, output, and diff.
-        {
-            let mut events = live_events.lock().unwrap();
-            if !events.is_empty() {
-                redraw.mark_dirty();
-            }
-            for marker in events.drain(..) {
-                if let Some(json) = marker.strip_prefix('\u{2}') {
-                    let event: serde_json::Value =
-                        serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
-                    let kind = event["kind"].as_str().map(str::to_string);
-                    let files: Vec<String> = event["files"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let tool_name = event["tool"].as_str().unwrap_or("tool");
-                    transcript.complete_tool_with(
-                        tool_name,
-                        event["ok"].as_bool().unwrap_or(true),
-                        event["output"].as_str().unwrap_or(""),
-                        event["diff"].as_str().map(str::to_string),
-                        kind.clone(),
-                        files.clone(),
-                    );
-                    if tool_may_mutate_files(
-                        tool_name,
-                        kind.as_deref(),
-                        &files,
-                        event["diff"].is_string(),
-                    ) {
-                        hyperlinks::invalidate_file_cache();
-                        file_index_started = false;
-                        slash_arg_cache.invalidate();
-                    }
-                } else if let Some(committed) = marker.strip_prefix('\u{4}') {
-                    // Streamed assistant text from a step that ended in a steer.
-                    transcript.push_assistant(committed.to_string());
-                } else if let Some(steered_preview) = marker.strip_prefix("steered: ") {
-                    transcript.push_user(steered_preview.to_string());
-                } else {
-                    activity = marker.clone();
-                    transcript.push_tool(cell::Tool::running(marker));
-                }
-            }
+        if drain_live_events(
+            &live_events,
+            &mut transcript,
+            &mut activity,
+            &mut file_index_started,
+            &mut slash_arg_cache,
+            &mut retained_warnings,
+        ) {
+            redraw.mark_dirty();
         }
         let finished = match pending.as_ref().map(|rx| rx.try_recv()) {
             None => None,
@@ -12398,6 +12616,19 @@ fn event_loop(
                                         let perm_mode = view::permission_mode_label(auto, manual);
                                         let status_session =
                                             active_session_label(&db, current_session.as_deref());
+                                        let now_ms = freedas_core::paths::now_ms();
+                                        let w5 = db
+                                            .usage_window_at(now_ms, WINDOW_5H_MS, None, None)
+                                            .unwrap_or_else(|_| UsageWindowSummary {
+                                                window_ms: WINDOW_5H_MS,
+                                                ..Default::default()
+                                            });
+                                        let w7 = db
+                                            .usage_window_at(now_ms, WINDOW_7D_MS, None, None)
+                                            .unwrap_or_else(|_| UsageWindowSummary {
+                                                window_ms: WINDOW_7D_MS,
+                                                ..Default::default()
+                                            });
                                         for line in format_status_lines(&StatusSummaryInput {
                                             session: status_session.as_deref(),
                                             project_root: &project_root,
@@ -12420,6 +12651,7 @@ fn event_loop(
                                                 .as_bool()
                                                 .unwrap_or(false),
                                             bg_jobs_count: bg_jobs.len(),
+                                            quota_windows: Some((now_ms, w5, w7)),
                                         }) {
                                             transcript.push(line);
                                         }
@@ -13228,23 +13460,15 @@ fn event_loop(
                                         spawn_bg!("credits", rx, handle);
                                         transcript.push("checking balance…".into());
                                     }
-                                    "usage" | "cost" => {
-                                        match db.usage_totals(None, Some(&project_id), None) {
-                                            Ok(rows) if rows.is_empty() => transcript
-                                                .push("usage: no recorded requests".into()),
-                                            Ok(rows) => {
-                                                for t in rows {
-                                                    transcript.push(format!(
-                                                        "{} {} in={} out={} ${:.4}",
-                                                        t.provider,
-                                                        t.model,
-                                                        t.input,
-                                                        t.output,
-                                                        t.cost
-                                                    ));
-                                                }
-                                            }
-                                            Err(e) => transcript.push(format!("usage failed: {e}")),
+                                    "usage" | "cost" | "quota" => {
+                                        let now_ms = freedas_core::paths::now_ms();
+                                        for line in format_usage_lines(
+                                            &db,
+                                            &project_id,
+                                            &cfg.router,
+                                            now_ms,
+                                        ) {
+                                            transcript.push(line);
                                         }
                                     }
                                     "org" | "orgs" | "switch-org" => {
@@ -18014,6 +18238,7 @@ mod keymap_tests {
             disabled_mcps: &[],
             relay_running: true,
             bg_jobs_count: 1,
+            quota_windows: None,
         });
         let joined = lines.join("\n");
         assert!(joined.contains("session     : sess-123 | agent=build | mode=Default"));
@@ -19022,6 +19247,7 @@ mod keymap_tests {
             disabled_mcps: &[],
             relay_running: false,
             bg_jobs_count: 0,
+            quota_windows: None,
         })
         .join("\n");
         assert!(
@@ -21028,5 +21254,246 @@ mod keymap_tests {
         }
         assert_eq!(builds, 1);
         assert_eq!(composer.text(), "/model gpt-5-mini");
+    }
+
+    #[test]
+    fn usage_and_quota_commands_format_project_and_global_windows() {
+        let names: Vec<&str> = builtin_commands().iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&"quota"), "{names:?}");
+        let usage_desc = builtin_commands()
+            .iter()
+            .find(|(n, _)| *n == "usage")
+            .map(|(_, d)| *d)
+            .unwrap();
+        assert!(usage_desc.contains("5h/7d quota"), "{usage_desc}");
+        assert!(is_safe_mid_run_slash("/quota"));
+        assert!(is_safe_mid_run_slash("/quota extra"));
+
+        let paths = temp_paths("usage-quota");
+        let p1_dir = paths.project_root.join("p1");
+        let p2_dir = paths.project_root.join("p2");
+        std::fs::create_dir_all(&p1_dir).unwrap();
+        std::fs::create_dir_all(&p2_dir).unwrap();
+        let db = Db::memory().unwrap();
+        let p1 = db.ensure_project(&p1_dir).unwrap();
+        let p2 = db.ensure_project(&p2_dir).unwrap();
+        let s2 = db.create_session(&p2, "build", "other", None).unwrap();
+        db.record_usage(
+            Some(&s2),
+            "anthropic",
+            "claude-sonnet-4-5",
+            600,
+            200,
+            50,
+            0,
+            0.045,
+            "chat",
+        )
+        .unwrap();
+
+        let router = RouterConfig {
+            budget_usd: Some(5.0),
+            window_5h_tokens: Some(10_000),
+            weekly_tokens: Some(100_000),
+            window_5h_turns: Some(5),
+            weekly_turns: Some(50),
+            ..Default::default()
+        };
+        let now_ms = freedas_core::paths::now_ms();
+        let empty_p1 = format_usage_lines(&db, &p1, &router, now_ms).join("\n");
+        assert!(
+            empty_p1.contains("project usage: no recorded requests"),
+            "{empty_p1}"
+        );
+        assert!(
+            empty_p1.contains("quota 5h: turns=1/5 (4 left) tokens=800/10000 (9200 left) in=600 out=200 cache_read=50 $0.0450 resets in "),
+            "{empty_p1}"
+        );
+        assert!(
+            empty_p1.contains("  5h anthropic: turns=1 in=600 out=200 cache_read=50 $0.0450"),
+            "{empty_p1}"
+        );
+        assert!(
+            empty_p1.contains("quota 7d: turns=1/50 (49 left) tokens=800/100000 (99200 left)"),
+            "{empty_p1}"
+        );
+        assert!(empty_p1.contains("quota budget: cap=$5.0000"), "{empty_p1}");
+        assert!(!empty_p1.contains('\u{2014}'), "{empty_p1}");
+
+        let s1 = db.create_session(&p1, "build", "cur", None).unwrap();
+        db.record_usage(
+            Some(&s1),
+            "openai",
+            "gpt-4o",
+            300,
+            100,
+            10,
+            0,
+            0.015,
+            "chat",
+        )
+        .unwrap();
+        let with_p1 = format_usage_lines(&db, &p1, &router, now_ms).join("\n");
+        assert!(
+            with_p1.contains("openai gpt-4o in=300 out=100 $0.0150"),
+            "{with_p1}"
+        );
+        assert!(
+            with_p1.contains("quota 5h: turns=2/5 (3 left) tokens=1200/10000 (8800 left) in=900 out=300 cache_read=60 $0.0600"),
+            "{with_p1}"
+        );
+        assert!(with_p1.contains("  5h openai: turns=1"), "{with_p1}");
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn format_status_lines_includes_quota_when_caps_or_turns_exist() {
+        let mut cfg = Config::default();
+        cfg.router.window_5h_turns = Some(10);
+        cfg.router.window_5h_tokens = Some(50_000);
+        cfg.router.weekly_turns = Some(100);
+        cfg.router.weekly_tokens = Some(500_000);
+
+        let now_ms = 2_000_000_000i64;
+        let w5 = UsageWindowSummary {
+            window_ms: WINDOW_5H_MS,
+            provider: None,
+            turns: 3,
+            input: 1_000,
+            output: 500,
+            cache_read: 50,
+            cost: 0.0125,
+            oldest_at_ms: Some(now_ms - 60 * 60 * 1_000),
+        };
+        let w7 = UsageWindowSummary {
+            window_ms: WINDOW_7D_MS,
+            provider: None,
+            turns: 8,
+            input: 4_000,
+            output: 2_000,
+            cache_read: 100,
+            cost: 0.05,
+            oldest_at_ms: Some(now_ms - 2 * 24 * 60 * 60 * 1_000),
+        };
+        let joined = format_status_lines(&StatusSummaryInput {
+            session: Some("s1"),
+            project_root: std::path::Path::new("/repo"),
+            branch: "main",
+            agent: "build",
+            collab_mode: "Default",
+            model: None,
+            variant: None,
+            auth_providers: &[],
+            context_pct: None,
+            context_used_tokens: None,
+            context_limit: None,
+            usage: (0, 0, 0.0),
+            permission_mode: "auto",
+            trust_project_code: true,
+            cfg: &cfg,
+            mcp_statuses: &[],
+            disabled_mcps: &[],
+            relay_running: false,
+            bg_jobs_count: 0,
+            quota_windows: Some((now_ms, w5, w7)),
+        })
+        .join("\n");
+        assert!(
+            joined.contains(
+                "  quota       : 5h turns=3/10 (7 left) tok=1500/50000 (48500 left) $0.0125 (resets 4h) | 7d turns=8/100 (92 left) tok=6000/500000 (494000 left) $0.0500 (resets 5d)"
+            ),
+            "{joined}"
+        );
+        assert!(!joined.contains('\u{2014}'), "{joined}");
+
+        let default_cfg = Config::default();
+        let no_quota = format_status_lines(&StatusSummaryInput {
+            session: Some("s1"),
+            project_root: std::path::Path::new("/repo"),
+            branch: "main",
+            agent: "build",
+            collab_mode: "Default",
+            model: None,
+            variant: None,
+            auth_providers: &[],
+            context_pct: None,
+            context_used_tokens: None,
+            context_limit: None,
+            usage: (0, 0, 0.0),
+            permission_mode: "auto",
+            trust_project_code: true,
+            cfg: &default_cfg,
+            mcp_statuses: &[],
+            disabled_mcps: &[],
+            relay_running: false,
+            bg_jobs_count: 0,
+            quota_windows: None,
+        })
+        .join("\n");
+        assert!(!no_quota.contains("quota"), "{no_quota}");
+    }
+
+    #[test]
+    fn live_events_drain_renders_warning_as_transcript_notice_not_tool_card() {
+        let live_text = Mutex::new(String::new());
+        let live_events = Mutex::new(Vec::new());
+        push_live_marker(
+            &live_text,
+            &live_events,
+            "warning: 5h rolling turns at 80% (4/5)".to_string(),
+        );
+        push_live_marker(&live_text, &live_events, "read".to_string());
+        live_events.lock().unwrap().push(format!(
+            "\u{2}{}",
+            serde_json::json!({"tool": "read", "ok": true, "output": "ok"})
+        ));
+
+        let mut transcript = Transcript::new();
+        let mut activity = "Working".to_string();
+        let mut file_index_started = true;
+        let mut slash_arg_cache = SlashArgCache::default();
+        let mut retained_warnings = Vec::new();
+
+        assert!(drain_live_events(
+            &live_events,
+            &mut transcript,
+            &mut activity,
+            &mut file_index_started,
+            &mut slash_arg_cache,
+            &mut retained_warnings,
+        ));
+        assert!(!drain_live_events(
+            &live_events,
+            &mut transcript,
+            &mut activity,
+            &mut file_index_started,
+            &mut slash_arg_cache,
+            &mut retained_warnings,
+        ));
+        assert_eq!(activity, "read");
+        assert_eq!(
+            retained_warnings,
+            vec!["warning: 5h rolling turns at 80% (4/5)".to_string()]
+        );
+        let tools: Vec<&cell::Tool> = transcript
+            .entries
+            .iter()
+            .filter_map(|e| match &e.cell {
+                Cell::Tool(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "read");
+        assert_eq!(tools[0].ok, Some(true));
+        let notices: Vec<&str> = transcript
+            .entries
+            .iter()
+            .filter_map(|e| match &e.cell {
+                Cell::Notice(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, vec!["warning: 5h rolling turns at 80% (4/5)"]);
     }
 }

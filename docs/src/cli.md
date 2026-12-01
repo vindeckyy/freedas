@@ -198,7 +198,9 @@ colliding ids.
 
 Local token and cost statistics. `--days <n>` filters by age, `--tools` lists
 tool calls and durations, `--models` groups by recorded model (including
-`freedas/auto`), `--project <path>` scopes to one project. See
+`freedas/auto`), `--project <path>` scopes to one project, `--quota` prints
+rolling 5h and 7d usage windows with configured cap headroom and per-provider
+breakdowns, and `--json` emits machine-readable JSON. See
 [Stats](./stats.md).
 
 ## `freedas sync [apply]`
@@ -342,7 +344,7 @@ Remove the binary, PATH line, and data/state/cache after confirmation.
 | 1 | Runtime error |
 | 2 | Usage error (bad flag combination or non-TTY interactive launch) |
 | 3 | Permission blocked without an answer (`freedas run`) |
-| 4 | Budget exceeded |
+| 4 | Budget or quota exceeded |
 | 5 | `sandbox.mode = "on"`, `freedas sandbox`, or headless `bash`/external `apply_patch` with no sandbox backend available |
 
 ## Environment variables

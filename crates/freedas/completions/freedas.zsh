@@ -3288,10 +3288,12 @@ _freedas_cmd_61() {
 _freedas_cmd_60() {
     local ret=1
     _arguments -s -S \
-        '--days=:DAYS:_files' \
-        '--tools' \
-        '--models' \
-        '--project=:PROJECT:_files' \
+        '--days=[Filter to usage within the last N days]:DAYS:_files' \
+        '--tools[List tool call counts and cumulative duration]' \
+        '--models[Group by recorded model with 6-decimal cost]' \
+        '--project=[Filter to one project path or directory]:PROJECT:_files' \
+        '--quota[Show rolling 5h and 7d quota windows and configured caps]' \
+        '--json[Emit machine-readable JSON output]' \
         '(--cd -C)--cd=[Working directory override]:DIR:_files -/' \
         '(--cd -C)-C[Working directory override]:DIR:_files -/' \
         '(--profile -p)--profile=[Named configuration profile from freedas.jsonc]:PROFILE: ' \

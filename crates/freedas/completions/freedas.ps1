@@ -6441,10 +6441,12 @@ $scriptBlock = {
             break
         }
         60 {
-            $completions += [System.Management.Automation.CompletionResult]::new('--days', '--days', 'ParameterName', '--days')
-            $completions += [System.Management.Automation.CompletionResult]::new('--tools', '--tools', 'ParameterName', '--tools')
-            $completions += [System.Management.Automation.CompletionResult]::new('--models', '--models', 'ParameterName', '--models')
-            $completions += [System.Management.Automation.CompletionResult]::new('--project', '--project', 'ParameterName', '--project')
+            $completions += [System.Management.Automation.CompletionResult]::new('--days', '--days', 'ParameterName', 'Filter to usage within the last N days')
+            $completions += [System.Management.Automation.CompletionResult]::new('--tools', '--tools', 'ParameterName', 'List tool call counts and cumulative duration')
+            $completions += [System.Management.Automation.CompletionResult]::new('--models', '--models', 'ParameterName', 'Group by recorded model with 6-decimal cost')
+            $completions += [System.Management.Automation.CompletionResult]::new('--project', '--project', 'ParameterName', 'Filter to one project path or directory')
+            $completions += [System.Management.Automation.CompletionResult]::new('--quota', '--quota', 'ParameterName', 'Show rolling 5h and 7d quota windows and configured caps')
+            $completions += [System.Management.Automation.CompletionResult]::new('--json', '--json', 'ParameterName', 'Emit machine-readable JSON output')
             $completions += [System.Management.Automation.CompletionResult]::new('--cd', '--cd', 'ParameterName', 'Working directory override')
             $completions += [System.Management.Automation.CompletionResult]::new('-C', '-C', 'ParameterName', 'Working directory override')
             $completions += [System.Management.Automation.CompletionResult]::new('--profile', '--profile', 'ParameterName', 'Named configuration profile from freedas.jsonc')

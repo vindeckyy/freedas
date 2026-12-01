@@ -523,14 +523,24 @@ pub(crate) enum Commands {
     Import { file: String },
     /// Token and cost statistics
     Stats {
+        /// Filter to usage within the last N days
         #[arg(long)]
         days: Option<i64>,
+        /// List tool call counts and cumulative duration
         #[arg(long)]
         tools: bool,
+        /// Group by recorded model with 6-decimal cost
         #[arg(long)]
         models: bool,
+        /// Filter to one project path or directory
         #[arg(long)]
         project: Option<String>,
+        /// Show rolling 5h and 7d quota windows and configured caps
+        #[arg(long)]
+        quota: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Preview or apply import of instruction/skill files
     Sync {

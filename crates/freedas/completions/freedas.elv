@@ -8976,19 +8976,27 @@ fn _freedas_node_60 {|cur prev_flag eq_flag eq_val|
     if (not (str:has-prefix $cur '-')) {
     }
     if (str:has-prefix '--days' $cur) {
-        edit:complex-candidate '--days'
+        edit:complex-candidate '--days' &display='--days (Filter to usage within the last N days)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--tools' $cur) {
-        edit:complex-candidate '--tools'
+        edit:complex-candidate '--tools' &display='--tools (List tool call counts and cumulative duration)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--models' $cur) {
-        edit:complex-candidate '--models'
+        edit:complex-candidate '--models' &display='--models (Group by recorded model with 6-decimal cost)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--project' $cur) {
-        edit:complex-candidate '--project'
+        edit:complex-candidate '--project' &display='--project (Filter to one project path or directory)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--quota' $cur) {
+        edit:complex-candidate '--quota' &display='--quota (Show rolling 5h and 7d quota windows and configured caps)'
+        set matched = (+ $matched 1)
+    }
+    if (str:has-prefix '--json' $cur) {
+        edit:complex-candidate '--json' &display='--json (Emit machine-readable JSON output)'
         set matched = (+ $matched 1)
     }
     if (str:has-prefix '--cd' $cur) {
