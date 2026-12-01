@@ -5,36 +5,91 @@ pub mod execpolicy;
 use freedas_core::FreedasError;
 use freedas_core::config::{Config, PermissionRule};
 
+trait GlobUnit: Copy + PartialOrd + PartialEq {
+    fn from_ascii(b: u8) -> Self;
+    fn folded_eq(self, other: Self) -> bool;
+}
+
+impl GlobUnit for u8 {
+    #[inline]
+    fn from_ascii(b: u8) -> Self {
+        b
+    }
+
+    #[inline]
+    fn folded_eq(self, other: Self) -> bool {
+        #[cfg(windows)]
+        {
+            self.to_ascii_lowercase() == other.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            self == other
+        }
+    }
+}
+
+impl GlobUnit for char {
+    #[inline]
+    fn from_ascii(b: u8) -> Self {
+        b as char
+    }
+
+    #[inline]
+    fn folded_eq(self, other: Self) -> bool {
+        #[cfg(windows)]
+        {
+            self.to_ascii_lowercase() == other.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            self == other
+        }
+    }
+}
+
 /// Whole-string glob with `*`, `?`, and `[...]` character classes. Greedy
 /// two-pointer matching is polynomial rather than exponential: star expansion
 /// is monotone, so a remembered command cannot cause unbounded backtracking.
 pub fn glob_match(pattern: &str, value: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if !pattern.contains(['*', '?', '[']) {
+        #[cfg(windows)]
+        {
+            return pattern.eq_ignore_ascii_case(value);
+        }
+        #[cfg(not(windows))]
+        {
+            return pattern == value;
+        }
+    }
+    if pattern.is_ascii() && value.is_ascii() {
+        return glob_match_slice(pattern.as_bytes(), value.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
+    glob_match_slice(&p, &v)
+}
+
+fn glob_match_slice<T: GlobUnit>(p: &[T], v: &[T]) -> bool {
+    let q_mark = T::from_ascii(b'?');
+    let star = T::from_ascii(b'*');
+    let l_bracket = T::from_ascii(b'[');
     let (mut pi, mut vi) = (0usize, 0usize);
     let (mut star_p, mut star_v) = (usize::MAX, 0usize);
     while vi < v.len() {
-        let lit_eq = pi < p.len() && {
-            // Case-fold on Windows only; elsewhere matching stays byte-exact.
-            #[cfg(windows)]
-            {
-                v[vi].to_ascii_lowercase() == p[pi].to_ascii_lowercase()
-            }
-            #[cfg(not(windows))]
-            {
-                v[vi] == p[pi]
-            }
-        };
-        if pi < p.len() && (p[pi] == '?' || lit_eq) {
+        if pi < p.len() && (p[pi] == q_mark || v[vi].folded_eq(p[pi])) {
             pi += 1;
             vi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_p = pi;
             star_v = vi;
             pi += 1;
-        } else if pi < p.len() && p[pi] == '[' && class_matches(&p, pi, v[vi]) {
+        } else if pi < p.len() && p[pi] == l_bracket && class_matches(p, pi, v[vi]) {
             // A character class consumes itself and the matched character.
-            pi += class_len(&p, pi);
+            pi += class_len(p, pi);
             vi += 1;
         } else if star_p != usize::MAX {
             // Greedy backtrack: extend the last `*` one char and retry.
@@ -45,7 +100,7 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()
@@ -53,15 +108,18 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
 
 /// Length of the `[...]` class starting at `p[start]`, or 0 when there is no
 /// well-formed class. An unterminated `[` is a literal bracket.
-fn class_len(p: &[char], start: usize) -> usize {
+fn class_len<T: GlobUnit>(p: &[T], start: usize) -> usize {
+    let bang = T::from_ascii(b'!');
+    let caret = T::from_ascii(b'^');
+    let r_bracket = T::from_ascii(b']');
     let mut i = start + 1;
-    if i < p.len() && (p[i] == '!' || p[i] == '^') {
+    if i < p.len() && (p[i] == bang || p[i] == caret) {
         i += 1;
     }
-    if i < p.len() && p[i] == ']' {
+    if i < p.len() && p[i] == r_bracket {
         i += 1;
     }
-    while i < p.len() && p[i] != ']' {
+    while i < p.len() && p[i] != r_bracket {
         i += 1;
     }
     if i < p.len() { i - start + 1 } else { 0 }
@@ -69,18 +127,21 @@ fn class_len(p: &[char], start: usize) -> usize {
 
 /// Does the `[...]` class at `p[start]` match `c`? Supports ranges
 /// (`a-z`), a literal set (`abc`), and negation (`[!abc]`, `[^abc]`).
-fn class_matches(p: &[char], start: usize, c: char) -> bool {
+fn class_matches<T: GlobUnit>(p: &[T], start: usize, c: T) -> bool {
     let len = class_len(p, start);
     if len == 0 {
         return false;
     }
+    let bang = T::from_ascii(b'!');
+    let caret = T::from_ascii(b'^');
+    let dash = T::from_ascii(b'-');
     let body = &p[start + 1..start + len - 1];
-    let negated = matches!(body.first(), Some('!') | Some('^'));
+    let negated = matches!(body.first(), Some(ch) if *ch == bang || *ch == caret);
     let body = if negated { &body[1..] } else { body };
     let mut hit = false;
     let mut i = 0;
     while i < body.len() {
-        if i + 2 < body.len() && body[i + 1] == '-' {
+        if i + 2 < body.len() && body[i + 1] == dash {
             if c >= body[i] && c <= body[i + 2] {
                 hit = true;
             }
@@ -104,38 +165,35 @@ pub enum Effect {
 
 impl Effect {
     pub fn parse(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "allow" => Some(Effect::Allow),
-            "ask" => Some(Effect::Ask),
-            "deny" => Some(Effect::Deny),
-            _ => None,
+        if s.eq_ignore_ascii_case("allow") {
+            Some(Effect::Allow)
+        } else if s.eq_ignore_ascii_case("ask") {
+            Some(Effect::Ask)
+        } else if s.eq_ignore_ascii_case("deny") {
+            Some(Effect::Deny)
+        } else {
+            None
         }
     }
 }
 
-/// Last-match-wins within one rule slice; `None` when nothing matches.
+/// Last-match-wins within one rule slice (iterated in reverse so the last
+/// valid matching rule short-circuits first); `None` when nothing matches.
 fn fold_rules<'a>(
-    rules: impl Iterator<Item = &'a PermissionRule>,
+    mut rules: impl Iterator<Item = &'a PermissionRule>,
     action: &str,
     resource: &str,
 ) -> Option<Effect> {
-    let mut effect = None;
-    for r in rules {
+    rules.find_map(|r| {
+        let eff = Effect::parse(&r.effect)?;
         if r.action != "*" && r.action != action && !glob_match(&r.action, action) {
-            continue;
+            return None;
         }
-        let mut pat = r.resource.as_str();
-        let mut matched = glob_match(pat, resource);
-        // Shell patterns ending in " *" also match without arguments.
-        if !matched && pat.ends_with(" *") {
-            pat = &pat[..pat.len() - 2];
-            matched = glob_match(pat, resource);
-        }
-        if matched && let Some(e) = Effect::parse(&r.effect) {
-            effect = Some(e);
-        }
-    }
-    effect
+        let pat = r.resource.as_str();
+        let matched = glob_match(pat, resource)
+            || (pat.ends_with(" *") && glob_match(&pat[..pat.len() - 2], resource));
+        matched.then_some(eff)
+    })
 }
 
 pub fn resolve(
@@ -170,6 +228,7 @@ fn layer_effect(rules: &[PermissionRule], action: &str, resource: &str) -> Optio
     let operator = fold_rules(
         rules
             .iter()
+            .rev()
             .filter(|r| r.source.as_deref() != Some("project")),
         action,
         resource,
@@ -177,6 +236,7 @@ fn layer_effect(rules: &[PermissionRule], action: &str, resource: &str) -> Optio
     let project = fold_rules(
         rules
             .iter()
+            .rev()
             .filter(|r| r.source.as_deref() == Some("project")),
         action,
         resource,
@@ -1802,5 +1862,26 @@ mod parity_tests {
         assert_eq!(resolve(&config, "read", ".env", &[]), Effect::Ask);
         assert_eq!(resolve(&config, "read", ".env.example", &[]), Effect::Allow);
         assert_eq!(resolve(&config, "read", "src/main.rs", &[]), Effect::Allow);
+    }
+
+    #[test]
+    fn glob_match_supports_ascii_unicode_classes_and_reverse_fold_edge_cases() {
+        assert!(glob_match("*", "any/path/file.rs"));
+        assert!(glob_match("plain/path.txt", "plain/path.txt"));
+        assert!(!glob_match("plain/path.txt", "plain/other.txt"));
+        assert!(glob_match("*.env*", ".env.local"));
+        assert!(glob_match("file-[a-z].rs", "file-m.rs"));
+        assert!(!glob_match("file-[!a-z].rs", "file-m.rs"));
+        assert!(glob_match("café/*.md", "café/notes.md"));
+        assert!(glob_match("*.md", "café.md"));
+        assert!(glob_match("?", "あ"));
+        assert!(!glob_match("?", "ab"));
+
+        let mut config = Config::default();
+        config.permission.rules = vec![
+            PermissionRule::new("read", "*.env", "allow"),
+            PermissionRule::new("read", ".env", "invalid-effect"),
+        ];
+        assert_eq!(resolve(&config, "read", ".env", &[]), Effect::Allow);
     }
 }

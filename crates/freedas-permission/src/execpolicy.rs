@@ -27,11 +27,16 @@ pub enum Decision {
 
 impl Decision {
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "allow" => Some(Self::Allow),
-            "prompt" | "ask" => Some(Self::Prompt),
-            "forbidden" | "deny" => Some(Self::Forbidden),
-            _ => None,
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("allow") {
+            Some(Self::Allow)
+        } else if trimmed.eq_ignore_ascii_case("prompt") || trimmed.eq_ignore_ascii_case("ask") {
+            Some(Self::Prompt)
+        } else if trimmed.eq_ignore_ascii_case("forbidden") || trimmed.eq_ignore_ascii_case("deny")
+        {
+            Some(Self::Forbidden)
+        } else {
+            None
         }
     }
 
