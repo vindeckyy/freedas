@@ -926,9 +926,16 @@ pub(crate) fn draw_search(
         let pinner = pblock.inner(preview_area);
         f.render_widget(pblock, preview_area);
         if let Some(entry) = lines.get(selected) {
+            let trimmed_q = query.trim();
+            let unicode_q = (!trimmed_q.is_ascii()).then(|| trimmed_q.to_lowercase());
             let mut plines = Vec::new();
             for row in wrap(entry, pinner.width.max(1) as usize) {
-                plines.push(highlight_query_line(&row, query, Style::default()));
+                plines.push(highlight_query_line_with(
+                    &row,
+                    trimmed_q,
+                    unicode_q.as_deref(),
+                    Style::default(),
+                ));
             }
             f.render_widget(Paragraph::new(plines), pinner);
         } else {
@@ -947,74 +954,94 @@ pub(crate) fn draw_search(
     }
 }
 
-fn push_highlighted_spans(
+fn push_highlighted_spans_with(
     out: &mut Vec<Span<'static>>,
     text: &str,
     q: &str,
+    unicode_q: Option<&str>,
     base: Style,
     hl: Style,
-) {
+) -> bool {
     if q.is_empty() {
-        out.push(Span::styled(text.to_string(), base));
-        return;
+        return false;
     }
-    if q.is_ascii() {
-        let mut idx = 0usize;
-        while idx < text.len() {
-            if let Some(rel) = freedas_core::find_ascii_ci(&text[idx..], q) {
-                let byte_pos = idx + rel;
-                if byte_pos > idx {
-                    out.push(Span::styled(text[idx..byte_pos].to_string(), base));
-                }
-                out.push(Span::styled(
-                    text[byte_pos..byte_pos + q.len()].to_string(),
-                    hl,
-                ));
-                idx = byte_pos + q.len();
-            } else {
-                out.push(Span::styled(text[idx..].to_string(), base));
-                break;
-            }
+    if let Some(lower_q) = unicode_q {
+        if lower_q.is_empty() {
+            return false;
         }
-        return;
-    }
-    let lower_text = text.to_lowercase();
-    let lower_q = q.to_lowercase();
-    if lower_q.is_empty() {
-        out.push(Span::styled(text.to_string(), base));
-        return;
+        let lower_text = text.to_lowercase();
+        let mut idx = 0usize;
+        let mut matched = false;
+        while idx < text.len() {
+            if let Some(rel) = lower_text[idx..].find(lower_q) {
+                // Byte offsets can differ on Unicode case-folding; slice carefully.
+                let byte_pos = idx + rel;
+                if text.is_char_boundary(byte_pos) && text.is_char_boundary(byte_pos + q.len()) {
+                    if byte_pos > idx {
+                        out.push(Span::styled(text[idx..byte_pos].to_string(), base));
+                    }
+                    out.push(Span::styled(
+                        text[byte_pos..byte_pos + q.len()].to_string(),
+                        hl,
+                    ));
+                    matched = true;
+                    idx = byte_pos + q.len();
+                    continue;
+                }
+            }
+            if matched {
+                out.push(Span::styled(text[idx..].to_string(), base));
+            }
+            break;
+        }
+        return matched;
     }
     let mut idx = 0usize;
+    let mut matched = false;
     while idx < text.len() {
-        if let Some(rel) = lower_text[idx..].find(&lower_q) {
-            // Byte offsets can differ on Unicode case-folding; slice carefully.
+        if let Some(rel) = freedas_core::find_ascii_ci(&text[idx..], q) {
             let byte_pos = idx + rel;
-            if text.is_char_boundary(byte_pos) && text.is_char_boundary(byte_pos + q.len()) {
-                if byte_pos > idx {
-                    out.push(Span::styled(text[idx..byte_pos].to_string(), base));
-                }
-                out.push(Span::styled(
-                    text[byte_pos..byte_pos + q.len()].to_string(),
-                    hl,
-                ));
-                idx = byte_pos + q.len();
-                continue;
+            if byte_pos > idx {
+                out.push(Span::styled(text[idx..byte_pos].to_string(), base));
             }
+            out.push(Span::styled(
+                text[byte_pos..byte_pos + q.len()].to_string(),
+                hl,
+            ));
+            matched = true;
+            idx = byte_pos + q.len();
+        } else {
+            if matched {
+                out.push(Span::styled(text[idx..].to_string(), base));
+            }
+            break;
         }
-        out.push(Span::styled(text[idx..].to_string(), base));
-        break;
     }
+    matched
 }
 
-fn highlight_query_line(line: &str, query: &str, base: Style) -> Line<'static> {
-    let q = query.trim();
-    if q.is_empty() {
+fn highlight_query_line_with(
+    line: &str,
+    trimmed_q: &str,
+    unicode_q: Option<&str>,
+    base: Style,
+) -> Line<'static> {
+    if trimmed_q.is_empty() {
         return Line::styled(line.to_string(), base);
     }
     let hl = style::warning().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     let mut spans = Vec::new();
-    push_highlighted_spans(&mut spans, line, q, base, hl);
+    if !push_highlighted_spans_with(&mut spans, line, trimmed_q, unicode_q, base, hl) {
+        return Line::styled(line.to_string(), base);
+    }
     Line::from(spans)
+}
+
+#[cfg(test)]
+fn highlight_query_line(line: &str, query: &str, base: Style) -> Line<'static> {
+    let q = query.trim();
+    let unicode_q = (!q.is_ascii()).then(|| q.to_lowercase());
+    highlight_query_line_with(line, q, unicode_q.as_deref(), base)
 }
 
 fn draw_rows_highlighted(
@@ -1039,16 +1066,20 @@ fn draw_rows_highlighted(
             .saturating_sub(height / 2)
             .min(lines.len() - height)
     };
+    let trimmed_q = query.trim();
+    let unicode_q = (!trimmed_q.is_ascii()).then(|| trimmed_q.to_lowercase());
     let rows: Vec<Line> = lines[offset..]
         .iter()
+        .take(height)
         .enumerate()
         .map(|(i, l)| {
             let row_text = l.lines().next().unwrap_or("");
-            if offset + i == selected {
-                highlight_query_line(row_text, query, style::selected())
+            let base = if offset + i == selected {
+                style::selected()
             } else {
-                highlight_query_line(row_text, query, Style::default())
-            }
+                Style::default()
+            };
+            highlight_query_line_with(row_text, trimmed_q, unicode_q.as_deref(), base)
         })
         .collect();
     f.render_widget(Paragraph::new(rows), area);
@@ -1083,17 +1114,10 @@ fn line_starts_with(line: &Line<'_>, prefix: &str) -> bool {
 }
 
 fn line_contains_query(line: &Line<'_>, q: &str, unicode_q: Option<&str>) -> bool {
-    if let Some(uq) = unicode_q {
-        return line
-            .spans
-            .iter()
-            .any(|s| s.content.to_lowercase().contains(uq))
-            || (line.spans.len() > 1 && line_flat_text(line).to_lowercase().contains(uq));
-    }
     line.spans
         .iter()
-        .any(|s| freedas_core::contains_ascii_ci(&s.content, q))
-        || (line.spans.len() > 1 && freedas_core::contains_ascii_ci(&line_flat_text(line), q))
+        .any(|s| crate::contains_query_ci(s.content.as_ref(), q, unicode_q))
+        || (line.spans.len() > 1 && crate::contains_query_ci(&line_flat_text(line), q, unicode_q))
 }
 
 fn highlight_line_spans(line: Line<'static>, query: &str) -> (Line<'static>, bool) {
@@ -1102,27 +1126,24 @@ fn highlight_line_spans(line: Line<'static>, query: &str) -> (Line<'static>, boo
         return (line, false);
     }
     let unicode_q = (!q.is_ascii()).then(|| q.to_lowercase());
-    if !line_contains_query(&line, q, unicode_q.as_deref()) {
-        return (line, false);
-    }
+    let uq = unicode_q.as_deref();
     let hl = style::warning().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     let mut new_spans = Vec::with_capacity(line.spans.len() + 2);
+    let mut matched_span = false;
     for span in line.spans {
-        let text = span.content.as_ref();
-        let span_matches = match unicode_q.as_deref() {
-            Some(uq) => text.to_lowercase().contains(uq),
-            None => freedas_core::contains_ascii_ci(text, q),
-        };
-        if !span_matches {
+        if push_highlighted_spans_with(&mut new_spans, span.content.as_ref(), q, uq, span.style, hl)
+        {
+            matched_span = true;
+        } else {
             new_spans.push(span);
-            continue;
         }
-        push_highlighted_spans(&mut new_spans, text, q, span.style, hl);
     }
     let mut out = Line::from(new_spans);
     out.style = line.style;
     out.alignment = line.alignment;
-    (out, true)
+    let matched = matched_span
+        || (out.spans.len() > 1 && crate::contains_query_ci(&line_flat_text(&out), q, uq));
+    (out, matched)
 }
 
 fn collect_segment_matches(segments: &[&[Line<'static>]], query: &str) -> Vec<usize> {
@@ -3353,5 +3374,25 @@ mod tests {
 
         let qline = highlight_query_line("Note İ TEST", "test", Style::default());
         assert_eq!(line_flat_text(&qline), "Note İ TEST");
+
+        let (plain, plain_matched) =
+            highlight_line_spans(Line::from(Span::raw("unchanged line")), "missing");
+        assert!(!plain_matched);
+        assert_eq!(plain.spans.len(), 1);
+        assert_eq!(plain.spans[0].content.as_ref(), "unchanged line");
+
+        let many: Vec<String> = (0..200).map(|i| format!("row-{i:03} needle")).collect();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 5)).unwrap();
+        term.draw(|f| draw_rows_highlighted(f, f.area(), &many, 100, "needle"))
+            .unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("row-100"), "{screen}");
+        assert!(!screen.contains("row-000"), "{screen}");
     }
 }

@@ -402,25 +402,14 @@ pub(crate) fn filter(query: &str, rows: &[Row]) -> Vec<Row> {
     if trimmed.is_empty() {
         return rows.to_vec();
     }
-    if trimmed.is_ascii() {
-        return rows
-            .iter()
-            .filter(|row| {
-                crate::contains_ascii_ci(row.category, trimmed)
-                    || crate::contains_ascii_ci(&row.key, trimmed)
-                    || crate::contains_ascii_ci(&row.path, trimmed)
-                    || crate::contains_ascii_ci(&value_text(row), trimmed)
-            })
-            .cloned()
-            .collect();
-    }
-    let lower = trimmed.to_lowercase();
+    let unicode_q = (!trimmed.is_ascii()).then(|| trimmed.to_lowercase());
+    let uq = unicode_q.as_deref();
     rows.iter()
         .filter(|row| {
-            row.category.to_lowercase().contains(&lower)
-                || row.key.to_lowercase().contains(&lower)
-                || row.path.to_lowercase().contains(&lower)
-                || value_text(row).to_lowercase().contains(&lower)
+            crate::contains_query_ci(row.category, trimmed, uq)
+                || crate::contains_query_ci(&row.key, trimmed, uq)
+                || crate::contains_query_ci(&row.path, trimmed, uq)
+                || crate::contains_query_ci(&value_text(row), trimmed, uq)
         })
         .cloned()
         .collect()

@@ -1289,7 +1289,7 @@ fn format_status_lines(input: &StatusSummaryInput<'_>) -> Vec<String> {
     ]
 }
 
-fn contains_query_ci(haystack: &str, trimmed_q: &str, unicode_q: Option<&str>) -> bool {
+pub(crate) fn contains_query_ci(haystack: &str, trimmed_q: &str, unicode_q: Option<&str>) -> bool {
     if trimmed_q.is_empty() {
         return true;
     }

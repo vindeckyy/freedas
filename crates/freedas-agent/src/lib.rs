@@ -490,7 +490,7 @@ fn parse_permission_rules(text: &str) -> Result<Vec<PermissionRule>, String> {
                     // a frontmatter key: an entry that is not indented. The
                     // contract is that a malformed block is an error, because
                     // dropping it would grant the permission silently.
-                    return Err(format!("permission entry must be indented — {t}"));
+                    return Err(format!("permission entry must be indented: {t}"));
                 }
                 continue;
             }
@@ -500,7 +500,7 @@ fn parse_permission_rules(text: &str) -> Result<Vec<PermissionRule>, String> {
             } else {
                 // `permission: {edit: deny, bash: {"*": ask}}`
                 if !value.starts_with('{') {
-                    return Err(format!("permission must be a map — {t}"));
+                    return Err(format!("permission must be a map: {t}"));
                 }
                 push_permission_entries(&mut rules, parse_flow_entries(&value)?)?;
             }
@@ -510,7 +510,7 @@ fn parse_permission_rules(text: &str) -> Result<Vec<PermissionRule>, String> {
             continue;
         }
         let Some((k, v)) = t.split_once(':') else {
-            return Err(format!("permission line without ':' — {t}"));
+            return Err(format!("permission line without ':': {t}"));
         };
         let k = unquote(k);
         let v = v.trim();
@@ -533,7 +533,7 @@ fn parse_permission_rules(text: &str) -> Result<Vec<PermissionRule>, String> {
         } else {
             let action = current
                 .as_ref()
-                .ok_or_else(|| format!("nested permission rule without an action — {t}"))?;
+                .ok_or_else(|| format!("nested permission rule without an action: {t}"))?;
             rules.push(PermissionRule::new(action, &k, &unquote(v)));
         }
     }
