@@ -94,8 +94,9 @@
   or downgrade catastrophic `Deny` rules.
 - Hardened permissions and `.rules` execpolicy: wrapper (`sudo`, `env`,
   `xargs`, `timeout`) and bare binary unwrapping for `prompt`/`forbidden`
-  rules, depth-capped shell scanning (`MAX_SHELL_SCAN_DEPTH = 10`), tab/quoted
-  redirection parsing, safe symlink/size-bounded project `.rules` loading
+  rules, depth-capped shell scanning (`MAX_SHELL_SCAN_DEPTH = 10`), tab/quoted/`<`
+  input redirection, `dd if=`, `grep`/`rg` pattern-flag (`-e`/`--regexp`/`-f`),
+  and `\r`-separated command scanning, safe symlink/size-bounded project `.rules` loading
   (`512 KiB`) with fallback to user rules on warning, danger warnings
   downgrading persistent/prefix approvals to once, MCP action globs
   (`mcp_<server>__*`), and atomic `bash` `apply_patch` interception under both
@@ -123,7 +124,8 @@
 - Enforced `freedas memory forget` tombstones across recall, distillation,
   import, and the agent `memory` tool, alongside secret-redacted writes.
 - Hardened `freedas-sync` and `freedas-skill`: shared `globset`/`ignore`
-  instruction discovery with canonical symlink checks, symlink rejection and
+  instruction discovery with canonical symlink checks and capped global
+  instruction reads, symlink rejection and
   `2 MiB` caps in `freedas-sync`, streaming SHA-256/file equality checks,
   unified `BUILTIN_COMMANDS` collision skips, bounded `1 MiB` skill/command
   reads with standalone `---` closing fences and non-overwriting nested metadata

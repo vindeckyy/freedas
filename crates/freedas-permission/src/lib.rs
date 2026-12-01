@@ -594,6 +594,130 @@ pub fn scan_shell(command: &str) -> ShellScan {
     scan_shell_depth(command, 0)
 }
 
+fn skip_proc_sub(v: &[char], start: usize) -> usize {
+    let mut depth = 1usize;
+    let mut j = start + 2;
+    let mut js = false;
+    let mut jd = false;
+    while j < v.len() {
+        let d = v[j];
+        if d == '\'' && !jd {
+            js = !js;
+        } else if d == '"' && !js {
+            jd = !jd;
+        } else if d == '\\' && !js {
+            j += 1;
+        } else if !js && !jd {
+            if d == '(' {
+                depth += 1;
+            } else if d == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+        }
+        j += 1;
+    }
+    v.len()
+}
+
+/// Extract one shell redirection target token after `<` or `>`, returning `None`
+/// for fd duplications like `2>&1` or bare heredoc markers (`<<`). Updates `*i` and
+/// marks `scan.needs_ask = true` if quotes remain unterminated.
+fn scan_redirect_target(
+    v: &[char],
+    i: &mut usize,
+    op: char,
+    current: &mut String,
+    scan: &mut ShellScan,
+    words: &mut Vec<String>,
+) {
+    if op == '>'
+        && v.get(*i + 1) == Some(&'&')
+        && !current.is_empty()
+        && current.chars().all(|c| c.is_ascii_digit())
+    {
+        current.clear();
+        *i += 2;
+        while *i < v.len() && v[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        return;
+    }
+    if !current.is_empty() && current.chars().all(|c| c.is_ascii_digit()) {
+        // Bare fd prefix (`2>file`, `0<file`) is part of the redirection, not an arg.
+        current.clear();
+    } else if !current.is_empty() {
+        words.push(std::mem::take(current));
+    }
+    *i += 1;
+    // Skip multi-char redirection operators (`>>`, `>&`, `>|`, `<>`).
+    while *i < v.len() && matches!(v[*i], '>' | '<' | '&' | '|') {
+        *i += 1;
+    }
+    while *i < v.len() && matches!(v[*i], ' ' | '\t') {
+        *i += 1;
+    }
+    let mut target = String::new();
+    let mut t_single = false;
+    let mut t_double = false;
+    while *i < v.len() {
+        let n = v[*i];
+        if t_single {
+            if n == '\'' {
+                t_single = false;
+            }
+            target.push(n);
+            *i += 1;
+            continue;
+        }
+        if t_double {
+            if n == '\\' && *i + 1 < v.len() {
+                target.push(n);
+                target.push(v[*i + 1]);
+                *i += 2;
+                continue;
+            }
+            if n == '"' {
+                t_double = false;
+            }
+            target.push(n);
+            *i += 1;
+            continue;
+        }
+        if n == '\'' {
+            t_single = true;
+            target.push(n);
+            *i += 1;
+            continue;
+        }
+        if n == '"' {
+            t_double = true;
+            target.push(n);
+            *i += 1;
+            continue;
+        }
+        if n == '\\' && *i + 1 < v.len() {
+            target.push(n);
+            target.push(v[*i + 1]);
+            *i += 2;
+            continue;
+        }
+        if n.is_whitespace() || matches!(n, ';' | '|' | '&' | ')' | '<' | '>') {
+            break;
+        }
+        target.push(n);
+        *i += 1;
+    }
+    if t_single || t_double {
+        scan.needs_ask = true;
+    }
+    if !target.is_empty() {
+        push_target(scan, &target, op == '>');
+    }
+}
+
 fn scan_shell_depth(command: &str, depth: u8) -> ShellScan {
     let mut scan = ShellScan::default();
     if depth > MAX_SHELL_SCAN_DEPTH {
@@ -647,33 +771,6 @@ fn scan_shell_depth(command: &str, depth: u8) -> ShellScan {
             words.push(std::mem::take(w));
         }
     };
-    let skip_proc = |v: &[char], start: usize| -> usize {
-        let mut depth = 1usize;
-        let mut j = start + 2;
-        let mut js = false;
-        let mut jd = false;
-        while j < v.len() {
-            let d = v[j];
-            if d == '\'' && !jd {
-                js = !js;
-            } else if d == '"' && !js {
-                jd = !jd;
-            } else if d == '\\' && !js {
-                j += 1;
-            } else if !js && !jd {
-                if d == '(' {
-                    depth += 1;
-                } else if d == ')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        return j + 1;
-                    }
-                }
-            }
-            j += 1;
-        }
-        v.len()
-    };
     while i < v.len() {
         let c = v[i];
         match c {
@@ -702,11 +799,19 @@ fn scan_shell_depth(command: &str, depth: u8) -> ShellScan {
                     i += 1;
                 }
             }
-            '<' if !in_single && !in_double && v.get(i + 1) == Some(&'(') => {
-                flush_word(&mut current, &mut words);
-                i = skip_proc(&v, i);
+            '<' if !in_single && !in_double => {
+                if v.get(i + 1) == Some(&'(') {
+                    flush_word(&mut current, &mut words);
+                    i = skip_proc_sub(&v, i);
+                } else if v.get(i + 1) == Some(&'<') {
+                    // Here-doc / here-string (`<<` / `<<<` already handled as dynamic or EOF).
+                    flush_word(&mut current, &mut words);
+                    i += 2;
+                } else {
+                    scan_redirect_target(&v, &mut i, '<', &mut current, &mut scan, &mut words);
+                }
             }
-            // A newline is a command separator exactly like `;` — without it
+            // A newline or CR is a command separator exactly like `;`: without it
             // `git status\ncat .env` becomes one allow-matched string whose
             // second line is never scanned.
             ';' | '|' | '&' | '\n' | '\r' if !in_single && !in_double => {
@@ -724,87 +829,9 @@ fn scan_shell_depth(command: &str, depth: u8) -> ShellScan {
             '>' if !in_single && !in_double => {
                 if v.get(i + 1) == Some(&'(') {
                     flush_word(&mut current, &mut words);
-                    i = skip_proc(&v, i);
-                    continue;
-                }
-                // `2>&1` duplicates a file descriptor: it writes nothing. The
-                // pending word is the source descriptor.
-                if v.get(i + 1) == Some(&'&')
-                    && !current.is_empty()
-                    && current.chars().all(|c| c.is_ascii_digit())
-                {
-                    current.clear();
-                    i += 2;
-                    while i < v.len() && v[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    continue;
-                }
-                flush_word(&mut current, &mut words);
-                i += 1;
-                // skip `>>`, `>&`, `>|`
-                while i < v.len() && matches!(v[i], '>' | '&' | '|') {
-                    i += 1;
-                }
-                while i < v.len() && matches!(v[i], ' ' | '\t') {
-                    i += 1;
-                }
-                let mut target = String::new();
-                let mut t_single = false;
-                let mut t_double = false;
-                while i < v.len() {
-                    let n = v[i];
-                    if t_single {
-                        if n == '\'' {
-                            t_single = false;
-                        }
-                        target.push(n);
-                        i += 1;
-                        continue;
-                    }
-                    if t_double {
-                        if n == '\\' && i + 1 < v.len() {
-                            target.push(n);
-                            target.push(v[i + 1]);
-                            i += 2;
-                            continue;
-                        }
-                        if n == '"' {
-                            t_double = false;
-                        }
-                        target.push(n);
-                        i += 1;
-                        continue;
-                    }
-                    if n == '\'' {
-                        t_single = true;
-                        target.push(n);
-                        i += 1;
-                        continue;
-                    }
-                    if n == '"' {
-                        t_double = true;
-                        target.push(n);
-                        i += 1;
-                        continue;
-                    }
-                    if n == '\\' && i + 1 < v.len() {
-                        target.push(n);
-                        target.push(v[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-                    if n.is_whitespace() || matches!(n, ';' | '|' | '&' | ')') {
-                        break;
-                    }
-                    target.push(n);
-                    i += 1;
-                }
-                if t_single || t_double {
-                    scan.needs_ask = true;
-                }
-                if !target.is_empty() {
-                    push_target(&mut scan, &target, true);
+                    i = skip_proc_sub(&v, i);
+                } else {
+                    scan_redirect_target(&v, &mut i, '>', &mut current, &mut scan, &mut words);
                 }
             }
             _ => {
@@ -867,16 +894,41 @@ fn scan_shell_depth(command: &str, depth: u8) -> ShellScan {
         };
         let first = base_name(first);
         let args = &tokens[1..];
+        let is_redir_op = |tok: &str| -> bool {
+            let trimmed = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+            matches!(trimmed, "<" | "<<" | "<>" | ">" | ">>" | ">|" | ">&")
+        };
+        if matches!(first, "sh" | "bash" | "dash" | "zsh" | "ksh")
+            && args.iter().any(|w| {
+                let trimmed = w.trim_start_matches(|c: char| c.is_ascii_digit());
+                trimmed == "<" || (trimmed.starts_with('<') && !trimmed.starts_with("<<"))
+            })
+        {
+            scan.needs_ask = true;
+            if !scan.dynamic.iter().any(|d| d == "redirected shell input") {
+                scan.dynamic.push("redirected shell input".to_string());
+            }
+        }
         if WRITE_WORDS.contains(&first) {
+            let mut skip_next = false;
             for w in args {
-                if w.starts_with('-') {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if is_redir_op(w) {
+                    skip_next = true;
+                    continue;
+                }
+                if w.starts_with('-') || w.starts_with('<') || w.starts_with('>') {
                     continue;
                 }
                 if first == "dd" {
-                    // `dd if=... of=...`: the operands are key=value pairs, so
-                    // only the output path is a file.
+                    // `dd if=... of=...`: `if=` is a file read and `of=` is a file write.
                     if let Some(path) = w.strip_prefix("of=") {
                         push_target(&mut scan, path, true);
+                    } else if let Some(path) = w.strip_prefix("if=") {
+                        push_target(&mut scan, path, false);
                     }
                     continue;
                 }
@@ -905,14 +957,54 @@ fn scan_shell_depth(command: &str, depth: u8) -> ShellScan {
         if READ_WORDS.contains(&first) {
             let mut seen_pattern = false;
             let mut skip_next = false;
+            let mut next_is_pattern_file = false;
             for w in args {
                 if skip_next {
                     skip_next = false;
+                    if next_is_pattern_file {
+                        next_is_pattern_file = false;
+                        push_target(&mut scan, w, false);
+                    }
+                    continue;
+                }
+                if is_redir_op(w) {
+                    skip_next = true;
+                    continue;
+                }
+                if w.starts_with('<') || w.starts_with('>') {
                     continue;
                 }
                 if w.starts_with('-') {
                     if matches!(first, "head" | "tail") && matches!(w.as_str(), "-n" | "-c") {
                         skip_next = true;
+                    } else if PATTERN_FIRST.contains(&first) {
+                        if matches!(w.as_str(), "-e" | "--regexp") {
+                            seen_pattern = true;
+                            skip_next = true;
+                        } else if w.starts_with("--regexp=") || w.starts_with("-e") {
+                            seen_pattern = true;
+                        } else if matches!(w.as_str(), "-f" | "--file") {
+                            seen_pattern = true;
+                            skip_next = true;
+                            next_is_pattern_file = true;
+                        } else if let Some(path) = w
+                            .strip_prefix("--file=")
+                            .or_else(|| w.strip_prefix("-f").filter(|p| !p.is_empty()))
+                        {
+                            seen_pattern = true;
+                            push_target(&mut scan, path, false);
+                        } else if matches!(
+                            w.as_str(),
+                            "-A" | "-B"
+                                | "-C"
+                                | "-m"
+                                | "--after-context"
+                                | "--before-context"
+                                | "--context"
+                                | "--max-count"
+                        ) {
+                            skip_next = true;
+                        }
                     }
                     continue;
                 }
@@ -958,7 +1050,7 @@ fn split_simple_commands(command: &str) -> Vec<String> {
                     cur.push(n);
                 }
             }
-            ';' | '|' | '&' | '\n' if !in_single && !in_double => {
+            ';' | '|' | '&' | '\n' | '\r' if !in_single && !in_double => {
                 if !cur.trim().is_empty() {
                     out.push(std::mem::take(&mut cur));
                 } else {
@@ -1382,7 +1474,7 @@ pub fn explicit_bash_allow(config: &Config, command: &str, agent_rules: &[Permis
         .collect();
     all.iter().any(|r| {
         r.source.as_deref() != Some("project")
-            && r.action == "bash"
+            && r.action.eq_ignore_ascii_case("bash")
             && r.effect.eq_ignore_ascii_case("allow")
             && !r.resource.contains(['*', '?'])
             && r.resource == command
@@ -1884,6 +1976,49 @@ mod parity_tests {
         assert!(
             quoted_redir.writes.contains(&"my dir/.env".to_string()),
             "{quoted_redir:?}"
+        );
+    }
+
+    #[test]
+    fn scan_shell_extracts_input_redirections_dd_if_grep_flags_and_cr_catastrophic() {
+        for cmd in ["cat < .env", "cat <.env", "cat<.env"] {
+            let s = scan_shell(cmd);
+            assert!(
+                s.reads.contains(&".env".to_string()),
+                "missing .env read for {cmd}: {s:?}"
+            );
+            assert!(
+                !s.reads.iter().any(|r| r == "<"),
+                "spurious '<' token for {cmd}: {s:?}"
+            );
+        }
+
+        let sh_in = scan_shell("sh < script.sh");
+        assert!(sh_in.needs_ask, "{sh_in:?}");
+        assert!(sh_in.reads.contains(&"script.sh".to_string()), "{sh_in:?}");
+
+        let dd_read = scan_shell("dd if=.env of=/tmp/out");
+        assert!(dd_read.reads.contains(&".env".to_string()), "{dd_read:?}");
+        assert!(
+            dd_read.writes.contains(&"/tmp/out".to_string()),
+            "{dd_read:?}"
+        );
+
+        let grep_flag = scan_shell("grep --regexp=secret .env");
+        assert!(
+            grep_flag.reads.contains(&".env".to_string()),
+            "grep --regexp=secret must still scan .env: {grep_flag:?}"
+        );
+        let grep_file = scan_shell("grep -f .env src/main.rs");
+        assert!(
+            grep_file.reads.contains(&".env".to_string())
+                && grep_file.reads.contains(&"src/main.rs".to_string()),
+            "{grep_file:?}"
+        );
+
+        assert!(
+            catastrophic_match("echo ok\rrm -rf /").is_some(),
+            "CR-separated catastrophic command must be detected"
         );
     }
 }

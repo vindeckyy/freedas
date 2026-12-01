@@ -386,15 +386,25 @@ pub fn collect_instructions_detailed(
             "~/.claude/CLAUDE.md",
         ),
     ];
+    let global_cap = max.max(256 * 1024);
     for (path, label) in globals {
-        if let Ok(t) = std::fs::read_to_string(&path) {
-            if push_block(&mut bundle.text, label, &t) {
+        if let Some((t, cut)) = read_capped(&path, global_cap) {
+            let mut body = t;
+            if cut {
+                body.push_str(&truncation_marker(global_cap));
+                bundle.truncated = true;
+                bundle.warnings.push(format!(
+                    "global instructions {} exceed {} bytes; output was truncated",
+                    label, global_cap
+                ));
+            }
+            if push_block(&mut bundle.text, label, &body) {
                 bundle.sources.push(InstructionSource {
                     path,
                     label: label.to_string(),
                     scope: "global".into(),
-                    bytes: t.len(),
-                    truncated: false,
+                    bytes: body.len(),
+                    truncated: cut,
                 });
             }
             break;
@@ -674,5 +684,27 @@ mod tests {
             "{:?}",
             b2.sources
         );
+    }
+
+    #[test]
+    fn global_instruction_file_is_bounded_and_reports_truncation() {
+        let (_dir, repo, paths) = fixture();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let big = "g".repeat(300 * 1024);
+        std::fs::write(paths.config_dir.join(PRIMARY_FILENAME), &big).unwrap();
+        let cfg = Config {
+            project_doc_max_bytes: 1024,
+            ..Config::default()
+        };
+        let b = collect_instructions_detailed(&repo, &paths, &cfg);
+        assert!(b.truncated, "oversized global file must mark truncated");
+        let g_src = b
+            .sources
+            .iter()
+            .find(|s| s.scope == "global")
+            .expect("global source");
+        assert!(g_src.truncated);
+        assert!(g_src.bytes <= 256 * 1024 + 256, "{}", g_src.bytes);
+        assert!(b.warnings.iter().any(|w| w.contains("global instructions")));
     }
 }
