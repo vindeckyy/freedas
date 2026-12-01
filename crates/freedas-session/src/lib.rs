@@ -9608,7 +9608,11 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         freedas_skill::invalidate_discovery_cache();
         let home_s = home.to_string_lossy().to_string();
-        let _env = ScopedEnv::set(&[("FREEDAS_HOME", Some(&home_s))]);
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_HOME", Some(&home_s)),
+            ("FREEDAS_CONFIG_DIR", None),
+            ("XDG_CONFIG_HOME", None),
+        ]);
 
         let (_db, _paths, runner) = temp_runner(Config::default());
         let preview = runner.preview_prompt(&root, "explore", Some("find main.rs"));

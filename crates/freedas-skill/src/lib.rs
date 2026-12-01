@@ -864,10 +864,13 @@ mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Serializes tests that read or mutate process-global `FREEDAS_HOME` and
-    /// discovery caches, restoring the previous `FREEDAS_HOME` on drop.
+    /// Serializes tests that read or mutate process-global `FREEDAS_HOME`,
+    /// `FREEDAS_CONFIG_DIR`, `XDG_CONFIG_HOME`, and discovery caches, restoring
+    /// previous environment values on drop.
     struct EnvHomeGuard {
-        prev: Option<OsString>,
+        prev_home: Option<OsString>,
+        prev_cfg: Option<OsString>,
+        prev_xdg: Option<OsString>,
         restore: bool,
         _lock: MutexGuard<'static, ()>,
     }
@@ -876,7 +879,9 @@ mod tests {
         fn lock() -> Self {
             let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             Self {
-                prev: None,
+                prev_home: None,
+                prev_cfg: None,
+                prev_xdg: None,
                 restore: false,
                 _lock,
             }
@@ -884,12 +889,20 @@ mod tests {
 
         fn set(home: &Path) -> Self {
             let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = std::env::var_os("FREEDAS_HOME");
+            let prev_home = std::env::var_os("FREEDAS_HOME");
+            let prev_cfg = std::env::var_os("FREEDAS_CONFIG_DIR");
+            let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
             // SAFETY: serialized across all `freedas-skill` tests touching
-            // `FREEDAS_HOME` or discovery caches via `ENV_LOCK`.
-            unsafe { std::env::set_var("FREEDAS_HOME", home) };
+            // home/config env vars or discovery caches via `ENV_LOCK`.
+            unsafe {
+                std::env::set_var("FREEDAS_HOME", home);
+                std::env::remove_var("FREEDAS_CONFIG_DIR");
+                std::env::remove_var("XDG_CONFIG_HOME");
+            }
             Self {
-                prev,
+                prev_home,
+                prev_cfg,
+                prev_xdg,
                 restore: true,
                 _lock,
             }
@@ -901,11 +914,21 @@ mod tests {
             if !self.restore {
                 return;
             }
-            // SAFETY: `_lock` outlives `drop(&mut self)`, so `FREEDAS_HOME` is
+            // SAFETY: `_lock` outlives `drop(&mut self)`, so env vars are
             // restored before another test can acquire `ENV_LOCK`.
-            match &self.prev {
-                Some(v) => unsafe { std::env::set_var("FREEDAS_HOME", v) },
-                None => unsafe { std::env::remove_var("FREEDAS_HOME") },
+            unsafe {
+                match &self.prev_home {
+                    Some(v) => std::env::set_var("FREEDAS_HOME", v),
+                    None => std::env::remove_var("FREEDAS_HOME"),
+                }
+                match &self.prev_cfg {
+                    Some(v) => std::env::set_var("FREEDAS_CONFIG_DIR", v),
+                    None => std::env::remove_var("FREEDAS_CONFIG_DIR"),
+                }
+                match &self.prev_xdg {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
             }
         }
     }
@@ -974,13 +997,6 @@ mod tests {
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         let _env = EnvHomeGuard::set(&home);
-        let prev_cfg = std::env::var_os("FREEDAS_CONFIG_DIR");
-        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        // SAFETY: serialized through `ENV_LOCK` held by `_env`.
-        unsafe {
-            std::env::remove_var("FREEDAS_CONFIG_DIR");
-            std::env::remove_var("XDG_CONFIG_HOME");
-        }
         let ids = |p: &Path| -> Vec<String> {
             discover_with(p, &[], false)
                 .into_iter()
@@ -988,6 +1004,8 @@ mod tests {
                 .collect()
         };
         assert!(ids(&project).contains(&"from-home".to_string()));
+        // SAFETY: serialized through `ENV_LOCK` held by `_env`, which restores
+        // `XDG_CONFIG_HOME` and `FREEDAS_CONFIG_DIR` on drop.
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
         let got = ids(&project);
         assert!(got.contains(&"from-xdg".to_string()), "{got:?}");
@@ -996,16 +1014,6 @@ mod tests {
         let got = ids(&project);
         assert!(got.contains(&"from-cfg".to_string()), "{got:?}");
         assert!(!got.contains(&"from-xdg".to_string()), "{got:?}");
-        unsafe {
-            match prev_cfg {
-                Some(v) => std::env::set_var("FREEDAS_CONFIG_DIR", v),
-                None => std::env::remove_var("FREEDAS_CONFIG_DIR"),
-            }
-            match prev_xdg {
-                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
     }
 
     /// A project skill replaces a global one with the same id, and the
