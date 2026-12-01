@@ -2791,12 +2791,16 @@ async fn post_command(
         None => None,
     };
     let model = match &command.model {
-        Some(m) if freedas_core::config::check_model(m).is_ok() => command.model.clone(),
         Some(m) => {
-            return Err(bad_request(format!(
-                "invalid model '{m}' in command {}",
-                body.name
-            )));
+            let norm = freedas_core::config::normalize_model_alias(m);
+            if freedas_core::config::check_model(norm.as_ref()).is_ok() {
+                Some(norm.into_owned())
+            } else {
+                return Err(bad_request(format!(
+                    "invalid model '{m}' in command {}",
+                    body.name
+                )));
+            }
         }
         None => None,
     };
@@ -4676,6 +4680,49 @@ for line in sys.stdin:
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         assert!(found, "expected MCP prompt text persisted as user message");
+    }
+
+    #[tokio::test]
+    async fn session_command_normalizes_auto_model_alias_and_rejects_invalid_model() {
+        let (_dir, db, paths) = setup();
+        let cmd_dir = paths.config_dir.join("commands");
+        std::fs::create_dir_all(&cmd_dir).expect("cmd dir");
+        std::fs::write(
+            cmd_dir.join("aliascmd.md"),
+            "---\nmodel: auto\n---\nHello!\n",
+        )
+        .expect("write aliascmd");
+        std::fs::write(
+            cmd_dir.join("badcmd.md"),
+            "---\nmodel: invalid\n---\nHello!\n",
+        )
+        .expect("write badcmd");
+        let pid = db.ensure_project(&paths.project_root).expect("project");
+        let sid = db
+            .create_session(&pid, "build", "alias cmd test", None)
+            .expect("session");
+        let server = app_with_auth(db, paths, Auth::default());
+
+        let (bad_st, bad_body) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/command"),
+            Some(r#"{"name":"badcmd","args":""}"#),
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{bad_body}");
+
+        let (ok_st, ok_body) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/command"),
+            Some(r#"{"name":"aliascmd","args":""}"#),
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK, "{ok_body}");
+        assert_eq!(ok_body["accepted"], json!(true));
     }
 
     #[tokio::test]

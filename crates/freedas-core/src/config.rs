@@ -654,7 +654,8 @@ fn load_into(
     }
     for key in ["model", "small_model"] {
         if let Some(m) = substituted.get(key).and_then(|v| v.as_str()) {
-            check_model_in(cand, key, m)?;
+            let norm = normalize_and_check_model(Some(cand), key, m)?;
+            substituted[key] = serde_json::json!(norm);
         }
     }
     deep_merge(merged, substituted);
@@ -1162,14 +1163,21 @@ fn missing_env_vars_error(json: &serde_json::Value, cand: &Path) -> Result<(), F
     }
 }
 
-fn check_model_in(cand: &Path, key: &str, model: &str) -> Result<(), FreedasError> {
-    if check_model(model).is_err() {
+fn normalize_and_check_model(
+    cand: Option<&Path>,
+    key: &str,
+    model: &str,
+) -> Result<String, FreedasError> {
+    let norm = normalize_model_alias(model).into_owned();
+    if check_model(&norm).is_err() {
+        let prefix = cand
+            .map(|p| format!("{}: ", p.display()))
+            .unwrap_or_default();
         return Err(FreedasError::Config(format!(
-            "{}: invalid `{key}` `{model}`: expected provider/model or freedas/auto",
-            cand.display()
+            "{prefix}invalid `{key}` `{norm}`: expected provider/model or freedas/auto"
         )));
     }
-    Ok(())
+    Ok(norm)
 }
 
 fn substitute(s: &str, base: &Path) -> Result<String, FreedasError> {
@@ -1833,8 +1841,8 @@ pub fn load_detailed_with_strict(
     }
 
     if let Ok(m) = std::env::var("FREEDAS_MODEL") {
+        let m = normalize_and_check_model(Some(Path::new("FREEDAS_MODEL")), "model", &m)?;
         tracing::info!("FREEDAS_MODEL overrides configured model: {m}");
-        check_model_in(Path::new("FREEDAS_MODEL"), "model", &m)?;
         merged["model"] = serde_json::json!(m);
         layers.push(ConfigLayerInfo {
             layer: "env".into(),
@@ -1914,15 +1922,11 @@ pub fn load_detailed_with_strict(
 pub fn validate_and_normalize(config: &mut Config) -> Result<(), FreedasError> {
     validate_router_budget(config.router.budget_usd)?;
     for (key, value) in [
-        ("model", &config.model),
-        ("small_model", &config.small_model),
+        ("model", &mut config.model),
+        ("small_model", &mut config.small_model),
     ] {
-        if let Some(m) = value.as_deref()
-            && check_model(m).is_err()
-        {
-            return Err(FreedasError::Config(format!(
-                "invalid `{key}` `{m}`: expected provider/model or freedas/auto"
-            )));
+        if let Some(m) = value.as_deref() {
+            *value = Some(normalize_and_check_model(None, key, m)?);
         }
     }
     config.sandbox.network = normalize_sandbox_network(&config.sandbox.network)?;
@@ -3863,5 +3867,58 @@ mod tests {
         )
         .unwrap();
         assert!(load_detailed(&paths, &LoadOptions::default()).is_err());
+    }
+
+    #[test]
+    fn model_aliases_normalize_across_config_layers_profiles_and_env() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{
+                "model": "auto",
+                "small_model": "auto-cheap",
+                "profiles": {
+                    "def": { "model": "default", "small_model": "auto-cheap" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let (cfg, _) = load_detailed_strict(&paths, &LoadOptions::default()).unwrap();
+        assert_eq!(cfg.model.as_deref(), Some("freedas/auto"));
+        assert_eq!(cfg.small_model.as_deref(), Some("freedas/auto-cheap"));
+
+        let (profile_cfg, _) = load_detailed_strict(
+            &paths,
+            &LoadOptions {
+                profile: Some("def".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(profile_cfg.model.as_deref(), Some("freedas/auto"));
+        assert_eq!(
+            profile_cfg.small_model.as_deref(),
+            Some("freedas/auto-cheap")
+        );
+
+        struct ModelEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for ModelEnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("FREEDAS_MODEL", v) },
+                    None => unsafe { std::env::remove_var("FREEDAS_MODEL") },
+                }
+            }
+        }
+        let _prev = ModelEnvGuard(std::env::var_os("FREEDAS_MODEL"));
+        unsafe { std::env::set_var("FREEDAS_MODEL", "auto-cheap") };
+        let (env_cfg, _) = load_detailed_strict(&paths, &LoadOptions::default()).unwrap();
+        assert_eq!(env_cfg.model.as_deref(), Some("freedas/auto-cheap"));
     }
 }

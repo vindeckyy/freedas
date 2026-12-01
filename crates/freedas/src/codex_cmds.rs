@@ -168,7 +168,7 @@ fn check_pinned_model_auth(
     cfg: &Config,
     auth_status: &freedas_provider::ActiveAuthStatus,
 ) -> DoctorCheck {
-    let Some(model_ref) = cfg.model.as_deref() else {
+    let Some(raw_model_ref) = cfg.model.as_deref() else {
         return DoctorCheck {
             category: "auth".into(),
             name: "model".into(),
@@ -176,6 +176,8 @@ fn check_pinned_model_auth(
             detail: "freedas/auto (router selects from ready providers)".into(),
         };
     };
+    let model_norm = freedas_core::config::normalize_model_alias(raw_model_ref);
+    let model_ref = model_norm.as_ref();
     if model_ref == "freedas/auto" || model_ref == "freedas/auto-cheap" {
         return DoctorCheck {
             category: "auth".into(),
@@ -2914,6 +2916,15 @@ mod tests {
             .unwrap();
         assert_eq!(ok_mcp.status, "ok", "{ok_mcp:?}");
         assert!(ok_mcp.detail.contains("ok_srv"), "{ok_mcp:?}");
+
+        cfg.model = Some("auto".into());
+        let alias_checks = collect_doctor_checks_with_path(&p, &cfg, &[], None, Some(path_env));
+        let alias_chk = alias_checks
+            .iter()
+            .find(|c| c.category == "auth" && c.name == "model")
+            .unwrap();
+        assert_eq!(alias_chk.status, "ok", "{alias_chk:?}");
+        assert!(alias_chk.detail.contains("freedas/auto"), "{alias_chk:?}");
     }
 
     #[test]
