@@ -9810,7 +9810,11 @@ fn event_loop(
                             }
                         }
                         match key.code {
-                            KeyCode::Char('/') => panel.searching = true,
+                            KeyCode::Char('/') => {
+                                panel.query.clear();
+                                panel.selected = 0;
+                                panel.searching = true;
+                            }
                             KeyCode::Up => panel.move_by(-1),
                             KeyCode::Down => panel.move_by(1),
                             KeyCode::PageUp => panel.move_by(-8),

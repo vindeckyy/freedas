@@ -1463,6 +1463,15 @@ fn dispatch_sync_subcommand_with_paths(
 
 /// Fast synchronous CLI entry for sync/read-only subcommands and plain
 /// interactive TUI startup: skips initializing a Tokio runtime when possible.
+fn validate_tui_launch_model(model: Option<&str>) -> Option<i32> {
+    let m = model?;
+    if let Err(e) = config::check_model(m) {
+        eprintln!("freedas: invalid --model `{m}`: {e}");
+        return Some(2);
+    }
+    None
+}
+
 pub fn try_run_cli_sync(
     cli: &Cli,
     project_root: PathBuf,
@@ -1489,6 +1498,9 @@ pub fn try_run_cli_sync(
                 return Ok(2);
             }
         };
+        if let Some(code) = validate_tui_launch_model(cli.model.as_deref()) {
+            return Ok(code);
+        }
         let (initial_prompt, used_dash) = match resolve_tui_initial_prompt(root_prompt) {
             Ok(v) => v,
             Err((code, msg)) => {
@@ -1744,11 +1756,8 @@ pub async fn run(
                 eprintln!("freedas: --fork requires --continue or --session");
                 return Ok(2);
             }
-            if let Some(m) = cli.model.as_deref()
-                && let Err(e) = config::check_model(m)
-            {
-                eprintln!("freedas: invalid --model `{m}`: {e}");
-                return Ok(2);
+            if let Some(code) = validate_tui_launch_model(cli.model.as_deref()) {
+                return Ok(code);
             }
             let (initial_prompt, used_dash) = match resolve_tui_initial_prompt(root_prompt) {
                 Ok(v) => v,
@@ -8981,6 +8990,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        assert_eq!(
+            try_run_cli_sync(&cli, root.clone(), None).unwrap().unwrap(),
+            2
+        );
         let code = rt.block_on(run(cli, root.clone(), None)).unwrap();
         assert_eq!(code, 2);
 
