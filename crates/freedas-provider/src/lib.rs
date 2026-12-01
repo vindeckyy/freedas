@@ -687,13 +687,17 @@ pub fn http_error(status: u16, body: &str) -> ProviderError {
 }
 
 pub(crate) fn is_context_overflow_message(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("context_length_exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("context_window_exceeded")
-        || lower.contains("exceeds the maximum number of tokens")
-        || lower.contains("prompt is too long")
-        || lower.contains("input is too long")
+    const PATTERNS: &[&str] = &[
+        "context_length_exceeded",
+        "maximum context length",
+        "context_window_exceeded",
+        "exceeds the maximum number of tokens",
+        "prompt is too long",
+        "input is too long",
+    ];
+    PATTERNS
+        .iter()
+        .any(|p| freedas_core::contains_ascii_ci(msg, p))
 }
 
 pub fn http_error_for_provider(
@@ -701,13 +705,12 @@ pub fn http_error_for_provider(
     status: u16,
     body: &str,
 ) -> ProviderError {
-    let lower = body.to_ascii_lowercase();
-    let kind = if is_context_overflow_message(&lower) {
+    let kind = if is_context_overflow_message(body) {
         "context_overflow"
     } else if status == 401
         || status == 403
-        || lower.contains("api key not valid")
-        || lower.contains("api_key_invalid")
+        || freedas_core::contains_ascii_ci(body, "api key not valid")
+        || freedas_core::contains_ascii_ci(body, "api_key_invalid")
     {
         "auth"
     } else if status == 429 {

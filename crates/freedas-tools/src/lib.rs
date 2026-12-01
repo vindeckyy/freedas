@@ -239,16 +239,26 @@ impl QuestionReply {
                 });
             }
         }
-        match trimmed.to_ascii_lowercase().as_str() {
-            "once" | "always" | "approve" | "approved" | "y" | "yes" => Self::Approved,
-            "reject" | "rejected" | "deny" | "denied" | "decline" | "declined" | "cancel" | "n"
-            | "no" => Self::Declined,
-            _ if prompt.is_none_or(|p| p.allow_freeform) => Self::Answered(QuestionResponse {
+        if freedas_core::eq_any_ascii_ci(
+            trimmed,
+            &["once", "always", "approve", "approved", "y", "yes"],
+        ) {
+            Self::Approved
+        } else if freedas_core::eq_any_ascii_ci(
+            trimmed,
+            &[
+                "reject", "rejected", "deny", "denied", "decline", "declined", "cancel", "n", "no",
+            ],
+        ) {
+            Self::Declined
+        } else if prompt.is_none_or(|p| p.allow_freeform) {
+            Self::Answered(QuestionResponse {
                 selected: Vec::new(),
                 text: Some(trimmed.to_string()),
                 declined: false,
-            }),
-            _ => Self::Declined,
+            })
+        } else {
+            Self::Declined
         }
     }
 }
@@ -1726,13 +1736,11 @@ fn is_safe_env_key(k: &str) -> bool {
 }
 
 fn looks_secret(path: &str) -> bool {
-    let low = path.to_lowercase();
-    low.contains(".env")
-        || low.ends_with(".pem")
-        || low.ends_with(".key")
-        || low.contains("id_rsa")
-        || low.contains("credentials")
-        || low.contains(".aws")
+    [".env", "id_rsa", "credentials", ".aws"]
+        .iter()
+        .any(|kw| freedas_core::contains_ascii_ci(path, kw))
+        || freedas_core::ends_with_ascii_ci(path, ".pem")
+        || freedas_core::ends_with_ascii_ci(path, ".key")
 }
 
 /// A target the shell scanner left as a pattern, so its real reads are
@@ -4592,39 +4600,37 @@ pub fn is_ssrf_ip(ip: std::net::IpAddr) -> bool {
 
 /// Returns true when `host` names localhost, cloud metadata endpoints, or private IP prefixes.
 pub fn is_ssrf_host(host: &str) -> bool {
-    let host = host.to_lowercase();
-    host == "localhost"
-        || host == "169.254.169.254"
-        || host == "fd00:ec2::254"
-        // Cloud metadata services and private-only names are blocked by name,
-        // not just by the address they resolve to.
-        || host == "metadata.google.internal"
-        || host == "metadata.goog"
-        || host == "instance-data"
-        || host == "instance-data.ec2.internal"
-        || host.ends_with(".internal")
-        || host.ends_with(".local")
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("172.16.")
-        || host.starts_with("172.17.")
-        || host.starts_with("172.18.")
-        || host.starts_with("172.19.")
-        || host.starts_with("172.20.")
-        || host.starts_with("172.21.")
-        || host.starts_with("172.22.")
-        || host.starts_with("172.23.")
-        || host.starts_with("172.24.")
-        || host.starts_with("172.25.")
-        || host.starts_with("172.26.")
-        || host.starts_with("172.27.")
-        || host.starts_with("172.28.")
-        || host.starts_with("172.29.")
-        || host.starts_with("172.30.")
-        || host.starts_with("172.31.")
-        || host == "0.0.0.0"
-        || host == "::1"
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return is_ssrf_ip(ip);
+    }
+    let is_172_private = h.strip_prefix("172.").is_some_and(|rest| {
+        rest.split('.')
+            .next()
+            .and_then(|oct| oct.parse::<u8>().ok())
+            .is_some_and(|n| (16..=31).contains(&n))
+    });
+    // Cloud metadata services and private-only names are blocked by name,
+    // not just by the address they resolve to.
+    freedas_core::eq_any_ascii_ci(
+        h,
+        &[
+            "localhost",
+            "metadata.google.internal",
+            "metadata.goog",
+            "instance-data",
+            "instance-data.ec2.internal",
+        ],
+    ) || freedas_core::ends_with_ascii_ci(h, ".internal")
+        || freedas_core::ends_with_ascii_ci(h, ".local")
+        || h.starts_with("127.")
+        || h.starts_with("10.")
+        || h.starts_with("192.168.")
+        || is_172_private
 }
 
 pub fn registry() -> Vec<Box<dyn Tool>> {
@@ -4685,7 +4691,17 @@ mod tests {
             let ip: std::net::IpAddr = target.parse().unwrap();
             assert!(!is_ssrf_ip(ip), "{target} should be allowed");
         }
-        for host in ["localhost", "metadata.google.internal", "instance-data"] {
+        for host in [
+            "localhost",
+            "LocalHost.",
+            "metadata.google.internal",
+            "metadata.google.internal.",
+            "instance-data",
+            "secret.local.",
+            "[::1]",
+            "0.0.0.0",
+            "172.16.0.1",
+        ] {
             assert!(is_ssrf_host(host), "{host} should be blocked");
         }
         assert!(!is_ssrf_host("example.com"));

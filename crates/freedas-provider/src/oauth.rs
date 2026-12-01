@@ -3946,20 +3946,17 @@ fn normalize_snowflake_account(input: &str) -> Result<String, String> {
     if value.contains('\\') {
         return Err("invalid Snowflake account".into());
     }
-    let (host, tail) = if let Some(rest) = value
-        .strip_prefix("https://")
-        .or_else(|| value.strip_prefix("http://"))
-    {
-        if !value.to_lowercase().starts_with("https://") {
-            return Err("Snowflake account URL must use https".into());
-        }
+    let (host, tail) = if freedas_core::starts_with_ascii_ci(value, "https://") {
+        let rest = &value["https://".len()..];
         let mut parts = rest.splitn(2, '/');
         (
-            parts.next().unwrap_or_default().to_lowercase(),
+            parts.next().unwrap_or_default().to_ascii_lowercase(),
             parts.next().unwrap_or_default().to_string(),
         )
+    } else if freedas_core::starts_with_ascii_ci(value, "http://") {
+        return Err("Snowflake account URL must use https".into());
     } else {
-        (value.to_lowercase(), String::new())
+        (value.to_ascii_lowercase(), String::new())
     };
     let host = host.replace('_', "-");
     let host = host
@@ -7556,5 +7553,14 @@ mod tests {
             Some("access-refreshed")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_snowflake_account_handles_uppercase_scheme() {
+        assert_eq!(
+            normalize_snowflake_account("HTTPS://MyOrg-Acct.snowflakecomputing.com").unwrap(),
+            "https://myorg-acct.snowflakecomputing.com"
+        );
+        assert!(normalize_snowflake_account("HTTP://myorg.snowflakecomputing.com").is_err());
     }
 }
