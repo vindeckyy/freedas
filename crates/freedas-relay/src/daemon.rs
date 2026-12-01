@@ -25,6 +25,10 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_BACKOFF_SECS: u64 = 30;
 /// How long a tool call waits for the dashboard to answer a permission prompt.
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_SHARE_BYTES: u64 = 256 * 1024;
+static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+type CancelMap = Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>;
 
 pub struct DaemonOptions {
     pub url: String,
@@ -95,7 +99,7 @@ impl PermissionApprover for RelayApprover {
 #[derive(Default)]
 struct DaemonState {
     seqs: Arc<Mutex<HashMap<String, u64>>>,
-    cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    cancels: CancelMap,
     approvals: Arc<ApprovalState>,
     rules: Arc<Mutex<Vec<PermissionRule>>>,
     cursors: HashMap<String, Cursor>,
@@ -111,13 +115,19 @@ struct ShareState {
 }
 
 fn read_share(paths: &Paths) -> ShareState {
+    use std::io::Read;
+
     let file = paths.state_dir.join("relay.json");
     let mtime = std::fs::metadata(&file)
         .and_then(|meta| meta.modified())
         .ok();
-    let parsed = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let parsed = std::fs::File::open(&file).ok().and_then(|f| {
+        let mut buf = Vec::new();
+        f.take(MAX_SHARE_BYTES + 1).read_to_end(&mut buf).ok()?;
+        (buf.len() as u64 <= MAX_SHARE_BYTES)
+            .then(|| serde_json::from_slice::<Value>(&buf).ok())
+            .flatten()
+    });
     let scope = match parsed.as_ref().and_then(|value| value["scope"].as_str()) {
         // Only `machine` and `session` are valid; anything else would be
         // rejected at hello, so fall back to exposing everything.
@@ -193,11 +203,16 @@ pub async fn start(opts: DaemonOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_daemon_pid(text: &str) -> Option<u32> {
+    let pid = text.trim().parse::<u32>().ok()?;
+    (pid > 1 && pid <= i32::MAX as u32).then_some(pid)
+}
+
 /// Stop a running daemon: SIGTERM its pid, then drop `relay.json` and the pid file.
 pub fn stop(paths: &Paths) -> Result<(), String> {
     let pid_path = paths.state_dir.join("relay.pid");
     if let Ok(text) = std::fs::read_to_string(&pid_path) {
-        if let Ok(pid) = text.trim().parse::<u32>() {
+        if let Some(pid) = parse_daemon_pid(&text) {
             let _ = std::process::Command::new("kill")
                 .arg("-TERM")
                 .arg(pid.to_string())
@@ -218,6 +233,9 @@ async fn pump(
 ) -> Result<(), String> {
     let sender = conn.sender();
     let db = Connection::open_with_flags(paths.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).ok();
+    if let Some(db) = &db {
+        db.set_prepared_statement_cache_capacity(16);
+    }
     let mut tick = tokio::time::interval(POLL_INTERVAL);
     loop {
         tokio::select! {
@@ -244,7 +262,9 @@ async fn pump(
                     if share.scope == "session" && !share.shared.contains(&session_id) {
                         continue;
                     }
-                    if let Some(token) = state.cancels.lock().expect("cancels").remove(&session_id) {
+                    if let Some((_, token)) =
+                        state.cancels.lock().expect("cancels").remove(&session_id)
+                    {
                         token.cancel();
                     }
                 }
@@ -305,13 +325,15 @@ impl Cursor {
 }
 
 fn max_rowid(db: &Connection, table: &str, session_id: &str) -> u64 {
-    db.query_row(
-        &format!("SELECT COALESCE(MAX(rowid), 0) FROM {table} WHERE session_id = ?1"),
-        params![session_id],
-        |row| row.get::<_, i64>(0),
-    )
-    .unwrap_or(0)
-    .max(0) as u64
+    let sql = match table {
+        "messages" => "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE session_id = ?1",
+        "parts" => "SELECT COALESCE(MAX(rowid), 0) FROM parts WHERE session_id = ?1",
+        _ => return 0,
+    };
+    db.prepare_cached(sql)
+        .and_then(|mut stmt| stmt.query_row(params![session_id], |row| row.get::<_, i64>(0)))
+        .unwrap_or(0)
+        .max(0) as u64
 }
 
 fn next_seq(seqs: &Mutex<HashMap<String, u64>>, session_id: &str) -> u64 {
@@ -379,17 +401,18 @@ fn usage_event(
 }
 
 fn query_usage(db: &Connection, session_id: &str) -> UsageTotals {
-    db.query_row(
+    db.prepare_cached(
         "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) FROM usage WHERE session_id = ?1",
-        params![session_id],
-        |row| {
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row(params![session_id], |row| {
             Ok(UsageTotals {
                 input_tokens: row.get(0)?,
                 output_tokens: row.get(1)?,
                 cost_usd: row.get(2)?,
             })
-        },
-    )
+        })
+    })
     .unwrap_or_default()
 }
 
@@ -402,7 +425,13 @@ fn poll_db(
     seqs: &Mutex<HashMap<String, u64>>,
     sender: &mpsc::Sender<RelayFrame>,
 ) {
-    let mut session_ids: Vec<String> = match db.prepare("SELECT id FROM sessions") {
+    if share.scope == "session" && share.shared.is_empty() {
+        cursors.clear();
+        usage_totals.clear();
+        seqs.lock().expect("seqs").clear();
+        return;
+    }
+    let mut session_ids: Vec<String> = match db.prepare_cached("SELECT id FROM sessions") {
         Ok(mut stmt) => stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map(|rows| rows.flatten().collect())
@@ -412,13 +441,16 @@ fn poll_db(
     if share.scope == "session" {
         session_ids.retain(|id| share.shared.contains(id));
     }
-    cursors.retain(|id, _| session_ids.contains(id));
-    usage_totals.retain(|id, _| session_ids.contains(id));
-    // Sequence numbers live as long as the cursor/usage entries they belong to;
-    // otherwise unshared sessions leak map entries forever.
-    seqs.lock()
-        .expect("seqs")
-        .retain(|id, _| session_ids.contains(id));
+    {
+        let active: HashSet<&str> = session_ids.iter().map(String::as_str).collect();
+        cursors.retain(|id, _| active.contains(id.as_str()));
+        usage_totals.retain(|id, _| active.contains(id.as_str()));
+        // Sequence numbers live as long as the cursor/usage entries they belong to;
+        // otherwise unshared sessions leak map entries forever.
+        seqs.lock()
+            .expect("seqs")
+            .retain(|id, _| active.contains(id.as_str()));
+    }
 
     for session_id in session_ids {
         if let Some(event) = usage_event(usage_totals, &session_id, query_usage(db, &session_id)) {
@@ -484,7 +516,7 @@ fn poll_db(
 
 /// `(rowid, columns as strings)` for rows past `after`.
 fn query_rows(db: &Connection, sql: &str, session_id: &str, after: u64) -> Vec<(u64, Vec<String>)> {
-    let Ok(mut stmt) = db.prepare(sql) else {
+    let Ok(mut stmt) = db.prepare_cached(sql) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map(params![session_id, after as i64], |row| {
@@ -502,12 +534,24 @@ fn query_rows(db: &Connection, sql: &str, session_id: &str, after: u64) -> Vec<(
     rows.flatten().collect()
 }
 
+fn register_run_cancel(cancels: &CancelMap, session_id: &str, cancel: CancellationToken) -> u64 {
+    let run_id = NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some((_, prev)) = cancels
+        .lock()
+        .expect("cancels")
+        .insert(session_id.to_owned(), (run_id, cancel))
+    {
+        prev.cancel();
+    }
+    run_id
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_prompt(
     paths: &Paths,
     sender: mpsc::Sender<RelayFrame>,
     seqs: &Arc<Mutex<HashMap<String, u64>>>,
-    cancels: &Arc<Mutex<HashMap<String, CancellationToken>>>,
+    cancels: &CancelMap,
     approvals: &Arc<ApprovalState>,
     rules: &Arc<Mutex<Vec<PermissionRule>>>,
     session_id: String,
@@ -516,10 +560,7 @@ fn spawn_prompt(
     let project_root =
         session_root(&paths.db_path(), &session_id).unwrap_or_else(|| paths.project_root.clone());
     let cancel = CancellationToken::new();
-    cancels
-        .lock()
-        .expect("cancels")
-        .insert(session_id.clone(), cancel.clone());
+    let run_id = register_run_cancel(cancels, &session_id, cancel.clone());
     let _ = send_event(
         &sender,
         seqs,
@@ -545,6 +586,7 @@ fn spawn_prompt(
             sender: sender.clone(),
             seqs: seqs.clone(),
             session_id: session_id.clone(),
+            run_id,
             settled: std::sync::atomic::AtomicBool::new(false),
         };
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -659,10 +701,11 @@ fn spawn_prompt(
 /// Owns a relayed run's bookkeeping; dropped when the worker thread finishes
 /// *or unwinds*, so remote clients never hang on a bare EOF.
 struct RunGuard {
-    cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    cancels: CancelMap,
     sender: mpsc::Sender<RelayFrame>,
     seqs: Arc<Mutex<HashMap<String, u64>>>,
     session_id: String,
+    run_id: u64,
     settled: std::sync::atomic::AtomicBool,
 }
 
@@ -689,7 +732,11 @@ impl Drop for RunGuard {
                 "sessionID": self.session_id,
             }),
         );
-        if let Ok(mut cancels) = self.cancels.lock() {
+        if let Ok(mut cancels) = self.cancels.lock()
+            && cancels
+                .get(&self.session_id)
+                .is_some_and(|(id, _)| *id == self.run_id)
+        {
             cancels.remove(&self.session_id);
         }
     }
@@ -782,5 +829,75 @@ mod tests {
         let cursor = cursors[&session_id];
         assert_eq!(cursor.message, 0);
         assert_eq!(cursor.part, 0);
+    }
+
+    #[test]
+    fn parse_daemon_pid_rejects_zero_one_and_overflow() {
+        assert_eq!(parse_daemon_pid("0"), None);
+        assert_eq!(parse_daemon_pid("1"), None);
+        assert_eq!(parse_daemon_pid("-1"), None);
+        assert_eq!(parse_daemon_pid("not-a-pid"), None);
+        assert_eq!(parse_daemon_pid(""), None);
+        assert_eq!(parse_daemon_pid(&(i32::MAX as u64 + 1).to_string()), None);
+        assert_eq!(parse_daemon_pid(" 4242\n"), Some(4242));
+    }
+
+    #[test]
+    fn register_run_cancel_cancels_superseded_run_and_preserves_newer_guard() {
+        let cancels: CancelMap = Default::default();
+        let (sender, _rx) = mpsc::channel(4);
+        let seqs: Arc<Mutex<HashMap<String, u64>>> = Default::default();
+
+        let tok1 = CancellationToken::new();
+        let run1 = register_run_cancel(&cancels, "ses_dup", tok1.clone());
+        let guard1 = RunGuard {
+            cancels: cancels.clone(),
+            sender: sender.clone(),
+            seqs: seqs.clone(),
+            session_id: "ses_dup".into(),
+            run_id: run1,
+            settled: std::sync::atomic::AtomicBool::new(true),
+        };
+
+        let tok2 = CancellationToken::new();
+        let run2 = register_run_cancel(&cancels, "ses_dup", tok2.clone());
+        let guard2 = RunGuard {
+            cancels: cancels.clone(),
+            sender,
+            seqs,
+            session_id: "ses_dup".into(),
+            run_id: run2,
+            settled: std::sync::atomic::AtomicBool::new(true),
+        };
+
+        assert!(tok1.is_cancelled(), "superseded run must be cancelled");
+        assert!(!tok2.is_cancelled());
+
+        // Old guard finishing late must not evict the newer run's cancel handle.
+        drop(guard1);
+        assert!(
+            cancels.lock().unwrap().contains_key("ses_dup"),
+            "old guard must not remove newer run cancel token"
+        );
+        drop(guard2);
+        assert!(!cancels.lock().unwrap().contains_key("ses_dup"));
+    }
+
+    #[test]
+    fn poll_db_clears_state_when_session_scope_has_no_shared_ids() {
+        let db = Connection::open_in_memory().unwrap();
+        let share = ShareState {
+            scope: "session".into(),
+            shared: HashSet::new(),
+            mtime: None,
+        };
+        let mut cursors = HashMap::from([("ses_old".into(), Cursor::default())]);
+        let mut usage = HashMap::from([("ses_old".into(), UsageTotals::default())]);
+        let seqs = Mutex::new(HashMap::from([("ses_old".into(), 3u64)]));
+        let (sender, _rx) = mpsc::channel(1);
+        poll_db(&db, &share, &mut cursors, &mut usage, &seqs, &sender);
+        assert!(cursors.is_empty());
+        assert!(usage.is_empty());
+        assert!(seqs.lock().unwrap().is_empty());
     }
 }
