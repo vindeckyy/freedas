@@ -21333,7 +21333,8 @@ mod keymap_tests {
             "chat",
         )
         .unwrap();
-        let with_p1 = format_usage_lines(&db, &p1, &router, now_ms).join("\n");
+        let with_p1 =
+            format_usage_lines(&db, &p1, &router, freedas_core::paths::now_ms()).join("\n");
         assert!(
             with_p1.contains("openai gpt-4o in=300 out=100 $0.0150"),
             "{with_p1}"
