@@ -6889,6 +6889,10 @@ pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
+pub(crate) fn eq_any_ascii_ci(s: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| s.eq_ignore_ascii_case(c))
+}
+
 fn scan_plugin_dir_entries(
     dir: &std::path::Path,
     source: &str,

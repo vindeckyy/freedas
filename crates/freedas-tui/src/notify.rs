@@ -45,7 +45,7 @@ impl TermEnv {
         let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
         let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
         let is_ghostty = term_program.eq_ignore_ascii_case("ghostty")
-            || term.to_ascii_lowercase().contains("ghostty")
+            || crate::contains_ascii_ci(&term, "ghostty")
             || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some_and(|v| !v.is_empty());
         let has_osc9_env = is_ghostty
             || std::env::var_os("ITERM_SESSION_ID").is_some_and(|v| !v.is_empty())
@@ -73,45 +73,46 @@ pub(crate) fn event_enabled(pref: &TuiNotifications, event: NotifyEvent) -> bool
 }
 
 pub(crate) fn resolve_method(configured: &str, env: &TermEnv) -> Option<NotificationMethod> {
+    const OSC9_TERM_PROGRAMS: &[&str] = &[
+        "iterm.app",
+        "wezterm",
+        "ghostty",
+        "warpterminal",
+        "vscode",
+        "hyper",
+        "tabby",
+        "mintty",
+        "rio",
+    ];
+    const OSC9_TERMS: &[&str] = &["kitty", "wezterm", "foot", "ghostty"];
+
     if !env.is_tty {
         return None;
     }
-    let term_lower = env.term.trim().to_ascii_lowercase();
-    if term_lower.is_empty() || term_lower == "dumb" {
+    let term = env.term.trim();
+    if term.is_empty() || term.eq_ignore_ascii_case("dumb") {
         return None;
     }
-    match configured.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" | "false" => None,
-        "bel" => Some(NotificationMethod::Bel),
-        "osc9" => Some(NotificationMethod::Osc9),
-        _ => {
-            if env.term_program.eq_ignore_ascii_case("apple_terminal") {
-                return Some(NotificationMethod::Bel);
-            }
-            let tp = env.term_program.to_ascii_lowercase();
-            let supports_osc9 = env.has_osc9_env
-                || matches!(
-                    tp.as_str(),
-                    "iterm.app"
-                        | "wezterm"
-                        | "ghostty"
-                        | "warpterminal"
-                        | "vscode"
-                        | "hyper"
-                        | "tabby"
-                        | "mintty"
-                        | "rio"
-                )
-                || term_lower.contains("kitty")
-                || term_lower.contains("wezterm")
-                || term_lower.contains("foot")
-                || term_lower.contains("ghostty");
-            Some(if supports_osc9 {
-                NotificationMethod::Osc9
-            } else {
-                NotificationMethod::Bel
-            })
+    let cfg = configured.trim();
+    if crate::eq_any_ascii_ci(cfg, &["off", "none", "false"]) {
+        None
+    } else if cfg.eq_ignore_ascii_case("bel") {
+        Some(NotificationMethod::Bel)
+    } else if cfg.eq_ignore_ascii_case("osc9") {
+        Some(NotificationMethod::Osc9)
+    } else {
+        if env.term_program.eq_ignore_ascii_case("apple_terminal") {
+            return Some(NotificationMethod::Bel);
         }
+        let tp = env.term_program.trim();
+        let supports_osc9 = env.has_osc9_env
+            || crate::eq_any_ascii_ci(tp, OSC9_TERM_PROGRAMS)
+            || OSC9_TERMS.iter().any(|t| crate::contains_ascii_ci(term, t));
+        Some(if supports_osc9 {
+            NotificationMethod::Osc9
+        } else {
+            NotificationMethod::Bel
+        })
     }
 }
 
@@ -119,25 +120,35 @@ pub(crate) fn resolve_method(configured: &str, env: &TermEnv) -> Option<Notifica
 /// output can never forge OSC/CSI escape sequences inside a notification.
 pub(crate) fn sanitize_message(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_OSC9_MESSAGE_CHARS));
+    let mut char_count = 0usize;
     let mut prev_space = false;
     for ch in raw.chars() {
         if ch.is_control() {
             if matches!(ch, '\n' | '\r' | '\t') && !out.is_empty() && !prev_space {
                 out.push(' ');
+                char_count += 1;
                 prev_space = true;
+                if char_count >= MAX_OSC9_MESSAGE_CHARS {
+                    break;
+                }
             }
             continue;
         }
         if ch == ' ' {
             if !out.is_empty() && !prev_space {
                 out.push(' ');
+                char_count += 1;
                 prev_space = true;
+                if char_count >= MAX_OSC9_MESSAGE_CHARS {
+                    break;
+                }
             }
             continue;
         }
         out.push(ch);
+        char_count += 1;
         prev_space = false;
-        if out.chars().count() >= MAX_OSC9_MESSAGE_CHARS {
+        if char_count >= MAX_OSC9_MESSAGE_CHARS {
             break;
         }
     }
@@ -188,6 +199,11 @@ pub(crate) fn encode_notification(
 }
 
 pub(crate) fn emit(cfg: &TuiConfig, event: NotifyEvent, message: &str) {
+    if !event_enabled(&cfg.notifications, event)
+        || crate::eq_any_ascii_ci(cfg.notification_method.trim(), &["off", "none", "false"])
+    {
+        return;
+    }
     emit_with_env(cfg, event, message, &TermEnv::detect());
 }
 
@@ -255,6 +271,17 @@ mod tests {
             Some(NotificationMethod::Bel)
         );
         assert_eq!(resolve_method("off", &tty_env("iTerm.app")), None);
+        assert_eq!(resolve_method(" NONE ", &tty_env("iTerm.app")), None);
+        assert_eq!(
+            resolve_method(" OSC9 ", &tty_env("")),
+            Some(NotificationMethod::Osc9)
+        );
+        assert_eq!(
+            sanitize_message(&"é".repeat(MAX_OSC9_MESSAGE_CHARS + 10))
+                .chars()
+                .count(),
+            MAX_OSC9_MESSAGE_CHARS
+        );
     }
 
     #[test]

@@ -10,13 +10,20 @@ const THEME_MONO: u8 = 3;
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(THEME_DARK);
 
 pub(crate) fn set_theme(name: &str) -> Option<&'static str> {
-    let (code, canonical) = match name.trim().to_ascii_lowercase().as_str() {
-        "dark" | "default" => (THEME_DARK, "dark"),
-        "light" => (THEME_LIGHT, "light"),
-        "high-contrast" | "hc" => (THEME_HIGH_CONTRAST, "high-contrast"),
-        "mono" | "monochrome" => (THEME_MONO, "mono"),
-        _ => return None,
-    };
+    const THEMES: &[(&[&str], u8, &str)] = &[
+        (&["dark", "default"], THEME_DARK, "dark"),
+        (&["light"], THEME_LIGHT, "light"),
+        (
+            &["high-contrast", "hc"],
+            THEME_HIGH_CONTRAST,
+            "high-contrast",
+        ),
+        (&["mono", "monochrome"], THEME_MONO, "mono"),
+    ];
+    let trimmed = name.trim();
+    let &(_, code, canonical) = THEMES
+        .iter()
+        .find(|(aliases, _, _)| crate::eq_any_ascii_ci(trimmed, aliases))?;
     ACTIVE_THEME.store(code, Ordering::Relaxed);
     Some(canonical)
 }

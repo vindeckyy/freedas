@@ -808,11 +808,15 @@ impl ElicitationState {
 
 fn parse_field_value(field_type: &str, trimmed: &str) -> Result<serde_json::Value, String> {
     match field_type {
-        "boolean" => match trimmed.to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" | "y" => Ok(serde_json::Value::Bool(true)),
-            "false" | "0" | "no" | "n" => Ok(serde_json::Value::Bool(false)),
-            _ => Err("expected true or false".to_string()),
-        },
+        "boolean" => {
+            if crate::eq_any_ascii_ci(trimmed, &["true", "1", "yes", "y"]) {
+                Ok(serde_json::Value::Bool(true))
+            } else if crate::eq_any_ascii_ci(trimmed, &["false", "0", "no", "n"]) {
+                Ok(serde_json::Value::Bool(false))
+            } else {
+                Err("expected true or false".to_string())
+            }
+        }
         "integer" => trimmed
             .parse::<i64>()
             .map(|n| serde_json::Value::Number(n.into()))
