@@ -810,6 +810,12 @@ pub fn format_profile(policy: &SandboxPolicy) -> String {
     }
 }
 
+fn contains_any_ci(haystack: &str, needles: &[&str]) -> bool {
+    needles
+        .iter()
+        .any(|needle| freedas_core::contains_ascii_ci(haystack, needle))
+}
+
 /// Extract an actionable hint when Seatbelt (`sandbox-exec`) or `bwrap` blocks
 /// an operation. Returns `None` for normal non-permission failures or exit 0.
 pub fn diagnose_sandbox_denial(stderr: &str, exit_code: impl Into<Option<i32>>) -> Option<String> {
@@ -818,33 +824,47 @@ pub fn diagnose_sandbox_denial(stderr: &str, exit_code: impl Into<Option<i32>>) 
         return None;
     }
 
-    let low = stderr.to_ascii_lowercase();
-    let has_bwrap = low.contains("bwrap:");
-    let has_seatbelt = low.contains("sandbox-exec:") || low.contains("seatbelt");
-    let has_perm_err = low.contains("operation not permitted")
-        || low.contains("permission denied")
-        || low.contains("read-only file system")
-        || low.contains("eperm")
-        || low.contains("eacces")
-        || low.contains("erofs")
-        || low.contains("sandbox deny");
+    let has_bwrap = freedas_core::contains_ascii_ci(stderr, "bwrap:");
+    let has_seatbelt = contains_any_ci(stderr, &["sandbox-exec:", "seatbelt"]);
+    let has_perm_err = contains_any_ci(
+        stderr,
+        &[
+            "operation not permitted",
+            "permission denied",
+            "read-only file system",
+            "eperm",
+            "eacces",
+            "erofs",
+            "sandbox deny",
+        ],
+    );
     let has_net_err = (has_perm_err
-        || low.contains("network is unreachable")
-        || low.contains("could not resolve host")
-        || low.contains("name or service not known"))
-        && (low.contains("network")
-            || low.contains("socket")
-            || low.contains("connect")
-            || low.contains("resolve host")
-            || low.contains("name or service")
-            || low.contains("curl")
-            || low.contains("wget"));
+        || contains_any_ci(
+            stderr,
+            &[
+                "network is unreachable",
+                "could not resolve host",
+                "name or service not known",
+            ],
+        ))
+        && contains_any_ci(
+            stderr,
+            &[
+                "network",
+                "socket",
+                "connect",
+                "resolve host",
+                "name or service",
+                "curl",
+                "wget",
+            ],
+        );
 
     if has_bwrap
-        && (low.contains("uid map")
-            || low.contains("namespace")
-            || low.contains("apparmor")
-            || low.contains("cap_net_admin"))
+        && contains_any_ci(
+            stderr,
+            &["uid map", "namespace", "apparmor", "cap_net_admin"],
+        )
     {
         return Some(
             "sandbox hint: bwrap failed to set up namespaces; check unprivileged user namespace / AppArmor permissions or re-run with `--sandbox off`".into(),
@@ -855,7 +875,7 @@ pub fn diagnose_sandbox_denial(stderr: &str, exit_code: impl Into<Option<i32>>) 
     let touches_git = paths.iter().any(|p| is_dot_git_path(p));
 
     if !has_perm_err && !has_net_err && !has_bwrap && !has_seatbelt {
-        if code.is_none() && (low.contains("sandbox") || low.contains("abort")) {
+        if code.is_none() && contains_any_ci(stderr, &["sandbox", "abort"]) {
             return Some(
                 "sandbox hint: process terminated inside the OS sandbox; re-run with `--log-denials` or `--sandbox off` to inspect".into(),
             );
@@ -863,7 +883,7 @@ pub fn diagnose_sandbox_denial(stderr: &str, exit_code: impl Into<Option<i32>>) 
         return None;
     }
 
-    let kind = classify_denial(&low, &paths);
+    let kind = classify_denial(stderr, &paths);
     let target = select_denied_path(&paths, kind);
 
     let mut hints = Vec::new();
@@ -950,28 +970,34 @@ enum DenialKind {
     Unknown,
 }
 
-fn classify_denial(low: &str, paths: &[PathBuf]) -> DenialKind {
-    if low.contains("process-exec")
-        || low.contains("bad interpreter")
-        || low.contains("can't exec")
-        || low.contains("cannot execute")
-        || low.contains("unable to execute")
-        || low.contains("exec format")
-        || low.contains("posix_spawn")
-        || low.contains("execvp")
-    {
+fn classify_denial(stderr: &str, paths: &[PathBuf]) -> DenialKind {
+    if contains_any_ci(
+        stderr,
+        &[
+            "process-exec",
+            "bad interpreter",
+            "can't exec",
+            "cannot execute",
+            "unable to execute",
+            "exec format",
+            "posix_spawn",
+            "execvp",
+        ],
+    ) {
         return DenialKind::Exec;
     }
-    if low.contains("file-write")
-        || low.contains("read-only file system")
-        || low.contains("erofs")
-        || low.contains("cannot create")
-        || low.contains("for writing")
-        || low.contains("for reading and writing")
-        || low.contains("unable to write")
-        || low.contains("cannot write")
-        || low.contains("write error")
-        || [
+    if contains_any_ci(
+        stderr,
+        &[
+            "file-write",
+            "read-only file system",
+            "erofs",
+            "cannot create",
+            "for writing",
+            "for reading and writing",
+            "unable to write",
+            "cannot write",
+            "write error",
             "touch:",
             "mkdir:",
             "rmdir:",
@@ -986,21 +1012,21 @@ fn classify_denial(low: &str, paths: &[PathBuf]) -> DenialKind {
             "chown:",
             "truncate:",
             "dd:",
-        ]
-        .iter()
-        .any(|cmd| low.contains(cmd))
-    {
+        ],
+    ) {
         return DenialKind::Write;
     }
-    if low.contains("file-read")
-        || low.contains("unable to read")
-        || low.contains("cannot read")
-        || low.contains("failed to read")
-        || low.contains("for reading")
-        || low.contains("no read access")
-        || low.contains("unable to access")
-        || low.contains("xcode-select:")
-        || [
+    if contains_any_ci(
+        stderr,
+        &[
+            "file-read",
+            "unable to read",
+            "cannot read",
+            "failed to read",
+            "for reading",
+            "no read access",
+            "unable to access",
+            "xcode-select:",
             "cat:",
             "ls:",
             "head:",
@@ -1016,46 +1042,40 @@ fn classify_denial(low: &str, paths: &[PathBuf]) -> DenialKind {
             "readlink:",
             "wc:",
             "sort:",
-        ]
-        .iter()
-        .any(|cmd| low.contains(cmd))
-        || paths.iter().any(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                matches!(
-                    name,
-                    ".bash_profile"
-                        | ".bashrc"
-                        | ".bash_login"
-                        | ".profile"
-                        | ".zshrc"
-                        | ".zprofile"
-                        | ".gitconfig"
-                        | ".gitignore"
-                )
-            })
+        ],
+    ) || paths.iter().any(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            matches!(
+                name,
+                ".bash_profile"
+                    | ".bashrc"
+                    | ".bash_login"
+                    | ".profile"
+                    | ".zshrc"
+                    | ".zprofile"
+                    | ".gitconfig"
+                    | ".gitignore"
+            )
         })
-    {
+    }) {
         return DenialKind::Read;
     }
     DenialKind::Unknown
 }
 
 fn select_denied_path(paths: &[PathBuf], kind: DenialKind) -> Option<&PathBuf> {
-    let candidates: Vec<&PathBuf> = paths.iter().filter(|p| !is_dot_git_path(p)).collect();
-    if candidates.is_empty() {
-        return None;
-    }
     if kind != DenialKind::Exec
-        && let Some(non_shell) = candidates.iter().find(|p| {
-            !matches!(
-                p.to_str(),
-                Some("/bin/bash" | "/bin/sh" | "/bin/zsh" | "/usr/bin/env")
-            )
+        && let Some(non_shell) = paths.iter().find(|p| {
+            !is_dot_git_path(p)
+                && !matches!(
+                    p.to_str(),
+                    Some("/bin/bash" | "/bin/sh" | "/bin/zsh" | "/usr/bin/env")
+                )
         })
     {
-        return Some(*non_shell);
+        return Some(non_shell);
     }
-    candidates.first().copied()
+    paths.iter().find(|p| !is_dot_git_path(p))
 }
 
 fn is_dot_git_path(path: &Path) -> bool {
@@ -1078,18 +1098,22 @@ fn suggest_add_dir(path: &Path) -> PathBuf {
 fn extract_denied_paths(stderr: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for line in stderr.lines() {
-        let low = line.to_ascii_lowercase();
-        let relevant = low.contains("operation not permitted")
-            || low.contains("permission denied")
-            || low.contains("read-only file system")
-            || low.contains("eperm")
-            || low.contains("eacces")
-            || low.contains("erofs")
-            || low.contains("sandbox-exec:")
-            || low.contains("bwrap:")
-            || low.contains("cannot create")
-            || low.contains("cannot open")
-            || low.contains("can't bind");
+        let relevant = contains_any_ci(
+            line,
+            &[
+                "operation not permitted",
+                "permission denied",
+                "read-only file system",
+                "eperm",
+                "eacces",
+                "erofs",
+                "sandbox-exec:",
+                "bwrap:",
+                "cannot create",
+                "cannot open",
+                "can't bind",
+            ],
+        );
         if !relevant {
             continue;
         }
@@ -1230,13 +1254,16 @@ pub fn run_with_denial_logging(
     let stderr = String::from_utf8_lossy(&output.stderr);
     if let Some(hint) = diagnose_sandbox_denial(&stderr, output.status.code()) {
         for line in stderr.lines() {
-            let low = line.to_ascii_lowercase();
-            if low.contains("operation not permitted")
-                || low.contains("permission denied")
-                || low.contains("read-only file system")
-                || low.contains("bwrap:")
-                || low.contains("sandbox-exec:")
-            {
+            if contains_any_ci(
+                line,
+                &[
+                    "operation not permitted",
+                    "permission denied",
+                    "read-only file system",
+                    "bwrap:",
+                    "sandbox-exec:",
+                ],
+            ) {
                 let entry = SandboxDenial {
                     operation: "stderr".to_string(),
                     target: Some(hint.clone()),

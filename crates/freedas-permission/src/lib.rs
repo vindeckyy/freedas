@@ -984,15 +984,15 @@ fn strip_wrappers(mut t: Vec<String>) -> (Vec<String>, Option<String>) {
         }
         let rest = &t[start..];
         let Some(first) = rest.first() else { break };
-        let prog = execpolicy::normalize_exec_name(first);
-        if let Some(inner) = execpolicy::unwrap_wrapper_command(prog.as_str(), rest) {
+        let prog = execpolicy::normalize_exec_name_cow(first);
+        if let Some(inner) = execpolicy::unwrap_wrapper_command(prog.as_ref(), rest) {
             start = t.len() - inner.len();
             continue;
         }
         if let Some(payload) = execpolicy::extract_shell_c_payload(rest) {
             return (Vec::new(), Some(payload.to_string()));
         }
-        match prog.as_str() {
+        match prog.as_ref() {
             // `su root -c 'payload'` / `runuser -u user -- payload`: the
             // delegated command is what must be checked, not the wrapper.
             "su" | "runuser" => {
@@ -1246,8 +1246,15 @@ fn check_tokens(t: &[String]) -> Option<String> {
 /// a renamed function (`bomb(){ bomb|bomb& };bomb`) is the same bomb, so the
 /// body — a pipe and an ampersand inside `name(){...}` — is what counts.
 fn fork_bomb(command: &str) -> bool {
-    let compact: String = command.chars().filter(|c| !c.is_whitespace()).collect();
-    let chars: Vec<char> = compact.chars().collect();
+    if !command.contains('(')
+        || !command.contains(')')
+        || !command.contains('{')
+        || !command.contains('|')
+        || !command.contains('&')
+    {
+        return false;
+    }
+    let chars: Vec<char> = command.chars().filter(|c| !c.is_whitespace()).collect();
     let mut i = 0;
     while i + 3 < chars.len() {
         if chars[i] == '(' && chars[i + 1] == ')' && chars[i + 2] == '{' {
@@ -1256,8 +1263,8 @@ fn fork_bomb(command: &str) -> bool {
                 j += 1;
             }
             if j < chars.len() {
-                let body: String = chars[i + 3..j].iter().collect();
-                if body.contains('|') && body.contains('&') {
+                let body = &chars[i + 3..j];
+                if body.contains(&'|') && body.contains(&'&') {
                     return true;
                 }
                 i = j + 1;
