@@ -704,8 +704,10 @@ impl Db {
                 "(INSTR(LOWER(s.title), ?{pq}) > 0 \
                  OR INSTR(LOWER(s.id), ?{pq}) > 0 \
                  OR INSTR(LOWER(COALESCE(NULLIF(s.cwd, ''), p.root)), ?{pq}) > 0 \
+                 OR INSTR(LOWER(COALESCE(s.model_provider, '')), ?{pq}) > 0 \
                  OR INSTR(LOWER(COALESCE(s.model_id, '')), ?{pq}) > 0 \
                  OR INSTR(LOWER(s.agent), ?{pq}) > 0 \
+                 OR (json_valid(s.metadata) AND INSTR(LOWER(COALESCE(json_extract(s.metadata, '$.git_branch'), '')), ?{pq}) > 0) \
                  OR EXISTS (SELECT 1 FROM parts pt WHERE pt.session_id = s.id AND pt.kind = 'text' \
                     AND json_valid(pt.data) AND INSTR(LOWER(COALESCE(json_extract(pt.data, '$.text'), '')), ?{pq}) > 0))"
             ));

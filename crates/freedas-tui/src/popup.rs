@@ -592,44 +592,46 @@ impl Picker {
         });
     }
 
-    /// Handle navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`) and
+    fn move_selection(&mut self, next: usize, default_variant: Option<&str>) -> bool {
+        self.selected = next;
+        self.follow(default_variant);
+        true
+    }
+
+    /// Handle navigation (`Up`/`Down`/`Ctrl+P`/`Ctrl+N`/`PageUp`/`PageDown`/`Home`/`End`) and
     /// inline filter cursor editing; returns `true` when consumed.
     pub(crate) fn handle_key(&mut self, key: KeyEvent, default_variant: Option<&str>) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Up => {
-                self.selected = self.selected.saturating_sub(1);
-                self.follow(default_variant);
-                true
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match (key.code, ctrl) {
+            (KeyCode::Up, false) | (KeyCode::Char('p'), true) if !alt => {
+                self.move_selection(self.selected.saturating_sub(1), default_variant)
             }
-            KeyCode::Down => {
+            (KeyCode::Down, false) | (KeyCode::Char('n'), true) if !alt => {
                 let max = self.picks().len().saturating_sub(1);
-                self.selected = (self.selected + 1).min(max);
-                self.follow(default_variant);
-                true
+                self.move_selection((self.selected + 1).min(max), default_variant)
             }
-            KeyCode::PageUp => {
+            (KeyCode::PageUp, false) if !alt => {
                 let picks = self.picks();
-                self.selected = clamp(&picks, self.selected).saturating_sub(10);
-                self.follow(default_variant);
-                true
+                self.move_selection(
+                    clamp(&picks, self.selected).saturating_sub(10),
+                    default_variant,
+                )
             }
-            KeyCode::PageDown => {
+            (KeyCode::PageDown, false) if !alt => {
                 let picks = self.picks();
                 let max = picks.len().saturating_sub(1);
-                self.selected = (clamp(&picks, self.selected) + 10).min(max);
-                self.follow(default_variant);
-                true
+                self.move_selection(
+                    (clamp(&picks, self.selected) + 10).min(max),
+                    default_variant,
+                )
             }
-            KeyCode::Home if ctrl || self.filter.text.is_empty() => {
-                self.selected = 0;
-                self.follow(default_variant);
-                true
+            (KeyCode::Home, _) if ctrl || self.filter.text.is_empty() => {
+                self.move_selection(0, default_variant)
             }
-            KeyCode::End if ctrl || self.filter.text.is_empty() => {
-                self.selected = self.picks().len().saturating_sub(1);
-                self.follow(default_variant);
-                true
+            (KeyCode::End, _) if ctrl || self.filter.text.is_empty() => {
+                let max = self.picks().len().saturating_sub(1);
+                self.move_selection(max, default_variant)
             }
             _ => {
                 let prev_text = self.filter.text.clone();
@@ -1675,5 +1677,12 @@ mod tests {
             .collect();
         assert!(screen.contains("> o▏pt"), "{screen}");
         assert!(screen.contains("(1-10/25)"), "{screen}");
+
+        // Ctrl+N and Ctrl+P move selection even when filter text is non-empty.
+        assert_eq!(picker.selected, 0);
+        assert!(picker.handle_key(kev(KeyCode::Char('n'), KeyModifiers::CONTROL), None));
+        assert_eq!(picker.selected, 1);
+        assert!(picker.handle_key(kev(KeyCode::Char('p'), KeyModifiers::CONTROL), None));
+        assert_eq!(picker.selected, 0);
     }
 }

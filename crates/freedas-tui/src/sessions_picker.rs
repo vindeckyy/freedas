@@ -1596,6 +1596,8 @@ mod tests {
             .unwrap();
         db.set_session_git_branch(&s_old, "feat/wave9c").unwrap();
         db.set_session_git_branch(&s_new, "main").unwrap();
+        db.set_session_model(&s_new, "anthropic", "claude-sonnet-4-5", None)
+            .unwrap();
         // Touch s_old so its updated_at becomes newer than s_new, while created_at stays older.
         std::thread::sleep(std::time::Duration::from_millis(15));
         db.rename_session(&s_old, "Alpha session").unwrap();
@@ -1630,6 +1632,18 @@ mod tests {
         assert_eq!(picker.sessions.len(), 1);
         assert_eq!(picker.sessions[0].id, s_old);
 
+        // Search matches git branch and model provider cleanly.
+        picker.handle_key(ctrl('u'), &db);
+        picker.handle_paste("feat/wave9c", &db);
+        assert_eq!(picker.sessions.len(), 1);
+        assert_eq!(picker.sessions[0].id, s_old);
+
+        picker.handle_key(ctrl('u'), &db);
+        picker.handle_paste("anthropic", &db);
+        assert_eq!(picker.sessions.len(), 1);
+        assert_eq!(picker.sessions[0].id, s_new);
+
+        picker.handle_key(ctrl('u'), &db);
         picker.handle_key(alt('r'), &db);
         picker.handle_key(ctrl('u'), &db);
         picker.handle_paste("Pasted\nTitle", &db);

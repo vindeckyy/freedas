@@ -5942,7 +5942,7 @@ where
         *slash_arg_navigated = false;
     }
     if !completion_visible
-        || !matches!(
+        || (!matches!(
             key.code,
             KeyCode::Esc
                 | KeyCode::Up
@@ -5951,7 +5951,7 @@ where
                 | KeyCode::PageDown
                 | KeyCode::Tab
                 | KeyCode::Enter
-        )
+        ) && !(ctrl && !alt && matches!(key.code, KeyCode::Char('n' | 'p'))))
     {
         return CompletionKeyAction::NotHandled;
     }
@@ -5995,13 +5995,17 @@ where
             && file_dismissed.as_deref() != Some(draft.as_str());
 
     if loading_only {
-        return match key.code {
-            KeyCode::Esc => {
+        return match (key.code, ctrl) {
+            (KeyCode::Esc, _) => {
                 *file_dismissed = Some(draft);
                 CompletionKeyAction::Consumed
             }
-            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Tab
-                if !ctrl && !alt =>
+            (
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Tab,
+                false,
+            )
+            | (KeyCode::Char('n' | 'p'), true)
+                if !alt =>
             {
                 CompletionKeyAction::Consumed
             }
@@ -6013,14 +6017,14 @@ where
         return CompletionKeyAction::NotHandled;
     }
 
-    match key.code {
-        KeyCode::Esc => {
+    match (key.code, ctrl) {
+        (KeyCode::Esc, _) => {
             *slash_dismissed = Some(draft);
             *file_dismissed = Some(composer.text().to_string());
             *skill_dismissed = Some(composer.text().to_string());
             CompletionKeyAction::Consumed
         }
-        KeyCode::Up if !ctrl && !alt => {
+        (KeyCode::Up, false) | (KeyCode::Char('p'), true) if !alt => {
             if slash.is_some() {
                 *slash_selected = slash_selected.saturating_sub(1);
             } else if slash_arg.is_some() {
@@ -6033,7 +6037,7 @@ where
             }
             CompletionKeyAction::Consumed
         }
-        KeyCode::Down if !ctrl && !alt => {
+        (KeyCode::Down, false) | (KeyCode::Char('n'), true) if !alt => {
             if let Some(picks) = &slash {
                 *slash_selected = (*slash_selected + 1).min(picks.len().saturating_sub(1));
             } else if let Some((_, _, _, picks, _, _)) = &slash_arg {
@@ -6046,7 +6050,7 @@ where
             }
             CompletionKeyAction::Consumed
         }
-        KeyCode::PageUp if !ctrl && !alt => {
+        (KeyCode::PageUp, false) if !alt => {
             if slash.is_some() {
                 *slash_selected = slash_selected.saturating_sub(popup::MENU_ROWS);
             } else if slash_arg.is_some() {
@@ -6059,7 +6063,7 @@ where
             }
             CompletionKeyAction::Consumed
         }
-        KeyCode::PageDown if !ctrl && !alt => {
+        (KeyCode::PageDown, false) if !alt => {
             if let Some(picks) = &slash {
                 *slash_selected =
                     (*slash_selected + popup::MENU_ROWS).min(picks.len().saturating_sub(1));
@@ -6076,7 +6080,7 @@ where
             }
             CompletionKeyAction::Consumed
         }
-        KeyCode::Tab if !ctrl && !alt => {
+        (KeyCode::Tab, false) if !alt => {
             if let Some(picks) = slash {
                 let items = ensure_slash_rows(slash_items, commands);
                 let pick = picks[popup::clamp(&picks, *slash_selected)];
@@ -6112,7 +6116,7 @@ where
             }
             CompletionKeyAction::Consumed
         }
-        KeyCode::Enter if !ctrl && !alt && !shift => {
+        (KeyCode::Enter, false) if !alt && !shift => {
             if let Some(picks) = slash {
                 let items = ensure_slash_rows(slash_items, commands);
                 let pick = picks[popup::clamp(&picks, *slash_selected)];
@@ -10001,23 +10005,27 @@ fn event_loop(
                         }
                         let mut dispatch_after_search = false;
                         if panel.searching {
-                            match key.code {
-                                KeyCode::Esc => {
+                            match (key.code, ctrl) {
+                                (KeyCode::Esc, _) => {
                                     panel.searching = false;
                                     panel.query.clear();
                                     panel.selected = 0;
                                 }
-                                KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab => {
+                                (KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab, false) => {
                                     panel.searching = false;
                                     dispatch_after_search = true;
                                 }
-                                KeyCode::Up => panel.move_by(-1),
-                                KeyCode::Down => panel.move_by(1),
-                                KeyCode::Backspace => {
+                                (KeyCode::Up, false) | (KeyCode::Char('p'), true) if !alt => {
+                                    panel.move_by(-1)
+                                }
+                                (KeyCode::Down, false) | (KeyCode::Char('n'), true) if !alt => {
+                                    panel.move_by(1)
+                                }
+                                (KeyCode::Backspace, false) => {
                                     panel.query.pop();
                                     panel.selected = 0;
                                 }
-                                KeyCode::Char(c) if !ctrl => {
+                                (KeyCode::Char(c), false) => {
                                     panel.query.push(c);
                                     panel.selected = 0;
                                 }
@@ -10027,19 +10035,23 @@ fn event_loop(
                                 continue;
                             }
                         }
-                        match key.code {
-                            KeyCode::Char('/') => {
+                        match (key.code, ctrl) {
+                            (KeyCode::Char('/'), false) => {
                                 panel.query.clear();
                                 panel.selected = 0;
                                 panel.searching = true;
                             }
-                            KeyCode::Up => panel.move_by(-1),
-                            KeyCode::Down => panel.move_by(1),
-                            KeyCode::PageUp => panel.move_by(-8),
-                            KeyCode::PageDown => panel.move_by(8),
-                            KeyCode::Home => panel.select(0),
-                            KeyCode::End => panel.select(usize::MAX),
-                            KeyCode::Left | KeyCode::BackTab => {
+                            (KeyCode::Up, false) | (KeyCode::Char('p'), true) if !alt => {
+                                panel.move_by(-1)
+                            }
+                            (KeyCode::Down, false) | (KeyCode::Char('n'), true) if !alt => {
+                                panel.move_by(1)
+                            }
+                            (KeyCode::PageUp, false) => panel.move_by(-8),
+                            (KeyCode::PageDown, false) => panel.move_by(8),
+                            (KeyCode::Home, _) => panel.select(0),
+                            (KeyCode::End, _) => panel.select(usize::MAX),
+                            (KeyCode::Left | KeyCode::BackTab, _) => {
                                 if let Some(row) = panel.selected_row()
                                     && let Some(prev) = config_panel::cycle_allowed_value(
                                         &row.path,
@@ -10050,7 +10062,7 @@ fn event_loop(
                                     apply_and_refresh!(panel, &row.path, serde_json::json!(prev));
                                 }
                             }
-                            KeyCode::Right | KeyCode::Tab | KeyCode::Char(' ') => {
+                            (KeyCode::Right | KeyCode::Tab | KeyCode::Char(' '), _) => {
                                 if let Some(row) = panel.selected_row() {
                                     if key.code == KeyCode::Char(' ')
                                         && row.kind == config_panel::Kind::Bool
@@ -10072,7 +10084,7 @@ fn event_loop(
                                     }
                                 }
                             }
-                            KeyCode::Enter => {
+                            (KeyCode::Enter, _) => {
                                 let Some(row) = panel.selected_row() else {
                                     continue;
                                 };
@@ -19557,5 +19569,71 @@ mod keymap_tests {
             Some(format!("Foxtrot ({sid})").as_str())
         );
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn completion_popup_supports_ctrl_n_and_ctrl_p() {
+        let mut composer = Composer::default();
+        composer.set("/s");
+        let mut slash_items = Some(slash_rows(&[]));
+        let mut slash_selected = 0;
+        let mut file_selected = 0;
+        let mut skill_selected = 0;
+        let mut slash_arg_navigated = false;
+        let mut last_draft = String::new();
+        let mut slash_dismissed = None;
+        let mut file_dismissed = None;
+        let mut skill_dismissed = None;
+
+        let ctrl_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(
+            handle_completion_key_with_skills(
+                ctrl_n,
+                &mut composer,
+                &mut slash_items,
+                &[],
+                |_, _| Vec::new(),
+                &[],
+                &[],
+                &mut slash_selected,
+                &mut file_selected,
+                &mut skill_selected,
+                &mut slash_arg_navigated,
+                &mut last_draft,
+                &mut slash_dismissed,
+                &mut file_dismissed,
+                &mut skill_dismissed,
+                false,
+                false,
+                true,
+            ),
+            CompletionKeyAction::Consumed
+        );
+        assert_eq!(slash_selected, 1);
+        assert_eq!(
+            handle_completion_key_with_skills(
+                ctrl_p,
+                &mut composer,
+                &mut slash_items,
+                &[],
+                |_, _| Vec::new(),
+                &[],
+                &[],
+                &mut slash_selected,
+                &mut file_selected,
+                &mut skill_selected,
+                &mut slash_arg_navigated,
+                &mut last_draft,
+                &mut slash_dismissed,
+                &mut file_dismissed,
+                &mut skill_dismissed,
+                false,
+                false,
+                true,
+            ),
+            CompletionKeyAction::Consumed
+        );
+        assert_eq!(slash_selected, 0);
     }
 }
