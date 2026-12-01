@@ -1125,18 +1125,26 @@ fn context_usage_detail_with_config(
         if let Some(keep_id) = parse_compaction_keep_from(&msgs[idx].metadata).flatten()
             && let Some(keep_idx) = msgs.iter().position(|m| m.id == keep_id)
             && keep_idx < idx
-            && let Ok(parts_by_msg) = db.list_parts_for_session(sid)
         {
-            for m in &msgs[keep_idx..idx] {
-                if m.role == "system" && parse_compaction_keep_from(&m.metadata).is_some() {
-                    continue;
-                }
-                for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&p.data) {
-                        if let Some(t) = v["text"].as_str() {
-                            kept_chars += t.len();
-                        } else if let Some(t) = v["output"].as_str() {
-                            kept_chars += t.len();
+            let kept_ids: Vec<&str> = msgs[keep_idx..idx]
+                .iter()
+                .filter(|m| {
+                    !(m.role == "system" && parse_compaction_keep_from(&m.metadata).is_some())
+                })
+                .map(|m| m.id.as_str())
+                .collect();
+            if let Ok(parts_by_msg) = db.list_parts_for_message_ids(sid, &kept_ids) {
+                for mid in kept_ids {
+                    for p in parts_by_msg.get(mid).map(Vec::as_slice).unwrap_or(&[]) {
+                        if !matches!(p.kind.as_str(), "text" | "reasoning" | "tool_result") {
+                            continue;
+                        }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&p.data) {
+                            if let Some(t) = v["text"].as_str() {
+                                kept_chars += t.len();
+                            } else if let Some(t) = v["output"].as_str() {
+                                kept_chars += t.len();
+                            }
                         }
                     }
                 }
@@ -2436,18 +2444,17 @@ fn parse_compaction_keep_from(metadata: &str) -> Option<Option<String>> {
 }
 
 fn session_visible_start(msgs: &[freedas_db::MessageRow]) -> (usize, Option<usize>) {
-    let comp_idx = msgs
-        .iter()
-        .rposition(|m| m.role == "system" && parse_compaction_keep_from(&m.metadata).is_some());
-    let start = if let Some(idx) = comp_idx {
-        parse_compaction_keep_from(&msgs[idx].metadata)
-            .flatten()
-            .and_then(|keep_id| msgs.iter().position(|m| m.id == keep_id))
-            .unwrap_or(idx + 1)
-    } else {
-        0
-    };
-    (start, comp_idx)
+    for (idx, m) in msgs.iter().enumerate().rev() {
+        if m.role == "system"
+            && let Some(keep_from) = parse_compaction_keep_from(&m.metadata)
+        {
+            let start = keep_from
+                .and_then(|keep_id| msgs.iter().position(|row| row.id == keep_id))
+                .unwrap_or(idx + 1);
+            return (start, Some(idx));
+        }
+    }
+    (0, None)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2559,19 +2566,25 @@ fn collect_backtrack_entries(
     let mut entries = Vec::new();
     if let Some(sid) = session_id {
         let msgs = db.list_messages(sid).unwrap_or_default();
-        let parts_by_msg = db.list_parts_for_session(sid).unwrap_or_default();
         let (start, _) = session_visible_start(&msgs);
+        let user_ids: Vec<&str> = msgs[start..]
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.id.as_str())
+            .collect();
+        let mut parts_by_msg = db
+            .list_parts_for_message_ids(sid, &user_ids)
+            .unwrap_or_default();
         for message in msgs.into_iter().skip(start) {
             if message.role != "user" {
                 continue;
             }
             let mut texts = Vec::new();
             let mut images = 0usize;
-            for part in parts_by_msg
-                .get(&message.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
-            {
+            for part in parts_by_msg.remove(&message.id).unwrap_or_default() {
+                if !matches!(part.kind.as_str(), "text" | "images") {
+                    continue;
+                }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&part.data) else {
                     continue;
                 };
@@ -2621,8 +2634,24 @@ fn load_session(
     transcript.clear();
     let mut last = None;
     let msgs = db.list_messages(session_id).unwrap_or_default();
-    let parts_by_msg = db.list_parts_for_session(session_id).unwrap_or_default();
     let (start, comp_idx) = session_visible_start(&msgs);
+    let mut parts_by_msg = if start == 0 {
+        db.list_parts_for_session(session_id).unwrap_or_default()
+    } else {
+        let mut ids: Vec<&str> =
+            Vec::with_capacity(msgs.len().saturating_sub(start) + usize::from(comp_idx.is_some()));
+        if let Some(idx) = comp_idx {
+            ids.push(&msgs[idx].id);
+        }
+        for message in &msgs[start..] {
+            if message.role == "system" && parse_compaction_keep_from(&message.metadata).is_some() {
+                continue;
+            }
+            ids.push(&message.id);
+        }
+        db.list_parts_for_message_ids(session_id, &ids)
+            .unwrap_or_default()
+    };
     if let Some(idx) = comp_idx {
         transcript.push("[context compacted - older turns summarized]".to_string());
         let summary = parts_by_msg
@@ -2641,11 +2670,12 @@ fn load_session(
         if message.role == "system" && parse_compaction_keep_from(&message.metadata).is_some() {
             continue;
         }
-        for part in parts_by_msg
-            .get(&message.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-        {
+        for part in parts_by_msg.remove(&message.id).unwrap_or_default() {
+            if !matches!(part.kind.as_str(), "text" | "tool")
+                && !(thinking && part.kind == "reasoning")
+            {
+                continue;
+            }
             let data: serde_json::Value =
                 serde_json::from_str(&part.data).unwrap_or(serde_json::Value::Null);
             match part.kind.as_str() {
@@ -3908,10 +3938,15 @@ fn resolve_init_action(project_root: &std::path::Path, args: &str, signed_in: bo
 /// Render a session as Markdown for `/export`.
 fn markdown_export(db: &Db, session_id: &str) -> String {
     let mut out = format!("# Session {session_id}\n\n");
-    let parts_by_msg = db.list_parts_for_session(session_id).unwrap_or_default();
+    let mut parts_by_msg = db.list_parts_for_session(session_id).unwrap_or_default();
     for m in db.list_messages(session_id).unwrap_or_default() {
-        out.push_str(&format!("## {}\n\n", m.role));
-        for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
+        out.push_str("## ");
+        out.push_str(&m.role);
+        out.push_str("\n\n");
+        for p in parts_by_msg.remove(&m.id).unwrap_or_default() {
+            if !matches!(p.kind.as_str(), "text" | "reasoning" | "tool") {
+                continue;
+            }
             let data: serde_json::Value =
                 serde_json::from_str(&p.data).unwrap_or(serde_json::Value::Null);
             match p.kind.as_str() {
@@ -3931,13 +3966,14 @@ fn markdown_export(db: &Db, session_id: &str) -> String {
                 "tool" => {
                     if let Some(calls) = data["calls"].as_array() {
                         out.push_str("```\ntool calls: ");
-                        out.push_str(
-                            &calls
-                                .iter()
-                                .filter_map(|c| c.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        );
+                        let mut first = true;
+                        for call in calls.iter().filter_map(|c| c.as_str()) {
+                            if !first {
+                                out.push_str(", ");
+                            }
+                            first = false;
+                            out.push_str(call);
+                        }
                         out.push_str("\n```\n\n");
                     }
                 }
@@ -20620,6 +20656,112 @@ mod keymap_tests {
         let cleared =
             save_setting(&paths, "tui.presets.fix-tests", serde_json::Value::Null).unwrap();
         assert!(!cleared.tui.presets.contains_key("fix-tests"));
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn compacted_load_session_backtrack_and_markdown_export_scope_parts() {
+        let paths = temp_paths("compacted-tui");
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let sid = db
+            .create_session(&pid, "build", "compacted-tui", None)
+            .unwrap();
+
+        let u_old = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &u_old,
+            0,
+            "text",
+            &serde_json::json!({"text": "stale prompt"}),
+        )
+        .unwrap();
+        let a_old = db
+            .add_message(&sid, "assistant", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &a_old,
+            0,
+            "text",
+            &serde_json::json!({"text": "stale answer"}),
+        )
+        .unwrap();
+
+        let u_keep = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &u_keep,
+            0,
+            "text",
+            &serde_json::json!({"text": "kept prompt"}),
+        )
+        .unwrap();
+        let a_keep = db
+            .add_message(&sid, "assistant", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &a_keep,
+            0,
+            "text",
+            &serde_json::json!({"text": "kept answer"}),
+        )
+        .unwrap();
+        db.add_part(
+            &sid,
+            &a_keep,
+            1,
+            "tool_result",
+            &serde_json::json!({"output": "ignored raw tool blob"}),
+        )
+        .unwrap();
+        db.add_part(
+            &sid,
+            &a_keep,
+            2,
+            "tool",
+            &serde_json::json!({"calls": ["read", "grep"]}),
+        )
+        .unwrap();
+
+        let comp = db
+            .add_message(
+                &sid,
+                "system",
+                &serde_json::json!({"compaction": true, "keep_from_message_id": u_keep}),
+            )
+            .unwrap();
+        db.add_part(
+            &sid,
+            &comp,
+            0,
+            "compaction",
+            &serde_json::json!({"summary": "compacted summary"}),
+        )
+        .unwrap();
+
+        let mut transcript = Transcript::new();
+        let last_uid = load_session(&db, &mut transcript, &sid, false);
+        assert_eq!(last_uid.as_deref(), Some(u_keep.as_str()));
+        let rendered = transcript.text();
+        assert!(!rendered.contains("stale prompt"), "{rendered}");
+        assert!(rendered.contains("compacted summary"), "{rendered}");
+        assert!(rendered.contains("kept prompt"), "{rendered}");
+        assert!(rendered.contains("kept answer"), "{rendered}");
+
+        let bt = collect_backtrack_entries(&db, Some(&sid), None);
+        assert_eq!(bt.len(), 1);
+        assert_eq!(bt[0].prompt, "kept prompt");
+
+        let md = markdown_export(&db, &sid);
+        assert!(md.contains("tool calls: read, grep"), "{md}");
+        assert!(!md.contains("ignored raw tool blob"), "{md}");
         std::fs::remove_dir_all(&paths.project_root).ok();
     }
 }
