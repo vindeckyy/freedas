@@ -598,17 +598,41 @@ impl Provider for OpenAiResponses {
     ) -> Result<BoxStream, ProviderError> {
         self.require_auth()?;
         let url = format!("{}/responses", self.base_url);
-        let mut instructions = request.system.clone();
-        let mut input_items: Vec<serde_json::Value> = Vec::new();
-        for m in &request.messages {
+        let estimated_input = estimate_input_tokens(&request);
+        let cache_key = derive_prompt_cache_key(&request);
+        let reasoning_effort = request
+            .model
+            .variant
+            .as_deref()
+            .and_then(map_reasoning_effort);
+        let reasoning_disabled = reasoning_effort == Some("none");
+        let is_reasoning_model = is_responses_reasoning_model(&request.model.id);
+        let has_replayed_reasoning = request
+            .messages
+            .iter()
+            .any(|m| !m.reasoning_items.is_empty());
+        let ChatRequest {
+            model,
+            system,
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            output_schema,
+            ..
+        } = request;
+
+        let mut instructions = system;
+        let mut input_items: Vec<serde_json::Value> = Vec::with_capacity(messages.len());
+        for m in messages {
             match m.role.as_str() {
                 "system" => {
                     if !m.content.is_empty() {
-                        instructions.push(m.content.clone());
+                        instructions.push(m.content);
                     }
                 }
                 "tool" => {
-                    let call_id = m.tool_call_id.clone().unwrap_or_default();
+                    let call_id = m.tool_call_id.unwrap_or_default();
                     input_items.push(serde_json::json!({
                         "type": "function_call_output",
                         "call_id": call_id,
@@ -616,9 +640,9 @@ impl Provider for OpenAiResponses {
                     }));
                 }
                 "assistant" => {
-                    for item in &m.reasoning_items {
+                    for item in m.reasoning_items {
                         if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
-                            input_items.push(item.clone());
+                            input_items.push(item);
                         }
                     }
                     if !m.content.is_empty() {
@@ -628,7 +652,7 @@ impl Provider for OpenAiResponses {
                             "content": [{"type": "output_text", "text": m.content}],
                         }));
                     }
-                    for c in &m.tool_calls {
+                    for c in m.tool_calls {
                         input_items.push(serde_json::json!({
                             "type": "function_call",
                             "call_id": c.id,
@@ -645,7 +669,7 @@ impl Provider for OpenAiResponses {
                             "text": m.content,
                         }));
                     }
-                    for img in &m.images {
+                    for img in m.images {
                         content.push(serde_json::json!({
                             "type": "input_image",
                             "image_url": format!("data:{};base64,{}", img.media_type, img.data_base64),
@@ -659,24 +683,12 @@ impl Provider for OpenAiResponses {
                 }
             }
         }
-        let reasoning_effort = request
-            .model
-            .variant
-            .as_deref()
-            .and_then(map_reasoning_effort);
-        let reasoning_disabled = reasoning_effort == Some("none");
-        let has_replayed_reasoning = request
-            .messages
-            .iter()
-            .any(|m| !m.reasoning_items.is_empty());
         let reasoning_active = reasoning_effort.is_some_and(|e| e != "none")
             || (!reasoning_disabled
-                && (self.chatgpt_codex
-                    || is_responses_reasoning_model(&request.model.id)
-                    || has_replayed_reasoning));
+                && (self.chatgpt_codex || is_reasoning_model || has_replayed_reasoning));
 
         let mut body = serde_json::Map::new();
-        body.insert("model".into(), serde_json::json!(request.model.id));
+        body.insert("model".into(), serde_json::json!(model.id));
         if self.chatgpt_codex || reasoning_active {
             body.insert("store".into(), serde_json::json!(false));
         }
@@ -688,13 +700,12 @@ impl Provider for OpenAiResponses {
         }
         body.insert("input".into(), serde_json::json!(input_items));
         body.insert("stream".into(), serde_json::json!(true));
-        if let Some(cache_key) = derive_prompt_cache_key(&request) {
+        if let Some(cache_key) = cache_key {
             body.insert("prompt_cache_key".into(), serde_json::json!(cache_key));
         }
-        if !request.tools.is_empty() {
-            let tools: Vec<serde_json::Value> = request
-                .tools
-                .iter()
+        if !tools.is_empty() {
+            let tool_defs: Vec<serde_json::Value> = tools
+                .into_iter()
                 .map(|t| {
                     serde_json::json!({
                         "type": "function",
@@ -704,7 +715,7 @@ impl Provider for OpenAiResponses {
                     })
                 })
                 .collect();
-            body.insert("tools".into(), serde_json::json!(tools));
+            body.insert("tools".into(), serde_json::json!(tool_defs));
         }
         if let Some(effort) = reasoning_effort {
             body.insert(
@@ -718,7 +729,7 @@ impl Provider for OpenAiResponses {
                 serde_json::json!(["reasoning.encrypted_content"]),
             );
         }
-        if let Some(schema) = &request.output_schema {
+        if let Some(schema) = output_schema {
             body.insert(
                 "text".into(),
                 serde_json::json!({
@@ -732,19 +743,17 @@ impl Provider for OpenAiResponses {
             );
         }
         if !self.chatgpt_codex {
-            if !is_responses_reasoning_model(&request.model.id)
-                && let Some(temperature) = request.temperature
-            {
+            if !is_reasoning_model && let Some(temperature) = temperature {
                 body.insert("temperature".into(), serde_json::json!(temperature));
             }
-            if let Some(max_tokens) = request.max_tokens {
+            if let Some(max_tokens) = max_tokens {
                 body.insert("max_output_tokens".into(), serde_json::json!(max_tokens));
             }
         }
 
         let handler = ResponsesHandler {
-            model: request.model.clone(),
-            estimated_input: estimate_input_tokens(&request),
+            model,
+            estimated_input,
             calls: BTreeMap::new(),
             output_bytes: 0,
             usage_emitted: false,
