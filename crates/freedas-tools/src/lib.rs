@@ -787,6 +787,238 @@ pub(crate) fn resolve_abs(cwd: &Path, input: &str) -> Result<PathBuf> {
     Ok(canon)
 }
 
+/// Opaque handle keeping synthetic sandbox mount points alive for a child's lifetime.
+pub struct SandboxMountGuard(#[allow(dead_code)] freedas_sandbox::SyntheticMountGuard);
+
+/// Lifetime guard holding sandbox mount cleanups and per-run temporary directories.
+pub struct SandboxKeepAlive {
+    _mount_guard: Option<SandboxMountGuard>,
+    private_tmp: Option<PathBuf>,
+}
+
+impl Drop for SandboxKeepAlive {
+    fn drop(&mut self) {
+        if let Some(t) = self.private_tmp.take() {
+            let _ = std::fs::remove_dir_all(t);
+        }
+    }
+}
+
+/// Prepared sandboxed command argv, sanitized environment, and mount/tmp guard.
+pub struct TerminalExec {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub keep_alive: SandboxKeepAlive,
+}
+
+/// True unless sandbox execution is explicitly disabled in config.
+pub fn sandbox_enabled(config: &Config) -> bool {
+    !matches!(config.sandbox.mode.as_str(), "off" | "false" | "disabled")
+}
+
+/// Apply `.rules` execpolicy and read-only write guards for ACP terminals.
+pub fn check_terminal_execpolicy(
+    ctx: &ToolContext,
+    commands: &[String],
+    writes: &[String],
+) -> Result<()> {
+    if ctx.config.sandbox.policy == "read-only" && !writes.is_empty() {
+        return Err(FreedasError::PermissionDenied {
+            action: "edit".into(),
+            resource: writes[0].clone(),
+        });
+    }
+    let Some(ep) = load_execpolicy_for_ctx(ctx) else {
+        return Ok(());
+    };
+    let rules = rules_for(ctx);
+    for sub in commands {
+        if let Some(hit) = ep.check_command(sub, ctx.config.trust_project_code) {
+            match hit.decision.to_effect() {
+                Effect::Deny => {
+                    return Err(FreedasError::PermissionDenied {
+                        action: "bash".into(),
+                        resource: sub.clone(),
+                    });
+                }
+                Effect::Ask => {
+                    if combine(&[("bash".into(), sub.clone())], &ctx.config, &rules)
+                        != Effect::Allow
+                    {
+                        return Err(FreedasError::PermissionAsked {
+                            action: "bash".into(),
+                            resource: sub.clone(),
+                        });
+                    }
+                }
+                Effect::Allow => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn next_private_tmp() -> Option<PathBuf> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "freedas-run-{}-{nanos:x}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).ok().map(|()| dir)
+}
+
+struct SandboxParts {
+    argv: Vec<String>,
+    mount_guard: Option<freedas_sandbox::SyntheticMountGuard>,
+    private_tmp: Option<PathBuf>,
+    sandboxed: bool,
+}
+
+fn prepare_sandbox_parts(
+    ctx: &ToolContext,
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    timeout_ms: u64,
+) -> Result<SandboxParts> {
+    // The all-reads hatch is a debug escape and must never apply under
+    // `sandbox.mode = "on"`, which is the strict isolation contract.
+    let allow_all_reads = ctx.config.sandbox.mode != "on"
+        && std::env::var("FREEDAS_SANDBOX_ALLOW_ALL_READS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    // Per-run scratch: keeps staged secrets and build artifacts out of
+    // the host-shared /tmp so other runs (sandboxed or not) cannot see
+    // them. Added as a write root so both backends grant access.
+    let private_tmp = next_private_tmp();
+    let extra_tmp: Vec<PathBuf> = private_tmp.iter().cloned().collect();
+    let policy = build_sandbox_policy(
+        ctx,
+        cwd,
+        &ctx.config.sandbox.network,
+        timeout_ms,
+        allow_all_reads,
+        &extra_tmp,
+    );
+    let opted_out = freedas_sandbox::opted_out();
+    let full_access = matches!(
+        ctx.config.sandbox.policy.as_str(),
+        "full-access" | "danger-full-access"
+    );
+    let sandbox_off = !ctx.sandbox || opted_out || full_access;
+    let no_backend_err = |ctx: &ToolContext| -> FreedasError {
+        if ctx.config.sandbox.mode == "on" {
+            FreedasError::SandboxUnavailable(
+                "sandbox.mode = \"on\" but no sandbox backend (sandbox-exec/bwrap) is installed"
+                    .into(),
+            )
+        } else {
+            FreedasError::SandboxUnavailable(
+                "no sandbox backend and no interactive approver; refusing unsandboxed exec \
+                 (set FREEDAS_EXPERIMENTAL_SANDBOX=false to opt out explicitly)"
+                    .into(),
+            )
+        }
+    };
+    let direct = || {
+        let mut out = Vec::with_capacity(args.len() + 1);
+        out.push(program.to_string());
+        out.extend(args.iter().map(|s| (*s).to_string()));
+        out
+    };
+    let mut sandboxed = false;
+    let res = if sandbox_off {
+        // `!ctx.sandbox` while sandboxing was configured (not mode="off",
+        // not the env opt-out) means no working backend. With nobody to
+        // warn, refuse instead of running bare.
+        if !ctx.sandbox
+            && !opted_out
+            && ctx.config.sandbox.mode != "off"
+            && !full_access
+            && ctx.approver.is_none()
+        {
+            Err(no_backend_err(ctx))
+        } else {
+            Ok((direct(), None))
+        }
+    } else {
+        // Single-check containment: the wrap result below is what actually
+        // runs, so a backend that vanishes between the permission check
+        // and spawn fails closed instead of silently running unsandboxed.
+        match freedas_sandbox::wrap_command_with_cleanup(&policy, program, args) {
+            Some((wrapped, guard)) => {
+                sandboxed = true;
+                Ok((wrapped, Some(guard)))
+            }
+            None if ctx.config.sandbox.mode == "on" || ctx.approver.is_none() => {
+                Err(no_backend_err(ctx))
+            }
+            None => {
+                eprintln!(
+                    "freedas: sandbox: no backend available; running bash without OS sandbox"
+                );
+                Ok((direct(), None))
+            }
+        }
+    };
+    match res {
+        Ok((argv, mount_guard)) => Ok(SandboxParts {
+            argv,
+            mount_guard,
+            private_tmp,
+            sandboxed,
+        }),
+        Err(e) => {
+            if let Some(t) = private_tmp {
+                let _ = std::fs::remove_dir_all(t);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Build the sandboxed argv and sanitized environment for an ACP terminal command.
+pub fn prepare_terminal_exec(
+    ctx: &ToolContext,
+    cwd: &Path,
+    direct: Option<&[String]>,
+    command: &str,
+    timeout_ms: u64,
+) -> Result<TerminalExec> {
+    let shell_args = ["--noprofile", "--norc", "-c", command];
+    let (program, arg_refs): (&str, Vec<&str>) = match direct {
+        Some(parts) if !parts.is_empty() => (
+            parts[0].as_str(),
+            parts[1..].iter().map(String::as_str).collect(),
+        ),
+        _ => ("/bin/bash", shell_args.to_vec()),
+    };
+    let parts = prepare_sandbox_parts(ctx, cwd, program, &arg_refs, timeout_ms)?;
+    let mut env = env_allowlist(&ctx.config);
+    env.push(("TERM".into(), "dumb".into()));
+    env.push(("NO_COLOR".into(), "1".into()));
+    env.push(("CI".into(), "1".into()));
+    if let Some(t) = &parts.private_tmp {
+        let s = t.to_string_lossy().into_owned();
+        env.push(("TMPDIR".into(), s.clone()));
+        env.push(("TMP".into(), s.clone()));
+        env.push(("TEMP".into(), s));
+    }
+    Ok(TerminalExec {
+        argv: parts.argv,
+        env,
+        keep_alive: SandboxKeepAlive {
+            _mount_guard: parts.mount_guard.map(SandboxMountGuard),
+            private_tmp: parts.private_tmp,
+        },
+    })
+}
+
 pub(crate) fn canonical_root(ctx: &ToolContext) -> PathBuf {
     ctx.project_root
         .canonicalize()
@@ -999,12 +1231,7 @@ pub fn is_tool_unconditionally_denied(
     freedas_permission::resolve(config, action, "*", agent_rules) == Effect::Deny
 }
 
-fn apply_execpolicy(
-    ctx: &ToolContext,
-    commands: &[String],
-    effect: &mut Effect,
-    bash_asks: &mut [bool],
-) {
+fn load_execpolicy_for_ctx(ctx: &ToolContext) -> Option<execpolicy::ExecPolicy> {
     let cfg_dir = freedas_core::paths::Paths::resolve(ctx.project_root.clone()).config_dir;
     let ep = match freedas_permission::execpolicy::load_for_project_with(
         &cfg_dir,
@@ -1015,26 +1242,33 @@ fn apply_execpolicy(
         Err(err) => {
             eprintln!("freedas: execpolicy load warning: {err}");
             if ctx.config.ignore_rules {
-                return;
+                return None;
             }
-            match freedas_permission::execpolicy::load_user_rules(&cfg_dir) {
-                Ok(ep) => ep,
-                Err(_) => return,
-            }
+            freedas_permission::execpolicy::load_user_rules(&cfg_dir).ok()?
         }
     };
-    if !ep.rules.is_empty() {
-        for (idx, sub) in commands.iter().enumerate() {
-            if let Some(hit) = ep.check_command(sub, ctx.config.trust_project_code) {
-                match hit.decision.to_effect() {
-                    Effect::Deny => *effect = Effect::Deny,
-                    Effect::Ask if *effect == Effect::Allow => *effect = Effect::Ask,
-                    Effect::Allow if idx < bash_asks.len() => {
-                        bash_asks[idx] = false;
-                    }
-                    Effect::Allow => {}
-                    _ => {}
+    (!ep.rules.is_empty()).then_some(ep)
+}
+
+fn apply_execpolicy(
+    ctx: &ToolContext,
+    commands: &[String],
+    effect: &mut Effect,
+    bash_asks: &mut [bool],
+) {
+    let Some(ep) = load_execpolicy_for_ctx(ctx) else {
+        return;
+    };
+    for (idx, sub) in commands.iter().enumerate() {
+        if let Some(hit) = ep.check_command(sub, ctx.config.trust_project_code) {
+            match hit.decision.to_effect() {
+                Effect::Deny => *effect = Effect::Deny,
+                Effect::Ask if *effect == Effect::Allow => *effect = Effect::Ask,
+                Effect::Allow if idx < bash_asks.len() => {
+                    bash_asks[idx] = false;
                 }
+                Effect::Allow => {}
+                _ => {}
             }
         }
     }
@@ -2683,102 +2917,17 @@ impl Bash {
             .get("background")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        // The all-reads hatch is a debug escape and must never apply under
-        // `sandbox.mode = "on"`, which is the strict isolation contract.
-        let allow_all_reads = ctx.config.sandbox.mode != "on"
-            && std::env::var("FREEDAS_SANDBOX_ALLOW_ALL_READS")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-        // Per-run scratch: keeps staged secrets and build artifacts out of
-        // the host-shared /tmp so other runs (sandboxed or not) cannot see
-        // them. Added as a write root so both backends grant access.
-        let private_tmp = {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let dir =
-                std::env::temp_dir().join(format!("freedas-run-{}-{nanos:x}", std::process::id()));
-            std::fs::create_dir_all(&dir).ok().map(|()| dir)
-        };
-        let extra_tmp: Vec<PathBuf> = private_tmp.iter().cloned().collect();
-        let policy = build_sandbox_policy(
+        let parts = prepare_sandbox_parts(
             ctx,
             &final_cwd,
-            &ctx.config.sandbox.network,
+            "/bin/bash",
+            &["--noprofile", "--norc", "-c", command],
             timeout_ms,
-            allow_all_reads,
-            &extra_tmp,
-        );
-        let opted_out = freedas_sandbox::opted_out();
-        let full_access = matches!(
-            ctx.config.sandbox.policy.as_str(),
-            "full-access" | "danger-full-access"
-        );
-        let sandbox_off = !ctx.sandbox || opted_out || full_access;
-        let no_backend_err = |ctx: &ToolContext| -> FreedasError {
-            if ctx.config.sandbox.mode == "on" {
-                FreedasError::SandboxUnavailable(
-                    "sandbox.mode = \"on\" but no sandbox backend (sandbox-exec/bwrap) is installed".into(),
-                )
-            } else {
-                FreedasError::SandboxUnavailable(
-                    "no sandbox backend and no interactive approver; refusing unsandboxed exec \
-                     (set FREEDAS_EXPERIMENTAL_SANDBOX=false to opt out explicitly)"
-                        .into(),
-                )
-            }
-        };
-        let direct = || {
-            vec![
-                "/bin/bash".to_string(),
-                "--noprofile".to_string(),
-                "--norc".to_string(),
-                "-c".to_string(),
-                command.to_string(),
-            ]
-        };
-        let mut sandboxed = false;
-        let (wrapped, mut _mount_guard): (
-            Vec<String>,
-            Option<freedas_sandbox::SyntheticMountGuard>,
-        ) = if sandbox_off {
-            // `!ctx.sandbox` while sandboxing was configured (not mode="off",
-            // not the env opt-out) means no working backend. With nobody to
-            // warn, refuse instead of running bare.
-            if !ctx.sandbox
-                && !opted_out
-                && ctx.config.sandbox.mode != "off"
-                && !full_access
-                && ctx.approver.is_none()
-            {
-                return Err(no_backend_err(ctx));
-            }
-            (direct(), None)
-        } else {
-            // Single-check containment: the wrap result below is what actually
-            // runs, so a backend that vanishes between the permission check
-            // and spawn fails closed instead of silently running unsandboxed.
-            match freedas_sandbox::wrap_command_with_cleanup(
-                &policy,
-                "/bin/bash",
-                &["--noprofile", "--norc", "-c", command],
-            ) {
-                Some((wrapped, guard)) => {
-                    sandboxed = true;
-                    (wrapped, Some(guard))
-                }
-                None if ctx.config.sandbox.mode == "on" || ctx.approver.is_none() => {
-                    return Err(no_backend_err(ctx));
-                }
-                None => {
-                    eprintln!(
-                        "freedas: sandbox: no backend available; running bash without OS sandbox"
-                    );
-                    (direct(), None)
-                }
-            }
-        };
+        )?;
+        let wrapped = parts.argv;
+        let mut _mount_guard = parts.mount_guard;
+        let private_tmp = parts.private_tmp;
+        let sandboxed = parts.sandboxed;
         let (program, args) = wrapped.split_first().expect("non-empty");
         let mut cmd = tokio::process::Command::new(program);
         // Dropping the future on cancellation kills the process group.

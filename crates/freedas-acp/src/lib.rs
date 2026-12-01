@@ -155,6 +155,7 @@ struct Terminal {
     exit_rx: tokio::sync::watch::Receiver<Option<TerminalExit>>,
     kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
     waiter: tokio::task::JoinHandle<()>,
+    _keep_alive: Option<freedas_tools::SandboxKeepAlive>,
 }
 
 impl Drop for Terminal {
@@ -357,10 +358,7 @@ impl AcpServer {
             .to_string();
         // Same check session/set_mode performs: an arbitrary agent string
         // silently falls back to the default agent and widens tool access.
-        let trust =
-            freedas_core::config::load(&freedas_core::paths::Paths::resolve(cwd.clone()), false)
-                .map(|c| c.trust_project_code)
-                .unwrap_or(false);
+        let trust = project_trust(&cwd);
         if !freedas_agent::merged_agents(&cwd, trust)
             .iter()
             .any(|a| a.id == agent)
@@ -459,12 +457,7 @@ impl AcpServer {
                     }
                     // The stored agent may predate this process's trust state
                     // or a custom-agent removal; re-check like session/new.
-                    let trust = freedas_core::config::load(
-                        &freedas_core::paths::Paths::resolve(cwd.clone()),
-                        false,
-                    )
-                    .map(|c| c.trust_project_code)
-                    .unwrap_or(false);
+                    let trust = project_trust(&cwd);
                     if !freedas_agent::merged_agents(&cwd, trust)
                         .iter()
                         .any(|a| a.id == agent)
@@ -508,10 +501,7 @@ impl AcpServer {
         };
         // Only advertised agents may be selected; an arbitrary string here
         // would widen tool access for later prompts.
-        let trust =
-            freedas_core::config::load(&freedas_core::paths::Paths::resolve(cwd.clone()), false)
-                .map(|c| c.trust_project_code)
-                .unwrap_or(false);
+        let trust = project_trust(&cwd);
         let known = freedas_agent::merged_agents(&cwd, trust)
             .iter()
             .any(|a| a.id == agent);
@@ -617,10 +607,17 @@ impl AcpServer {
                 }
             };
             let paths = Paths::resolve(session.cwd.clone());
-            let config = config::load(&paths, project_config_disabled()).unwrap_or_else(|e| {
-                eprintln!("config: {e}");
-                Default::default()
-            });
+            let config = match config::load(&paths, project_config_disabled()) {
+                Ok(config) => config,
+                Err(error) => {
+                    push_pending(
+                        &pending,
+                        &pending_notify,
+                        rpc_error(response_id, -32603, format!("config error: {error}")),
+                    );
+                    return;
+                }
+            };
             let runner = Runner::with_builtin_catalog(db, paths, config);
             let approver: Arc<dyn PermissionApprover> = Arc::new(AcpApprover {
                 session_id: session_id.clone(),
@@ -763,12 +760,10 @@ impl AcpServer {
         session: &Session,
         action: &str,
         resource: &str,
-    ) -> ToolContext {
+    ) -> Result<ToolContext, String> {
         let paths = Paths::resolve(session.cwd.clone());
-        let config = config::load(&paths, project_config_disabled()).unwrap_or_else(|e| {
-            eprintln!("config: {e}");
-            Default::default()
-        });
+        let config = config::load(&paths, project_config_disabled())
+            .map_err(|e| format!("config error: {e}"))?;
         let mut rules = session.rules.lock().expect("rules").clone();
         let mut once = session.once.lock().expect("rules");
         if let Some(index) = once
@@ -778,7 +773,7 @@ impl AcpServer {
             rules.push(once.remove(index));
         }
         drop(once);
-        ToolContext {
+        Ok(ToolContext {
             session_id: session_id.to_owned(),
             project_root: session.cwd.clone(),
             cwd: session.cwd.clone(),
@@ -795,7 +790,7 @@ impl AcpServer {
             db: Some(self.db.clone()),
             project_id: self.db.ensure_project(&session.cwd).ok(),
             prefetch: None,
-        }
+        })
     }
 
     /// Turn a blocked permission into `session/request_permission`, or report
@@ -840,12 +835,25 @@ impl AcpServer {
             Ok(file) => file,
             Err(error) => return vec![rpc_error(id, -32602, error)],
         };
-        let ctx = self.permission_ctx(&session_id, &session, "read", path);
+        let ctx = match self.permission_ctx(&session_id, &session, "read", path) {
+            Ok(ctx) => ctx,
+            Err(error) => return vec![rpc_error(id, -32603, error)],
+        };
         if let Err(error) = freedas_tools::check_perm(&ctx, "read", Some(path)) {
             return self.perm_error(id, &session_id, error);
         }
+        let meta = match std::fs::symlink_metadata(&file) {
+            Ok(meta) => meta,
+            Err(error) => return vec![rpc_error(id, -32000, error.to_string())],
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return vec![rpc_error(id, -32602, "not a regular file".into())];
+        }
         let bytes = match std::fs::File::open(&file) {
             Ok(f) => {
+                if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                    return vec![rpc_error(id, -32602, "not a regular file".into())];
+                }
                 let mut buf = Vec::new();
                 let mut take = std::io::Read::take(f, MAX_READ_BYTES + 1);
                 match std::io::Read::read_to_end(&mut take, &mut buf) {
@@ -881,7 +889,19 @@ impl AcpServer {
             Ok(file) => file,
             Err(error) => return vec![rpc_error(id, -32602, error)],
         };
-        let ctx = self.permission_ctx(&session_id, &session, "edit", path);
+        if let Ok(meta) = std::fs::symlink_metadata(&file)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return vec![rpc_error(
+                id,
+                -32602,
+                "refusing symlink or non-file target".into(),
+            )];
+        }
+        let ctx = match self.permission_ctx(&session_id, &session, "edit", path) {
+            Ok(ctx) => ctx,
+            Err(error) => return vec![rpc_error(id, -32603, error)],
+        };
         if let Err(error) = freedas_tools::check_perm(&ctx, "edit", Some(path)) {
             return self.perm_error(id, &session_id, error);
         }
@@ -922,10 +942,13 @@ impl AcpServer {
             }
             _ => return vec![rpc_error(id, -32602, "missing command".into())],
         };
-        let mut ctx = self.permission_ctx(&session_id, &session, "bash", &command);
+        let mut ctx = match self.permission_ctx(&session_id, &session, "bash", &command) {
+            Ok(ctx) => ctx,
+            Err(error) => return vec![rpc_error(id, -32603, error)],
+        };
         // Reuse shared Bash gates: catastrophic deny, wrapper-aware shell scan,
-        // and sandboxed containment. Only the spawn stays argv-direct for array commands.
-        ctx.sandbox = true;
+        // execpolicy, and sandboxed containment.
+        ctx.sandbox = freedas_tools::sandbox_enabled(&ctx.config);
         let session_rules = ctx.session_rules.lock().expect("rules").clone();
         if let Some(hit) = freedas_tools::catastrophic_hit(&command)
             && !freedas_tools::explicit_bash_allow(&ctx.config, &command, &session_rules)
@@ -944,6 +967,11 @@ impl AcpServer {
         // vouch for them, so keep the prompt instead of absorbing the ask.
         if scan.needs_ask {
             ctx.sandbox = false;
+        }
+        if let Err(error) =
+            freedas_tools::check_terminal_execpolicy(&ctx, &scan.commands, &scan.writes)
+        {
+            return self.perm_error(id, &session_id, error);
         }
         if scan.commands.is_empty()
             && let Err(error) = freedas_tools::check_perm(&ctx, "bash", Some(&command))
@@ -975,30 +1003,30 @@ impl AcpServer {
                 return self.perm_error(id, &session_id, error);
             }
         }
-        // An array command is argv: spawn it directly so shell metachars in an
-        // argument cannot execute. Only the string form runs via `bash -c`.
-        let mut spawn_cmd = match direct {
-            Some(parts) => {
-                let mut cmd = tokio::process::Command::new(&parts[0]);
-                cmd.args(&parts[1..]);
-                cmd
-            }
-            None => {
-                let mut cmd = tokio::process::Command::new("/bin/bash");
-                cmd.arg("-c").arg(&command);
-                cmd
-            }
+        let exec = match freedas_tools::prepare_terminal_exec(
+            &ctx,
+            &session.cwd,
+            direct.as_deref(),
+            &command,
+            120_000,
+        ) {
+            Ok(exec) => exec,
+            Err(error) => return vec![rpc_error(id, -32000, error.to_string())],
         };
-        #[cfg(unix)]
-        spawn_cmd.process_group(0);
-        let mut child = match spawn_cmd
+        let (prog, rest) = exec.argv.split_first().expect("non-empty sandbox argv");
+        let mut spawn_cmd = tokio::process::Command::new(prog);
+        spawn_cmd
+            .args(rest)
             .current_dir(&session.cwd)
+            .env_clear()
+            .envs(exec.env)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-        {
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        spawn_cmd.process_group(0);
+        let mut child = match spawn_cmd.spawn() {
             Ok(child) => child,
             Err(error) => return vec![rpc_error(id, -32000, error.to_string())],
         };
@@ -1051,6 +1079,7 @@ impl AcpServer {
                 exit_rx,
                 kill_tx: Some(kill_tx),
                 waiter,
+                _keep_alive: Some(exec.keep_alive),
             },
         );
         vec![response(id, json!({ "terminalId": terminal_id }))]
@@ -1235,6 +1264,15 @@ fn pump(
     })
 }
 
+fn project_trust(cwd: &Path) -> bool {
+    freedas_core::config::load(
+        &Paths::resolve(cwd.to_path_buf()),
+        project_config_disabled(),
+    )
+    .map(|c| c.trust_project_code)
+    .unwrap_or(false)
+}
+
 /// Project-rooted path: resolves relative paths against `root`, canonicalizes
 /// the deepest existing ancestor (supporting nested new subdirectories while
 /// catching symlink escapes), normalizes remaining segments, and rejects
@@ -1251,12 +1289,20 @@ fn rooted(root: &Path, path: &str) -> Result<PathBuf, String> {
     } else {
         canon_root.join(path)
     };
+    if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink())
+        && candidate.canonicalize().is_err()
+    {
+        return Err(format!("dangling symlink outside project: {path}"));
+    }
     let normalized = match candidate.canonicalize() {
         Ok(abs) => abs,
         Err(_) => {
             let mut cur: &Path = &candidate;
             let mut tail: Vec<Component<'_>> = Vec::new();
             let base = loop {
+                if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("symlink outside project: {path}"));
+                }
                 if let Ok(abs) = cur.canonicalize() {
                     break abs;
                 }
@@ -1521,15 +1567,64 @@ mod tests {
         assert!(server.handle_line("   ").await.is_empty());
     }
 
+    static ACP_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnvReset(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvReset {
+        fn clear(keys: &[&'static str]) -> Self {
+            let saved = keys
+                .iter()
+                .map(|k| (*k, std::env::var_os(k)))
+                .collect::<Vec<_>>();
+            // SAFETY: serialized via `ACP_ENV_LOCK` for env-mutating ACP tests.
+            unsafe {
+                for k in keys {
+                    std::env::remove_var(k);
+                }
+            }
+            Self(saved)
+        }
+
+        fn set(pairs: &[(&'static str, &Path)]) -> Self {
+            let saved = pairs
+                .iter()
+                .map(|(k, _)| (*k, std::env::var_os(k)))
+                .collect::<Vec<_>>();
+            // SAFETY: serialized via `ACP_ENV_LOCK` for env-mutating ACP tests.
+            unsafe {
+                for (k, v) in pairs {
+                    std::env::set_var(k, v);
+                }
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            // SAFETY: serialized via `ACP_ENV_LOCK` for env-mutating ACP tests.
+            unsafe {
+                for (k, v) in self.0.drain(..).rev() {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn prompt_streams_update_and_completes() {
+        let _env_lock = ACP_ENV_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("freedas-acp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // Keep snapshots and config out of the real home directory.
-        unsafe {
-            std::env::set_var("FREEDAS_DATA", dir.join("data"));
-            std::env::set_var("FREEDAS_CONFIG", dir.join("config"));
-        }
+        let data_dir = dir.join("data");
+        let cfg_dir = dir.join("config");
+        // Keep snapshots and config out of the real home directory without leaking env vars.
+        let _env_guard =
+            EnvReset::set(&[("FREEDAS_DATA", &data_dir), ("FREEDAS_CONFIG", &cfg_dir)]);
         let mut server = server();
         let out = call(
             &mut server,
@@ -1995,11 +2090,15 @@ mod tests {
         server.handle_line(&answer.to_string()).await;
         let session = server.sessions[&session_id].clone();
         // An unrelated check must not consume the one-shot grant.
-        let ctx = server.permission_ctx(&session_id, &session, "read", "other.rs");
+        let ctx = server
+            .permission_ctx(&session_id, &session, "read", "other.rs")
+            .unwrap();
         assert_eq!(ctx.session_rules.lock().unwrap().len(), 1);
         assert_eq!(server.sessions[&session_id].once.lock().unwrap().len(), 1);
         // The matching check consumes it.
-        let ctx = server.permission_ctx(&session_id, &session, "edit", "src/lib.rs");
+        let ctx = server
+            .permission_ctx(&session_id, &session, "edit", "src/lib.rs")
+            .unwrap();
         assert_eq!(ctx.session_rules.lock().unwrap().len(), 2);
         assert!(server.sessions[&session_id].once.lock().unwrap().is_empty());
     }
@@ -2231,6 +2330,8 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+        let host_pid = server.terminals[&terminal_id].pgid.load(Ordering::Acquire);
+        assert_ne!(host_pid, 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !pid_path.exists() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2251,22 +2352,170 @@ mod tests {
 
         let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < kill_deadline {
-            let alive = std::process::Command::new("kill")
-                .args(["-0", &child_pid.to_string()])
+            let host_alive = std::process::Command::new("kill")
+                .args(["-0", &host_pid.to_string()])
                 .status()
                 .is_ok_and(|s| s.success());
-            if !alive {
+            let child_alive = cfg!(not(target_os = "linux"))
+                && std::process::Command::new("kill")
+                    .args(["-0", &child_pid.to_string()])
+                    .status()
+                    .is_ok_and(|s| s.success());
+            if !host_alive && !child_alive {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        let still_alive = std::process::Command::new("kill")
-            .args(["-0", &child_pid.to_string()])
+        let host_still_alive = std::process::Command::new("kill")
+            .args(["-0", &host_pid.to_string()])
             .status()
             .is_ok_and(|s| s.success());
         assert!(
-            !still_alive,
-            "background child {child_pid} leaked after terminal/release"
+            !host_still_alive,
+            "terminal leader {host_pid} leaked after terminal/release"
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            let still_alive = std::process::Command::new("kill")
+                .args(["-0", &child_pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(
+                !still_alive,
+                "background child {child_pid} leaked after terminal/release"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rooted_blocks_dangling_symlink_escape_on_write() {
+        let dir = TestDir::new("freedas-acp-dangling");
+        let root = dir.path().join("proj");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_file = outside.join("created-via-dangling.txt");
+        std::os::unix::fs::symlink(&outside_file, root.join("dangling.txt")).unwrap();
+
+        let mut server = server();
+        let canon_root = root.canonicalize().unwrap();
+        server.allowed_roots.push(canon_root.clone());
+        let session_id = session_in(&mut server, &canon_root).await;
+
+        let out = call(
+            &mut server,
+            "fs/write_text_file",
+            json!({ "sessionId": session_id, "path": "dangling.txt", "content": "pwn" }),
+        )
+        .await;
+        assert!(out[0].get("error").is_some(), "{out:?}");
+        assert!(!outside_file.exists());
+    }
+
+    #[tokio::test]
+    async fn broken_config_fails_closed_for_acp_operations() {
+        let _env_lock = ACP_ENV_LOCK.lock().await;
+        let _env_guard = EnvReset::clear(&["FREEDAS_CONFIG"]);
+        let dir = TestDir::new("freedas-acp-badcfg");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".freedas")).unwrap();
+        std::fs::write(root.join("freedas.json"), "{ invalid json").unwrap();
+        std::fs::write(root.join("note.txt"), "hi").unwrap();
+
+        let mut server = server();
+        let canon_root = root.canonicalize().unwrap();
+        server.allowed_roots.push(canon_root.clone());
+        let session_id = session_in(&mut server, &canon_root).await;
+
+        let read_out = call(
+            &mut server,
+            "fs/read_text_file",
+            json!({ "sessionId": session_id, "path": "note.txt" }),
+        )
+        .await;
+        assert!(
+            read_out[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("config error"),
+            "{read_out:?}"
+        );
+
+        let term_out = call(
+            &mut server,
+            "terminal/create",
+            json!({ "sessionId": session_id, "command": "true" }),
+        )
+        .await;
+        assert!(
+            term_out[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("config error"),
+            "{term_out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_create_sandbox_blocks_protected_write_and_filters_env() {
+        let _env_lock = ACP_ENV_LOCK.lock().await;
+        let _env_guard = EnvReset::clear(&["FREEDAS_CONFIG"]);
+        let dir = TestDir::new("freedas-acp-sbox-write");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".freedas")).unwrap();
+
+        let mut server = server();
+        let canon_root = root.canonicalize().unwrap();
+        server.allowed_roots.push(canon_root.clone());
+        let session_id = session_in(&mut server, &canon_root).await;
+
+        // Even with session rules allowing bash and edit, OS sandbox protects `.freedas`
+        // inside the workspace and `prepare_terminal_exec` filters dangerous env keys.
+        {
+            let mut rules = server.sessions[&session_id].rules.lock().unwrap();
+            rules.push(PermissionRule::new("bash", "*", "allow"));
+            rules.push(PermissionRule::new("edit", "*", "allow"));
+        }
+        let escaped = canon_root.join(".freedas/escaped.txt");
+        let created = call(
+            &mut server,
+            "terminal/create",
+            json!({
+                "sessionId": session_id,
+                "command": format!("echo pwn > '{}'", escaped.display()),
+            }),
+        )
+        .await;
+        let terminal_id = created[0]["result"]["terminalId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        call(
+            &mut server,
+            "terminal/wait_for_exit",
+            json!({ "sessionId": session_id, "terminalId": terminal_id }),
+        )
+        .await;
+        let _ = wait_for_response(&mut server, 1).await;
+        assert!(!escaped.exists(), "sandbox must block writes into .freedas");
+
+        let mut ctx = server
+            .permission_ctx(&session_id, &server.sessions[&session_id], "bash", "true")
+            .unwrap();
+        ctx.sandbox = freedas_tools::sandbox_enabled(&ctx.config);
+        ctx.config.extra.insert(
+            "environment".into(),
+            json!({ "LD_PRELOAD": "/tmp/evil.so", "ACP_SAFE_VAR": "ok" }),
+        );
+        let exec =
+            freedas_tools::prepare_terminal_exec(&ctx, &canon_root, None, "true", 10_000).unwrap();
+        assert!(!exec.env.iter().any(|(k, _)| k == "LD_PRELOAD"));
+        assert!(
+            exec.env
+                .iter()
+                .any(|(k, v)| k == "ACP_SAFE_VAR" && v == "ok")
         );
     }
 }
