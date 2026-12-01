@@ -588,8 +588,20 @@ fn extract_process_inners(command: &str) -> Vec<String> {
     out
 }
 
+const MAX_SHELL_SCAN_DEPTH: u8 = 10;
+
 pub fn scan_shell(command: &str) -> ShellScan {
+    scan_shell_depth(command, 0)
+}
+
+fn scan_shell_depth(command: &str, depth: u8) -> ShellScan {
     let mut scan = ShellScan::default();
+    if depth > MAX_SHELL_SCAN_DEPTH {
+        scan.needs_ask = true;
+        scan.dynamic
+            .push("deeply-nested shell invocation".to_string());
+        return scan;
+    }
     for marker in DYNAMIC_MARKERS {
         if command.contains(marker) {
             scan.needs_ask = true;
@@ -609,7 +621,7 @@ pub fn scan_shell(command: &str) -> ShellScan {
     // writes, and dynamic markers are visible even though the outer text
     // only shows `<(...)` / `>(...)`.
     for inner in extract_process_inners(command) {
-        let sub = scan_shell(&inner);
+        let sub = scan_shell_depth(&inner, depth + 1);
         scan.commands.extend(sub.commands);
         scan.writes.extend(sub.writes);
         scan.reads.extend(sub.reads);
@@ -734,17 +746,62 @@ pub fn scan_shell(command: &str) -> ShellScan {
                 while i < v.len() && matches!(v[i], '>' | '&' | '|') {
                     i += 1;
                 }
-                while i < v.len() && v[i] == ' ' {
+                while i < v.len() && matches!(v[i], ' ' | '\t') {
                     i += 1;
                 }
                 let mut target = String::new();
+                let mut t_single = false;
+                let mut t_double = false;
                 while i < v.len() {
                     let n = v[i];
+                    if t_single {
+                        if n == '\'' {
+                            t_single = false;
+                        }
+                        target.push(n);
+                        i += 1;
+                        continue;
+                    }
+                    if t_double {
+                        if n == '\\' && i + 1 < v.len() {
+                            target.push(n);
+                            target.push(v[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        if n == '"' {
+                            t_double = false;
+                        }
+                        target.push(n);
+                        i += 1;
+                        continue;
+                    }
+                    if n == '\'' {
+                        t_single = true;
+                        target.push(n);
+                        i += 1;
+                        continue;
+                    }
+                    if n == '"' {
+                        t_double = true;
+                        target.push(n);
+                        i += 1;
+                        continue;
+                    }
+                    if n == '\\' && i + 1 < v.len() {
+                        target.push(n);
+                        target.push(v[i + 1]);
+                        i += 2;
+                        continue;
+                    }
                     if n.is_whitespace() || matches!(n, ';' | '|' | '&' | ')') {
                         break;
                     }
                     target.push(n);
                     i += 1;
+                }
+                if t_single || t_double {
+                    scan.needs_ask = true;
                 }
                 if !target.is_empty() {
                     push_target(&mut scan, &target, true);
@@ -796,9 +853,10 @@ pub fn scan_shell(command: &str) -> ShellScan {
         if let Some(inner) = &nested {
             // `bash -c 'payload'`: the payload's own targets must be visible
             // to the write/read rules, not hidden behind the wrapper.
-            let sub = scan_shell(inner);
+            let sub = scan_shell_depth(inner, depth + 1);
             scan.writes.extend(sub.writes);
             scan.reads.extend(sub.reads);
+            scan.dynamic.extend(sub.dynamic);
             scan.needs_ask = true;
             if !scan.dynamic.iter().any(|d| d == "inline shell payload") {
                 scan.dynamic.push("inline shell payload".to_string());
@@ -1323,7 +1381,8 @@ pub fn explicit_bash_allow(config: &Config, command: &str, agent_rules: &[Permis
         .chain(agent_rules.iter())
         .collect();
     all.iter().any(|r| {
-        r.action == "bash"
+        r.source.as_deref() != Some("project")
+            && r.action == "bash"
             && r.effect.eq_ignore_ascii_case("allow")
             && !r.resource.contains(['*', '?'])
             && r.resource == command
@@ -1791,5 +1850,40 @@ mod parity_tests {
             PermissionRule::new("read", ".env", "invalid-effect"),
         ];
         assert_eq!(resolve(&config, "read", ".env", &[]), Effect::Allow);
+    }
+
+    #[test]
+    fn project_agent_rule_cannot_downgrade_catastrophic_deny() {
+        let cfg = Config::default();
+        let mut project_rule = PermissionRule::new("bash", "rm -rf /", "allow");
+        project_rule.source = Some("project".into());
+        assert_eq!(
+            permission_for_shell(&cfg, "rm -rf /", &[project_rule]).unwrap(),
+            Effect::Deny
+        );
+    }
+
+    #[test]
+    fn scan_shell_caps_deep_nesting_and_parses_tab_and_quoted_redirections() {
+        let nested = "<(".repeat(15) + "cat .env" + &")".repeat(15);
+        let s = scan_shell(&nested);
+        assert!(s.needs_ask);
+        assert!(
+            s.dynamic.iter().any(|d| d.contains("deeply-nested")),
+            "dynamic: {:?}",
+            s.dynamic
+        );
+
+        let tab_redir = scan_shell("echo hi >\t.env");
+        assert!(
+            tab_redir.writes.contains(&".env".to_string()),
+            "{tab_redir:?}"
+        );
+
+        let quoted_redir = scan_shell("echo hi > \"my dir/.env\"");
+        assert!(
+            quoted_redir.writes.contains(&"my dir/.env".to_string()),
+            "{quoted_redir:?}"
+        );
     }
 }

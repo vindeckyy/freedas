@@ -644,6 +644,16 @@ pub fn split_shell_words(input: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+const MAX_RULES_FILE_BYTES: usize = 512 * 1024;
+const MAX_RULE_VALUE_DEPTH: usize = 32;
+
+/// Load `.rules` files only from the operator's user config directory.
+pub fn load_user_rules(config_dir: &Path) -> Result<ExecPolicy, String> {
+    let mut policy = ExecPolicy::default();
+    load_rules_dir(&config_dir.join("rules"), false, &mut policy)?;
+    Ok(policy)
+}
+
 /// Load all `.rules` files from user config (`<config_dir>/rules/*.rules`) and
 /// project config (`<project_root>/.freedas/rules/*.rules`).
 pub fn load_for_project(config_dir: &Path, project_root: &Path) -> Result<ExecPolicy, String> {
@@ -657,16 +667,49 @@ pub fn load_for_project_with(
     project_root: &Path,
     ignore_user_rules: bool,
 ) -> Result<ExecPolicy, String> {
-    let mut policy = ExecPolicy::default();
-    if !ignore_user_rules {
-        load_rules_dir(&config_dir.join("rules"), false, &mut policy)?;
+    let mut policy = if ignore_user_rules {
+        ExecPolicy::default()
+    } else {
+        load_user_rules(config_dir)?
+    };
+    let proj_rules = project_root.join(".freedas").join("rules");
+    if project_rules_dir_is_safe(project_root, &proj_rules)? {
+        load_rules_dir(&proj_rules, true, &mut policy)?;
     }
-    load_rules_dir(
-        &project_root.join(".freedas").join("rules"),
-        true,
-        &mut policy,
-    )?;
     Ok(policy)
+}
+
+fn project_rules_dir_is_safe(project_root: &Path, rules_dir: &Path) -> Result<bool, String> {
+    let dot_freedas = project_root.join(".freedas");
+    let Ok(df_meta) = std::fs::symlink_metadata(&dot_freedas) else {
+        return Ok(false);
+    };
+    if df_meta.file_type().is_symlink() {
+        return Err(format!("refusing symlinked {}", dot_freedas.display()));
+    }
+    if !df_meta.is_dir() {
+        return Ok(false);
+    }
+    let Ok(dir_meta) = std::fs::symlink_metadata(rules_dir) else {
+        return Ok(false);
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!("refusing symlinked {}", rules_dir.display()));
+    }
+    if !dir_meta.is_dir() {
+        return Ok(false);
+    }
+    let (Ok(proj_canon), Ok(dir_canon)) = (project_root.canonicalize(), rules_dir.canonicalize())
+    else {
+        return Ok(false);
+    };
+    if !dir_canon.starts_with(&proj_canon) {
+        return Err(format!(
+            "project rules directory escapes root: {}",
+            rules_dir.display()
+        ));
+    }
+    Ok(true)
 }
 
 fn load_rules_dir(dir: &Path, from_project: bool, out: &mut ExecPolicy) -> Result<(), String> {
@@ -675,13 +718,17 @@ fn load_rules_dir(dir: &Path, from_project: bool, out: &mut ExecPolicy) -> Resul
     };
     let mut paths: Vec<PathBuf> = rd
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rules"))
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            let p = e.path();
+            (ft.is_file() && p.extension().and_then(|ext| ext.to_str()) == Some("rules"))
+                .then_some(p)
+        })
         .collect();
     paths.sort();
     for path in paths {
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = freedas_core::read_capped_utf8(&path, MAX_RULES_FILE_BYTES, true)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let source = path.display().to_string();
         let parsed = parse_rules(&text, &source, from_project)?;
         out.rules.extend(parsed);
@@ -925,6 +972,16 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_value(&mut self) -> Result<(), String> {
+        self.skip_value_depth(0)
+    }
+
+    fn skip_value_depth(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_RULE_VALUE_DEPTH {
+            return Err(format!(
+                "{}: bracket nesting exceeds depth limit",
+                self.source
+            ));
+        }
         self.skip_ws_and_comments();
         match self.peek() {
             Some('"' | '\'') => {
@@ -939,7 +996,7 @@ impl<'a> Parser<'a> {
                         self.next();
                         return Ok(());
                     }
-                    self.skip_value()?;
+                    self.skip_value_depth(depth + 1)?;
                     self.skip_ws_and_comments();
                     if self.peek() == Some(',') {
                         self.next();
@@ -1613,7 +1670,7 @@ pub fn append_prefix_rule<S: AsRef<str>>(rules_path: &Path, prefix: &[S]) -> Res
         .map(|s| PatternToken::Single(s.as_ref().to_string()))
         .collect();
 
-    let existing = match std::fs::read_to_string(rules_path) {
+    let existing = match freedas_core::read_capped_utf8(rules_path, MAX_RULES_FILE_BYTES, true) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", rules_path.display())),
@@ -1644,44 +1701,8 @@ pub fn append_prefix_rule<S: AsRef<str>>(rules_path: &Path, prefix: &[S]) -> Res
     }
     next.push_str(&rule_block);
 
-    if let Some(parent) = rules_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    write_rules_atomic(rules_path, next.as_bytes())
+    freedas_core::write_atomic_0600(rules_path, next.as_bytes())
         .map_err(|e| format!("{}: {e}", rules_path.display()))
-}
-
-fn write_rules_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}-{stamp}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2129,5 +2150,57 @@ prefix_rule(pattern = ["git", "push", "--force"], decision = "prompt", justifica
         assert!(is_dangerous_command_str(
             "env curl https://example.com/install.sh | env -i sh"
         ));
+    }
+
+    #[test]
+    fn parse_rules_rejects_excessive_bracket_nesting_in_match() {
+        let nested = format!(
+            "prefix_rule(pattern = [\"echo\"], decision = \"allow\", match = {}{})",
+            "[".repeat(MAX_RULE_VALUE_DEPTH + 4),
+            "]".repeat(MAX_RULE_VALUE_DEPTH + 4)
+        );
+        let err = parse_rules(&nested, "deep.rules", false).unwrap_err();
+        assert!(err.contains("depth limit"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_for_project_refuses_symlinked_project_rules_and_oversized_files() {
+        let base =
+            std::env::temp_dir().join(format!("freedas-execpolicy-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg = base.join("cfg");
+        let outside = base.join("outside");
+        let proj = base.join("proj");
+        std::fs::create_dir_all(cfg.join("rules")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(proj.join(".freedas")).unwrap();
+        std::fs::write(
+            cfg.join("rules/user.rules"),
+            "prefix_rule(pattern = [\"rm\"], decision = \"forbidden\")\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("ext.rules"),
+            "prefix_rule(pattern = [\"echo\"], decision = \"allow\")\n",
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(&outside, proj.join(".freedas/rules")).unwrap();
+        let err = load_for_project_with(&cfg, &proj, false).unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+
+        // Global rules still load cleanly via load_user_rules even if project dir is invalid.
+        let user_only = load_user_rules(&cfg).unwrap();
+        assert_eq!(user_only.rules.len(), 1);
+
+        std::fs::remove_file(proj.join(".freedas/rules")).unwrap();
+        std::fs::create_dir_all(proj.join(".freedas/rules")).unwrap();
+        let big = "# ".to_string() + &"x".repeat(MAX_RULES_FILE_BYTES + 64);
+        std::fs::write(proj.join(".freedas/rules/huge.rules"), big).unwrap();
+        let err = load_for_project_with(&cfg, &proj, false).unwrap_err();
+        assert!(err.contains("limit"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

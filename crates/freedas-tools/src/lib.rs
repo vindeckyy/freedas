@@ -1006,12 +1006,24 @@ fn apply_execpolicy(
     bash_asks: &mut [bool],
 ) {
     let cfg_dir = freedas_core::paths::Paths::resolve(ctx.project_root.clone()).config_dir;
-    if let Ok(ep) = freedas_permission::execpolicy::load_for_project_with(
+    let ep = match freedas_permission::execpolicy::load_for_project_with(
         &cfg_dir,
         &ctx.project_root,
         ctx.config.ignore_rules,
-    ) && !ep.rules.is_empty()
-    {
+    ) {
+        Ok(ep) => ep,
+        Err(err) => {
+            eprintln!("freedas: execpolicy load warning: {err}");
+            if ctx.config.ignore_rules {
+                return;
+            }
+            match freedas_permission::execpolicy::load_user_rules(&cfg_dir) {
+                Ok(ep) => ep,
+                Err(_) => return,
+            }
+        }
+    };
+    if !ep.rules.is_empty() {
         for (idx, sub) in commands.iter().enumerate() {
             if let Some(hit) = ep.check_command(sub, ctx.config.trust_project_code) {
                 match hit.decision.to_effect() {
