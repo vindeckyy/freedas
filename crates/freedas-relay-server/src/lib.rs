@@ -25,7 +25,7 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
@@ -35,11 +35,13 @@ const PRESENCE_TTL: Duration = Duration::from_secs(60);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded per-session replay so a reconnecting dashboard can resume.
 const MAX_HISTORY_PER_SESSION: usize = 1000;
-/// Bounds for client-supplied session ids; anything else is ignored.
+/// Bounds for client-supplied session/machine ids; anything else is ignored.
 const MAX_SESSIONS_PER_MACHINE: usize = 512;
 const MAX_SESSION_ID_LEN: usize = 128;
 /// Sessions tracked in the replay-dedup ring.
 const MAX_SESSIONS_TRACKED: usize = 4096;
+/// Max outstanding one-time SSE tickets buffered at once.
+const MAX_TICKETS: usize = 1024;
 /// One-time SSE tickets live this long before being refused.
 const TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long `forward` waits for a slow machine before reporting 504.
@@ -67,8 +69,44 @@ struct UsageSummary {
     cost_usd: f64,
 }
 
+#[derive(Default)]
+struct BoundedMap<V> {
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V> BoundedMap<V> {
+    fn get_or_insert_with(&mut self, key: &str, max: usize, init: impl FnOnce() -> V) -> &mut V {
+        if !self.map.contains_key(key) {
+            while self.map.len() >= max {
+                let Some(evict) = self.order.pop_front() else {
+                    break;
+                };
+                self.map.remove(&evict);
+            }
+            self.order.push_back(key.to_owned());
+            self.map.insert(key.to_owned(), init());
+        }
+        self.map.get_mut(key).expect("key inserted above")
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.map.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    fn keys_cloned(&self) -> Vec<String> {
+        self.map.keys().cloned().collect()
+    }
+}
+
 /// Per-session replay ring: session id -> (seq, frame), oldest first.
-type SessionHistory = HashMap<String, VecDeque<(u64, RelayFrame)>>;
+type SessionHistory = BoundedMap<VecDeque<(u64, RelayFrame)>>;
 
 #[derive(Clone)]
 struct RelayState {
@@ -83,10 +121,11 @@ struct RelayState {
     /// and expired after `TICKET_TTL`, so the bearer stays out of URLs.
     tickets: Arc<Mutex<HashMap<String, Instant>>>,
     /// Recent event hashes per session for exact-replay drops.
-    seen: Arc<Mutex<HashMap<String, VecDeque<u64>>>>,
+    seen: Arc<Mutex<BoundedMap<VecDeque<u64>>>>,
     events: broadcast::Sender<RelayFrame>,
     machines: Arc<Mutex<HashMap<String, Machine>>>,
     next_conn: Arc<AtomicU64>,
+    auth_fails: Arc<AtomicU32>,
     /// Per-session ring buffer (cap `MAX_HISTORY_PER_SESSION`) for `since_seq`
     /// and `Last-Event-ID` resume on `GET /events`.
     history: Arc<Mutex<SessionHistory>>,
@@ -94,16 +133,61 @@ struct RelayState {
     /// History entries are stored under `next_seq`, never the client `seq`,
     /// so replay never drops or reorders on client seq games. The counter
     /// survives unshare purges so a re-shared session keeps increasing.
-    seqs: Arc<Mutex<HashMap<String, u64>>>,
+    seqs: Arc<Mutex<BoundedMap<u64>>>,
 }
 
 impl RelayState {
+    fn new(token: String) -> Self {
+        let (events, _) = broadcast::channel(1000);
+        Self {
+            token,
+            machine_tokens: Arc::new(env_id_map("RELAY_MACHINE_TOKENS")),
+            machine_scopes: Arc::new(env_id_map("RELAY_MACHINE_SCOPES")),
+            tickets: Arc::new(Mutex::new(HashMap::new())),
+            seen: Arc::new(Mutex::new(BoundedMap::default())),
+            events,
+            machines: Arc::new(Mutex::new(HashMap::new())),
+            next_conn: Arc::new(AtomicU64::new(0)),
+            auth_fails: Arc::new(AtomicU32::new(0)),
+            history: Arc::new(Mutex::new(BoundedMap::default())),
+            seqs: Arc::new(Mutex::new(BoundedMap::default())),
+        }
+    }
+
+    #[cfg(test)]
+    fn test_with_capacity(token: &str, broadcast_cap: usize) -> Self {
+        let (events, _) = broadcast::channel(broadcast_cap);
+        Self {
+            token: token.to_owned(),
+            machine_tokens: Arc::new(HashMap::new()),
+            machine_scopes: Arc::new(HashMap::new()),
+            tickets: Arc::new(Mutex::new(HashMap::new())),
+            seen: Arc::new(Mutex::new(BoundedMap::default())),
+            events,
+            machines: Arc::new(Mutex::new(HashMap::new())),
+            next_conn: Arc::new(AtomicU64::new(0)),
+            auth_fails: Arc::new(AtomicU32::new(0)),
+            history: Arc::new(Mutex::new(BoundedMap::default())),
+            seqs: Arc::new(Mutex::new(BoundedMap::default())),
+        }
+    }
+
     /// Mint a one-time ticket for `GET /events?ticket=`; the SSE handshake
     /// consumes it so tickets cannot be replayed.
     fn mint_ticket(&self) -> String {
         let ticket = ulid::Ulid::new().to_string();
         let mut tickets = self.tickets.lock().expect("tickets lock poisoned");
         tickets.retain(|_, at| at.elapsed() < TICKET_TTL);
+        while tickets.len() >= MAX_TICKETS {
+            let Some(oldest) = tickets
+                .iter()
+                .min_by_key(|(_, at)| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            tickets.remove(&oldest);
+        }
         tickets.insert(ticket.clone(), Instant::now());
         ticket
     }
@@ -128,7 +212,7 @@ fn fingerprint(event: &serde_json::Value) -> u64 {
     hasher.finish()
 }
 
-fn valid_session_id(id: &str) -> bool {
+fn valid_ident(id: &str) -> bool {
     if id.is_empty() || id.len() > MAX_SESSION_ID_LEN {
         return false;
     }
@@ -220,24 +304,27 @@ impl RelayState {
             .map(|(id, _)| id.clone())
     }
 
-    fn record_event(&self, machine_id: &str, session_id: &str) {
-        if !valid_session_id(session_id) {
-            return;
+    fn record_event(&self, machine_id: &str, session_id: &str) -> bool {
+        if !valid_ident(session_id) {
+            return false;
         }
         if let Some(owner) = self.session_owner(session_id, machine_id) {
             eprintln!("relay: {machine_id} tried to squat session owned by {owner}");
-            return;
+            return false;
         }
-        if let Some(machine) = self.machines().get_mut(machine_id) {
-            machine.last_seen = Instant::now();
-            // Cap per-machine entries so one client cannot grow memory unbounded.
-            if !machine.sessions.contains(session_id)
-                && machine.sessions.len() + machine.shared.len() >= MAX_SESSIONS_PER_MACHINE
-            {
-                return;
-            }
-            machine.sessions.insert(session_id.to_owned());
+        let mut machines = self.machines();
+        let Some(machine) = machines.get_mut(machine_id) else {
+            return false;
+        };
+        machine.last_seen = Instant::now();
+        // Cap per-machine entries so one client cannot grow memory unbounded.
+        if !machine.sessions.contains(session_id)
+            && machine.sessions.len() + machine.shared.len() >= MAX_SESSIONS_PER_MACHINE
+        {
+            return false;
         }
+        machine.sessions.insert(session_id.to_owned());
+        true
     }
 
     /// Keep the latest usage totals when an event says so.
@@ -245,13 +332,16 @@ impl RelayState {
         if event.get("type").and_then(|kind| kind.as_str()) != Some("usage") {
             return;
         }
-        if !valid_session_id(session_id) {
+        if !valid_ident(session_id) {
             return;
         }
         let mut machines = self.machines();
         let Some(machine) = machines.get_mut(machine_id) else {
             return;
         };
+        if !machine.sessions.contains(session_id) && !machine.shared.contains(session_id) {
+            return;
+        }
         machine.last_seen = Instant::now();
         if !machine.usage.contains_key(session_id)
             && machine.usage.len() >= MAX_SESSIONS_PER_MACHINE
@@ -290,15 +380,7 @@ impl RelayState {
     /// Next server `seq` for a session; the server is the seq authority.
     fn next_seq(&self, session_id: &str) -> u64 {
         let mut seqs = self.seqs.lock().expect("seq lock poisoned");
-        if !seqs.contains_key(session_id) && seqs.len() >= MAX_SESSIONS_TRACKED {
-            // A client can name any session id: the table of counters must
-            // not grow without bound.
-            let Some(oldest) = seqs.keys().next().cloned() else {
-                return 0;
-            };
-            seqs.remove(&oldest);
-        }
-        let entry = seqs.entry(session_id.to_owned()).or_insert(0);
+        let entry = seqs.get_or_insert_with(session_id, MAX_SESSIONS_TRACKED, || 0);
         *entry = entry.saturating_add(1).max(1);
         *entry
     }
@@ -314,7 +396,7 @@ impl RelayState {
         else {
             return None;
         };
-        if !valid_session_id(session_id) {
+        if !valid_ident(session_id) {
             return None;
         }
         let seq = self.next_seq(session_id);
@@ -325,14 +407,7 @@ impl RelayState {
             event: event.clone(),
         };
         let mut history = self.history.lock().expect("history lock poisoned");
-        if !history.contains_key(session_id) && history.len() >= MAX_SESSIONS_TRACKED {
-            // The same bound as the seen-fingerprint table: a client that
-            // invents session ids must not be able to grow the server.
-            if let Some(oldest) = history.keys().next().cloned() {
-                history.remove(&oldest);
-            }
-        }
-        let entry = history.entry(session_id.clone()).or_default();
+        let entry = history.get_or_insert_with(session_id, MAX_SESSIONS_TRACKED, VecDeque::new);
         entry.push_back((seq, stored));
         while entry.len() > MAX_HISTORY_PER_SESSION {
             entry.pop_front();
@@ -353,17 +428,10 @@ impl RelayState {
 
     fn record_seen(&self, session_id: &str, hash: &u64) {
         let mut seen = self.seen.lock().expect("seen lock poisoned");
-        let ring = seen.entry(session_id.to_owned()).or_default();
+        let ring = seen.get_or_insert_with(session_id, MAX_SESSIONS_TRACKED, VecDeque::new);
         ring.push_back(*hash);
         while ring.len() > 64 {
             ring.pop_front();
-        }
-        while seen.len() > MAX_SESSIONS_TRACKED {
-            if let Some(key) = seen.keys().next().cloned() {
-                seen.remove(&key);
-            } else {
-                break;
-            }
         }
     }
 
@@ -384,7 +452,7 @@ impl RelayState {
     }
 
     fn set_shared(&self, machine_id: &str, session_id: &str, shared: bool) {
-        if !valid_session_id(session_id) {
+        if !valid_ident(session_id) {
             return;
         }
         if shared && self.session_owner(session_id, machine_id).is_some() {
@@ -471,20 +539,7 @@ pub fn app(token: String) -> Router {
     if token.is_empty() {
         eprintln!("relay: no token configured; refusing all authentication");
     }
-    let (events, _) = broadcast::channel(1000);
-    let state = RelayState {
-        token,
-        machine_tokens: Arc::new(env_id_map("RELAY_MACHINE_TOKENS")),
-        machine_scopes: Arc::new(env_id_map("RELAY_MACHINE_SCOPES")),
-        tickets: Arc::new(Mutex::new(HashMap::new())),
-        seen: Arc::new(Mutex::new(HashMap::new())),
-        events,
-        machines: Arc::new(Mutex::new(HashMap::new())),
-        next_conn: Arc::new(AtomicU64::new(0)),
-        history: Arc::new(Mutex::new(HashMap::new())),
-        seqs: Arc::new(Mutex::new(HashMap::new())),
-    };
-    build(state)
+    build(RelayState::new(token))
 }
 
 fn build(state: RelayState) -> Router {
@@ -563,9 +618,10 @@ async fn require_token(State(state): State<RelayState>, request: Request, next: 
             .as_deref()
             .is_some_and(|presented| token_matches(&state.token, presented));
     if allowed {
+        state.auth_fails.store(0, Ordering::Relaxed);
         next.run(request).await
     } else {
-        auth_failure_backoff().await;
+        auth_failure_backoff(&state.auth_fails).await;
         (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "unauthorized" })),
@@ -574,12 +630,10 @@ async fn require_token(State(state): State<RelayState>, request: Request, next: 
     }
 }
 
-static AUTH_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
 /// Bounded brute-force defense on hello/bearer guesses: exponential delay
 /// (100ms → 3.2s cap) plus a log line that never echoes the credential.
-async fn auth_failure_backoff() {
-    let n = AUTH_FAILS.fetch_add(1, Ordering::Relaxed).min(5);
+async fn auth_failure_backoff(fails: &AtomicU32) {
+    let n = fails.fetch_add(1, Ordering::Relaxed).min(5);
     eprintln!("relay: auth failure #{}", n + 1);
     tokio::time::sleep(std::time::Duration::from_millis(100u64 << n)).await;
 }
@@ -655,6 +709,21 @@ async fn events_ticket(State(state): State<RelayState>) -> Json<serde_json::Valu
     Json(serde_json::json!({ "ticket": state.mint_ticket() }))
 }
 
+fn frame_to_sse(session_id: String, seq: u64, frame: &RelayFrame) -> Result<SseEvent, Infallible> {
+    let data = match frame {
+        RelayFrame::Event { event, .. } => serde_json::json!({
+            "sessionID": session_id,
+            "seq": seq,
+            "event": event,
+        })
+        .to_string(),
+        other => other.to_json(),
+    };
+    Ok(SseEvent::default()
+        .id(format!("{session_id}:{seq}"))
+        .data(data))
+}
+
 /// `GET /events`: server-sent stream of every session event machines report.
 /// Supports resume: `?since_seq=N` (optionally `&session_id=`) and the
 /// `Last-Event-ID` header (emitted as `<session_id>:<seq>`) replay buffered
@@ -691,9 +760,7 @@ async fn events(
                 .history
                 .lock()
                 .expect("history lock poisoned")
-                .keys()
-                .cloned()
-                .collect(),
+                .keys_cloned(),
         };
         let mut out = Vec::new();
         for session_id in &sessions {
@@ -709,28 +776,14 @@ async fn events(
         out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         out
     };
-    let mut last: HashMap<String, u64> = HashMap::new();
+    let mut last: BoundedMap<u64> = BoundedMap::default();
     for (session_id, seq, _) in &replay {
-        last.entry(session_id.clone())
-            .and_modify(|entry| *entry = (*entry).max(*seq))
-            .or_insert(*seq);
+        let entry = last.get_or_insert_with(session_id, MAX_SESSIONS_TRACKED, || since_seq);
+        *entry = (*entry).max(*seq);
     }
     let queue: std::collections::VecDeque<Result<SseEvent, Infallible>> = replay
         .into_iter()
-        .map(|(session_id, seq, frame)| {
-            let data = match &frame {
-                RelayFrame::Event { event, .. } => serde_json::json!({
-                    "sessionID": session_id,
-                    "seq": seq,
-                    "event": event,
-                })
-                .to_string(),
-                other => other.to_json(),
-            };
-            Ok(SseEvent::default()
-                .id(format!("{session_id}:{seq}"))
-                .data(data))
-        })
+        .map(|(session_id, seq, frame)| frame_to_sse(session_id, seq, &frame))
         .collect();
     let stream = futures::stream::unfold(
         (rx, queue, last, since_seq, session_filter, state.clone()),
@@ -740,35 +793,33 @@ async fn events(
                     return Some((item, (rx, queue, last, since_seq, filter, state)));
                 }
                 match rx.recv().await {
-                    Ok(RelayFrame::Event {
-                        session_id,
-                        seq,
-                        event,
-                    }) => {
-                        // Drop events for sessions nobody exposes anymore, even
-                        // if a stale broadcast is still in flight.
-                        if !state.exposes(&session_id) {
-                            continue;
-                        }
-                        if seq <= last.get(&session_id).copied().unwrap_or(since_seq) {
-                            continue;
-                        }
-                        last.insert(session_id.clone(), seq);
+                    Ok(
+                        ref frame @ RelayFrame::Event {
+                            ref session_id,
+                            seq,
+                            ..
+                        },
+                    ) => {
                         if let Some(filter) = &filter
-                            && &session_id != filter
+                            && session_id != filter
                         {
                             continue;
                         }
-                        let data = serde_json::json!({
-                            "sessionID": session_id,
-                            "seq": seq,
-                            "event": event,
-                        })
-                        .to_string();
-                        let item = Ok(SseEvent::default()
-                            .id(format!("{session_id}:{seq}"))
-                            .data(data));
-                        return Some((item, (rx, queue, last, since_seq, filter, state)));
+                        // Drop events for sessions nobody exposes anymore, even
+                        // if a stale broadcast is still in flight.
+                        if !state.exposes(session_id) {
+                            continue;
+                        }
+                        if seq <= last.get(session_id).copied().unwrap_or(since_seq) {
+                            continue;
+                        }
+                        let entry =
+                            last.get_or_insert_with(session_id, MAX_SESSIONS_TRACKED, || since_seq);
+                        *entry = (*entry).max(seq);
+                        return Some((
+                            frame_to_sse(session_id.clone(), seq, frame),
+                            (rx, queue, last, since_seq, filter, state),
+                        ));
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -776,16 +827,15 @@ async fn events(
                         let pending: Vec<(String, u64)> = {
                             let history = state.history.lock().expect("history lock poisoned");
                             history
-                                .keys()
+                                .keys_cloned()
+                                .into_iter()
                                 .filter(|session_id| {
-                                    filter.as_ref().is_none_or(|f| *session_id == f)
+                                    filter.as_ref().is_none_or(|f| session_id == f)
                                         && state.exposes(session_id)
                                 })
                                 .map(|session_id| {
-                                    (
-                                        session_id.clone(),
-                                        last.get(session_id).copied().unwrap_or(since_seq),
-                                    )
+                                    let prev = last.get(&session_id).copied().unwrap_or(since_seq);
+                                    (session_id, prev)
                                 })
                                 .collect()
                         };
@@ -797,21 +847,12 @@ async fn events(
                         }
                         missed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
                         for (session_id, seq, frame) in missed {
-                            last.entry(session_id.clone())
-                                .and_modify(|entry| *entry = (*entry).max(seq))
-                                .or_insert(seq);
-                            let data = match &frame {
-                                RelayFrame::Event { event, .. } => serde_json::json!({
-                                    "sessionID": session_id,
-                                    "seq": seq,
-                                    "event": event,
-                                })
-                                .to_string(),
-                                other => other.to_json(),
-                            };
-                            queue.push_back(Ok(SseEvent::default()
-                                .id(format!("{session_id}:{seq}"))
-                                .data(data)));
+                            let entry =
+                                last.get_or_insert_with(&session_id, MAX_SESSIONS_TRACKED, || {
+                                    since_seq
+                                });
+                            *entry = (*entry).max(seq);
+                            queue.push_back(frame_to_sse(session_id, seq, &frame));
                         }
                         continue;
                     }
@@ -1001,7 +1042,7 @@ async fn handle(mut socket: WebSocket, state: RelayState) {
         _ => None,
     };
     let Some((machine_id, scope)) = hello else {
-        auth_failure_backoff().await;
+        auth_failure_backoff(&state.auth_fails).await;
         let _ = socket
             .send(Message::Text(
                 RelayFrame::Error {
@@ -1014,6 +1055,7 @@ async fn handle(mut socket: WebSocket, state: RelayState) {
         let _ = socket.close().await;
         return;
     };
+    state.auth_fails.store(0, Ordering::Relaxed);
 
     let (outbound, mut outbound_rx) = mpsc::channel::<RelayFrame>(64);
     let Some(conn) = state.register(&machine_id, &scope, outbound) else {
@@ -1080,7 +1122,7 @@ fn hello_machine(state: &RelayState, text: &str) -> Option<(String, String)> {
     else {
         return None;
     };
-    if machine_id.is_empty() || (scope != "machine" && scope != "session") {
+    if !valid_ident(&machine_id) || (scope != "machine" && scope != "session") {
         return None;
     }
     // Per-machine credential when the operator configured one; the shared
@@ -1120,14 +1162,13 @@ async fn process(state: &RelayState, machine_id: &str, text: &str, socket: &mut 
         RelayFrame::Event {
             session_id, event, ..
         } => {
-            // Replay dedup first: an exact copy must not append history or
-            // rebroadcast as "new". Server seq is stamped on the live frame
-            // too so dashboards never see client-chosen ordering.
+            if !state.record_event(machine_id, &session_id) {
+                return;
+            }
             let hash = fingerprint(&event);
             if state.is_replay(&session_id, hash) {
                 return;
             }
-            state.record_event(machine_id, &session_id);
             state.record_usage(machine_id, &session_id, &event);
             let Some(seq) = state.push_history(&RelayFrame::Event {
                 session_id: session_id.clone(),
@@ -1146,7 +1187,7 @@ async fn process(state: &RelayState, machine_id: &str, text: &str, socket: &mut 
             // Bind the prompt to its session: only the machine exposing the
             // session may ask for it, so one machine cannot spoof another's
             // permission prompt.
-            if !valid_session_id(session_id) {
+            if !valid_ident(session_id) {
                 return;
             }
             let allowed = state.machines().get(machine_id).is_some_and(|machine| {
@@ -1226,19 +1267,7 @@ mod tests {
 
     #[tokio::test]
     async fn events_streams_relayed_frames() {
-        let (events, _) = broadcast::channel(8);
-        let state = RelayState {
-            token: "secret".to_owned(),
-            machine_tokens: Arc::new(HashMap::new()),
-            machine_scopes: Arc::new(HashMap::new()),
-            tickets: Arc::new(Mutex::new(HashMap::new())),
-            seen: Arc::new(Mutex::new(HashMap::new())),
-            events,
-            machines: Arc::new(Mutex::new(HashMap::new())),
-            next_conn: Arc::new(AtomicU64::new(0)),
-            history: Arc::new(Mutex::new(HashMap::new())),
-            seqs: Arc::new(Mutex::new(HashMap::new())),
-        };
+        let state = RelayState::test_with_capacity("secret", 8);
         let (outbound, _outbound_rx) = mpsc::channel(4);
         state
             .register("machine-a", "machine", outbound)
@@ -1303,19 +1332,7 @@ mod tests {
 
     #[tokio::test]
     async fn summary_reports_latest_usage() {
-        let (events, _) = broadcast::channel(8);
-        let state = RelayState {
-            token: "secret".to_owned(),
-            machine_tokens: Arc::new(HashMap::new()),
-            machine_scopes: Arc::new(HashMap::new()),
-            tickets: Arc::new(Mutex::new(HashMap::new())),
-            seen: Arc::new(Mutex::new(HashMap::new())),
-            events,
-            machines: Arc::new(Mutex::new(HashMap::new())),
-            next_conn: Arc::new(AtomicU64::new(0)),
-            history: Arc::new(Mutex::new(HashMap::new())),
-            seqs: Arc::new(Mutex::new(HashMap::new())),
-        };
+        let state = RelayState::test_with_capacity("secret", 8);
         let (outbound, _outbound_rx) = mpsc::channel(4);
         state
             .register("machine-a", "machine", outbound)
@@ -1612,19 +1629,7 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_requires_a_token() {
-        let (events, _) = broadcast::channel(8);
-        let state = RelayState {
-            token: "secret".to_owned(),
-            machine_tokens: Arc::new(HashMap::new()),
-            machine_scopes: Arc::new(HashMap::new()),
-            tickets: Arc::new(Mutex::new(HashMap::new())),
-            seen: Arc::new(Mutex::new(HashMap::new())),
-            events,
-            machines: Arc::new(Mutex::new(HashMap::new())),
-            next_conn: Arc::new(AtomicU64::new(0)),
-            history: Arc::new(Mutex::new(HashMap::new())),
-            seqs: Arc::new(Mutex::new(HashMap::new())),
-        };
+        let state = RelayState::test_with_capacity("secret", 8);
         let router = build(state);
         let denied = router
             .clone()
@@ -1663,19 +1668,7 @@ mod tests {
 
     #[test]
     fn stale_socket_cannot_evict_a_reconnected_machine() {
-        let (events, _) = broadcast::channel(8);
-        let state = RelayState {
-            token: "secret".to_owned(),
-            machine_tokens: Arc::new(HashMap::new()),
-            machine_scopes: Arc::new(HashMap::new()),
-            tickets: Arc::new(Mutex::new(HashMap::new())),
-            seen: Arc::new(Mutex::new(HashMap::new())),
-            events,
-            machines: Arc::new(Mutex::new(HashMap::new())),
-            next_conn: Arc::new(AtomicU64::new(0)),
-            history: Arc::new(Mutex::new(HashMap::new())),
-            seqs: Arc::new(Mutex::new(HashMap::new())),
-        };
+        let state = RelayState::test_with_capacity("secret", 8);
         let (first, first_rx) = mpsc::channel(4);
         let old = state
             .register("machine-a", "machine", first)
@@ -1745,19 +1738,7 @@ mod tests {
 
     #[tokio::test]
     async fn events_deduplicates_replayed_frames_and_streams_new_ones() {
-        let (events_tx, _) = broadcast::channel(16);
-        let state = RelayState {
-            token: "secret".to_owned(),
-            machine_tokens: Arc::new(HashMap::new()),
-            machine_scopes: Arc::new(HashMap::new()),
-            tickets: Arc::new(Mutex::new(HashMap::new())),
-            seen: Arc::new(Mutex::new(HashMap::new())),
-            events: events_tx,
-            machines: Arc::new(Mutex::new(HashMap::new())),
-            next_conn: Arc::new(AtomicU64::new(0)),
-            history: Arc::new(Mutex::new(HashMap::new())),
-            seqs: Arc::new(Mutex::new(HashMap::new())),
-        };
+        let state = RelayState::test_with_capacity("secret", 16);
         let (outbound, _outbound_rx) = mpsc::channel(4);
         state
             .register("machine-a", "machine", outbound)
@@ -1828,5 +1809,82 @@ mod tests {
             }
         }
         assert_eq!(texts, vec![(1, "one".to_owned()), (2, "two".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn peer_machine_cannot_spoof_events_or_usage_for_owned_session() {
+        let state = RelayState::test_with_capacity("secret", 16);
+        let (tx_a, _rx_a) = mpsc::channel(4);
+        state.register("machine-a", "machine", tx_a).unwrap();
+        assert!(state.record_event("machine-a", "ses_victim"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (mut attacker, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        attacker.send(hello("machine-b", "secret")).await.unwrap();
+        let spoof = RelayFrame::Event {
+            session_id: "ses_victim".to_owned(),
+            seq: 1,
+            event: serde_json::json!({
+                "type": "usage",
+                "inputTokens": 99999,
+                "outputTokens": 99999,
+                "costUsd": 99.0
+            }),
+        };
+        attacker
+            .send(WsMessage::Text(spoof.to_json().into()))
+            .await
+            .unwrap();
+        let own = RelayFrame::Event {
+            session_id: "ses_attacker".to_owned(),
+            seq: 1,
+            event: serde_json::json!({ "type": "session.status" }),
+        };
+        attacker
+            .send(WsMessage::Text(own.to_json().into()))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if state.exposes("ses_attacker") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.exposes("ses_attacker"));
+        assert!(state.history_since("ses_victim", 0).is_empty());
+        assert!(state.usage_for_session("ses_victim").is_none());
+    }
+
+    #[test]
+    fn mint_ticket_and_bounded_map_enforce_fifo_caps() {
+        let state = RelayState::test_with_capacity("secret", 8);
+        let first = state.mint_ticket();
+        let mut last = String::new();
+        for _ in 0..MAX_TICKETS {
+            last = state.mint_ticket();
+        }
+        assert_eq!(
+            state.tickets.lock().unwrap().len(),
+            MAX_TICKETS,
+            "ticket cap exceeded"
+        );
+        assert!(!state.take_ticket(&first), "oldest ticket should evict");
+        assert!(state.take_ticket(&last), "newest ticket should remain");
+
+        let mut map = BoundedMap::default();
+        map.get_or_insert_with("a", 2, || 1);
+        map.get_or_insert_with("b", 2, || 2);
+        map.get_or_insert_with("c", 2, || 3);
+        assert_eq!(map.get("a"), None);
+        assert_eq!(map.get("b"), Some(&2));
+        assert_eq!(map.get("c"), Some(&3));
     }
 }
