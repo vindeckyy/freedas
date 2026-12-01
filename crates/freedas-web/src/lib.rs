@@ -149,6 +149,8 @@ mod tests {
         assert!(INDEX_HTML.contains("--control-line"));
         assert!(INDEX_HTML.contains("overflow-x: auto"));
         assert!(INDEX_HTML.contains("/session/usage?limit=40"));
+        assert!(INDEX_HTML.contains("/stats/quota"));
+        assert!(!INDEX_HTML.contains("has no day-bucketed usage endpoint"));
         assert!(INDEX_HTML.contains("white-space: nowrap"));
         // Strict antislop check
         assert!(!INDEX_HTML.contains('\u{2014}'), "em dash forbidden");
@@ -1703,6 +1705,176 @@ function runSpa() {
   await reloaded.submitPrompt("/usage");
   assert(globalThis.location.hash === "#/usage", "expected /usage slash command to navigate to #/usage");
   assert(!archCalls.some((c) => c.u.includes("/command")), "local /status, /help, /archive, /unarchive, and /usage must not hit /command");
+
+  // 39. #/usage renders rolling 5h/7d quota windows, caps/unlimited labels, reset countdowns, and provider breakdown.
+  const quotaCalls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    quotaCalls.push(u);
+    if (u === "/session/status") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ses_u1: "idle", ses_u2: "busy" }) };
+    }
+    if (u === "/session?limit=40") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [
+          { id: "ses_u1", title: "Alpha", agent: "build", status: "idle" },
+          { id: "ses_u2", title: "Beta", agent: "build", status: "busy" },
+        ],
+      };
+    }
+    if (u === "/session/usage?limit=40") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({
+          ses_u1: { sessionID: "ses_u1", inputTokens: 1000, outputTokens: 250, costUsd: 0.125 },
+          ses_u2: { sessionID: "ses_u2", inputTokens: 500, outputTokens: 100, costUsd: 0.05 },
+        }),
+      };
+    }
+    if (u === "/stats/quota") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({
+          project_scope: false,
+          windows: {
+            window_5h: {
+              turns: 4, turns_cap: 20, turns_remaining: 16,
+              tokens: 1500, tokens_cap: 100000, tokens_remaining: 98500,
+              input: 1000, output: 500, cache_read: 200, cost: 0.1234,
+              resets_in_ms: 5400000,
+              providers: [
+                { provider: "openai", turns: 4, tokens: 1500, input: 1000, output: 500, cache_read: 200, cost: 0.1234, resets_in_ms: 5400000 },
+              ],
+            },
+            window_7d: {
+              turns: 12, turns_cap: null, turns_remaining: null,
+              tokens: 9000, tokens_cap: null, tokens_remaining: null,
+              input: 6000, output: 3000, cache_read: 500, cost: 0.85,
+              resets_in_ms: 90000000,
+              providers: [
+                { provider: "anthropic", turns: 8, tokens: 7500, input: 5000, output: 2500, cache_read: 300, cost: 0.7266, resets_in_ms: 90000000 },
+              ],
+            },
+          },
+          caps: {
+            budget_usd: null,
+            window_5h_tokens: 100000,
+            weekly_tokens: null,
+            window_5h_turns: 20,
+            weekly_turns: null,
+          },
+        }),
+      };
+    }
+    return origFetch(url, options);
+  };
+  globalThis.location.hash = "#/usage";
+  await reloaded.route();
+  assert(quotaCalls.filter((u) => u === "/stats/quota").length === 1, "expected 1 GET /stats/quota call");
+  assert(quotaCalls.filter((u) => u === "/session/usage?limit=40").length === 1, "expected 1 GET /session/usage?limit=40 call");
+  const quotaPageText = collectAllText(element("page"));
+  assert(quotaPageText.includes("Rolling Quota Windows (5h / 7d)"), "expected rolling quota section heading: " + quotaPageText);
+  assert(quotaPageText.includes("4 / 20 turns (16 remaining)"), "expected 5h turns cap summary: " + quotaPageText);
+  assert(
+    quotaPageText.includes((1500).toLocaleString() + " / " + (100000).toLocaleString() + " tokens (" + (98500).toLocaleString() + " remaining)"),
+    "expected 5h tokens cap summary: " + quotaPageText
+  );
+  assert(quotaPageText.includes("resets in 1h 30m"), "expected 5h reset countdown: " + quotaPageText);
+  assert(quotaPageText.includes("12 turns (unlimited)"), "expected unlimited 7d turns label: " + quotaPageText);
+  assert(quotaPageText.includes("no cap set"), "expected no cap set budget label: " + quotaPageText);
+  assert(quotaPageText.includes("resets in 1d 1h"), "expected 7d reset countdown: " + quotaPageText);
+  assert(quotaPageText.includes("openai") && quotaPageText.includes("anthropic"), "expected provider breakdown rows: " + quotaPageText);
+  assert(quotaPageText.includes("$0.1234") && quotaPageText.includes("$0.7266"), "expected provider cost rows: " + quotaPageText);
+  assert(quotaPageText.includes("$0.1750") && quotaPageText.includes("Alpha") && quotaPageText.includes("Beta"), "expected session rows intact: " + quotaPageText);
+  assert(!quotaPageText.includes("has no day-bucketed usage endpoint"), "stale summary note must stay removed");
+  assert(
+    quotaPageText.indexOf("Rolling Quota Windows (5h / 7d)") < quotaPageText.indexOf("Project sessions (latest 40)"),
+    "rolling quota section must appear above project session totals"
+  );
+
+  // 40. #/usage cleanly falls back when /stats/quota fails (returns null) without breaking session usage view.
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u === "/stats/quota") {
+      return {
+        ok: false, status: 404, statusText: "Not Found",
+        headers: { get: () => "application/json" },
+        text: async () => "{\"error\":\"not found\"}",
+      };
+    }
+    if (u === "/session/status") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ses_u1: "idle", ses_u2: "busy" }) };
+    }
+    if (u === "/session?limit=40") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => [
+          { id: "ses_u1", title: "Alpha", agent: "build", status: "idle" },
+          { id: "ses_u2", title: "Beta", agent: "build", status: "busy" },
+        ],
+      };
+    }
+    if (u === "/session/usage?limit=40") {
+      return {
+        ok: true, status: 200, headers: { get: () => "application/json" },
+        json: async () => ({
+          ses_u1: { sessionID: "ses_u1", inputTokens: 1000, outputTokens: 250, costUsd: 0.125 },
+          ses_u2: { sessionID: "ses_u2", inputTokens: 500, outputTokens: 100, costUsd: 0.05 },
+        }),
+      };
+    }
+    return origFetch(url, options);
+  };
+  await reloaded.route();
+  const fallbackUsageText = collectAllText(element("page"));
+  assert(!fallbackUsageText.includes("Could not load this page"), "quota endpoint failure must not break #/usage: " + fallbackUsageText);
+  assert(fallbackUsageText.includes("Rolling Quota Windows (5h / 7d)") && fallbackUsageText.includes("unavailable"),
+    "expected honest note when /stats/quota returns null: " + fallbackUsageText);
+  assert(fallbackUsageText.includes("$0.1750") && fallbackUsageText.includes("Alpha"), "expected session totals after quota fallback");
+
+  // 41. session.error with quota_exceeded / budget_exceeded shows actionable banner navigating to #/usage, and /quota routes to #/usage.
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u === "/session/ses_1/message") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => [] };
+    }
+    return origFetch(url, options);
+  };
+  reloaded.state.current = "ses_1";
+  globalThis.location.hash = "#/session/ses_1";
+  element("banners").replaceChildren();
+  await reloaded.handleSseMessage(JSON.stringify({
+    type: "session.error",
+    sessionID: "ses_1",
+    code: "quota_exceeded",
+    error: "quota exceeded: 5h rolling turn quota reached (5/5 turns; resets in 2h)",
+  }));
+  const quotaBannerText = collectAllText(element("banners"));
+  assert(quotaBannerText.includes("Quota exceeded: 5h rolling turn quota reached"), "expected quota exceeded banner, got: " + quotaBannerText);
+  const viewUsageBtn = collectTags(element("banners"), "button").find((b) => b.textContent === "View usage");
+  assert(Boolean(viewUsageBtn), "expected View usage button on quota_exceeded banner");
+  viewUsageBtn.dispatchEvent("click", {});
+  assert(globalThis.location.hash === "#/usage", "clicking View usage must navigate to #/usage, got: " + globalThis.location.hash);
+
+  globalThis.location.hash = "#/session/ses_1";
+  element("banners").replaceChildren();
+  await reloaded.handleSseMessage(JSON.stringify({
+    type: "session.error",
+    sessionID: "ses_1",
+    code: "budget_exceeded",
+    error: "budget exceeded",
+  }));
+  const budgetBannerText = collectAllText(element("banners"));
+  assert(budgetBannerText.includes("Budget exceeded"), "expected budget exceeded banner, got: " + budgetBannerText);
+  const budgetUsageBtn = collectTags(element("banners"), "button").find((b) => b.textContent === "View usage");
+  assert(Boolean(budgetUsageBtn), "expected View usage button on budget_exceeded banner");
+  budgetUsageBtn.dispatchEvent("click", {});
+  assert(globalThis.location.hash === "#/usage", "clicking View usage on budget banner must navigate to #/usage");
+
+  globalThis.location.hash = "#/";
+  await reloaded.submitPrompt("/quota");
+  assert(globalThis.location.hash === "#/usage", "expected /quota slash command to navigate to #/usage");
 
   if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
   else delete globalThis.navigator;

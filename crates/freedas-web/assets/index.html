@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Defense in depth on top of the response headers the server sets. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-8RVoXvf4FPQoKm54C2tNjRVJD1uHWp3Lat5+dYmRfYQ='; script-src 'self' 'sha256-M+m9Iiou7uMMelX5gtfB1QRngVWXm8naUiTdJANXSkc='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'sha256-8RVoXvf4FPQoKm54C2tNjRVJD1uHWp3Lat5+dYmRfYQ='; script-src 'self' 'sha256-61Gv5ZTcR3gvNl5hp62X1NbIHsaG6M9x7ugwlFz7flA='; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
 <meta name="referrer" content="no-referrer">
 <title>Freedas: session workspace</title>
 <style>
@@ -1552,6 +1552,25 @@ function banner(kind, text, actionLabel, action, dedupeKey) {
     box.append(b);
   }
   host.append(box);
+}
+
+function showQuotaOrBudgetBanner(code, rawError) {
+  const error = String(rawError || "");
+  const spec = (code === "quota_exceeded" || /^quota exceeded\b/i.test(error))
+    ? { prefix: /^quota exceeded(?::\s*)?/i, title: "Quota exceeded", fallback: "Quota exceeded.", key: "quota" }
+    : ((code === "budget_exceeded" || /^budget exceeded\b/i.test(error))
+      ? { prefix: /^budget exceeded(?::\s*)?/i, title: "Budget exceeded", fallback: "Budget exceeded. Review usage totals or router.budget_usd in Settings.", key: "budget" }
+      : null);
+  if (!spec) return false;
+  const detail = error.replace(spec.prefix, "").trim();
+  banner(
+    "error",
+    detail ? spec.title + ": " + detail : spec.fallback,
+    "View usage",
+    () => { location.hash = "#/usage"; },
+    spec.key
+  );
+  return true;
 }
 
 function showAuthBanner() {
@@ -3477,6 +3496,7 @@ const LOCAL_PAGE_SLASH_ROUTES = {
   config: "#/settings",
   usage: "#/usage",
   cost: "#/usage",
+  quota: "#/usage",
   agents: "#/agents",
   skills: "#/skills",
   mcp: "#/mcp",
@@ -3591,7 +3611,7 @@ async function handleLocalSlashCommand(slash, text, isRunning) {
       $("prompt").value = "";
       banner(
         "note",
-        "Local commands: /diff, /undo, /redo, /compact [focus], /fork, /rename <title>, /export [md|json], /archive, /unarchive [id], /delete, /new, /plan, /default, /model [name], /status, /settings, /usage, /history, /skills, /mcp, /plugins, /memory, /agents, /reviews, /sandboxes, /workspaces, /relay, /stop. Type / for hints or @ for files."
+        "Local commands: /diff, /undo, /redo, /compact [focus], /fork, /rename <title>, /export [md|json], /archive, /unarchive [id], /delete, /new, /plan, /default, /model [name], /status, /settings, /usage, /quota, /history, /skills, /mcp, /plugins, /memory, /agents, /reviews, /sandboxes, /workspaces, /relay, /stop. Type / for hints or @ for files."
       );
       return true;
     case "model":
@@ -3746,7 +3766,13 @@ async function submitPrompt(text) {
       return;
     }
     setStatus("error");
-    banner("error", "Send failed: " + apiErrorMessage(err), "Retry", () => submitPrompt(text));
+    const msg = apiErrorMessage(err);
+    const httpCode = err && err.status === 429
+      ? "quota_exceeded"
+      : (err && err.status === 402 ? "budget_exceeded" : undefined);
+    if (!showQuotaOrBudgetBanner(httpCode, msg)) {
+      banner("error", "Send failed: " + msg, "Retry", () => submitPrompt(text));
+    }
   }
 }
 
@@ -4461,7 +4487,7 @@ async function handleSseMessage(rawData) {
         "Start a build session",
         () => createSession("build")
       );
-    } else {
+    } else if (!showQuotaOrBudgetBanner(event.code, error)) {
       banner("error", "Run failed: " + error);
     }
     // A failed run still wrote the prompt: refetch so it shows up.
@@ -4649,6 +4675,7 @@ const BUILTIN_SLASH_HINTS = [
   { name: "history", desc: "open session history page", arg: "" },
   { name: "settings", desc: "open settings page", arg: "" },
   { name: "usage", desc: "open usage page", arg: "" },
+  { name: "quota", desc: "open usage and quota page", arg: "" },
   { name: "agents", desc: "open agents page", arg: "" },
   { name: "skills", desc: "open skills page", arg: "" },
   { name: "mcp", desc: "open MCP servers page", arg: "" },
@@ -6154,20 +6181,116 @@ const barChart = (items, ariaLabel) => {
   return svg;
 };
 
+function formatResetDuration(ms) {
+  if (ms == null) return "";
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return "";
+  if (n <= 0) return "<1m";
+  const totalMins = Math.floor(n / 60000);
+  if (totalMins <= 0) return "<1m";
+  const days = Math.floor(totalMins / (24 * 60));
+  const hours = Math.floor((totalMins % (24 * 60)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return hours > 0 ? days + "d " + hours + "h" : days + "d";
+  if (hours > 0) return mins > 0 ? hours + "h " + mins + "m" : hours + "h";
+  return mins + "m";
+}
+
+function formatQuotaMetric(used, cap, remaining, unit) {
+  const usedNum = Number(used || 0);
+  if (cap == null) {
+    return usedNum.toLocaleString() + " " + unit + " (unlimited)";
+  }
+  const capNum = Number(cap);
+  const remNum = remaining != null ? Number(remaining) : Math.max(0, capNum - usedNum);
+  return usedNum.toLocaleString() + " / " + capNum.toLocaleString() + " " + unit + " (" + remNum.toLocaleString() + " remaining)";
+}
+
+function renderQuotaSection(box, quota) {
+  box.append(el("h3", { class: "page-title", text: "Rolling Quota Windows (5h / 7d)" }));
+  const windows = quota && typeof quota === "object" && quota.windows && typeof quota.windows === "object"
+    ? quota.windows
+    : null;
+  if (!windows || (!windows.window_5h && !windows.window_7d)) {
+    box.append(el("div", { class: "note-box" },
+      el("p", { text: "Rolling 5h/7d quota data is unavailable from GET /stats/quota on this server." })));
+    return;
+  }
+  const caps = quota.caps && typeof quota.caps === "object" ? quota.caps : {};
+  const scopeLabel = quota.project_scope ? "project" : "global (all local history)";
+  const budgetLabel = caps.budget_usd != null ? "$" + Number(caps.budget_usd).toFixed(4) : "no cap set";
+  box.append(el("dl", { class: "kv" },
+    el("dt", { text: "quota scope" }), el("dd", { text: scopeLabel }),
+    el("dt", { text: "budget cap" }), el("dd", { text: budgetLabel })));
+
+  const windowBlocks = [["5h rolling window", windows.window_5h], ["7d rolling window", windows.window_7d]]
+    .filter(([, win]) => win && typeof win === "object")
+    .map(([label, win]) => {
+      const costVal = Number(win.cost ?? win.cost_usd ?? 0);
+      const resetText = win.resets_in_ms != null
+        ? "resets in " + formatResetDuration(win.resets_in_ms)
+        : "-";
+      return el("div", {},
+        el("h4", { class: "section-title", text: label }),
+        el("dl", { class: "kv" },
+          el("dt", { text: "turns" }), el("dd", { text: formatQuotaMetric(win.turns, win.turns_cap, win.turns_remaining, "turns") }),
+          el("dt", { text: "tokens" }), el("dd", { text: formatQuotaMetric(win.tokens, win.tokens_cap, win.tokens_remaining, "tokens") }),
+          el("dt", { text: "input / output" }), el("dd", { text: Number(win.input || 0).toLocaleString() + " / " + Number(win.output || 0).toLocaleString() }),
+          el("dt", { text: "cache read" }), el("dd", { text: Number(win.cache_read || 0).toLocaleString() }),
+          el("dt", { text: "cost" }), el("dd", { text: "$" + (Number.isFinite(costVal) ? costVal : 0).toFixed(4) }),
+          el("dt", { text: "reset" }), el("dd", { text: resetText })));
+    });
+  if (windowBlocks.length) {
+    box.append(el("div", { class: "stat-pair" }, windowBlocks));
+  }
+
+  const providerRows = [];
+  for (const [winTag, win] of [["5h", windows.window_5h], ["7d", windows.window_7d]]) {
+    if (!win || !Array.isArray(win.providers)) continue;
+    for (const p of win.providers) {
+      if (!p || typeof p !== "object") continue;
+      const pCost = Number(p.cost ?? p.cost_usd ?? 0);
+      providerRows.push([
+        badge(winTag),
+        el("code", { text: orDash(p.provider) }),
+        Number(p.turns || 0).toLocaleString(),
+        Number(p.tokens || 0).toLocaleString(),
+        Number(p.input || 0).toLocaleString(),
+        Number(p.output || 0).toLocaleString(),
+        Number(p.cache_read || 0).toLocaleString(),
+        "$" + (Number.isFinite(pCost) ? pCost : 0).toFixed(4),
+        p.resets_in_ms != null ? "resets in " + formatResetDuration(p.resets_in_ms) : "-",
+      ]);
+    }
+  }
+  if (providerRows.length) {
+    box.append(el("h4", { class: "section-title", text: "Provider breakdown (5h / 7d)" }));
+    box.append(dataTable(
+      ["Window", "Provider", "Turns", "Tokens", "Input", "Output", "Cache read", "Cost", "Reset"],
+      providerRows
+    ));
+  } else {
+    box.append(el("p", { class: "muted", text: "No provider turns recorded in the 5h or 7d windows." }));
+  }
+}
+
 PAGES["/usage"] = async (root) => {
-  const box = page(root, "Usage", "Token and cost totals recorded per session in the local database.");
-  let statusMap, sessions, usageMap;
+  const box = page(root, "Usage", "Rolling 5h/7d quota windows and per-session token/cost totals recorded in the local database.");
+  let statusMap, sessions, usageMap, quota;
   try {
-    [statusMap, sessions, usageMap] = await Promise.all([
+    [statusMap, sessions, usageMap, quota] = await Promise.all([
       api("/session/status"),
       api("/session?limit=40"),
       api("/session/usage?limit=40"),
+      api("/stats/quota").catch(() => null),
     ]);
   } catch (err) {
     pageFailure(root, "Usage", err, () => route());
     return;
   }
-  const rows = sessions.map((s) => ({
+  renderQuotaSection(box, quota);
+  const sessionList = Array.isArray(sessions) ? sessions : [];
+  const rows = sessionList.map((s) => ({
     session: s,
     usage: (usageMap && Object.prototype.hasOwnProperty.call(usageMap, s.id)) ? usageMap[s.id] : null,
   }));
@@ -6185,6 +6308,7 @@ PAGES["/usage"] = async (root) => {
       "$" + (u.costUsd || 0).toFixed(4),
     ];
   });
+  box.append(el("h3", { class: "page-title", text: "Project sessions (latest 40)" }));
   box.append(el("dl", { class: "kv" },
     el("dt", { text: "sessions" }), el("dd", { text: String(rows.length) }),
     el("dt", { text: "input tokens" }), el("dd", { text: input.toLocaleString() }),
@@ -6192,34 +6316,34 @@ PAGES["/usage"] = async (root) => {
     el("dt", { text: "cost" }), el("dd", { text: "$" + cost.toFixed(4) })));
   if (!rows.length) {
     box.append(el("p", { class: "muted", text: "No sessions recorded yet." }));
-    return;
-  }
-  const useCost = cost > 0;
-  const items = rows
-    .filter(({ usage }) => usage && ((usage.inputTokens || 0) + (usage.outputTokens || 0) > 0 || (usage.costUsd || 0) > 0))
-    .map(({ session, usage }) => {
-      const title = session.title || session.id;
-      const value = useCost
-        ? (usage.costUsd || 0)
-        : (usage.inputTokens || 0) + (usage.outputTokens || 0);
-      return {
-        short: title.slice(0, 8),
-        title: title + ": " + (useCost ? "$" + value.toFixed(4) : value.toLocaleString() + " tokens"),
-        value,
-        display: useCost ? "$" + value.toFixed(4) : value.toLocaleString(),
-      };
-    })
-    .sort((a, b) => b.value - a.value)
-    .slice(0, 12);
-  if (!items.length) {
-    box.append(el("p", { class: "muted", text: "No token or cost usage recorded yet." }));
   } else {
-    box.append(el("h3", { class: "page-title", text: useCost ? "Cost per session (USD)" : "Tokens per session" }));
-    box.append(barChart(items, useCost ? "Cost per session in US dollars" : "Tokens per session"));
+    const useCost = cost > 0;
+    const items = rows
+      .filter(({ usage }) => usage && ((usage.inputTokens || 0) + (usage.outputTokens || 0) > 0 || (usage.costUsd || 0) > 0))
+      .map(({ session, usage }) => {
+        const title = session.title || session.id;
+        const value = useCost
+          ? (usage.costUsd || 0)
+          : (usage.inputTokens || 0) + (usage.outputTokens || 0);
+        return {
+          short: title.slice(0, 8),
+          title: title + ": " + (useCost ? "$" + value.toFixed(4) : value.toLocaleString() + " tokens"),
+          value,
+          display: useCost ? "$" + value.toFixed(4) : value.toLocaleString(),
+        };
+      })
+      .sort((a, b) => b.value - a.value)
+      .slice(0, 12);
+    if (!items.length) {
+      box.append(el("p", { class: "muted", text: "No token or cost usage recorded yet." }));
+    } else {
+      box.append(el("h3", { class: "page-title", text: useCost ? "Cost per session (USD)" : "Tokens per session" }));
+      box.append(barChart(items, useCost ? "Cost per session in US dollars" : "Tokens per session"));
+    }
+    box.append(dataTable(["Session", "Status", "Input tokens", "Output tokens", "Cost"], tableRows));
   }
-  box.append(dataTable(["Session", "Status", "Input tokens", "Output tokens", "Cost"], tableRows));
   box.append(el("div", { class: "note-box" },
-    el("p", { text: "This server has no day-bucketed usage endpoint. Totals above are summed from GET /session/usage for the 40 most recent sessions, and the chart is per session, not per day." })));
+    el("p", { text: "Session rows and chart totals cover up to the 40 most recent project sessions from GET /session/usage?limit=40. Rolling 5h and 7d quota windows come from GET /stats/quota and aggregate recorded turns across local usage history (unless ?project=true is requested)." })));
 };
 
 PAGES["/history"] = async (root) => {

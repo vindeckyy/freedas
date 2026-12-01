@@ -69,13 +69,16 @@
   modal navigation, `$` skill completion, `@` fuzzy file completion, and `Ctrl+T`
   transcript / `Ctrl+F` find / `Ctrl+R` history / `/diff` overlays.
 - Updated the static Web SPA (`freedas-web`, gzip-compressed): 15 hash routes
-  plus `#/session/:id` and `#/relay/:id`, local slash command routing, archive
-  and unarchive controls, mid-turn steering, model and reasoning variant
-  pickers, diff drawer (`?scope=auto|working|snapshot`, untracked files, copy
-  diff), `[p]` allow-prefix and structured `question` modals with keyboard
-  shortcuts, safe DOM Markdown rendering, dark/light/auto themes, mobile
-  layout with coarse touch targets, and authenticated streaming SSE with
-  `Last-Event-ID` reconnect and resync on dropped events.
+  plus `#/session/:id` and `#/relay/:id`, local slash command routing (including
+  `/usage` and `/quota`), rolling 5h/7d quota windows and per-provider
+  breakdowns on `#/usage` (`GET /stats/quota`), actionable `View usage` banners
+  for `quota_exceeded` and `budget_exceeded` errors, archive and unarchive
+  controls, mid-turn steering, model and reasoning variant pickers, diff drawer
+  (`?scope=auto|working|snapshot`, untracked files, copy diff), `[p]`
+  allow-prefix and structured `question` modals with keyboard shortcuts, safe
+  DOM Markdown rendering, dark/light/auto themes, mobile layout with coarse
+  touch targets, and authenticated streaming SSE with `Last-Event-ID` reconnect
+  and resync on dropped events.
 
 ### Providers, catalog, and router
 
@@ -210,9 +213,11 @@
   command discovery, strict no-userinfo and IPv6-mapped/bracketed SSRF checks
   for remote MCP URLs, regular-file bounded reads on `/find` and `/file/content`,
   and added
-  `/session/usage`, `DELETE /mcp/{name}`, `/skill`, `/plugin`, `/memory`,
-  `/memory/{id}`, `/session/{id}/archive|unarchive|steer`, and
-  `/session/{id}/questions/{qid}`.
+  `/session/usage`, `/stats/quota` (rolling 5h/7d quota windows and caps),
+  `DELETE /mcp/{name}`, `/skill`, `/plugin`, `/memory`, `/memory/{id}`,
+  `/session/{id}/archive|unarchive|steer`, and `/session/{id}/questions/{qid}`,
+  along with structured `session.error` codes (`quota_exceeded`,
+  `budget_exceeded`) and quota warning `session.marker` forwarding.
 - Hardened `freedas-acp`: `terminal/create` now enforces catastrophic deny,
   wrapper-aware shell scanning, `.rules` execpolicy, cleared env + allowlist,
   per-run private temp dirs, and OS sandboxing (`sandbox-exec`/`bwrap`);

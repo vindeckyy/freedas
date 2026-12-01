@@ -63,6 +63,7 @@ All JSON, camelCase.
 | GET/POST | `/session` | List / create sessions |
 | GET | `/session/status` | Session statuses |
 | GET | `/session/usage` | Project session usage totals |
+| GET | `/stats/quota` | Rolling 5h/7d quota windows, configured caps, and per-provider usage totals (`?project=true` scopes to current project) |
 | GET/DELETE/PATCH | `/session/{id}` | Details / delete / update (`title`, `archived`) |
 | GET | `/session/{id}/children` | Child sessions |
 | GET | `/session/{id}/todo` | Todos |
@@ -95,8 +96,9 @@ All JSON, camelCase.
 `message.part.updated`, `permission.asked`, `permission.replied`,
 `permission.prefix_persisted`, `question.asked`, `question.answered`,
 `tool.result`. Each carries `id`, `timestamp`, and `sessionID` where
-applicable. Usage totals are pulled from `GET /session/{id}/usage` rather
-than streamed.
+applicable. Usage totals are pulled from `GET /session/{id}/usage` and
+`GET /stats/quota` rather than streamed; `session.error` events may include a
+structured `code` (`"quota_exceeded"` or `"budget_exceeded"`).
 
 `permission.asked` includes optional `preview`, `suggested_prefix`, and
 `danger_reason` fields. A client that connects while a permission or question

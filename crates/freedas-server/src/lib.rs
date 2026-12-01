@@ -52,6 +52,30 @@ fn conflict(message: impl Into<String>) -> ApiError {
     (StatusCode::CONFLICT, Json(json!({"error": message.into()})))
 }
 
+fn freedas_error_code(error: &freedas_core::FreedasError) -> Option<&'static str> {
+    match error {
+        freedas_core::FreedasError::QuotaExceeded(_) => Some("quota_exceeded"),
+        freedas_core::FreedasError::BudgetExceeded => Some("budget_exceeded"),
+        _ => None,
+    }
+}
+
+fn api_error_from_freedas(error: freedas_core::FreedasError) -> ApiError {
+    let status = match &error {
+        freedas_core::FreedasError::QuotaExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
+        freedas_core::FreedasError::BudgetExceeded => StatusCode::PAYMENT_REQUIRED,
+        freedas_core::FreedasError::PermissionDenied { .. } => StatusCode::FORBIDDEN,
+        _ => return internal(error),
+    };
+    let mut body = json!({"error": error.to_string()});
+    if let Some(code) = freedas_error_code(&error)
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("code".into(), json!(code));
+    }
+    (status, Json(body))
+}
+
 /// 409 while a session has a live run; transcript mutations must not
 /// interleave with it.
 fn ensure_idle(s: &AppState, id: &str) -> Result<(), ApiError> {
@@ -1108,6 +1132,7 @@ fn router(state: AppState, auth: Auth) -> Router {
         .route("/session", get(list_sessions).post(create_session))
         .route("/session/status", get(sessions_status))
         .route("/session/usage", get(sessions_usage))
+        .route("/stats/quota", get(stats_quota))
         .route(
             "/session/{id}",
             get(get_session)
@@ -1843,19 +1868,18 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                         }),
                     );
                 }
-                freedas_session::RunEvent::Warning {
-                    message,
-                    source: Some(source),
-                } if source == "permission" => {
-                    emit(
-                        &bus,
-                        &events,
-                        json!({
-                            "type": "session.marker",
-                            "sessionID": session_id,
-                            "marker": format!("warning: {message}"),
-                        }),
-                    );
+                freedas_session::RunEvent::Warning { message, source } => {
+                    let mut payload = json!({
+                        "type": "session.marker",
+                        "sessionID": session_id,
+                        "marker": format!("warning: {message}"),
+                    });
+                    if let Some(source) = source.as_deref()
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("source".into(), json!(source));
+                    }
+                    emit(&bus, &events, payload);
                 }
                 _ => {}
             })
@@ -1897,16 +1921,19 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                                     json!({"type": "message.updated", "sessionID": session_id}),
                                 );
                             }
-                            if chunk.starts_with('\u{1}') {
-                                emit(
-                                    &bus,
-                                    &events,
-                                    json!({
-                                        "type": "session.marker",
-                                        "sessionID": session_id,
-                                        "marker": chunk.trim_start_matches('\u{1}'),
-                                    }),
-                                );
+                            if let Some(marker) = chunk.strip_prefix('\u{1}') {
+                                // Warnings are forwarded through RunEvent::Warning with source metadata.
+                                if !marker.starts_with("warning: ") {
+                                    emit(
+                                        &bus,
+                                        &events,
+                                        json!({
+                                            "type": "session.marker",
+                                            "sessionID": session_id,
+                                            "marker": marker,
+                                        }),
+                                    );
+                                }
                             } else if let Some(json) = chunk.strip_prefix('\u{2}') {
                                 // Tool results were leaking into text deltas as
                                 // raw \u{2}-prefixed JSON.
@@ -1984,15 +2011,17 @@ fn spawn_run(s: &AppState, id: String, request: RunRequest) -> Result<(), ApiErr
                 );
             }
             Err(e) => {
-                emit(
-                    &bus,
-                    &events,
-                    json!({
-                        "type": "session.error",
-                        "sessionID": session_id,
-                        "error": e.to_string(),
-                    }),
-                );
+                let mut payload = json!({
+                    "type": "session.error",
+                    "sessionID": session_id,
+                    "error": e.to_string(),
+                });
+                if let Some(code) = freedas_error_code(&e)
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("code".into(), json!(code));
+                }
+                emit(&bus, &events, payload);
             }
         }
         // Normal end: the guard emits session.idle (and would have emitted
@@ -2134,7 +2163,7 @@ async fn revert_session(State(s): State<AppState>, AxumPath(id): AxumPath<String
                 "note": note,
             })))
         }
-        Err(e) => Err(internal(e)),
+        Err(e) => Err(api_error_from_freedas(e)),
     }
 }
 
@@ -2157,7 +2186,7 @@ async fn unrevert_session(State(s): State<AppState>, AxumPath(id): AxumPath<Stri
             }));
             Ok(Json(json!({"restored": sha, "can_redo": can_redo})))
         }
-        Err(e) => Err(internal(e)),
+        Err(e) => Err(api_error_from_freedas(e)),
     }
 }
 
@@ -2360,6 +2389,104 @@ async fn session_usage(State(s): State<AppState>, AxumPath(id): AxumPath<String>
         "inputTokens": input,
         "outputTokens": output,
         "costUsd": cost,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct QuotaQuery {
+    #[serde(default)]
+    project: bool,
+}
+
+fn quota_window_json(
+    summary: &freedas_db::UsageWindowSummary,
+    turns_cap: Option<u64>,
+    tokens_cap: Option<u64>,
+    providers: &[(String, freedas_db::UsageWindowSummary)],
+    now_ms: i64,
+) -> Value {
+    let tokens = summary.tokens();
+    let provider_rows: Vec<Value> = providers
+        .iter()
+        .map(|(provider, item)| {
+            json!({
+                "provider": provider,
+                "turns": item.turns,
+                "tokens": item.tokens(),
+                "input": item.input,
+                "output": item.output,
+                "cache_read": item.cache_read,
+                "cost": item.cost,
+                "resets_in_ms": item.resets_in_ms(now_ms),
+            })
+        })
+        .collect();
+    json!({
+        "turns": summary.turns,
+        "turns_cap": turns_cap,
+        "turns_remaining": turns_cap.map(|cap| cap.saturating_sub(summary.turns)),
+        "tokens": tokens,
+        "tokens_cap": tokens_cap,
+        "tokens_remaining": tokens_cap.map(|cap| cap.saturating_sub(tokens)),
+        "input": summary.input,
+        "output": summary.output,
+        "cache_read": summary.cache_read,
+        "cost": summary.cost,
+        "resets_in_ms": summary.resets_in_ms(now_ms),
+        "providers": provider_rows,
+    })
+}
+
+async fn stats_quota(State(s): State<AppState>, Query(q): Query<QuotaQuery>) -> ApiResult {
+    let project_id = if q.project {
+        Some(
+            s.db.ensure_project(&s.paths.project_root)
+                .map_err(internal)?,
+        )
+    } else {
+        None
+    };
+    let pid = project_id.as_deref();
+    let now_ms = freedas_core::paths::now_ms();
+    let w5 =
+        s.db.usage_window_at(now_ms, freedas_db::WINDOW_5H_MS, None, pid)
+            .map_err(internal)?;
+    let w7 =
+        s.db.usage_window_at(now_ms, freedas_db::WINDOW_7D_MS, None, pid)
+            .map_err(internal)?;
+    let p5 =
+        s.db.usage_window_providers_at(now_ms, freedas_db::WINDOW_5H_MS, pid)
+            .map_err(internal)?;
+    let p7 =
+        s.db.usage_window_providers_at(now_ms, freedas_db::WINDOW_7D_MS, pid)
+            .map_err(internal)?;
+    let cfg = s.effective_config();
+    let router = &cfg.router;
+    Ok(Json(json!({
+        "project_scope": project_id.is_some(),
+        "windows": {
+            "window_5h": quota_window_json(
+                &w5,
+                router.window_5h_turns,
+                router.window_5h_tokens,
+                &p5,
+                now_ms,
+            ),
+            "window_7d": quota_window_json(
+                &w7,
+                router.weekly_turns,
+                router.weekly_tokens,
+                &p7,
+                now_ms,
+            ),
+        },
+        "caps": {
+            "budget_usd": router.budget_usd,
+            "window_5h_tokens": router.window_5h_tokens,
+            "weekly_tokens": router.weekly_tokens,
+            "window_5h_turns": router.window_5h_turns,
+            "weekly_turns": router.weekly_turns,
+        },
     })))
 }
 
@@ -6434,6 +6561,394 @@ for line in sys.stdin:
         .await;
         assert_eq!(st, StatusCode::CONFLICT, "{tomb_err}");
     }
+
+    #[tokio::test]
+    async fn stats_quota_returns_windows_providers_caps_project_scope_and_openapi_route() {
+        let (_dir, db, paths) = setup();
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({
+                "router": {
+                    "budget_usd": 12.5,
+                    "window_5h_tokens": 5000,
+                    "weekly_tokens": 50000,
+                    "window_5h_turns": 10,
+                    "weekly_turns": 100
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write config");
+
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let s1 = db
+            .create_session(&pid, "build", "proj-quota", None)
+            .unwrap();
+        db.record_usage(
+            Some(&s1),
+            "anthropic",
+            "claude-sonnet-4-5",
+            600,
+            200,
+            50,
+            0,
+            0.045,
+            "primary",
+        )
+        .unwrap();
+        db.record_usage(
+            Some(&s1),
+            "openai",
+            "gpt-4o",
+            300,
+            100,
+            10,
+            0,
+            0.015,
+            "primary",
+        )
+        .unwrap();
+
+        let other_root = _dir.path().join("other-quota-proj");
+        std::fs::create_dir_all(&other_root).unwrap();
+        let other_pid = db.ensure_project(&other_root).unwrap();
+        let s_other = db
+            .create_session(&other_pid, "build", "foreign-quota", None)
+            .unwrap();
+        db.record_usage(
+            Some(&s_other),
+            "openai",
+            "gpt-4o",
+            1000,
+            500,
+            20,
+            0,
+            0.25,
+            "primary",
+        )
+        .unwrap();
+
+        let server = app_with_auth(db, paths, Auth::default());
+
+        let (doc_st, doc) = send(&server, "GET", "/doc", None, &[]).await;
+        assert_eq!(doc_st, StatusCode::OK);
+        assert!(
+            doc["paths"]["/stats/quota"]["get"].is_object(),
+            "/doc missing GET /stats/quota: {doc}"
+        );
+
+        let (st, global_quota) = send(&server, "GET", "/stats/quota", None, &[]).await;
+        assert_eq!(st, StatusCode::OK, "{global_quota}");
+        assert_eq!(global_quota["project_scope"], false);
+        assert_eq!(global_quota["caps"]["budget_usd"], 12.5);
+        assert_eq!(global_quota["caps"]["window_5h_tokens"], 5000);
+        assert_eq!(global_quota["caps"]["weekly_tokens"], 50000);
+        assert_eq!(global_quota["caps"]["window_5h_turns"], 10);
+        assert_eq!(global_quota["caps"]["weekly_turns"], 100);
+
+        let w5 = &global_quota["windows"]["window_5h"];
+        assert_eq!(w5["turns"], 3);
+        assert_eq!(w5["turns_cap"], 10);
+        assert_eq!(w5["turns_remaining"], 7);
+        assert_eq!(w5["input"], 1900);
+        assert_eq!(w5["output"], 800);
+        assert_eq!(w5["tokens"], 2700);
+        assert_eq!(w5["cache_read"], 80);
+        assert_eq!(w5["tokens_cap"], 5000);
+        assert_eq!(w5["tokens_remaining"], 2300);
+        assert!((w5["cost"].as_f64().unwrap() - 0.31).abs() < 1e-9);
+        let reset_5h = w5["resets_in_ms"].as_i64().expect("5h resets_in_ms");
+        assert!(reset_5h > 0 && reset_5h <= freedas_db::WINDOW_5H_MS);
+
+        let p5 = w5["providers"].as_array().expect("5h providers");
+        assert_eq!(p5.len(), 2);
+        assert_eq!(p5[0]["provider"], "openai");
+        assert_eq!(p5[0]["turns"], 2);
+        assert_eq!(p5[0]["tokens"], 1900);
+        assert_eq!(p5[0]["input"], 1300);
+        assert_eq!(p5[0]["output"], 600);
+        assert_eq!(p5[0]["cache_read"], 30);
+        assert!((p5[0]["cost"].as_f64().unwrap() - 0.265).abs() < 1e-9);
+        assert!(p5[0]["resets_in_ms"].as_i64().is_some());
+        assert_eq!(p5[1]["provider"], "anthropic");
+        assert_eq!(p5[1]["turns"], 1);
+        assert_eq!(p5[1]["tokens"], 800);
+
+        let w7 = &global_quota["windows"]["window_7d"];
+        assert_eq!(w7["turns"], 3);
+        assert_eq!(w7["turns_cap"], 100);
+        assert_eq!(w7["turns_remaining"], 97);
+        assert_eq!(w7["tokens"], 2700);
+        assert_eq!(w7["tokens_cap"], 50000);
+        assert_eq!(w7["tokens_remaining"], 47300);
+        let reset_7d = w7["resets_in_ms"].as_i64().expect("7d resets_in_ms");
+        assert!(reset_7d > 0 && reset_7d <= freedas_db::WINDOW_7D_MS);
+        assert_eq!(w7["providers"].as_array().unwrap().len(), 2);
+
+        let (proj_st, proj_quota) =
+            send(&server, "GET", "/stats/quota?project=true", None, &[]).await;
+        assert_eq!(proj_st, StatusCode::OK, "{proj_quota}");
+        assert_eq!(proj_quota["project_scope"], true);
+        let pw5 = &proj_quota["windows"]["window_5h"];
+        assert_eq!(pw5["turns"], 2);
+        assert_eq!(pw5["turns_remaining"], 8);
+        assert_eq!(pw5["input"], 900);
+        assert_eq!(pw5["output"], 300);
+        assert_eq!(pw5["tokens"], 1200);
+        assert_eq!(pw5["cache_read"], 60);
+        assert_eq!(pw5["tokens_remaining"], 3800);
+        assert!((pw5["cost"].as_f64().unwrap() - 0.06).abs() < 1e-9);
+        assert_eq!(pw5["providers"][0]["provider"], "anthropic");
+        assert_eq!(pw5["providers"][1]["provider"], "openai");
+        assert_eq!(proj_quota["windows"]["window_7d"]["turns"], 2);
+        assert_eq!(proj_quota["windows"]["window_7d"]["turns_remaining"], 98);
+    }
+
+    async fn collect_sse_until_idle(
+        mut rx: broadcast::Receiver<Value>,
+        session_id: &str,
+    ) -> Vec<Value> {
+        let mut events = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+                Ok(Ok(val)) => {
+                    let is_idle = val["type"] == "session.idle" && val["sessionID"] == session_id;
+                    events.push(val);
+                    if is_idle {
+                        break;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => break,
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn spawn_run_emits_quota_error_codes_warning_sources_and_http_status_mapping() {
+        let (_dir, db, paths) = setup();
+        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mock_app = axum::Router::new()
+            .route(
+                "/ok/v1/chat/completions",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"warn-ok\"},\"finish_reason\":null}]}\n\n\
+                             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n\
+                             data: [DONE]\n\n",
+                        ))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/fail/v1/chat/completions",
+                axum::routing::post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "provider rejected request"}})),
+                    )
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let state = AppState::new(db.clone(), paths.clone());
+        let server = router(state.clone(), Auth::default());
+        let hdr = [("content-type", "application/json")];
+
+        let (st_create, created) = send(&server, "POST", "/session", Some("{}"), &hdr).await;
+        assert_eq!(st_create, StatusCode::OK, "{created}");
+        let sid = created["id"].as_str().expect("session id").to_string();
+
+        // 1. router.window_5h_turns = 0 rejects turn with session.error code "quota_exceeded".
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({
+                "router": { "window_5h_turns": 0 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rx_quota = state.bus.subscribe();
+        let (st_msg, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/message"),
+            Some(r#"{"text":"hello","auto":true}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK);
+        let quota_events = collect_sse_until_idle(rx_quota, &sid).await;
+        let quota_err = quota_events
+            .iter()
+            .find(|ev| ev["type"] == "session.error" && ev["sessionID"] == sid)
+            .unwrap_or_else(|| panic!("expected session.error in {quota_events:?}"));
+        assert_eq!(quota_err["code"], "quota_exceeded", "{quota_err}");
+        assert!(
+            quota_err["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("quota exceeded")),
+            "{quota_err}"
+        );
+
+        // 2. router.budget_usd = 0.0 rejects turn with session.error code "budget_exceeded".
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({
+                "router": { "budget_usd": 0.0 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rx_budget = state.bus.subscribe();
+        let (st_msg, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/message"),
+            Some(r#"{"text":"hello","auto":true}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK);
+        let budget_events = collect_sse_until_idle(rx_budget, &sid).await;
+        let budget_err = budget_events
+            .iter()
+            .find(|ev| ev["type"] == "session.error" && ev["sessionID"] == sid)
+            .unwrap_or_else(|| panic!("expected session.error in {budget_events:?}"));
+        assert_eq!(budget_err["code"], "budget_exceeded", "{budget_err}");
+
+        // 3. Other errors omit "code" from session.error.
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({
+                "router": { "mode": "off" },
+                "model": "customfail/m1",
+                "providers": {
+                    "customfail": {
+                        "base_url": format!("http://{addr}/fail/v1"),
+                        "wire_api": "chat",
+                        "models": ["m1"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rx_other = state.bus.subscribe();
+        let (st_msg, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/message"),
+            Some(r#"{"text":"hello","auto":true}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK);
+        let other_events = collect_sse_until_idle(rx_other, &sid).await;
+        let other_err = other_events
+            .iter()
+            .find(|ev| ev["type"] == "session.error" && ev["sessionID"] == sid)
+            .unwrap_or_else(|| panic!("expected session.error in {other_events:?}"));
+        assert!(
+            other_err.get("code").is_none(),
+            "non-quota error must omit code: {other_err}"
+        );
+
+        // 4. >=80% quota warning forwards once via RunEvent::Warning with source="quota".
+        for _ in 0..4 {
+            db.record_usage(Some(&sid), "customok", "m1", 20, 10, 0, 0, 0.0, "primary")
+                .unwrap();
+        }
+        std::fs::write(
+            paths.global_config(),
+            serde_json::to_vec(&json!({
+                "router": { "mode": "auto", "window_5h_turns": 5 },
+                "providers": {
+                    "customok": {
+                        "base_url": format!("http://{addr}/ok/v1"),
+                        "wire_api": "chat",
+                        "models": ["m1"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rx_warn = state.bus.subscribe();
+        let (st_msg, _) = send(
+            &server,
+            "POST",
+            &format!("/session/{sid}/message"),
+            Some(r#"{"text":"hello","auto":true}"#),
+            &hdr,
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK);
+        let warn_events = collect_sse_until_idle(rx_warn, &sid).await;
+        let quota_markers: Vec<_> = warn_events
+            .iter()
+            .filter(|ev| {
+                ev["type"] == "session.marker"
+                    && ev["sessionID"] == sid
+                    && ev["marker"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with("warning: "))
+            })
+            .collect();
+        assert_eq!(
+            quota_markers.len(),
+            1,
+            "expected single quota marker without duplicate progress frame: {warn_events:?}"
+        );
+        assert_eq!(quota_markers[0]["source"], "quota");
+        assert!(
+            quota_markers[0]["marker"]
+                .as_str()
+                .unwrap()
+                .contains("5h rolling"),
+            "{}",
+            quota_markers[0]
+        );
+
+        // 5. Direct handler error mapping for QuotaExceeded (429) and BudgetExceeded (402).
+        let (st_q, Json(body_q)) =
+            api_error_from_freedas(freedas_core::FreedasError::QuotaExceeded("5h cap".into()));
+        assert_eq!(st_q, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body_q["code"], "quota_exceeded");
+        assert!(body_q["error"].as_str().unwrap().contains("quota exceeded"));
+
+        let (st_b, Json(body_b)) =
+            api_error_from_freedas(freedas_core::FreedasError::BudgetExceeded);
+        assert_eq!(st_b, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(body_b["code"], "budget_exceeded");
+        assert_eq!(body_b["error"], "budget exceeded");
+
+        let (st_p, Json(body_p)) =
+            api_error_from_freedas(freedas_core::FreedasError::PermissionDenied {
+                action: "bash".into(),
+                resource: "rm".into(),
+            });
+        assert_eq!(st_p, StatusCode::FORBIDDEN);
+        assert!(body_p.get("code").is_none());
+
+        let (st_i, Json(body_i)) =
+            api_error_from_freedas(freedas_core::FreedasError::Other("boom".into()));
+        assert_eq!(st_i, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body_i.get("code").is_none());
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -6609,6 +7124,7 @@ async fn openapi_doc() -> Json<Value> {
         ("/session", &["get", "post"]),
         ("/session/status", &["get"]),
         ("/session/usage", &["get"]),
+        ("/stats/quota", &["get"]),
         ("/session/{id}", &["get", "delete", "patch"]),
         ("/session/{id}/message", &["get", "post"]),
         ("/session/{id}/prompt_async", &["post"]),
@@ -6820,7 +7336,7 @@ async fn summarize_session(
     let summary = runner_for(&s)
         .compact_with_focus(&id, parsed.focus.as_deref())
         .await
-        .map_err(internal)?;
+        .map_err(api_error_from_freedas)?;
     s.emit(json!({"type": "message.updated", "sessionID": id}));
     Ok(Json(json!({"sessionID": id, "summary": summary})))
 }
@@ -6917,11 +7433,7 @@ async fn shell_session(
             "truncated": output.truncated,
             "exit": output.metadata.get("exit"),
         }))),
-        Err(freedas_core::FreedasError::PermissionDenied { action, resource }) => Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": format!("permission denied: {action} {resource}")})),
-        )),
-        Err(error) => Err(internal(error)),
+        Err(error) => Err(api_error_from_freedas(error)),
     }
 }
 

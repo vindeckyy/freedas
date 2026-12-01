@@ -126,6 +126,7 @@ PORT=4188
 $BIN serve --port $PORT --hostname 127.0.0.1 &
 SRVPID=$!; sleep 2
 check "health"       "curl -sf http://127.0.0.1:$PORT/global/health | grep -q healthy"
+check "stats quota api" "curl -sf http://127.0.0.1:$PORT/stats/quota | grep -q '\"window_5h\"'"
 SID2=$(curl -sf -X POST http://127.0.0.1:$PORT/session -H 'content-type: application/json' -d '{}' | grep -o 'ses_[A-Z0-9]*')
 check "create sess"  "test -n \"$SID2\""
 # SSE: PATCH rename must broadcast session.updated to subscribers.
