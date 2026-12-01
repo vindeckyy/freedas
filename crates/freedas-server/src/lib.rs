@@ -7299,16 +7299,31 @@ async fn list_models(State(s): State<AppState>, Query(q): Query<ModelQuery>) -> 
         Some(&cfg),
         history_models.iter().map(String::as_str),
     );
-    if q.refresh == Some(true) && !cfg.providers.is_empty() {
-        let discovered = freedas_provider::discover_configured_custom_models(
-            &s.paths.data_dir,
-            &cfg,
-            std::time::Duration::from_millis(400),
-        )
-        .await;
-        for m in discovered {
-            if freedas_catalog::get_model_parts(&configured, &m.provider, &m.id).is_none() {
-                configured.push(m);
+    if q.refresh == Some(true) {
+        if !cfg.providers.is_empty() {
+            let discovered = freedas_provider::discover_configured_custom_models(
+                &s.paths.data_dir,
+                &cfg,
+                std::time::Duration::from_millis(400),
+            )
+            .await;
+            for m in discovered {
+                if freedas_catalog::get_model_parts(&configured, &m.provider, &m.id).is_none() {
+                    configured.push(m);
+                }
+            }
+        }
+        if cfg.provider_enabled(freedas_provider::antigravity::PROVIDER_ID)
+            && freedas_provider::antigravity::is_linked(&s.paths.data_dir)
+            && let Ok(discovered) = freedas_provider::antigravity::discover_models_via_acp(
+                std::time::Duration::from_secs(6),
+            )
+            .await
+        {
+            for m in discovered {
+                if freedas_catalog::get_model_parts(&configured, &m.provider, &m.id).is_none() {
+                    configured.push(m);
+                }
             }
         }
     }

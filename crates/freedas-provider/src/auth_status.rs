@@ -93,6 +93,7 @@ const CORE_CHAT_PROVIDERS: &[&str] = &[
     "openai-codex",
     "anthropic",
     "google",
+    "antigravity",
     "openrouter",
     "deepseek",
     "meta",
@@ -307,8 +308,17 @@ impl AuthSnapshot {
         crate::oauth::credential_key_from_map(&self.oauth, provider)
     }
 
-    /// True if `provider` has a non-empty API key or unexpired OAuth token in this snapshot.
+    /// True when Antigravity ACP is explicitly linked via the non-secret sentinel.
+    pub fn is_antigravity_linked(&self) -> bool {
+        crate::antigravity::is_linked_in_map(&self.creds)
+    }
+
+    /// True if `provider` has a non-empty API key, unexpired OAuth token, or
+    /// active official ACP link in this snapshot.
     pub fn has_credential_for(&self, provider: &str) -> bool {
+        if normalize_provider_id(provider) == crate::antigravity::PROVIDER_ID {
+            return self.is_antigravity_linked();
+        }
         self.credential_key_for(provider)
             .is_some_and(|k| !k.trim().is_empty())
     }
@@ -457,6 +467,20 @@ fn active_auth_status_from_maps(
             normalize_provider_id(raw_key)
         };
         let trimmed = val.trim();
+        if id == crate::antigravity::PROVIDER_ID {
+            if !crate::antigravity::is_linked_sentinel(trimmed) {
+                continue;
+            }
+            let acc = ensure_acc(&mut by_provider, id);
+            if !acc.sources.contains(&AuthSource::CredentialsFile) {
+                acc.sources.push(AuthSource::CredentialsFile);
+            }
+            acc.masked_preview = None;
+            acc.details
+                .push("ACP via agy (native Google OAuth, zero stored tokens)".into());
+            acc.usable = true;
+            continue;
+        }
         let local_empty = trimmed.is_empty() && is_local_no_auth_provider(id);
         if trimmed.is_empty() && !local_empty {
             continue;
@@ -488,6 +512,9 @@ fn active_auth_status_from_maps(
             continue;
         }
         let id = normalize_provider_id(raw_key);
+        if id == crate::antigravity::PROVIDER_ID {
+            continue;
+        }
         let expired_unrefreshable = now >= grant.expires && grant.refresh.trim().is_empty();
         let acc = ensure_acc(&mut by_provider, id);
         if !acc.sources.contains(&AuthSource::OAuthFile) {
@@ -661,6 +688,15 @@ pub fn provider_login_methods(provider: &str) -> Vec<LoginMethodInfo> {
                 env_vars: env_var_names("freedas"),
             });
         }
+        "antigravity" => {
+            out.push(LoginMethodInfo {
+                kind: LoginMethodKind::OAuthBrowser,
+                login_id: "antigravity".into(),
+                label: "Antigravity Google OAuth via official `agy acp` (zero stored tokens)"
+                    .into(),
+                env_vars: Vec::new(),
+            });
+        }
         _ => {
             if let Some(def) = crate::oauth::find_provider(canonical) {
                 let kind = match &def.login {
@@ -702,6 +738,7 @@ pub fn provider_login_method_summary(provider: &str) -> &'static str {
         "openai-codex" => "OAuth browser · device code · API key",
         "anthropic" => "API key · OAuth browser",
         "freedas" => "device code · API key",
+        "antigravity" => "OAuth via official agy acp",
         _ => match crate::oauth::find_provider(canonical).map(|d| &d.login) {
             Some(crate::oauth::LoginKind::ApiKey(_)) => {
                 if is_local_no_auth_provider(canonical) {
@@ -1782,5 +1819,77 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, "decode");
         assert!(err.message.contains("exceeds"), "unexpected: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn antigravity_uses_sentinel_without_secrets_and_blocks_raw_http_stream() {
+        let dir = temp_dir("antigravity-status");
+        assert!(known_provider_ids().contains(&"antigravity"));
+        let methods = provider_login_methods("antigravity");
+        assert_eq!(methods.len(), 1);
+        assert_eq!(methods[0].kind, LoginMethodKind::OAuthBrowser);
+        assert!(methods[0].env_vars.is_empty());
+
+        // Raw API keys are refused for consumer Antigravity OAuth.
+        assert!(save_api_key(&dir, "antigravity", "sk-bogus").is_err());
+
+        // Linking writes only the non-secret sentinel; arbitrary strings are ignored.
+        crate::credentials::store(&dir, "antigravity", "ya29.fake-raw-oauth").unwrap();
+        assert!(!is_provider_configured(&dir, None, "antigravity"));
+
+        crate::antigravity::mark_linked(&dir).unwrap();
+        assert!(is_provider_configured(&dir, None, "antigravity"));
+        let snap = AuthSnapshot::load(&dir);
+        assert!(snap.is_antigravity_linked());
+        assert!(snap.has_credential_for("antigravity"));
+        assert!(snap.api_key_for("antigravity").is_none());
+        assert!(snap.credential_key_for("antigravity").is_none());
+
+        let status = active_auth_status(&dir, None);
+        let row = status
+            .providers
+            .iter()
+            .find(|p| p.provider == "antigravity")
+            .expect("antigravity active status row");
+        assert!(row.masked_preview.is_none());
+        assert!(row.detail.contains("zero stored tokens"));
+
+        let cat = configured_catalog(&dir, None);
+        let agy_models: Vec<_> = cat.iter().filter(|m| m.provider == "antigravity").collect();
+        assert!(!agy_models.is_empty());
+        assert!(agy_models.iter().all(|m| !m.routable()));
+
+        let provider = snap
+            .provider_for_auth(
+                "antigravity",
+                Some("gemini-4-neon"),
+                "http://127.0.0.1:8081/v1",
+                None,
+            )
+            .expect("sentinel provider");
+        let err = provider
+            .stream(
+                crate::ChatRequest {
+                    model: crate::ModelRef {
+                        provider: "antigravity".into(),
+                        id: "gemini-4-neon".into(),
+                        variant: None,
+                    },
+                    system: Vec::new(),
+                    messages: Vec::new(),
+                    tools: Vec::new(),
+                    temperature: None,
+                    max_tokens: None,
+                    metadata: BTreeMap::new(),
+                    output_schema: None,
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("raw stream must fail by policy");
+        assert_eq!(err.kind, "auth_policy");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

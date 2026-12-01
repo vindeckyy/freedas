@@ -849,6 +849,25 @@ mod tests {
         assert!(matches!(err, RouterError::BudgetExceeded { .. }));
     }
 
+    #[test]
+    fn antigravity_models_are_never_auto_routed_but_allow_explicit_pin() {
+        let mut agy = model("gemini-4-neon", true, 1_048_576, 0.95, 0.0, 0.0);
+        agy.provider = "antigravity".into();
+        agy.id = "gemini-4-neon".into();
+        assert!(!agy.routable());
+
+        let cat = vec![agy];
+        let c = ctx();
+        let err = select_with(&c, &cat, &[], "s", false).unwrap_err();
+        assert!(matches!(err, RouterError::NoModel { .. }), "{err:?}");
+
+        let mut pinned = ctx();
+        pinned.pinned_model = Some("antigravity/gemini-4-neon".into());
+        let decision = select_with(&pinned, &cat, &[], "s", false).unwrap();
+        assert_eq!(decision.model, "antigravity/gemini-4-neon");
+        assert_eq!(decision.mode, "pinned");
+    }
+
     fn tier_rank(tier: &str) -> u8 {
         match tier {
             "cheap" => 0,
@@ -905,7 +924,7 @@ mod tests {
         let budget = TaskClass::Edit.output_budget();
         let cheapest = cat
             .iter()
-            .filter(|m| m.tools)
+            .filter(|m| m.routable())
             .min_by(|a, b| {
                 let ca = a.estimate_cost(c.estimated_input_tokens, a.max_output.min(budget));
                 let cb = b.estimate_cost(c.estimated_input_tokens, b.max_output.min(budget));

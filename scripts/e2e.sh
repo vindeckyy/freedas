@@ -207,6 +207,38 @@ check "review uncommitted"   "$BIN review --uncommitted --format json 2>/dev/nul
 check "resume prints sid"    "$BIN resume --last | grep -q '^ses_'"
 check "fork prints new sid"  "$BIN fork --last | grep -q '^ses_'"
 
+echo "== 17. antigravity acp =="
+AGY_MOCK="$D/mock-agy"
+cat > "$AGY_MOCK" <<'PYEOF'
+#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, i = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        out = {"jsonrpc":"2.0","id":i,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.21"},"agentCapabilities":{"promptCapabilities":{"image":False}}}}
+    elif m == "session/list":
+        out = {"jsonrpc":"2.0","id":i,"result":{"sessions":[]}}
+    elif m == "session/new":
+        out = {"jsonrpc":"2.0","id":i,"result":{"sessionId":"agy-e2e-1","configOptions":[{"id":"model","options":[{"value":"gemini-4-neon"}]},{"id":"thought_level","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]},{"id":"mode","options":[{"value":"default"},{"value":"auto"},{"value":"plan"}]}]}}
+    elif m in ("session/set_config_option", "session/set_model", "session/close"):
+        out = {"jsonrpc":"2.0","id":i,"result":{}}
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-e2e-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp-e2e-ok"}}}}), flush=True)
+        out = {"jsonrpc":"2.0","id":i,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}
+    else:
+        out = {"jsonrpc":"2.0","id":i,"result":{}}
+    print(json.dumps(out), flush=True)
+PYEOF
+chmod 755 "$AGY_MOCK"
+check "antigravity refuses api key" "! (printf 'sk-bogus\n' | $BIN login antigravity --with-api-key)"
+check "antigravity acp login" "FREEDAS_AGY_BIN='$AGY_MOCK' $BIN providers login antigravity"
+check "antigravity sentinel only" "grep -q '\"antigravity\": \"acp:agy\"' '$FREEDAS_DATA/credentials.json' && [ ! -e '$FREEDAS_DATA/oauth.json' ]"
+check "antigravity models listed" "$BIN models | grep -q 'antigravity/gemini-4-neon'"
+check "antigravity pinned run" "FREEDAS_AGY_BIN='$AGY_MOCK' $BIN -m antigravity/gemini-4-neon run 'hello' --format json | grep -q 'acp-e2e-ok'"
+check "antigravity goal blocked" "! FREEDAS_AGY_BIN='$AGY_MOCK' $BIN -m antigravity/gemini-4-neon run 'hello' --goal 'loop' --format json"
+check "antigravity logout" "$BIN logout antigravity && ! grep -q 'acp:agy' '$FREEDAS_DATA/credentials.json'"
+
 echo
 echo "PASS=$PASS FAIL=$FAIL"
 exit $FAIL

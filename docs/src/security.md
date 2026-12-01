@@ -12,6 +12,7 @@ or to a control plane/gateway you configured.
 
 - Stored in `<data>/credentials.json`, mode 0600, never printed by `mcp debug` or `providers list`.
 - Environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …) are read first; stored keys are the fallback.
+- Antigravity (`antigravity`) never reads, copies, refreshes, or transmits Antigravity OAuth tokens (`~/.gemini/antigravity-cli`); `freedas login antigravity` stores only a non-secret `acp:agy` link sentinel after verifying official `agy acp`, delegates interactive single-user turns cleanly over `agy acp --stdio` without injecting custom system prompts or replaying transcripts, and excludes consumer `antigravity/*` models from `freedas/auto`, subagents, autonomous `/goal` loops, titling, compaction summaries, and stateless helpers (`/side`, `/recap`).
 - The `bash` tool clears the environment for every command and re-adds only an allowlist; provider keys and tokens can never reach a shell the model wrote.
 - Sensitive reads (`.env`, `*.env.*`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`, `.aws/credentials`) ask by default.
 - `freedas export` redacts secrets, home paths, and env values from a session export by default (`--unsanitized` disables redaction).

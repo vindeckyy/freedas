@@ -75,6 +75,17 @@
   backend with OAuth/device flow, automatic Codex Responses routing,
   `FREEDAS_OPENAI_WIRE_API=responses`, `max_completion_tokens`, reasoning replay,
   and thinking signatures).
+- Added Terms-of-Service-compliant Google Antigravity OAuth integration
+  (`antigravity`, aliases `google-antigravity` and `agy`) via unmodified official
+  `agy acp` (`agy acp --login` and `agy acp --stdio`): stores only a non-secret
+  `acp:agy` sentinel (never reading `~/.gemini/antigravity-cli` tokens or
+  calling `cloudcode-pa.googleapis.com` directly), rejects API key pastes, runs
+  pinned interactive turns cleanly as a thin ACP client with native
+  `session/resume`, `thought_level` (`low`/`medium`/`high`/`xhigh`) and `mode`
+  mapping plus `session/request_permission` approval bridging, and excludes
+  consumer `antigravity/*` models from `freedas/auto`, subagent recursion,
+  autonomous `/goal` loops, titling, compaction summaries, and stateless `/side`
+  / `/recap` helpers.
 - Added built-in `meta` (`META_MODEL_API_KEY`/`META_API_KEY`), `xai`/`xai-oauth`,
   `minimax-code`/`minimax-code-cn`, and local `vllm`, `llama.cpp`, and `litellm`
   endpoints, plus custom `providers.<name>` `wire_api` values (`chat`,

@@ -1420,6 +1420,25 @@ mod tests {
                 if provider == "ollama" && method.kind == LoginMethodKind::LocalNoAuth
         ));
 
+        let mut agy_picker = LoginPickerState::load(&paths.data_dir, None);
+        for c in "antigravity".chars() {
+            agy_picker.handle_key(key(KeyCode::Char(c)));
+        }
+        let agy_picked = agy_picker.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            agy_picked,
+            Some(LoginPickerAction::Selected { ref provider, ref method })
+                if provider == "antigravity"
+                    && method.kind == LoginMethodKind::OAuthBrowser
+                    && method.login_id == "antigravity"
+        ));
+
+        freedas_provider::antigravity::mark_linked(&paths.data_dir).unwrap();
+        let agy_active = LoginPickerState::load(&paths.data_dir, None);
+        let rendered_agy = render_str(100, 24, |f, a| agy_active.draw(f, a));
+        assert!(rendered_agy.contains("antigravity"), "{rendered_agy}");
+        assert!(rendered_agy.contains("[active]"), "{rendered_agy}");
+
         let mut picker2 = LoginPickerState::load(&paths.data_dir, None);
         assert_eq!(
             picker2.handle_key(key(KeyCode::Esc)),

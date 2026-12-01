@@ -211,7 +211,8 @@ Provider and endpoint ids appear before the slash in `provider/model`:
 | `xai` | xAI API (`xai-oauth` also supports OAuth) |
 | `ollama`, `lmstudio`, `vllm`, `llama.cpp`, `litellm` | Local OpenAI-compatible loopback endpoints (configurable via `OLLAMA_HOST`, `LMSTUDIO_BASE_URL`, `VLLM_BASE_URL`, `LLAMA_CPP_BASE_URL`, `LITELLM_BASE_URL`) |
 | `anthropic` | Anthropic Messages API |
-| `google` (`gemini` alias) | Gemini API |
+| `google` (`gemini` alias) | Gemini API (`GEMINI_API_KEY`) |
+| `antigravity` (`google-antigravity`, `agy` aliases) | Google Antigravity via unmodified official `agy acp` (native Google OAuth, pin-only interactive turns, zero stored Google tokens) |
 | `openrouter` | OpenRouter, OpenAI-compatible |
 | `opencode-zen` | OpenCode Zen endpoints |
 | `opencode-go` | OpenCode Go endpoints, free-tier models are pin-only |

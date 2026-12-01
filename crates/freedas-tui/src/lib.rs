@@ -8327,6 +8327,10 @@ fn event_loop(
                                 )
                                 .map_err(|e| e.to_string())
                             }
+                            Ok(freedas_provider::oauth::LoginResult::ExternalAcp) => {
+                                freedas_provider::antigravity::mark_linked(&__data_dir)
+                                    .map_err(|e| e.to_string())
+                            }
                             Err(e) => Err(e),
                         }
                     };
@@ -9177,7 +9181,16 @@ fn event_loop(
                                     &mut slash_arg_cache,
                                 );
                                 startup_auth_status = None;
-                                transcript.push(format!("stored credential for {provider}"));
+                                if freedas_provider::normalize_provider_id(&provider)
+                                    == freedas_provider::antigravity::PROVIDER_ID
+                                {
+                                    transcript.push(
+                                        "linked antigravity via official agy acp (native Google OAuth, zero stored tokens)"
+                                            .into(),
+                                    );
+                                } else {
+                                    transcript.push(format!("stored credential for {provider}"));
+                                }
                             }
                             Err(e) => {
                                 if !signed_in {
@@ -17689,6 +17702,31 @@ mod keymap_tests {
         save_setting_with(&paths, &load_opts, "variant", serde_json::json!(picked)).unwrap();
         let (reloaded, _) = freedas_core::config::load_detailed(&paths, &load_opts).unwrap();
         assert_eq!(reloaded.variant.as_deref(), Some(list[0].as_str()));
+
+        // Linked Antigravity models expose thought_level variants and cycle on Tab.
+        freedas_provider::antigravity::mark_linked(&paths.data_dir).unwrap();
+        let agy_snap = freedas_provider::AuthSnapshot::load(&paths.data_dir);
+        let mut agy_picker = open_picker_with_extras(
+            popup::Kind::Models,
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &[],
+            "build",
+            Some("antigravity/gemini-4-neon"),
+            &agy_snap,
+            &[],
+        );
+        assert_eq!(
+            agy_picker.chosen().map(|r| r.value.as_str()),
+            Some("antigravity/gemini-4-neon")
+        );
+        agy_picker.follow(None);
+        assert_eq!(agy_picker.variant_label(), Some("xhigh"));
+        models_picker_tab(&mut agy_picker, key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(agy_picker.variant_label(), Some("low"));
+        models_picker_tab(&mut agy_picker, key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(agy_picker.variant_label(), Some("medium"));
 
         std::fs::remove_dir_all(&paths.project_root).ok();
     }

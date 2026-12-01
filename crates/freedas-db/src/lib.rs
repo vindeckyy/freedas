@@ -4124,4 +4124,19 @@ mod tests {
         assert!(json_out.contains("API_KEY=[REDACTED]"), "{json_out}");
         assert!(!json_out.contains("secret123"), "{json_out}");
     }
+
+    #[test]
+    fn session_antigravity_id_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+        let sid = db.create_session(&pid, "build", "agy", None).unwrap();
+        assert_eq!(db.session_antigravity_id(&sid).unwrap(), None);
+        assert!(!db.set_session_antigravity_id(&sid, "   ").unwrap());
+        assert!(db.set_session_antigravity_id(&sid, "agy-sid-123").unwrap());
+        assert_eq!(
+            db.session_antigravity_id(&sid).unwrap().as_deref(),
+            Some("agy-sid-123")
+        );
+    }
 }

@@ -15,6 +15,17 @@ const LOCAL_REASONING_VARIANTS: &[Cow<'static, str>] = &[
     Cow::Borrowed("medium"),
     Cow::Borrowed("high"),
 ];
+pub const ANTIGRAVITY_FULL_VARIANTS: &[Cow<'static, str>] = &[
+    Cow::Borrowed("low"),
+    Cow::Borrowed("medium"),
+    Cow::Borrowed("high"),
+    Cow::Borrowed("xhigh"),
+];
+pub const ANTIGRAVITY_STD_VARIANTS: &[Cow<'static, str>] = &[
+    Cow::Borrowed("low"),
+    Cow::Borrowed("medium"),
+    Cow::Borrowed("high"),
+];
 const NO_VARIANTS: &[Cow<'static, str>] = &[];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,10 +63,11 @@ impl ModelInfo {
         self.provider == p && self.id == id
     }
 
-    /// Eligible for automatic routing: tool-capable and not a client-locked
-    /// free tier. Pins may still name a non-routable model explicitly.
+    /// Eligible for automatic routing: tool-capable, not a client-locked free
+    /// tier, and never consumer Antigravity ACP (`antigravity/*` requires an
+    /// explicit interactive pin so `freedas/auto` cannot drain personal quota).
     pub fn routable(&self) -> bool {
-        self.tools && self.tier != "free"
+        self.tools && self.tier != "free" && self.provider != "antigravity"
     }
 
     /// The one cache-aware billed-cost function shared by gateway ledgers,
@@ -367,10 +379,95 @@ fn build_builtin() -> Vec<ModelInfo> {
     ]);
     out.extend(opencode_catalog_for("opencode-go"));
     out.extend(opencode_catalog_for("opencode-zen"));
+    out.extend(antigravity_catalog());
     for m in &out {
         debug_assert!(m.validate().is_ok(), "{}", m.full_id());
     }
     out
+}
+
+/// Official Antigravity ACP models (`agy acp --stdio`). Marked non-auto-routable
+/// via `ModelInfo::routable()` so `freedas/auto` never silently picks them.
+fn antigravity_catalog() -> Vec<ModelInfo> {
+    let mk_agy = |id: &'static str,
+                  name: &'static str,
+                  variants: &'static [Cow<'static, str>],
+                  tier: &'static str,
+                  quality: f32| ModelInfo {
+        provider: Cow::Borrowed("antigravity"),
+        id: Cow::Borrowed(id),
+        name: Cow::Borrowed(name),
+        context: 1_048_576,
+        max_output: 65_536,
+        cost_input: 0.0,
+        cost_output: 0.0,
+        cost_cache_read: 0.0,
+        cost_cache_write: 0.0,
+        tools: true,
+        reasoning: true,
+        vision: true,
+        quality,
+        tier: Cow::Borrowed(tier),
+        variants: Cow::Borrowed(variants),
+    };
+    vec![
+        mk_agy(
+            "gemini-4-neon",
+            "Gemini 4 Neon (Antigravity ACP)",
+            ANTIGRAVITY_FULL_VARIANTS,
+            "frontier",
+            0.94,
+        ),
+        mk_agy(
+            "gemini-4-hydrogen",
+            "Gemini 4 Hydrogen (Antigravity ACP)",
+            ANTIGRAVITY_FULL_VARIANTS,
+            "mid",
+            0.90,
+        ),
+        mk_agy(
+            "gemini-4-carbon",
+            "Gemini 4 Carbon (Antigravity ACP)",
+            ANTIGRAVITY_STD_VARIANTS,
+            "cheap",
+            0.84,
+        ),
+        mk_agy(
+            "claude-opus-5-5",
+            "Claude Opus 5.5 (Antigravity ACP)",
+            ANTIGRAVITY_STD_VARIANTS,
+            "frontier",
+            0.95,
+        ),
+        mk_agy(
+            "claude-sonnet-5-5",
+            "Claude Sonnet 5.5 (Antigravity ACP)",
+            ANTIGRAVITY_STD_VARIANTS,
+            "mid",
+            0.91,
+        ),
+        mk_agy(
+            "gemini-pro-orchestrator-neon",
+            "Orchestrator Neon (Antigravity ACP)",
+            NO_VARIANTS,
+            "frontier",
+            0.93,
+        ),
+        mk_agy(
+            "gemini-pro-orchestrator",
+            "Orchestrator Carbon (Antigravity ACP)",
+            NO_VARIANTS,
+            "mid",
+            0.88,
+        ),
+        mk_agy(
+            "gemini-pro-orchestrator-argon",
+            "Orchestrator Argon (Antigravity ACP)",
+            NO_VARIANTS,
+            "cheap",
+            0.85,
+        ),
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -979,6 +1076,17 @@ mod tests {
         let pickle = get_model(&catalog, "opencode-go/big-pickle").unwrap();
         assert_eq!(pickle.tier, "free");
         assert!(!pickle.routable());
+
+        // Consumer Antigravity ACP models require an explicit pin and are never auto-routed.
+        let neon = get_model(&catalog, "antigravity/gemini-4-neon").unwrap();
+        assert!(!neon.routable());
+        assert_eq!(
+            neon.variants.iter().map(|v| v.as_ref()).collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        let orch = get_model(&catalog, "antigravity/gemini-pro-orchestrator").unwrap();
+        assert!(!orch.routable());
+        assert!(orch.variants.is_empty());
     }
 
     #[test]

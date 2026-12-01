@@ -105,9 +105,9 @@ tool-diff fallback patches using snapshot or `HEAD` base blobs).
 
 ## `freedas login [provider]` and `freedas logout [provider]`
 
-- `freedas login [provider]` - sign in via OAuth, control-plane device flow (`--device-auth`), or API key (`--with-api-key` reads piped stdin or prompts masked on a TTY).
+- `freedas login [provider]` - sign in via OAuth, control-plane device flow (`--device-auth`), official `agy acp --login` (`antigravity`, stores only a non-secret `acp:agy` link sentinel and zero Google tokens), or API key (`--with-api-key` reads piped stdin or prompts masked on a TTY; disallowed for `antigravity`).
 - `freedas login status` - print active authenticated providers and masked previews; exits 1 when signed out.
-- `freedas logout [provider]` - remove stored credentials and OAuth tokens for one provider, or all providers when omitted.
+- `freedas logout [provider]` - remove stored credentials and OAuth tokens for one provider, or all providers when omitted (`antigravity` removes only the `freedas` ACP link and leaves your standalone `agy` login intact).
 
 ## `freedas features <command>`
 

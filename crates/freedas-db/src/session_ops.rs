@@ -571,6 +571,48 @@ impl Db {
         Ok(updated > 0)
     }
 
+    /// Record the native Antigravity ACP session identifier on a session's
+    /// metadata JSON so follow-up turns resume Antigravity's native state.
+    pub fn set_session_antigravity_id(
+        &self,
+        session_id: &str,
+        agy_session_id: &str,
+    ) -> Result<bool> {
+        let clean = agy_session_id.trim();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let updated = self.lock().execute(
+            "UPDATE sessions SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.antigravity_session_id', ?1) WHERE id = ?2",
+            params![clean, session_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Return the linked native Antigravity ACP session identifier, if any.
+    pub fn session_antigravity_id(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let meta: Option<String> = conn
+            .query_row(
+                "SELECT metadata FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = meta else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                v.get("antigravity_session_id")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            }))
+    }
+
     /// Create a session with optional working directory and interactive flag.
     pub fn create_session_with(
         &self,

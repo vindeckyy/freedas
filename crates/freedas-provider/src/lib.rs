@@ -472,6 +472,7 @@ fn provider_for_model_config_inner(
                 gemini::Gemini::with_base_url(&base, key).with_required_auth(require_key),
             ))
         }
+        "antigravity" => Some(std::sync::Arc::new(antigravity::AntigravityAcpProvider)),
         #[cfg(debug_assertions)]
         "fake" => Some(std::sync::Arc::new(fake::FakeProvider)),
         "opencode-go" => Some(std::sync::Arc::new(
@@ -647,6 +648,9 @@ pub fn auth_remediation_hint(provider_id: &str) -> String {
     }
     if canonical == "openai-codex" {
         return "Run `freedas login openai-codex` (or `freedas providers login openai-codex`), or set OPENAI_CODEX_API_KEY / OPENAI_API_KEY.".into();
+    }
+    if canonical == "antigravity" {
+        return "Run `freedas login antigravity` (or `freedas providers login antigravity`) to authenticate via official `agy acp` (zero tokens copied).".into();
     }
     let envs = credentials::env_var_names(canonical);
     let env_hint = match envs.as_slice() {
@@ -3597,6 +3601,7 @@ pub mod gemini {
     }
 }
 
+pub mod antigravity;
 pub mod auth_status;
 pub mod credentials;
 pub mod oauth;

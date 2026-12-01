@@ -69,6 +69,9 @@ impl std::fmt::Debug for OAuthCredentials {
 pub enum LoginResult {
     ApiKey(String),
     OAuth(OAuthCredentials),
+    /// Provider authenticates outside `freedas` via an official companion CLI
+    /// ACP process (`agy acp --login`); zero raw tokens are stored here.
+    ExternalAcp,
 }
 
 impl std::fmt::Debug for LoginResult {
@@ -76,6 +79,7 @@ impl std::fmt::Debug for LoginResult {
         match self {
             LoginResult::ApiKey(_) => f.debug_tuple("ApiKey").field(&"[redacted]").finish(),
             LoginResult::OAuth(c) => f.debug_tuple("OAuth").field(c).finish(),
+            LoginResult::ExternalAcp => f.write_str("ExternalAcp"),
         }
     }
 }
@@ -109,12 +113,12 @@ pub struct OAuthPrompt {
 }
 
 impl LoginHost<'_> {
-    fn auth(&mut self, url: &str, launch: Option<&str>, instructions: Option<&str>) {
+    pub(crate) fn auth(&mut self, url: &str, launch: Option<&str>, instructions: Option<&str>) {
         if let Some(f) = self.on_auth.as_deref_mut() {
             f(url, launch, instructions);
         }
     }
-    fn progress(&mut self, msg: &str) {
+    pub(crate) fn progress(&mut self, msg: &str) {
         if let Some(f) = self.on_progress.as_deref_mut() {
             f(msg);
         }
@@ -133,7 +137,7 @@ impl LoginHost<'_> {
             secret: false,
         })
     }
-    fn manual_code(&mut self) -> Result<String, String> {
+    pub(crate) fn manual_code(&mut self) -> Result<String, String> {
         match self.on_manual_code.as_deref_mut() {
             Some(f) => f(),
             None => self.ask("Paste the authorization code (or full redirect URL):", None),
@@ -537,6 +541,7 @@ pub enum Custom {
     OpenAiCodexDevice,
     MistralVibe,
     Snowflake,
+    Antigravity,
 }
 
 pub struct LoginProvider {
@@ -4576,6 +4581,9 @@ pub(crate) fn credential_key_from_map(
     map: &BTreeMap<String, OAuthCredentials>,
     provider: &str,
 ) -> Option<String> {
+    if crate::credentials::normalize_provider_id(provider) == crate::antigravity::PROVIDER_ID {
+        return None;
+    }
     let (_, c) = lookup_oauth_entry(map, provider)?;
     if c.access.is_empty() || now_ms() >= c.expires {
         return None;
@@ -4621,6 +4629,9 @@ async fn resolve_access_token_inner(
     provider: &str,
     force_refresh: bool,
 ) -> Result<Option<String>, String> {
+    if crate::credentials::normalize_provider_id(provider) == crate::antigravity::PROVIDER_ID {
+        return Ok(None);
+    }
     if let Some(key) = crate::credentials::api_key_for(data_dir, provider) {
         return Ok(if force_refresh { None } else { Some(key) });
     }
@@ -4767,12 +4778,13 @@ async fn custom_login<'a>(
             .map(LoginResult::OAuth),
         Custom::MistralVibe => login_mistral_vibe(host).await.map(LoginResult::ApiKey),
         Custom::Snowflake => login_snowflake(host).await.map(LoginResult::OAuth),
+        Custom::Antigravity => crate::antigravity::login_via_agy_acp(host).await,
     }
 }
 
 // ---------------------------------------------------------------------------
-// Provider table (mirrors the oh-my-pi /login roster, sans providers that are
-// paused there: google-antigravity).
+// Provider table (mirrors the oh-my-pi /login roster; Antigravity authenticates
+// exclusively through the official unmodified `agy acp` runtime).
 // ---------------------------------------------------------------------------
 
 const STD_EXPIRES: Expiry = Expiry::Seconds {
@@ -4983,6 +4995,16 @@ static PROVIDERS: &[LoginProvider] = &[
             empty_fallback: None,
             validate: None,
         }),
+        refresh: Refresh::None,
+    },
+    LoginProvider {
+        id: "antigravity",
+        name: "Google Antigravity (Official agy ACP OAuth)",
+        store_as: None,
+        env: &[],
+        paste_code: false,
+        result_api_key: false,
+        login: LoginKind::Custom(Custom::Antigravity),
         refresh: Refresh::None,
     },
     LoginProvider {

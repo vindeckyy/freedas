@@ -90,6 +90,7 @@ pub fn normalize_provider_id(provider: &str) -> &str {
     match provider {
         "lm-studio" => "lmstudio",
         "gemini" => "google",
+        "google-antigravity" | "agy" => "antigravity",
         "openai-codex-device" => "openai-codex",
         other => other,
     }
@@ -99,6 +100,7 @@ fn legacy_provider_aliases(canonical: &str) -> &'static [&'static str] {
     match canonical {
         "lmstudio" => &["lm-studio"],
         "google" => &["gemini"],
+        "antigravity" => &["google-antigravity", "agy"],
         "openai-codex" => &["openai-codex-device"],
         _ => &[],
     }
@@ -149,6 +151,12 @@ pub fn save_api_key(
     let canonical = normalize_provider_id(provider.trim()).to_string();
     if canonical.is_empty() {
         return Err("provider name cannot be empty".into());
+    }
+    if canonical == crate::antigravity::PROVIDER_ID {
+        return Err(
+            "antigravity uses official `agy acp --login` Google OAuth and does not accept API keys; run `freedas login antigravity` (or use provider `google` with GEMINI_API_KEY)"
+                .into(),
+        );
     }
     let mut trimmed = raw_key.trim();
     if trimmed.len() >= 7
@@ -202,6 +210,7 @@ pub fn env_var_names(provider: &str) -> Vec<String> {
         canonical.to_uppercase().replace(['-', '.'], "_")
     );
     match canonical {
+        "antigravity" => Vec::new(),
         "google" => vec!["GEMINI_API_KEY".to_string(), "GOOGLE_API_KEY".to_string()],
         // models.dev canonical name first, freedas convention second.
         "meta" => vec!["META_MODEL_API_KEY".to_string(), "META_API_KEY".to_string()],
@@ -265,10 +274,13 @@ pub fn env_api_key_for(provider: &str) -> Option<(String, String)> {
 /// Look up an API key for `provider` from ambient env vars first, then from a
 /// pre-loaded `credentials.json` map (checking canonical id and legacy aliases).
 pub fn api_key_from_map(all: &BTreeMap<String, String>, provider: &str) -> Option<String> {
+    let canonical = normalize_provider_id(provider);
+    if canonical == crate::antigravity::PROVIDER_ID {
+        return None;
+    }
     if let Some((_, value)) = env_api_key_for(provider) {
         return Some(value);
     }
-    let canonical = normalize_provider_id(provider);
     for key_name in std::iter::once(provider)
         .chain(std::iter::once(canonical))
         .chain(legacy_provider_aliases(canonical).iter().copied())

@@ -4917,6 +4917,13 @@ async fn handle_login(
                 println!("stored credential for {stored}");
                 return Ok(0);
             }
+            Ok(freedas_provider::oauth::LoginResult::ExternalAcp) => {
+                freedas_provider::antigravity::mark_linked(&p.data_dir)?;
+                println!(
+                    "linked antigravity via official `agy acp` (native Google OAuth; zero tokens stored in freedas)"
+                );
+                return Ok(0);
+            }
             Err(error) => {
                 eprintln!("login failed: {error}");
                 return Ok(1);
@@ -5096,8 +5103,20 @@ fn handle_logout(p: &Paths, provider: Option<String>) -> Result<i32, Box<dyn std
             println!("no stored provider credentials");
         }
     } else {
-        remove_stored(&p.data_dir, &name)?;
-        println!("removed credential for {name}");
+        let removed = remove_stored(&p.data_dir, &name)?;
+        if freedas_provider::normalize_provider_id(&name)
+            == freedas_provider::antigravity::PROVIDER_ID
+        {
+            if removed {
+                println!(
+                    "removed freedas antigravity ACP link (your standalone `agy` Google login was preserved)"
+                );
+            } else {
+                println!("antigravity is not linked in freedas");
+            }
+        } else {
+            println!("removed credential for {name}");
+        }
     }
     Ok(0)
 }

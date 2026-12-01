@@ -1,5 +1,6 @@
 //! Session runner: the agent loop.
 
+mod antigravity_acp;
 pub mod hooks;
 pub mod instructions;
 pub mod interactive;
@@ -399,7 +400,24 @@ impl Runner {
     /// misleading missing-credential error.
     async fn ensure_provider_credential(&self, provider_id: &str) -> Result<()> {
         #[cfg(debug_assertions)]
-        if std::env::var("FREEDAS_TEST_PROVIDER").as_deref() == Ok("fake") {
+        if std::env::var("FREEDAS_TEST_PROVIDER").as_deref() == Ok("fake")
+            && !(antigravity_acp::is_antigravity_provider(provider_id)
+                && std::env::var_os("FREEDAS_AGY_BIN").is_some_and(|v| !v.is_empty()))
+        {
+            return Ok(());
+        }
+        if antigravity_acp::is_antigravity_provider(provider_id) {
+            if !self.config.provider_enabled("antigravity") {
+                return Err(FreedasError::Provider(
+                    "provider `antigravity` is disabled in config".into(),
+                ));
+            }
+            if !freedas_provider::AuthSnapshot::load(&self.paths.data_dir).is_antigravity_linked() {
+                return Err(FreedasError::Provider(
+                    freedas_provider::auth_remediation_hint("antigravity"),
+                ));
+            }
+            freedas_provider::antigravity::resolve_agy_binary().map_err(FreedasError::Provider)?;
             return Ok(());
         }
         let custom_env_var = self.config.providers.get(provider_id).and_then(|custom| {
@@ -1405,6 +1423,45 @@ impl Runner {
 
         let agents = freedas_agent::merged_agents(&project_root, self.config.trust_project_code);
         let agent_def = freedas_agent::find(&agents, agent).cloned();
+        let early_pinned = model
+            .clone()
+            .or_else(|| agent_def.as_ref().and_then(|a| a.model.clone()))
+            .or_else(|| self.config.model.clone())
+            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap");
+        let fake_without_agy_override = cfg!(debug_assertions)
+            && std::env::var("FREEDAS_TEST_PROVIDER").as_deref() == Ok("fake")
+            && std::env::var_os("FREEDAS_AGY_BIN").is_none_or(|v| v.is_empty());
+        if !fake_without_agy_override
+            && let Some(ref pinned_full) = early_pinned
+            && let (early_provider, early_model_id) = split_model(pinned_full)
+            && antigravity_acp::is_antigravity_provider(&early_provider)
+        {
+            return self
+                .run_antigravity_acp_turn(antigravity_acp::AntigravityTurnArgs {
+                    session_id: &session_id,
+                    user_msg: &user_msg,
+                    project_root: &project_root,
+                    agent,
+                    model_id: &early_model_id,
+                    variant: variant.as_deref(),
+                    prompt,
+                    images: &images,
+                    auto,
+                    manual,
+                    plan_posture,
+                    headless,
+                    is_subagent,
+                    goal: goal.as_deref(),
+                    progress: &progress,
+                    events: &events,
+                    interactive: &interactive,
+                    approver: &approver,
+                    plugins: &plugins,
+                    hook_reg: &hook_reg,
+                    cancel: &cancel,
+                })
+                .await;
+        }
         // Prior compaction replaces everything before it; it belongs in the
         // system block, not as a fake mid-conversation message.
         let compaction = self.db.latest_compaction(&session_id).ok().flatten();
@@ -3618,6 +3675,34 @@ impl Runner {
         })
     }
 
+    fn pick_non_antigravity_fallback(&self, explicit: Option<&str>) -> String {
+        let non_agy = |m: &&str| !antigravity_acp::is_antigravity_provider(&split_model(m).0);
+        explicit
+            .map(str::to_string)
+            .or_else(|| {
+                self.config
+                    .small_model
+                    .as_deref()
+                    .filter(non_agy)
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                self.config
+                    .model
+                    .as_deref()
+                    .filter(non_agy)
+                    .map(str::to_string)
+            })
+            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap")
+            .or_else(|| {
+                self.catalog
+                    .iter()
+                    .find(|m| !antigravity_acp::is_antigravity_provider(&m.provider))
+                    .map(|m| m.full_id())
+            })
+            .unwrap_or_else(|| "fake/fake-1".into())
+    }
+
     /// Ephemeral read-only side question (`/btw` / `/side`) that reads the
     /// session transcript for context without mutating the database or tools.
     pub async fn ask_side(
@@ -3629,13 +3714,7 @@ impl Runner {
         question: &str,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<String> {
-        let chosen = model
-            .map(str::to_string)
-            .or_else(|| self.config.small_model.clone())
-            .or_else(|| self.config.model.clone())
-            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap")
-            .or_else(|| self.catalog.first().map(|m| m.full_id()))
-            .unwrap_or_else(|| "fake/fake-1".into());
+        let chosen = self.pick_non_antigravity_fallback(model);
         let side_budget = history_budget_chars(chosen_context_limit(
             &self.catalog,
             Some(&chosen),
@@ -3664,6 +3743,12 @@ impl Runner {
         } else {
             model_id
         };
+        if antigravity_acp::is_antigravity_provider(&provider_id) {
+            return Err(FreedasError::Provider(
+                "Antigravity models run strictly through interactive `agy acp` turns (stateless helpers like /side and /recap on consumer OAuth are disabled)."
+                    .into(),
+            ));
+        }
         self.ensure_provider_credential(&provider_id).await?;
         let req = ChatRequest {
             model: ModelRef {
@@ -3713,13 +3798,7 @@ impl Runner {
         model: Option<&str>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<String> {
-        let chosen = model
-            .map(str::to_string)
-            .or_else(|| self.config.small_model.clone())
-            .or_else(|| self.config.model.clone())
-            .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap")
-            .or_else(|| self.catalog.first().map(|m| m.full_id()))
-            .unwrap_or_else(|| "fake/fake-1".into());
+        let chosen = self.pick_non_antigravity_fallback(model);
         let recap_budget = history_budget_chars(chosen_context_limit(
             &self.catalog,
             Some(&chosen),
@@ -3740,6 +3819,12 @@ impl Runner {
         } else {
             model_id
         };
+        if antigravity_acp::is_antigravity_provider(&provider_id) {
+            return Err(FreedasError::Provider(
+                "Antigravity models run strictly through interactive `agy acp` turns (stateless helpers like /side and /recap on consumer OAuth are disabled)."
+                    .into(),
+            ));
+        }
         self.ensure_provider_credential(&provider_id).await?;
         let req = ChatRequest {
             model: ModelRef {
@@ -3897,6 +3982,15 @@ impl Runner {
             .and_then(|s| Some(format!("{}/{}", s.model_provider?, s.model_id?)));
         let full = title_model(&configured, has_gateway, session_model);
         let (provider_id, model_id) = split_model(&full);
+        if antigravity_acp::is_antigravity_provider(&provider_id) {
+            let local_title = if fallback.trim().is_empty() {
+                "Antigravity session".to_string()
+            } else {
+                fallback
+            };
+            let _ = self.db.rename_session(session_id, &local_title);
+            return Ok(local_title);
+        }
         let model_id = if provider_id == "freedas" {
             full.clone()
         } else {
@@ -5365,7 +5459,10 @@ impl Runner {
         focus: Option<&str>,
     ) -> Option<(String, UsageTotals)> {
         let (provider_id, split_model_id) = split_model(model);
-        if provider_id == "fake" || !self.config.provider_enabled(&provider_id) {
+        if provider_id == "fake"
+            || antigravity_acp::is_antigravity_provider(&provider_id)
+            || !self.config.provider_enabled(&provider_id)
+        {
             return None;
         }
         let is_custom = self.config.providers.contains_key(&provider_id);
@@ -12331,5 +12428,197 @@ for line in sys.stdin:
             "---\nfreedas/autogenerated: true\n---\nbody\nlong enough line\n"
         ));
         assert!(cfg.join("skills/good-skill/SKILL.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_acp_turn_enforces_tos_guardrails_and_bridges_thin_client() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = Paths::resolve(dir.path().to_path_buf());
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        freedas_provider::antigravity::mark_linked(&paths.data_dir).unwrap();
+
+        let rpc_log = dir.path().join("rpc.log");
+        let mock_bin = dir.path().join("agy");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+log_path = {log:?}
+sid = "agy-ses-001"
+for line in sys.stdin:
+    msg = json.loads(line)
+    with open(log_path, "a") as f:
+        f.write(json.dumps(msg) + "\n")
+    m = msg.get("method")
+    i = msg.get("id")
+    p = msg.get("params") or {{}}
+    if m == "initialize":
+        out = {{"jsonrpc":"2.0","id":i,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Antigravity ACP Server","version":"1.5.21"}},"agentCapabilities":{{"promptCapabilities":{{"image":True}}}}}}}}
+    elif m == "session/new":
+        out = {{"jsonrpc":"2.0","id":i,"result":{{"sessionId":sid,"configOptions":[{{"id":"model","options":[{{"value":"gemini-4-neon"}}]}},{{"id":"thought_level","options":[{{"value":"low"}},{{"value":"medium"}},{{"value":"high"}},{{"value":"xhigh"}}]}},{{"id":"mode","options":[{{"value":"default"}},{{"value":"plan"}}]}}]}}}}
+    elif m == "session/resume":
+        out = {{"jsonrpc":"2.0","id":i,"result":{{"sessionId":p.get("sessionId"),"configOptions":[{{"id":"model","options":[{{"value":"gemini-4-neon"}}]}},{{"id":"thought_level","options":[{{"value":"low"}},{{"value":"medium"}},{{"value":"high"}},{{"value":"xhigh"}}]}},{{"id":"mode","options":[{{"value":"default"}},{{"value":"plan"}}]}}]}}}}
+    elif m in ("session/set_config_option", "session/set_model", "session/close"):
+        out = {{"jsonrpc":"2.0","id":i,"result":{{}}}}
+    elif m == "session/prompt":
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"thinking..."}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"tool_call","toolCallId":"tc_1","kind":"execute","title":"Run pwd","rawInput":{{"command":"pwd"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":"perm_1","method":"session/request_permission","params":{{"sessionId":sid,"toolCall":{{"toolCallId":"tc_1","kind":"execute","title":"Run pwd","rawInput":{{"command":"pwd"}}}},"options":[{{"optionId":"allow_once","kind":"allow_once"}},{{"optionId":"reject_once","kind":"reject_once"}}]}}}}), flush=True)
+        perm_reply = json.loads(sys.stdin.readline())
+        with open(log_path, "a") as f:
+            f.write(json.dumps(perm_reply) + "\n")
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc_1","status":"completed","rawOutput":"/tmp"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done via agy acp"}}}}}}}}), flush=True)
+        out = {{"jsonrpc":"2.0","id":i,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":10,"outputTokens":4}}}}}}
+    else:
+        out = {{"jsonrpc":"2.0","id":i,"result":{{}}}}
+    print(json.dumps(out), flush=True)
+"#,
+            log = rpc_log.to_string_lossy()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env_guard = TEST_ENV_LOCK.lock().await;
+        let prev_bin = std::env::var_os("FREEDAS_AGY_BIN");
+        unsafe { std::env::set_var("FREEDAS_AGY_BIN", &mock_bin) };
+
+        let db = Arc::new(Db::open(&paths.db_path()).unwrap());
+        let mut cfg = Config {
+            trust_project_code: true,
+            ..Default::default()
+        };
+        cfg.standards.enabled = false;
+        let runner = Runner::with_configured_catalog(db.clone(), paths.clone(), cfg);
+
+        // 1. Guardrails: subagent & /goal refuse antigravity/* before spawning.
+        let pid = db.ensure_project(&root).unwrap();
+        let parent_sid = db.create_session(&pid, "build", "parent", None).unwrap();
+        let sub_err = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "explore".into(),
+                    model: Some("antigravity/gemini-4-neon".into()),
+                    prompt: "scan".into(),
+                    parent_id: Some(parent_sid),
+                    ephemeral: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("subagent must refuse antigravity");
+        assert!(sub_err.to_string().contains("subagent"), "{sub_err}");
+
+        let goal_err = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("antigravity/gemini-4-neon".into()),
+                    prompt: "loop".into(),
+                    goal: Some("keep going".into()),
+                    ephemeral: true,
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("/goal must refuse antigravity");
+        assert!(goal_err.to_string().contains("goal"), "{goal_err}");
+        assert!(!rpc_log.exists(), "blocked guardrails must never spawn agy");
+
+        // 2. Single interactive turn bridges ACP permission, thought/text, and stores session id.
+        #[derive(Debug)]
+        struct AllowOnce;
+        impl freedas_tools::PermissionApprover for AllowOnce {
+            fn ask(&self, _action: &str, _resource: &str) -> freedas_tools::PermissionReply {
+                freedas_tools::PermissionReply::Once
+            }
+        }
+        let res = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root.clone(),
+                    agent: "build".into(),
+                    model: Some("antigravity/gemini-4-neon".into()),
+                    variant: Some("max".into()),
+                    prompt: "hello acp".into(),
+                    manual: true,
+                    approver: Some(Arc::new(AllowOnce)),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.text, "done via agy acp");
+        assert!(res.completed);
+        assert_eq!(
+            db.session_antigravity_id(&res.session_id)
+                .unwrap()
+                .as_deref(),
+            Some("agy-ses-001")
+        );
+
+        // 3. Follow-up turn resumes native session instead of starting fresh + generate_title stays local.
+        let res2 = runner
+            .run_task_opts(
+                RunOpts {
+                    project_root: root,
+                    agent: "build".into(),
+                    model: Some("antigravity/gemini-4-neon".into()),
+                    session_id: Some(res.session_id.clone()),
+                    prompt: "follow up".into(),
+                    manual: true,
+                    approver: Some(Arc::new(AllowOnce)),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.text, "done via agy acp");
+
+        let log_contents = std::fs::read_to_string(&rpc_log).unwrap();
+        let compact_log = log_contents.replace(' ', "");
+        assert!(
+            compact_log.contains("\"thought_level\",\"value\":\"xhigh\""),
+            "{log_contents}"
+        );
+        assert!(
+            compact_log.contains("\"optionId\":\"allow_once\""),
+            "{log_contents}"
+        );
+        assert!(
+            compact_log.contains("\"method\":\"session/resume\""),
+            "{log_contents}"
+        );
+        assert!(
+            !compact_log.contains("systemPrompt"),
+            "thin ACP client must not override Antigravity systemPrompt: {log_contents}"
+        );
+
+        let title = runner.generate_title(&res.session_id).await.unwrap();
+        assert!(!title.is_empty());
+        assert!(
+            runner
+                .summarize_with_provider("transcript", "antigravity/gemini-4-neon", None)
+                .await
+                .is_none()
+        );
+
+        match prev_bin {
+            Some(v) => unsafe { std::env::set_var("FREEDAS_AGY_BIN", v) },
+            None => unsafe { std::env::remove_var("FREEDAS_AGY_BIN") },
+        }
     }
 }
