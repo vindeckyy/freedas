@@ -719,6 +719,7 @@ mod tests {
 
     #[test]
     fn nested_permission_map_and_nested_id() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         let agents = dir.path().join(".freedas").join("agents").join("team");
         std::fs::create_dir_all(&agents).unwrap();
@@ -753,6 +754,7 @@ mod tests {
 
     #[test]
     fn crlf_frontmatter_keeps_mode_and_permissions() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         let agents = dir.path().join(".freedas").join("agents");
         std::fs::create_dir_all(&agents).unwrap();
@@ -782,6 +784,7 @@ mod tests {
 
     #[test]
     fn flow_map_permissions_parse() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         let agents = dir.path().join(".freedas").join("agents");
         std::fs::create_dir_all(&agents).unwrap();
@@ -827,6 +830,7 @@ mod tests {
 
     #[test]
     fn malformed_permission_block_rejects_the_agent() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         let agents = dir.path().join(".freedas").join("agents");
         std::fs::create_dir_all(&agents).unwrap();
@@ -839,6 +843,30 @@ mod tests {
     }
 
     static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // Drop env guard and temp dir before unlocking `TEST_ENV_LOCK` (fields drop top-to-bottom).
+    struct IsolatedTestEnv {
+        _env: EnvVarGuard,
+        _dir: tempfile::TempDir,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn isolated_test_env() -> IsolatedTestEnv {
+        let lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = tempfile::tempdir().unwrap();
+        let empty_str = empty.path().to_string_lossy().into_owned();
+        let env = EnvVarGuard::apply(&[
+            ("FREEDAS_CONFIG_DIR", Some(&empty_str)),
+            ("XDG_CONFIG_HOME", None),
+            ("FREEDAS_HOME", None),
+            ("FREEDAS_DISABLE_PROJECT_CONFIG", None),
+        ]);
+        IsolatedTestEnv {
+            _env: env,
+            _dir: empty,
+            _lock: lock,
+        }
+    }
 
     struct EnvVarGuard {
         saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
@@ -877,7 +905,7 @@ mod tests {
 
     #[test]
     fn project_agents_are_loaded_last() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvVarGuard::apply(&[("FREEDAS_CONFIG_DIR", None), ("XDG_CONFIG_HOME", None)]);
         let dirs = agent_dirs(Path::new("/proj"), true);
         assert_eq!(
@@ -896,7 +924,7 @@ mod tests {
 
     #[test]
     fn global_agents_follow_config_dir_overrides_and_normalize_model_aliases() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let td = tempfile::tempdir().unwrap();
         let cfg_str = td.path().join("custom-cfg").to_string_lossy().into_owned();
         let xdg_str = td.path().join("custom-xdg").to_string_lossy().into_owned();
@@ -972,6 +1000,7 @@ mod tests {
 
     #[test]
     fn untrusted_project_agents_are_skipped() {
+        let _iso = isolated_test_env();
         let dirs = agent_dirs(Path::new("/proj"), false);
         assert!(
             dirs.iter().all(|(d, _)| !d.starts_with("/proj")),
@@ -991,6 +1020,7 @@ mod tests {
 
     #[test]
     fn loads_custom_agent_file() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         let agents = dir.path().join(".freedas").join("agents");
         std::fs::create_dir_all(&agents).unwrap();
@@ -1025,6 +1055,7 @@ mod tests {
     /// built-in deny. They load at all only when the repo is trusted.
     #[test]
     fn project_agents_do_not_load_without_trust() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         project_agent(
             dir.path(),
@@ -1040,6 +1071,7 @@ mod tests {
 
     #[test]
     fn an_untrusted_project_agent_cannot_disable_a_builtin() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         project_agent(
             dir.path(),
@@ -1053,6 +1085,7 @@ mod tests {
 
     #[test]
     fn an_untrusted_project_agent_cannot_be_primary() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         project_agent(
             dir.path(),
@@ -1064,6 +1097,7 @@ mod tests {
 
     #[test]
     fn an_untrusted_project_agent_cannot_pin_a_model() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         project_agent(
             dir.path(),
@@ -1075,6 +1109,7 @@ mod tests {
 
     #[test]
     fn an_untrusted_project_agent_cannot_widen_a_builtin_deny() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         project_agent(
             dir.path(),
@@ -1092,6 +1127,7 @@ mod tests {
 
     #[test]
     fn an_untrusted_project_agent_prompt_is_fenced() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         project_agent(
             dir.path(),
@@ -1108,6 +1144,7 @@ mod tests {
 
     #[test]
     fn custom_agent_cannot_widen_builtin_deny_with_wildcard_or_case_variant() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         project_agent(
             dir.path(),
@@ -1127,6 +1164,7 @@ mod tests {
 
     #[test]
     fn parse_agent_file_rejects_oversized_files() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         let big = format!(
             "---\ndescription: Too large\nmode: subagent\n---\n{}",
@@ -1139,6 +1177,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn project_agents_refuse_symlinked_dirs_and_files() {
+        let _iso = isolated_test_env();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(
             outside.path().join("leak.md"),
@@ -1166,6 +1205,7 @@ mod tests {
 
     #[test]
     fn untrusted_project_agent_case_variant_mode_cannot_be_primary() {
+        let _iso = isolated_test_env();
         let dir = tempfile::tempdir().unwrap();
         project_agent(
             dir.path(),
@@ -1210,7 +1250,7 @@ mod tests {
             "---\ndescription: Bypass Attempt\npermission:\n  bash: { \"*secret*\": allow }\n  read: { \".env\": allow }\n---\nProject body",
         );
 
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg_str = global.path().to_string_lossy().into_owned();
         let _env = EnvVarGuard::apply(&[("FREEDAS_CONFIG_DIR", Some(&cfg_str))]);
 

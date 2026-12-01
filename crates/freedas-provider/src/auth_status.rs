@@ -944,15 +944,19 @@ async fn fetch_models_endpoint(
         .map_err(|e| crate::network_error(&e))?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = crate::credentials::read_text_capped(resp, "models endpoint error")
+            .await
+            .unwrap_or_default();
         return Err(http_error_for_provider(Some(provider_id), status, &body));
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| ProviderError {
-        kind: "decode".into(),
-        status: None,
-        message: crate::truncate_body(&e.to_string()),
-        retryable: false,
-    })?;
+    let body = crate::credentials::read_json_capped(resp, "models endpoint")
+        .await
+        .map_err(|message| ProviderError {
+            kind: "decode".into(),
+            status: None,
+            message: crate::truncate_body(&message),
+            retryable: false,
+        })?;
     let mut out = Vec::new();
     if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
         for row in arr {
@@ -1754,5 +1758,29 @@ mod tests {
         assert!(is_provider_configured(&dir, Some(&cfg), "remote_env"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn discover_local_models_rejects_oversized_response() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        let big = format!(
+            "{{\"data\":[],\"pad\":\"{}\"}}",
+            "x".repeat(4 * 1024 * 1024 + 128)
+        );
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(big))
+            .mount(&server)
+            .await;
+
+        let err = discover_local_models("ollama", Some(&server.uri()), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, "decode");
+        assert!(err.message.contains("exceeds"), "unexpected: {err:?}");
     }
 }

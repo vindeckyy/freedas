@@ -76,7 +76,7 @@
   `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `OPENAI_CODEX_BASE_URL`), shared
   same-host/no-downgrade HTTP redirects on `freedas_provider::http_client()`,
   symlink-safe capped `credentials.json` reads (`4 MiB`), strict browser-launch
-  URI checks, strict OAuth/custom-endpoint HTTPS/loopback validation, safe browser launch and polling lifetime guards across OAuth flows, symlink-safe mode `0600` repaired `4 MiB` `oauth.json` reads, and `4 MiB` capped control-plane/OAuth HTTP responses.
+  URI checks, strict OAuth/custom-endpoint HTTPS/loopback validation, safe browser launch and polling lifetime guards across OAuth flows, symlink-safe mode `0600` repaired `4 MiB` `oauth.json` reads, and `4 MiB` capped control-plane/OAuth/`models` HTTP responses.
 - Unified `auto`/`default` (`freedas/auto`) and `auto-cheap`
   (`freedas/auto-cheap`) normalization across config, CLI, TUI, and server, and
   retained active catalog/session-history/custom models with discovered
@@ -95,13 +95,14 @@
   indented child overrides (`permission:`/`metadata:`), and custom non-deny rules
   cannot widen wildcard-action (`*`), suffix-glob (`*.env`), or built-in denies
   or downgrade catastrophic `Deny` rules.
-- Hardened permissions and `.rules` execpolicy: wrapper (`sudo`, `env`,
-  `xargs`, `timeout`) and bare binary unwrapping for `prompt`/`forbidden`
+- Hardened permissions and `.rules` execpolicy: wrapper (`sudo`, `env` including
+  `-S`/`--split-string`, `xargs`, `timeout`) and bare binary unwrapping for `prompt`/`forbidden`
   rules, depth-capped shell scanning (`MAX_SHELL_SCAN_DEPTH = 10`), tab/quoted/`<`
   input redirection, `dd if=`, `grep`/`rg` pattern-flag (`-e`/`--regexp`/`-f`),
-  and `\r`-separated command scanning, safe symlink/size-bounded project `.rules` loading
-  (`512 KiB`) with fallback to user rules on warning, danger warnings
-  downgrading persistent/prefix approvals to once, MCP action globs
+  and `\r`-separated command scanning, shared lexical root/home/`chmod` operand
+  checks, safe symlink/size-bounded project `.rules` loading (`512 KiB`) with fallback to user rules on warning, danger warnings
+  downgrading persistent/prefix approvals to once, wrapper/escalator blocking
+  on `[p]` prefix suggestions, MCP action globs
   (`mcp_<server>__*`), and atomic `bash` `apply_patch` interception under both
   `bash` and `edit` rules.
 - Expanded OS sandbox containment (`freedas-sandbox`): `read-only`,

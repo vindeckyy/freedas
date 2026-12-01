@@ -1139,7 +1139,7 @@ fn strip_wrappers(mut t: Vec<String>) -> (Vec<String>, Option<String>) {
             start = t.len() - inner.len();
             continue;
         }
-        if let Some(payload) = execpolicy::extract_shell_c_payload(rest) {
+        if let Some(payload) = execpolicy::extract_inline_command_payload(rest) {
             return (Vec::new(), Some(payload.to_string()));
         }
         match prog.as_ref() {
@@ -1179,7 +1179,7 @@ fn has_short_flag(args: &[String], flag: char) -> bool {
 /// Does `arg` resolve to the filesystem root? Covers `//`, `/x/../`, `~/`,
 /// `$HOME/../..` spellings after `~`/`$VAR` expansion and lexical `..`
 /// folding — literal `"/"` misses them all.
-fn is_root_operand(arg: &str) -> bool {
+pub(crate) fn is_root_operand(arg: &str) -> bool {
     let expanded = expand_vars(arg).unwrap_or_else(|| arg.to_string());
     let expanded = expanded.trim_end_matches('/');
     let mut parts: Vec<&str> = Vec::new();
@@ -1198,7 +1198,7 @@ fn is_root_operand(arg: &str) -> bool {
 /// True when the operand is exactly the user's home directory (`~`, `$HOME`,
 /// `${HOME}`) and not a path under it. `rm -rf "$HOME"` is the home-directory
 /// wipe that the literal `/` check misses.
-fn expands_to_home(arg: &str) -> bool {
+pub(crate) fn expands_to_home(arg: &str) -> bool {
     let Ok(home) = std::env::var("HOME") else {
         return false;
     };
@@ -1213,7 +1213,7 @@ fn expands_to_home(arg: &str) -> bool {
 /// Symbolic or octal chmod mode that opens files to everyone: `777*`,
 /// `a+rwx`, `o+w`, `ugo=rwx`, bare `+w`. Recursive chmod with one of these on
 /// `/` is the `rm -rf /` of permissions.
-fn is_permissive_chmod_mode(arg: &str) -> bool {
+pub(crate) fn is_permissive_chmod_mode(arg: &str) -> bool {
     if arg.starts_with('-') {
         return false;
     }
@@ -2019,6 +2019,10 @@ mod parity_tests {
         assert!(
             catastrophic_match("echo ok\rrm -rf /").is_some(),
             "CR-separated catastrophic command must be detected"
+        );
+        assert!(
+            catastrophic_match("env -S 'rm -rf /'").is_some(),
+            "env -S catastrophic command must be detected"
         );
     }
 }
