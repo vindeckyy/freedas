@@ -809,18 +809,29 @@ fn resolve_header_token(ctx: &ToolContext, kind: HeaderKind, raw: &str) -> Resul
     Ok(Some(abs))
 }
 
+fn push_path_slashes(path: &Path, out: &mut String) {
+    let mut first = true;
+    for comp in path.components() {
+        if let Component::Normal(s) = comp {
+            if !first {
+                out.push('/');
+            }
+            first = false;
+            out.push_str(&s.to_string_lossy());
+        }
+    }
+}
+
 fn path_to_slash_string(path: &Path) -> String {
-    path.components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+    let mut out = String::with_capacity(path.as_os_str().len());
+    push_path_slashes(path, &mut out);
+    out
 }
 
 fn format_diff_path(prefix: &str, rel: &Path) -> String {
-    let full = format!("{prefix}{}", path_to_slash_string(rel));
+    let mut full = String::with_capacity(prefix.len() + rel.as_os_str().len());
+    full.push_str(prefix);
+    push_path_slashes(rel, &mut full);
     if full
         .chars()
         .any(|c| c.is_whitespace() || c == '"' || c == '\\')

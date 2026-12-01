@@ -42,16 +42,32 @@ use futures::StreamExt;
 /// cost tokens on every request, for every skill, forever.
 fn skill_summary(description: &str) -> String {
     const MAX_CHARS: usize = 120;
-    let flat = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= MAX_CHARS {
-        return flat;
+    let mut out = String::new();
+    let mut chars_len = 0usize;
+    for word in description.split_whitespace() {
+        let sep = usize::from(chars_len > 0);
+        let word_chars = word.chars().count();
+        if chars_len + sep + word_chars <= MAX_CHARS {
+            if sep > 0 {
+                out.push(' ');
+            }
+            out.push_str(word);
+            chars_len += sep + word_chars;
+            continue;
+        }
+        let rem = MAX_CHARS.saturating_sub(chars_len + sep);
+        if sep > 0 && rem > 0 {
+            out.push(' ');
+        }
+        for ch in word.chars().take(rem) {
+            out.push(ch);
+        }
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+        out.push('…');
+        return out;
     }
-    let cut = flat
-        .char_indices()
-        .nth(MAX_CHARS)
-        .map(|(index, _)| &flat[..index])
-        .unwrap_or(&flat);
-    format!("{}…", cut.trim_end())
+    out
 }
 
 /// Token/cost totals for one model call.
@@ -5585,15 +5601,15 @@ fn offline_unfocused_summary(transcript: &str) -> String {
 
 fn offline_focused_summary(transcript: &str, focus: &str) -> String {
     let ascii_focus = focus.is_ascii();
-    let keywords: Vec<String> = focus
+    let keywords: Vec<std::borrow::Cow<'_, str>> = focus
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/')
         .map(str::trim)
         .filter(|w| w.len() >= 2)
         .map(|w| {
             if ascii_focus {
-                w.to_string()
+                std::borrow::Cow::Borrowed(w)
             } else {
-                w.to_lowercase()
+                std::borrow::Cow::Owned(w.to_lowercase())
             }
         })
         .collect();
@@ -5604,10 +5620,10 @@ fn offline_focused_summary(transcript: &str, focus: &str) -> String {
             && if ascii_focus {
                 keywords
                     .iter()
-                    .any(|kw| freedas_core::contains_ascii_ci(line, kw))
+                    .any(|kw| freedas_core::contains_ascii_ci(line, kw.as_ref()))
             } else {
                 let lower = line.to_lowercase();
-                keywords.iter().any(|kw| lower.contains(kw.as_str()))
+                keywords.iter().any(|kw| lower.contains(kw.as_ref()))
             };
         if matched {
             prioritized.push(line);
@@ -5771,12 +5787,21 @@ fn distill_records(final_text: &str, prompt: &str) -> Vec<(String, String)> {
 /// contains the other (case-insensitive), or most lesson words appear verbatim
 /// in the prompt.
 fn echoes_prompt(text: &str, prompt: &str) -> bool {
-    let t = text.trim().to_lowercase();
-    let p = prompt.trim().to_lowercase();
-    if t.is_empty() || p.is_empty() {
+    let t_trim = text.trim();
+    let p_trim = prompt.trim();
+    if t_trim.is_empty() || p_trim.is_empty() {
         return false;
     }
-    if p.contains(&t) || t.contains(&p) {
+    let is_ascii = t_trim.is_ascii() && p_trim.is_ascii();
+    if is_ascii
+        && (freedas_core::contains_ascii_ci(p_trim, t_trim)
+            || freedas_core::contains_ascii_ci(t_trim, p_trim))
+    {
+        return true;
+    }
+    let t = t_trim.to_lowercase();
+    let p = p_trim.to_lowercase();
+    if !is_ascii && (p.contains(&t) || t.contains(&p)) {
         return true;
     }
     let t_words: Vec<&str> = t.split_whitespace().collect();
