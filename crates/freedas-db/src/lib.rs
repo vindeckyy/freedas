@@ -977,6 +977,19 @@ impl Db {
         Ok(rows)
     }
 
+    fn row_to_part_at(
+        r: &rusqlite::Row<'_>,
+        offset: usize,
+    ) -> std::result::Result<PartRow, SqlError> {
+        Ok(PartRow {
+            id: r.get(offset)?,
+            idx: r.get(offset + 1)?,
+            kind: r.get(offset + 2)?,
+            data: r.get(offset + 3)?,
+            created_at: r.get(offset + 4)?,
+        })
+    }
+
     pub fn list_parts(&self, session_id: &str, message_id: &str) -> Result<Vec<PartRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -984,16 +997,45 @@ impl Db {
         )?;
         let rows = stmt
             .query_map(params![session_id, message_id], |r| {
-                Ok(PartRow {
-                    id: r.get(0)?,
-                    idx: r.get(1)?,
-                    kind: r.get(2)?,
-                    data: r.get(3)?,
-                    created_at: r.get(4)?,
-                })
+                Self::row_to_part_at(r, 0)
             })?
             .collect::<std::result::Result<Vec<_>, SqlError>>()?;
         Ok(rows)
+    }
+
+    /// Fetch parts for the specified `message_ids` within `session_id` under
+    /// one connection lock, grouped by `message_id` and ordered by `idx`.
+    /// Uses `idx_parts_session_msg (session_id, message_id, idx)` so callers
+    /// that skip compacted history or tail-slice a transcript avoid reading
+    /// earlier parts across the whole session.
+    pub fn list_parts_for_message_ids(
+        &self,
+        session_id: &str,
+        message_ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Vec<PartRow>>> {
+        let mut grouped: std::collections::HashMap<String, Vec<PartRow>> =
+            std::collections::HashMap::with_capacity(message_ids.len());
+        if message_ids.is_empty() {
+            return Ok(grouped);
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, idx, kind, data, created_at FROM parts WHERE session_id = ?1 AND message_id = ?2 ORDER BY idx",
+        )?;
+        for &message_id in message_ids {
+            if grouped.contains_key(message_id) {
+                continue;
+            }
+            let rows = stmt
+                .query_map(params![session_id, message_id], |r| {
+                    Self::row_to_part_at(r, 0)
+                })?
+                .collect::<std::result::Result<Vec<_>, SqlError>>()?;
+            if !rows.is_empty() {
+                grouped.insert(message_id.to_string(), rows);
+            }
+        }
+        Ok(grouped)
     }
 
     /// Fetch all parts for `session_id` in one query, grouped by `message_id` and ordered by `idx`.
@@ -1011,13 +1053,7 @@ impl Db {
         let mut rows = stmt.query(params![session_id])?;
         while let Some(r) = rows.next()? {
             let message_id: String = r.get(0)?;
-            let part = PartRow {
-                id: r.get(1)?,
-                idx: r.get(2)?,
-                kind: r.get(3)?,
-                data: r.get(4)?,
-                created_at: r.get(5)?,
-            };
+            let part = Self::row_to_part_at(r, 1)?;
             grouped.entry(message_id).or_default().push(part);
         }
         Ok(grouped)
@@ -3610,6 +3646,13 @@ mod tests {
         assert!(m1_parts[2].data.contains("two"));
         assert_eq!(grouped[&m2].len(), 1);
         assert!(grouped[&m2][0].data.contains("reply"));
+
+        let subset = db
+            .list_parts_for_message_ids(&s1, &[m2.as_str(), m2.as_str(), m_other.as_str()])
+            .unwrap();
+        assert_eq!(subset.len(), 1);
+        assert!(subset[&m2][0].data.contains("reply"));
+        assert!(db.list_parts_for_message_ids(&s1, &[]).unwrap().is_empty());
     }
 
     #[test]

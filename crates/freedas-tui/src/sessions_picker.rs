@@ -340,11 +340,18 @@ impl SessionsPicker {
             return;
         };
         let start = messages.len().saturating_sub(PREVIEW_TAIL_MESSAGES);
-        let parts_by_msg = db.list_parts_for_session(&sid).unwrap_or_default();
-        for msg in &messages[start..] {
+        let tail = &messages[start..];
+        let tail_ids: Vec<&str> = tail.iter().map(|m| m.id.as_str()).collect();
+        let parts_by_msg = db
+            .list_parts_for_message_ids(&sid, &tail_ids)
+            .unwrap_or_default();
+        for msg in tail {
             let mut text_blocks = Vec::new();
             let mut tool_names = Vec::new();
             for part in parts_by_msg.get(&msg.id).map(Vec::as_slice).unwrap_or(&[]) {
+                if !matches!(part.kind.as_str(), "text" | "tool") {
+                    continue;
+                }
                 let data: serde_json::Value =
                     serde_json::from_str(&part.data).unwrap_or(serde_json::Value::Null);
                 match part.kind.as_str() {
@@ -1713,6 +1720,64 @@ mod tests {
         assert_eq!(picker.page, 0);
         assert_eq!(picker.sessions.len(), PAGE_SIZE);
         assert!(!picker.has_next_page);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_preview_loads_only_tail_messages_and_skips_non_preview_part_kinds() {
+        let (db, dir) = temp_db("preview_tail");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let pid = db.ensure_project(&proj).unwrap();
+        let sid = db
+            .create_session(&pid, "build", "long session", None)
+            .unwrap();
+
+        for i in 0..(PREVIEW_TAIL_MESSAGES + 4) {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let mid = db.add_message(&sid, role, &serde_json::json!({})).unwrap();
+            db.add_part(
+                &sid,
+                &mid,
+                0,
+                "text",
+                &serde_json::json!({"text": format!("msg-{i:02}")}),
+            )
+            .unwrap();
+            db.add_part(
+                &sid,
+                &mid,
+                1,
+                "tool_result",
+                &serde_json::json!({"output": "ignored"}),
+            )
+            .unwrap();
+        }
+
+        let mut picker = SessionsPicker::open(
+            &db,
+            &pid,
+            proj,
+            SessionsPickerOptions {
+                scope: PickerScope::Repo,
+                ..Default::default()
+            },
+        );
+        picker.show_preview = true;
+        picker.sync_preview(&db);
+
+        assert_eq!(picker.preview_entries.len(), PREVIEW_TAIL_MESSAGES);
+        let texts: Vec<&str> = picker
+            .preview_entries
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert!(
+            !texts.contains(&"msg-00"),
+            "old turn outside tail window: {texts:?}"
+        );
+        assert!(texts.contains(&"msg-04"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

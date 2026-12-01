@@ -717,11 +717,20 @@ impl Runner {
         let Some(start) = msgs.iter().position(|m| m.id == message_id) else {
             return Ok(false);
         };
+        let tail = &msgs[start..];
         let mut denied_call_ids: HashSet<String> = HashSet::new();
-        let mut requested_mutating: Vec<(String, String)> = Vec::new();
-        let parts_by_msg = self.db.list_parts_for_session(session_id)?;
-        for msg in &msgs[start..] {
+        let mut requested_mutating: Vec<String> = Vec::new();
+        let parts_by_msg = if start == 0 {
+            self.db.list_parts_for_session(session_id)?
+        } else {
+            let ids: Vec<&str> = tail.iter().map(|m| m.id.as_str()).collect();
+            self.db.list_parts_for_message_ids(session_id, &ids)?
+        };
+        for msg in tail {
             for part in parts_by_msg.get(&msg.id).map(Vec::as_slice).unwrap_or(&[]) {
+                if !matches!(part.kind.as_str(), "tool" | "tool_result") {
+                    continue;
+                }
                 let Ok(data) = serde_json::from_str::<serde_json::Value>(&part.data) else {
                     continue;
                 };
@@ -734,8 +743,8 @@ impl Runner {
                                     name,
                                     "write" | "edit" | "patch" | "apply_patch" | "bash"
                                 ) {
-                                    let cid = call["id"].as_str().unwrap_or("").to_string();
-                                    requested_mutating.push((cid, name.to_string()));
+                                    requested_mutating
+                                        .push(call["id"].as_str().unwrap_or("").to_string());
                                 }
                             }
                         }
@@ -755,7 +764,7 @@ impl Runner {
         }
         Ok(requested_mutating
             .iter()
-            .any(|(cid, _)| cid.is_empty() || !denied_call_ids.contains(cid)))
+            .any(|cid| cid.is_empty() || !denied_call_ids.contains(cid)))
     }
 
     /// Append a part with the next free index. The index comes from the current
@@ -873,10 +882,9 @@ impl Runner {
     ) -> Result<String> {
         let clean_focus = focus.map(str::trim).filter(|s| !s.is_empty());
         let msgs = self.db.list_messages(session_id)?;
-        let parts_by_msg = self.db.list_parts_for_session(session_id)?;
-        let compaction_idx = msgs
-            .iter()
-            .rposition(|m| m.role == "system" && parse_compaction_metadata(&m.metadata).is_some());
+        let (compaction_idx, start) = compaction_boundary_and_start(&msgs);
+        let mut parts_by_msg =
+            load_parts_for_window(&self.db, session_id, &msgs, compaction_idx, start, "")?;
         let prior_summary = compaction_idx.and_then(|idx| {
             parts_by_msg
                 .get(&msgs[idx].id)
@@ -887,13 +895,6 @@ impl Runner {
                 .and_then(|v| v["summary"].as_str().map(str::to_string))
                 .filter(|s| !s.trim().is_empty())
         });
-        let start = match compaction_idx {
-            Some(idx) => parse_compaction_metadata(&msgs[idx].metadata)
-                .flatten()
-                .and_then(|keep_id| msgs.iter().position(|m| m.id == keep_id))
-                .unwrap_or(idx + 1),
-            None => 0,
-        };
         // Tool results carry most of the context, so include them under a
         // shared character budget, folding any prior summary first and
         // scanning newest-first from the latest compaction boundary so the most
@@ -911,7 +912,7 @@ impl Runner {
             if m.role == "system" && parse_compaction_metadata(&m.metadata).is_some() {
                 continue;
             }
-            let raw_parts = parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
+            let raw_parts = parts_by_msg.remove(&m.id).unwrap_or_default();
             let mut parsed_parts: Vec<(String, serde_json::Value)> =
                 Vec::with_capacity(raw_parts.len());
             let mut summary_text = String::new();
@@ -927,12 +928,14 @@ impl Runner {
                     }
                     "tool_result" => {
                         if let Some(t) = v["output"].as_str() {
-                            summary_text.push_str(&format!("\n[tool output] {t}\n"));
+                            summary_text.push_str("\n[tool output] ");
+                            summary_text.push_str(t);
+                            summary_text.push('\n');
                         }
                     }
                     _ => {}
                 }
-                parsed_parts.push((p.kind.clone(), v));
+                parsed_parts.push((p.kind, v));
             }
             let chat_msg = match stored_message(&m.role, &parsed_parts) {
                 Some(Stored::Chat(msg)) => msg,
@@ -3863,13 +3866,9 @@ impl Runner {
             return Err(FreedasError::BudgetExceeded);
         }
         let messages = self.db.list_messages(session_id)?;
-        let parts_by_msg = self
-            .db
-            .list_parts_for_session(session_id)
-            .unwrap_or_default();
         let text_of = |m: &freedas_db::MessageRow| -> String {
             let mut out = String::new();
-            for p in parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]) {
+            for p in self.db.list_parts(session_id, &m.id).unwrap_or_default() {
                 if p.kind == "text"
                     && let Ok(v) = serde_json::from_str::<serde_json::Value>(&p.data)
                     && let Some(t) = v["text"].as_str()
@@ -3880,7 +3879,7 @@ impl Runner {
             out
         };
         // Newest assistant turn with text: a tool-call-only turn has no title
-        // material, so keep scanning instead of falling back to the prompt.
+        // material, so inspect from newest backwards and stop on the first hit.
         let source = messages
             .iter()
             .rev()
@@ -4886,6 +4885,50 @@ fn parse_compaction_metadata(metadata: &str) -> Option<Option<String>> {
     }
 }
 
+/// Find the latest compaction row index and the first history row index to
+/// replay after it (`keep_from_message_id` when present, else `idx + 1`),
+/// parsing compaction metadata once.
+fn compaction_boundary_and_start(rows: &[freedas_db::MessageRow]) -> (Option<usize>, usize) {
+    for (idx, m) in rows.iter().enumerate().rev() {
+        if m.role == "system"
+            && let Some(keep_from) = parse_compaction_metadata(&m.metadata)
+        {
+            let start = keep_from
+                .and_then(|keep_id| rows.iter().position(|row| row.id == keep_id))
+                .unwrap_or(idx + 1);
+            return (Some(idx), start);
+        }
+    }
+    (None, 0)
+}
+
+/// Load parts for `session_id`, scoping SQLite reads to the compaction row
+/// and retained tail when earlier turns are skipped (`start > 0`).
+fn load_parts_for_window(
+    db: &Db,
+    session_id: &str,
+    rows: &[freedas_db::MessageRow],
+    compaction_idx: Option<usize>,
+    start: usize,
+    exclude_message: &str,
+) -> Result<std::collections::HashMap<String, Vec<freedas_db::PartRow>>> {
+    if start == 0 {
+        return db.list_parts_for_session(session_id);
+    }
+    let tail_len = rows.len().saturating_sub(start);
+    let mut ids: Vec<&str> = Vec::with_capacity(tail_len + usize::from(compaction_idx.is_some()));
+    if let Some(idx) = compaction_idx {
+        ids.push(&rows[idx].id);
+    }
+    for m in &rows[start..] {
+        if !exclude_message.is_empty() && m.id == exclude_message {
+            continue;
+        }
+        ids.push(&m.id);
+    }
+    db.list_parts_for_message_ids(session_id, &ids)
+}
+
 /// Prior transcript for a continued session, split into system blocks and
 /// tracked chat turns, trimmed to `budget_chars` (derived from the active
 /// model's context window). Retains from `keep_from_message_id` when the latest
@@ -4899,10 +4942,16 @@ fn load_history_tracked(
     let mut system = Vec::new();
     let mut messages = Vec::new();
     let rows = db.list_messages(session_id).unwrap_or_default();
-    let mut parts_by_msg = db.list_parts_for_session(session_id).unwrap_or_default();
-    let compaction_idx = rows
-        .iter()
-        .rposition(|m| m.role == "system" && parse_compaction_metadata(&m.metadata).is_some());
+    let (compaction_idx, start) = compaction_boundary_and_start(&rows);
+    let mut parts_by_msg = load_parts_for_window(
+        db,
+        session_id,
+        &rows,
+        compaction_idx,
+        start,
+        exclude_message,
+    )
+    .unwrap_or_default();
     let compaction_summary = compaction_idx.and_then(|idx| {
         parts_by_msg
             .get(&rows[idx].id)
@@ -4913,13 +4962,6 @@ fn load_history_tracked(
             .and_then(|v| v["summary"].as_str().map(str::to_string))
             .filter(|s| !s.trim().is_empty())
     });
-    let start = match compaction_idx {
-        Some(idx) => parse_compaction_metadata(&rows[idx].metadata)
-            .flatten()
-            .and_then(|keep_id| rows.iter().position(|m| m.id == keep_id))
-            .unwrap_or(idx + 1),
-        None => 0,
-    };
     for m in rows.into_iter().skip(start) {
         if m.id == exclude_message {
             continue;
@@ -12165,5 +12207,88 @@ for line in sys.stdin:
         assert!(local_res.completed);
         assert_eq!(local_res.text, "local-ok");
         assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn load_history_tracked_scopes_to_compaction_and_retained_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(dir.path()).unwrap();
+        let sid = db.create_session(&pid, "build", "compacted", None).unwrap();
+
+        let u_old = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &u_old,
+            0,
+            "text",
+            &serde_json::json!({"text": "stale turn"}),
+        )
+        .unwrap();
+        let a_old = db
+            .add_message(&sid, "assistant", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &a_old,
+            0,
+            "text",
+            &serde_json::json!({"text": "stale reply"}),
+        )
+        .unwrap();
+
+        let u_keep = db
+            .add_message(&sid, "user", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &u_keep,
+            0,
+            "text",
+            &serde_json::json!({"text": "kept tail user"}),
+        )
+        .unwrap();
+        let a_keep = db
+            .add_message(&sid, "assistant", &serde_json::json!({}))
+            .unwrap();
+        db.add_part(
+            &sid,
+            &a_keep,
+            0,
+            "text",
+            &serde_json::json!({"text": "kept tail reply"}),
+        )
+        .unwrap();
+        let comp = db
+            .add_message(
+                &sid,
+                "system",
+                &serde_json::json!({"compaction": true, "keep_from_message_id": u_keep}),
+            )
+            .unwrap();
+        db.add_part(
+            &sid,
+            &comp,
+            0,
+            "compaction",
+            &serde_json::json!({"summary": "rolled summary"}),
+        )
+        .unwrap();
+
+        let rows = db.list_messages(&sid).unwrap();
+        let (comp_idx, start) = compaction_boundary_and_start(&rows);
+        assert_eq!(comp_idx, Some(4));
+        assert_eq!(start, 2);
+
+        let (_sys, tracked) = load_history_tracked(&db, &sid, "", 50_000);
+        let texts: Vec<&str> = tracked.iter().map(|(_, m)| m.content.as_str()).collect();
+        assert!(
+            texts.iter().all(|t| !t.contains("stale")),
+            "unexpected stale turn: {texts:?}"
+        );
+        assert!(texts.contains(&"kept tail user"), "{texts:?}");
+        assert!(texts.contains(&"kept tail reply"), "{texts:?}");
     }
 }
