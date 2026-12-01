@@ -144,7 +144,7 @@ const KEYWORD_CLASS_MIN_FLOOR: f32 = 0.70;
 
 /// Keyword match on word boundaries so `move` does not fire on `remove`,
 /// `how` on `show`, or `split` on `splitter`. Multi-word keys match as
-/// phrases; both sides are already lowercased by the caller.
+/// ASCII case-insensitive phrases without allocating lowercased copies.
 fn contains_word(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() || needle.len() > haystack.len() {
         return false;
@@ -154,15 +154,19 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut i = 0;
     while i + n.len() <= h.len() {
-        if &h[i..i + n.len()] == n
-            && (i == 0 || !is_word(h[i - 1]))
+        if (i == 0 || !is_word(h[i - 1]))
             && (i + n.len() == h.len() || !is_word(h[i + n.len()]))
+            && h[i..i + n.len()].eq_ignore_ascii_case(n)
         {
             return true;
         }
         i += 1;
     }
     false
+}
+
+fn contains_any_word(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|k| contains_word(haystack, k))
 }
 
 /// True when the class came from prompt/error keywords rather than explicit
@@ -186,55 +190,50 @@ pub fn classify(ctx: &StepContext) -> TaskClass {
     if ctx.review_mode {
         return TaskClass::Review;
     }
-    let p = ctx.prompt.to_lowercase();
     // First turn: the runner passes turn 0 when the history is just the
     // current prompt, so exploration only triggers on a fresh session.
     if ctx.turn == 0
-        && [
-            "tour",
-            "explain",
-            "what does",
-            "where is",
-            "walk me through",
-        ]
-        .iter()
-        .any(|k| contains_word(&p, k))
+        && contains_any_word(
+            &ctx.prompt,
+            &[
+                "tour",
+                "explain",
+                "what does",
+                "where is",
+                "walk me through",
+            ],
+        )
     {
         return TaskClass::Explore;
     }
     if ctx.failures_so_far > 0
         && let Some(e) = &ctx.last_error
+        && contains_any_word(e, &["test", "fail", "error", "build"])
     {
-        let e = e.to_lowercase();
-        if ["test", "fail", "error", "build"]
-            .iter()
-            .any(|k| contains_word(&e, k))
-        {
-            return TaskClass::Debug;
-        }
+        return TaskClass::Debug;
     }
-    if ["refactor", "rename", "split", "move", "extract", "inline"]
-        .iter()
-        .any(|k| contains_word(&p, k))
-    {
+    if contains_any_word(
+        &ctx.prompt,
+        &["refactor", "rename", "split", "move", "extract", "inline"],
+    ) {
         return TaskClass::Refactor;
     }
-    if ["add tests", "write tests", "cover", "test for"]
-        .iter()
-        .any(|k| contains_word(&p, k))
-    {
+    if contains_any_word(
+        &ctx.prompt,
+        &["add tests", "write tests", "cover", "test for"],
+    ) {
         return TaskClass::TestWrite;
     }
-    if ["upgrade", "bump", "migrate", "migration guide"]
-        .iter()
-        .any(|k| contains_word(&p, k))
-    {
+    if contains_any_word(
+        &ctx.prompt,
+        &["upgrade", "bump", "migrate", "migration guide"],
+    ) {
         return TaskClass::Upgrade;
     }
-    if ["release notes", "changelog", "document", "docs"]
-        .iter()
-        .any(|k| contains_word(&p, k))
-    {
+    if contains_any_word(
+        &ctx.prompt,
+        &["release notes", "changelog", "document", "docs"],
+    ) {
         return TaskClass::Docs;
     }
     if ctx.files_touched > 3 || ctx.prompt.len() > 500 || ctx.tool_calls_so_far > 8 {
@@ -245,18 +244,17 @@ pub fn classify(ctx: &StepContext) -> TaskClass {
 
 pub fn score(ctx: &StepContext, class: TaskClass) -> f32 {
     let multi_file = if ctx.files_touched > 3 { 1.0 } else { 0.0 };
-    let pl = ctx.prompt.to_lowercase();
-    let ambiguity = if [
-        "why",
-        "how",
-        "architecture",
-        "design",
-        "unknown",
-        "investigate",
-    ]
-    .iter()
-    .any(|k| contains_word(&pl, k))
-        || (ctx.prompt.ends_with('?') && ctx.prompt.len() > 200)
+    let ambiguity = if contains_any_word(
+        &ctx.prompt,
+        &[
+            "why",
+            "how",
+            "architecture",
+            "design",
+            "unknown",
+            "investigate",
+        ],
+    ) || (ctx.prompt.ends_with('?') && ctx.prompt.len() > 200)
     {
         1.0
     } else {
@@ -512,22 +510,18 @@ pub fn select_with(
     };
 
     // Rank the floor-filtered set so exploration below picks from the same
-    // qualified models, never a capability/context/budget reject.
-    let mut ranked: Vec<Candidate<'_>>;
-    loop {
-        ranked = pool
-            .iter()
-            .copied()
-            .filter(|c| c.quality >= floor)
-            .collect();
-        ranked.sort_by(compare_candidates);
-        // The floor may relax to make a step runnable, but never below the
-        // operator's floor or the keyword-derived bound.
-        if !ranked.is_empty() || floor <= min_floor {
-            break;
-        }
+    // qualified models, never a capability/context/budget reject. The floor may
+    // relax to make a step runnable, but never below the operator's floor or
+    // the keyword-derived bound.
+    while floor > min_floor && !pool.iter().any(|c| c.quality >= floor) {
         floor = (floor - 0.05).max(min_floor);
     }
+    let mut ranked: Vec<Candidate<'_>> = pool
+        .iter()
+        .copied()
+        .filter(|c| c.quality >= floor)
+        .collect();
+    ranked.sort_by(compare_candidates);
     let primary = ranked.first().copied().unwrap_or_else(|| {
         // No model meets the floor. The floor is a quality bar, not a
         // budget: take the closest model, not the cheapest one.
@@ -673,6 +667,14 @@ mod tests {
         c.turn = 0;
         c.prompt = "fix the unexplained failure".into();
         assert_eq!(classify(&c), TaskClass::Edit);
+        // Mixed-case keywords match without disturbing non-ASCII text or word boundaries.
+        c.prompt = "WALK ME THROUGH café architecture".into();
+        assert_eq!(classify(&c), TaskClass::Explore);
+        assert!(score(&c, TaskClass::Explore) > 0.0);
+        c.failures_so_far = 1;
+        c.last_error = Some("BUILD FAILED".into());
+        c.turn = 1;
+        assert_eq!(classify(&c), TaskClass::Debug);
     }
 
     #[test]
