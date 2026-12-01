@@ -211,17 +211,9 @@ impl TextField {
     fn prev_word_start(&self) -> usize {
         let cur = self.cursor.min(self.char_len());
         let cur_byte = self.byte_idx(cur);
-        let mut step = 0usize;
-        let mut iter = self.text[..cur_byte].chars().rev().peekable();
-        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
-            iter.next();
-            step += 1;
-        }
-        while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
-            iter.next();
-            step += 1;
-        }
-        cur.saturating_sub(step)
+        cur.saturating_sub(crate::composer::word_left_char_steps(
+            &self.text[..cur_byte],
+        ))
     }
 
     pub(crate) fn delete_word(&mut self) {
@@ -243,17 +235,7 @@ impl TextField {
     pub(crate) fn word_forward(&mut self) {
         let cur = self.cursor.min(self.char_len());
         let cur_byte = self.byte_idx(cur);
-        let mut step = 0usize;
-        let mut iter = self.text[cur_byte..].chars().peekable();
-        while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
-            iter.next();
-            step += 1;
-        }
-        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
-            iter.next();
-            step += 1;
-        }
-        self.cursor = cur + step;
+        self.cursor = cur + crate::composer::word_right_char_steps(&self.text[cur_byte..]);
     }
 
     pub(crate) fn kill_to_end(&mut self) {

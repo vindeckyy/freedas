@@ -565,15 +565,9 @@ impl Panel {
         let Some((_, buf)) = &self.editing else {
             return;
         };
-        let chars: Vec<char> = buf.chars().collect();
-        let mut pos = self.edit_cursor.min(chars.len());
-        while pos > 0 && chars[pos - 1].is_whitespace() {
-            pos -= 1;
-        }
-        while pos > 0 && !chars[pos - 1].is_whitespace() {
-            pos -= 1;
-        }
-        self.edit_cursor = pos;
+        let pos = self.edit_cursor.min(buf.chars().count());
+        let at = byte_index_at(buf, pos);
+        self.edit_cursor = pos.saturating_sub(crate::composer::word_left_char_steps(&buf[..at]));
     }
 
     #[allow(dead_code)]
@@ -581,15 +575,9 @@ impl Panel {
         let Some((_, buf)) = &self.editing else {
             return;
         };
-        let chars: Vec<char> = buf.chars().collect();
-        let mut pos = self.edit_cursor.min(chars.len());
-        while pos < chars.len() && !chars[pos].is_whitespace() {
-            pos += 1;
-        }
-        while pos < chars.len() && chars[pos].is_whitespace() {
-            pos += 1;
-        }
-        self.edit_cursor = pos;
+        let pos = self.edit_cursor.min(buf.chars().count());
+        let at = byte_index_at(buf, pos);
+        self.edit_cursor = pos + crate::composer::word_right_char_steps(&buf[at..]);
     }
 
     #[allow(dead_code)]
@@ -597,20 +585,14 @@ impl Panel {
         let Some((_, buf)) = &mut self.editing else {
             return;
         };
-        let chars: Vec<char> = buf.chars().collect();
-        let pos = self.edit_cursor.min(chars.len());
-        let mut start = pos;
-        while start > 0 && chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        while start > 0 && !chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        if start == pos {
+        let pos = self.edit_cursor.min(buf.chars().count());
+        let to = byte_index_at(buf, pos);
+        let step = crate::composer::word_left_char_steps(&buf[..to]);
+        if step == 0 {
             return;
         }
+        let start = pos - step;
         let from = byte_index_at(buf, start);
-        let to = byte_index_at(buf, pos);
         buf.replace_range(from..to, "");
         self.edit_cursor = start;
     }

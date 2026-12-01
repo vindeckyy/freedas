@@ -505,10 +505,8 @@ pub(crate) fn draw_shortcuts(f: &mut Frame, area: Rect, scroll: u16, vim_enabled
     }
 
     if let Some(footer) = footer_area {
-        let hint = crate::approval::truncate_display(
-            "Esc/?/q close · Up/Down/PgUp/PgDn scroll · Home/End jump",
-            footer.width as usize,
-        );
+        let hint =
+            crate::approval::truncate_display(crate::view::PAGER_KEYS_HINT, footer.width as usize);
         f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
     }
 

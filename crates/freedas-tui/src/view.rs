@@ -15,6 +15,9 @@ use crate::style;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PERMISSION_KEYS: &str = "a/1 allow once · A/2 always · p/3 allow prefix · d/4/Esc deny";
+pub(crate) const PAGER_KEYS_HINT: &str = "Esc/?/q close · Up/Down/PgUp/PgDn scroll · Home/End jump";
+const TRANSCRIPT_FIND_HINT: &str =
+    "Enter jump · Up/Down or Ctrl+N/P step · Ctrl+U/W edit · Esc close";
 
 pub(crate) fn header_line(
     project: &str,
@@ -155,12 +158,10 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
         "Up/Down select · 1-3 quick pick · Enter confirm · Esc stay in Plan".to_string()
     } else if s.backtrack {
         "Up/Down select · Enter confirm · Esc cancel".to_string()
-    } else if s.help {
-        "Esc/?/q close · Up/Down/PgUp/PgDn scroll · Home/End jump".to_string()
+    } else if s.help || s.shortcuts {
+        PAGER_KEYS_HINT.to_string()
     } else if s.diff_view {
         "Esc/q close · j/k/PgUp/PgDn scroll · ]/[ hunk · / search · y copy".to_string()
-    } else if s.shortcuts {
-        "Esc close · PgUp/PgDn scroll".to_string()
     } else if s.picker {
         if s.picker_models {
             "Up/Down move · Tab reasoning · Enter apply · Esc close".to_string()
@@ -170,7 +171,7 @@ pub(crate) fn footer_hint(s: &FooterState) -> String {
     } else if s.slash || s.file {
         "Up/Down move · Tab/Enter complete · Esc dismiss".to_string()
     } else if s.transcript_find {
-        "Enter jump · Up/Down or Ctrl+N/P step · Esc close".to_string()
+        TRANSCRIPT_FIND_HINT.to_string()
     } else if s.search {
         "Type to filter · Ctrl+R/S step · Ctrl+U/W edit · Enter insert · Esc cancel".to_string()
     } else if s.transcript {
@@ -1952,10 +1953,7 @@ pub(crate) fn draw_transcript_find(
     f.render_widget(Paragraph::new(input), input_area);
     draw_rows_highlighted(f, list_area, lines, selected, query);
     if footer_h > 0 {
-        let hint = truncate(
-            "Enter jump · Up/Down or Ctrl+N/P step · Esc close",
-            footer_area.width as usize,
-        );
+        let hint = truncate(TRANSCRIPT_FIND_HINT, footer_area.width as usize);
         f.render_widget(Paragraph::new(hint).style(style::dim()), footer_area);
     }
 }
@@ -2119,10 +2117,7 @@ pub(crate) fn draw_help(f: &mut Frame, area: Rect, lines: &[String], scroll: u16
     let max = (text.len().min(u16::MAX as usize) as u16).saturating_sub(body_area.height);
     f.render_widget(Paragraph::new(text).scroll((scroll.min(max), 0)), body_area);
     if let Some(footer) = footer_area {
-        let hint = truncate(
-            "Esc/?/q close · Up/Down/PgUp/PgDn scroll · Home/End jump",
-            footer.width as usize,
-        );
+        let hint = truncate(PAGER_KEYS_HINT, footer.width as usize);
         f.render_widget(Paragraph::new(hint).style(style::dim()), footer);
     }
     max
@@ -2727,7 +2722,15 @@ mod tests {
             ..Default::default()
         });
         assert!(find_hint.contains("Ctrl+N/P"), "{find_hint}");
+        assert!(find_hint.contains("Ctrl+U/W edit"), "{find_hint}");
         assert!(!find_hint.contains("n/N"), "{find_hint}");
+        assert_eq!(
+            footer_hint(&FooterState {
+                shortcuts: true,
+                ..Default::default()
+            }),
+            PAGER_KEYS_HINT
+        );
 
         let render = |draw: &mut dyn FnMut(&mut Frame, Rect)| -> String {
             let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();

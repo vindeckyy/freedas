@@ -13,6 +13,36 @@ pub(crate) struct Composer {
     redo: Vec<(String, usize)>,
 }
 
+/// Number of characters to step left across trailing whitespace then the preceding word.
+pub(crate) fn word_left_char_steps(before_cursor: &str) -> usize {
+    let mut step = 0usize;
+    let mut iter = before_cursor.chars().rev().peekable();
+    while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
+        iter.next();
+        step += 1;
+    }
+    while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
+        iter.next();
+        step += 1;
+    }
+    step
+}
+
+/// Number of characters to step right across the current word then following whitespace.
+pub(crate) fn word_right_char_steps(after_cursor: &str) -> usize {
+    let mut step = 0usize;
+    let mut iter = after_cursor.chars().peekable();
+    while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
+        iter.next();
+        step += 1;
+    }
+    while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
+        iter.next();
+        step += 1;
+    }
+    step
+}
+
 impl Composer {
     fn sync_cursor_cache(&mut self) {
         self.char_len = if self.text.is_ascii() {
@@ -93,48 +123,24 @@ impl Composer {
     }
 
     pub(crate) fn word_forward(&mut self) {
-        let mut step = 0usize;
-        let mut iter = self.text[self.cursor_byte..].chars().peekable();
-        while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
-            iter.next();
-            step += 1;
-        }
-        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
-            iter.next();
-            step += 1;
-        }
+        let step = word_right_char_steps(&self.text[self.cursor_byte..]);
         self.set_cursor(self.cursor + step);
     }
 
     pub(crate) fn word_backward(&mut self) {
-        let mut step = 0usize;
-        let mut iter = self.text[..self.cursor_byte].chars().rev().peekable();
-        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
-            iter.next();
-            step += 1;
-        }
-        while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
-            iter.next();
-            step += 1;
-        }
+        let step = word_left_char_steps(&self.text[..self.cursor_byte]);
         self.set_cursor(self.cursor.saturating_sub(step));
     }
 
     pub(crate) fn delete_word_forward(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let start = self.cursor.min(chars.len());
-        let mut end = start;
-        while end < chars.len() && !chars[end].is_whitespace() {
-            end += 1;
-        }
-        while end < chars.len() && chars[end].is_whitespace() {
-            end += 1;
-        }
-        if end > start {
+        let start = self.cursor.min(self.char_len);
+        let step = word_right_char_steps(&self.text[self.cursor_byte..]);
+        if step > 0 {
             self.snapshot();
-            let (from, to) = (self.byte_idx(start), self.byte_idx(end));
+            let from = self.cursor_byte;
+            let to = self.byte_idx(start + step);
             self.text.replace_range(from..to, "");
-            self.char_len -= end - start;
+            self.char_len -= step;
             self.cursor = start;
             self.cursor_byte = from;
         }
@@ -469,23 +475,18 @@ impl Composer {
     }
 
     pub(crate) fn delete_word(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut start = self.cursor.min(chars.len());
-        while start > 0 && chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        while start > 0 && !chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        if start == self.cursor {
+        let cur = self.cursor.min(self.char_len);
+        let step = word_left_char_steps(&self.text[..self.cursor_byte]);
+        if step == 0 {
             self.desired_col = None;
             return;
         }
         self.snapshot();
+        let start = cur - step;
         let from = self.byte_idx(start);
         let to = self.cursor_byte;
         self.text.replace_range(from..to, "");
-        self.char_len -= self.cursor - start;
+        self.char_len -= step;
         self.cursor = start;
         self.cursor_byte = from;
         self.desired_col = None;
