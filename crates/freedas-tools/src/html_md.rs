@@ -142,7 +142,9 @@ impl Converter {
             }
             if bytes[i..].starts_with(b"</") {
                 if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
-                    if let Some((name, next_i)) = parse_end_tag(html, i) {
+                    if let Some((raw_name, next_i)) = parse_end_tag(html, i) {
+                        let mut name_buf = [0u8; 32];
+                        let name = ascii_lower_cow(raw_name, &mut name_buf);
                         self.handle_end_tag(&name);
                         i = next_i;
                     } else {
@@ -155,19 +157,21 @@ impl Converter {
                 continue;
             }
             if bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
-                if let Some((tag, next_i)) = parse_start_tag(html, i) {
+                if let Some((tag, next_i)) = parse_start_tag(html, i, true) {
                     i = next_i;
-                    if is_rawtext_skip_tag(&tag.name) {
-                        i = skip_rawtext_tag(html, i, &tag.name);
+                    let mut name_buf = [0u8; 32];
+                    let name = ascii_lower_cow(tag.name, &mut name_buf);
+                    if is_rawtext_skip_tag(&name) {
+                        i = skip_rawtext_tag(html, i, &name);
                         continue;
                     }
-                    if is_nested_skip_tag(&tag.name) {
+                    if is_nested_skip_tag(&name) {
                         if !tag.self_closing {
-                            i = skip_nested_tag(html, i, &tag.name);
+                            i = skip_nested_tag(html, i, &name);
                         }
                         continue;
                     }
-                    self.handle_start_tag(tag);
+                    self.handle_start_tag(&name, tag);
                 } else {
                     break;
                 }
@@ -201,9 +205,7 @@ impl Converter {
             .any(|f| matches!(f.kind, InlineKind::Link { .. }))
     }
 
-    fn handle_start_tag(&mut self, tag: StartTag) {
-        let name = tag.name.as_str();
-
+    fn handle_start_tag(&mut self, name: &str, tag: StartTag<'_>) {
         if self.in_pre {
             match name {
                 "br" => self.pre_buf.push('\n'),
@@ -422,7 +424,7 @@ impl Converter {
             "a" if !tag.self_closing => {
                 let href = tag
                     .attr("href")
-                    .map(normalize_href)
+                    .map(|v| normalize_href(v).into_owned())
                     .filter(|h| !h.is_empty())
                     .unwrap_or_default();
                 if self.inside_link() {
@@ -612,10 +614,10 @@ impl Converter {
         self.request_break(2);
     }
 
-    fn handle_img(&mut self, attrs: &[(String, String)]) {
+    fn handle_img(&mut self, attrs: &[(&'static str, String)]) {
         let alt = attrs
             .iter()
-            .find(|(k, _)| k == "alt")
+            .find(|(k, _)| *k == "alt")
             .map(|(_, v)| collapse_inline_whitespace(v))
             .unwrap_or_default();
         if alt.is_empty() {
@@ -623,9 +625,9 @@ impl Converter {
         }
         let src = attrs
             .iter()
-            .find(|(k, _)| k == "src")
+            .find(|(k, _)| *k == "src")
             .map(|(_, v)| normalize_href(v))
-            .unwrap_or_default();
+            .unwrap_or(Cow::Borrowed(""));
         let md = if !src.is_empty() && !freedas_core::starts_with_ascii_ci(&src, "data:") {
             format!("![{alt}]({src})")
         } else {
@@ -1091,17 +1093,17 @@ impl Converter {
     }
 }
 
-struct StartTag {
-    name: String,
-    attrs: Vec<(String, String)>,
+struct StartTag<'a> {
+    name: &'a str,
+    attrs: Vec<(&'static str, String)>,
     self_closing: bool,
 }
 
-impl StartTag {
+impl<'a> StartTag<'a> {
     fn attr(&self, name: &str) -> Option<&str> {
         self.attrs
             .iter()
-            .find(|(k, _)| k == name)
+            .find(|(k, _)| *k == name)
             .map(|(_, v)| v.as_str())
     }
 }
@@ -1170,14 +1172,56 @@ fn skip_declaration(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-fn parse_end_tag(html: &str, start: usize) -> Option<(String, usize)> {
+fn ascii_lower_cow<'a>(raw: &'a str, scratch: &'a mut [u8; 32]) -> Cow<'a, str> {
+    if let Some(first_upper) = raw.bytes().position(|b| b.is_ascii_uppercase()) {
+        if raw.len() <= scratch.len() && raw.is_ascii() {
+            scratch[..first_upper].copy_from_slice(&raw.as_bytes()[..first_upper]);
+            for (dst, &src) in scratch[first_upper..raw.len()]
+                .iter_mut()
+                .zip(&raw.as_bytes()[first_upper..])
+            {
+                *dst = src.to_ascii_lowercase();
+            }
+            let s = std::str::from_utf8(&scratch[..raw.len()]).expect("ascii");
+            Cow::Borrowed(s)
+        } else {
+            Cow::Owned(raw.to_ascii_lowercase())
+        }
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+fn kept_tag_attr(tag_raw: &str, raw_attr: &str) -> Option<&'static str> {
+    if tag_raw.eq_ignore_ascii_case("a") && raw_attr.eq_ignore_ascii_case("href") {
+        Some("href")
+    } else if tag_raw.eq_ignore_ascii_case("img") {
+        if raw_attr.eq_ignore_ascii_case("alt") {
+            Some("alt")
+        } else if raw_attr.eq_ignore_ascii_case("src") {
+            Some("src")
+        } else {
+            None
+        }
+    } else if tag_raw.eq_ignore_ascii_case("ol") && raw_attr.eq_ignore_ascii_case("start") {
+        Some("start")
+    } else if (tag_raw.eq_ignore_ascii_case("pre") || tag_raw.eq_ignore_ascii_case("code"))
+        && raw_attr.eq_ignore_ascii_case("class")
+    {
+        Some("class")
+    } else {
+        None
+    }
+}
+
+fn parse_end_tag(html: &str, start: usize) -> Option<(&str, usize)> {
     let bytes = html.as_bytes();
     let mut i = start + 2;
     let name_start = i;
     while i < bytes.len() && is_tag_name_byte(bytes[i]) {
         i += 1;
     }
-    let name = html[name_start..i].to_ascii_lowercase();
+    let name = &html[name_start..i];
     while i < bytes.len() {
         if bytes[i] == b'>' {
             return Some((name, i + 1));
@@ -1187,14 +1231,14 @@ fn parse_end_tag(html: &str, start: usize) -> Option<(String, usize)> {
     None
 }
 
-fn parse_start_tag(html: &str, start: usize) -> Option<(StartTag, usize)> {
+fn parse_start_tag(html: &str, start: usize, parse_attrs: bool) -> Option<(StartTag<'_>, usize)> {
     let bytes = html.as_bytes();
     let mut i = start + 1;
     let name_start = i;
     while i < bytes.len() && is_tag_name_byte(bytes[i]) {
         i += 1;
     }
-    let name = html[name_start..i].to_ascii_lowercase();
+    let name = &html[name_start..i];
     let mut attrs = Vec::new();
     let mut self_closing = false;
 
@@ -1240,12 +1284,13 @@ fn parse_start_tag(html: &str, start: usize) -> Option<(StartTag, usize)> {
         {
             i += 1;
         }
-        let attr_name = html[attr_start..i].to_ascii_lowercase();
+        let kept_attr = parse_attrs
+            .then(|| kept_tag_attr(name, &html[attr_start..i]))
+            .flatten();
 
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let mut attr_val = String::new();
         if i < bytes.len() && bytes[i] == b'=' {
             i += 1;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -1264,23 +1309,27 @@ fn parse_start_tag(html: &str, start: usize) -> Option<(StartTag, usize)> {
                 if i >= bytes.len() {
                     return None;
                 }
-                attr_val = decode_entities(&html[val_start..i], true).into_owned();
+                if let Some(attr_name) = kept_attr {
+                    attrs.push((
+                        attr_name,
+                        decode_entities(&html[val_start..i], true).into_owned(),
+                    ));
+                }
                 i += 1;
             } else {
                 let val_start = i;
                 while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
                     i += 1;
                 }
-                attr_val = decode_entities(&html[val_start..i], true).into_owned();
+                if let Some(attr_name) = kept_attr {
+                    attrs.push((
+                        attr_name,
+                        decode_entities(&html[val_start..i], true).into_owned(),
+                    ));
+                }
             }
-        }
-        if !attr_name.is_empty()
-            && matches!(
-                attr_name.as_str(),
-                "href" | "src" | "alt" | "class" | "start"
-            )
-        {
-            attrs.push((attr_name, attr_val));
+        } else if let Some(attr_name) = kept_attr {
+            attrs.push((attr_name, String::new()));
         }
     }
     None
@@ -1345,7 +1394,7 @@ fn skip_nested_tag(html: &str, mut i: usize, target: &str) -> usize {
         if bytes[i..].starts_with(b"</") && bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
             if let Some((name, next_i)) = parse_end_tag(html, i) {
                 i = next_i;
-                if name == target {
+                if name.eq_ignore_ascii_case(target) {
                     depth -= 1;
                     if depth == 0 {
                         return i;
@@ -1356,11 +1405,13 @@ fn skip_nested_tag(html: &str, mut i: usize, target: &str) -> usize {
             return html.len();
         }
         if bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
-            if let Some((tag, next_i)) = parse_start_tag(html, i) {
+            if let Some((tag, next_i)) = parse_start_tag(html, i, false) {
                 i = next_i;
-                if is_rawtext_skip_tag(&tag.name) {
-                    i = skip_rawtext_tag(html, i, &tag.name);
-                } else if tag.name == target && !tag.self_closing {
+                let mut name_buf = [0u8; 32];
+                let name = ascii_lower_cow(tag.name, &mut name_buf);
+                if is_rawtext_skip_tag(&name) {
+                    i = skip_rawtext_tag(html, i, &name);
+                } else if name == target && !tag.self_closing {
                     depth += 1;
                 }
                 continue;
@@ -1372,15 +1423,18 @@ fn skip_nested_tag(html: &str, mut i: usize, target: &str) -> usize {
     html.len()
 }
 
-fn extract_code_lang(attrs: &[(String, String)]) -> Option<String> {
+fn extract_code_lang(attrs: &[(&'static str, String)]) -> Option<String> {
     let class = attrs
         .iter()
-        .find(|(k, _)| k == "class")
+        .find(|(k, _)| *k == "class")
         .map(|(_, v)| v.as_str())?;
     for token in class.split_whitespace() {
-        let raw = token
+        let Some(raw) = token
             .strip_prefix("language-")
-            .or_else(|| token.strip_prefix("lang-"))?;
+            .or_else(|| token.strip_prefix("lang-"))
+        else {
+            continue;
+        };
         let clean: String = raw
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
@@ -1392,12 +1446,16 @@ fn extract_code_lang(attrs: &[(String, String)]) -> Option<String> {
     None
 }
 
-fn normalize_href(raw: &str) -> String {
-    let cleaned: String = raw
+fn normalize_href(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if !trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\t')) {
+        return Cow::Borrowed(trimmed);
+    }
+    let cleaned: String = trimmed
         .chars()
         .filter(|&c| !matches!(c, '\r' | '\n' | '\t'))
         .collect();
-    cleaned.trim().to_string()
+    Cow::Owned(cleaned.trim().to_string())
 }
 
 fn has_unbalanced_parens(s: &str) -> bool {
@@ -1726,6 +1784,15 @@ mod tests {
         assert_eq!(
             parse_html(bad_entities),
             "&#x; &#; &#xD800; &#99999999999; \u{FFFD}"
+        );
+
+        let mixed_case = "<DIV CLASS=\"flex gap-2\" DATA-TEST=\"&amp;\"><A HREF=\"https://example.com\" REL=\"noopener\">Link</A></DIV>\
+                          <OL START=\"4\"><LI>Item</LI></OL>\
+                          <PRE><CODE CLASS=\"hljs language-rust\">let x = 1;</CODE></PRE>\
+                          <IMG SRC=\"DATA:image/png;base64,AAA\" ALT=\"Pic\">";
+        assert_eq!(
+            parse_html(mixed_case),
+            "[Link](https://example.com)\n\n4. Item\n\n```rust\nlet x = 1;\n```\n\nPic"
         );
     }
 }

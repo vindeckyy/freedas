@@ -1343,17 +1343,28 @@ enum IncomingImage {
 }
 
 fn normalize_image_mime(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "image/png" => Some("image/png"),
-        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
-        "image/webp" => Some("image/webp"),
-        "image/gif" => Some("image/gif"),
-        _ => None,
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("image/png") {
+        Some("image/png")
+    } else if trimmed.eq_ignore_ascii_case("image/jpeg")
+        || trimmed.eq_ignore_ascii_case("image/jpg")
+    {
+        Some("image/jpeg")
+    } else if trimmed.eq_ignore_ascii_case("image/webp") {
+        Some("image/webp")
+    } else if trimmed.eq_ignore_ascii_case("image/gif") {
+        Some("image/gif")
+    } else {
+        None
     }
 }
 
 fn parse_data_url(raw: &str) -> Option<(&str, &str)> {
-    let rest = raw.trim().strip_prefix("data:")?;
+    let trimmed = raw.trim();
+    if !freedas_core::starts_with_ascii_ci(trimmed, "data:") {
+        return None;
+    }
+    let rest = &trimmed[5..];
     let (meta, data) = rest.split_once(',')?;
     if meta.len() < 7 || !meta[meta.len() - 7..].eq_ignore_ascii_case(";base64") {
         return None;
@@ -2360,13 +2371,15 @@ async fn get_config(State(s): State<AppState>) -> ApiResult {
 /// replaced; non-secret settings stay readable.
 fn redact_config(mut value: Value) -> Value {
     fn secret_key(key: &str) -> bool {
-        let key = key.to_ascii_lowercase();
-        key.contains("api_key")
-            || key.contains("apikey")
-            || key.contains("token")
-            || key.contains("secret")
-            || key.contains("password")
-            || key.contains("credential")
+        const KEYS: &[&str] = &[
+            "api_key",
+            "apikey",
+            "token",
+            "secret",
+            "password",
+            "credential",
+        ];
+        KEYS.iter().any(|k| freedas_core::contains_ascii_ci(key, k))
     }
     fn walk(value: &mut Value) {
         match value {
@@ -3974,6 +3987,18 @@ mod tests {
             redacted["mcp"]["linear"]["url"],
             "https://mcp.linear.app/mcp"
         );
+    }
+
+    #[test]
+    fn parse_data_url_and_mime_accept_case_insensitive_inputs() {
+        assert_eq!(normalize_image_mime(" IMAGE/JPG "), Some("image/jpeg"));
+        assert_eq!(normalize_image_mime("Image/WebP"), Some("image/webp"));
+        assert_eq!(normalize_image_mime("application/octet-stream"), None);
+        assert_eq!(
+            parse_data_url(" DATA:IMAGE/JPEG;BASE64,AQID "),
+            Some(("IMAGE/JPEG", "AQID"))
+        );
+        assert_eq!(parse_data_url("https://example.com/a.png"), None);
     }
 
     #[cfg(unix)]
@@ -6127,8 +6152,8 @@ async fn reply_permission(
         None => return Err(missing("unknown or answered permission")),
     };
     let raw = body.response.as_deref().unwrap_or("reject").trim();
-    let lower = raw.to_ascii_lowercase();
-    let decision = if matches!(lower.as_str(), "p" | "prefix" | "allow_prefix") {
+    let eq_any = |opts: &[&str]| opts.iter().any(|o| raw.eq_ignore_ascii_case(o));
+    let decision = if eq_any(&["p", "prefix", "allow_prefix"]) {
         let words: Vec<String> = body
             .prefix
             .unwrap_or_else(|| suggested.unwrap_or_default())
@@ -6140,34 +6165,28 @@ async fn reply_permission(
             return Err(bad_request("prefix not available for this request"));
         }
         freedas_session::ApprovalDecision::AllowPrefix(words)
-    } else if let Some(rest) = lower
-        .strip_prefix("prefix:")
-        .or_else(|| lower.strip_prefix("allow_prefix:"))
+    } else if let Some(rest) = ["prefix:", "allow_prefix:"]
+        .iter()
+        .find_map(|pfx| freedas_core::starts_with_ascii_ci(raw, pfx).then(|| &raw[pfx.len()..]))
     {
-        let start = raw.len() - rest.len();
-        let words: Vec<String> = raw[start..]
-            .split_whitespace()
-            .map(str::to_string)
-            .collect();
+        let words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
         if words.is_empty() {
             return Err(bad_request("non-empty prefix required"));
         }
         freedas_session::ApprovalDecision::AllowPrefix(words)
+    } else if eq_any(&["always", "allow_always", "a"]) {
+        freedas_session::ApprovalDecision::Always
+    } else if eq_any(&["once", "allow_once", "allow", "y", "yes"]) {
+        freedas_session::ApprovalDecision::Once
     } else {
-        match lower.as_str() {
-            "always" | "allow_always" | "a" => freedas_session::ApprovalDecision::Always,
-            "once" | "allow_once" | "allow" | "y" | "yes" => {
-                freedas_session::ApprovalDecision::Once
-            }
-            _ => match body
-                .feedback
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(fb) => freedas_session::ApprovalDecision::RejectWithFeedback(fb.to_string()),
-                None => freedas_session::ApprovalDecision::Reject,
-            },
+        match body
+            .feedback
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(fb) => freedas_session::ApprovalDecision::RejectWithFeedback(fb.to_string()),
+            None => freedas_session::ApprovalDecision::Reject,
         }
     };
     let perm = pending.remove(&perm).expect("checked above");
