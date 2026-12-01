@@ -256,14 +256,18 @@ pub(crate) fn allowed_values(path: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+fn eq_any_ascii_ci(s: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| s.eq_ignore_ascii_case(c))
+}
+
 /// Step to the next (or previous) value in [`allowed_values`] for `path`.
 pub(crate) fn cycle_allowed_value(path: &str, current: &str, back: bool) -> Option<&'static str> {
     let vals = allowed_values(path)?;
     if vals.is_empty() {
         return None;
     }
-    let normalized = current.trim().to_ascii_lowercase();
-    let idx = vals.iter().position(|v| *v == normalized);
+    let trimmed = current.trim();
+    let idx = vals.iter().position(|v| trimmed.eq_ignore_ascii_case(v));
     let next = match (idx, back) {
         (Some(i), false) => (i + 1) % vals.len(),
         (Some(i), true) => (i + vals.len() - 1) % vals.len(),
@@ -278,11 +282,15 @@ pub(crate) fn parse_edit_value(row: &Row, raw: &str) -> Result<Value, String> {
     let text = raw.trim();
     match row.kind {
         Kind::ReadOnly => Err("read-only setting; edit freedas.jsonc directly".to_string()),
-        Kind::Bool => match text.to_ascii_lowercase().as_str() {
-            "on" | "true" | "1" | "yes" => Ok(json!(true)),
-            "off" | "false" | "0" | "no" => Ok(json!(false)),
-            _ => Err(format!("expected on/off or true/false, got `{text}`")),
-        },
+        Kind::Bool => {
+            if eq_any_ascii_ci(text, &["on", "true", "1", "yes"]) {
+                Ok(json!(true))
+            } else if eq_any_ascii_ci(text, &["off", "false", "0", "no"]) {
+                Ok(json!(false))
+            } else {
+                Err(format!("expected on/off or true/false, got `{text}`"))
+            }
+        }
         Kind::Number if row.value.is_u64() => text
             .parse::<u64>()
             .map(|n| json!(n))
@@ -312,48 +320,55 @@ pub(crate) fn parse_edit_value(row: &Row, raw: &str) -> Result<Value, String> {
             Ok(json!(items))
         }
         Kind::Text => match row.path.as_str() {
-            "permission_mode" => match text.to_ascii_lowercase().as_str() {
-                "auto" => Ok(json!("auto")),
-                "ask" | "prompt" | "manual" | "ask-every-time" => Ok(json!("ask")),
-                "bypass" => Ok(json!("bypass")),
-                _ => Err(format!(
-                    "invalid permission_mode `{text}` (expected auto, ask/prompt/manual, or bypass)"
-                )),
-            },
-            "sandbox.mode" => match text.to_ascii_lowercase().as_str() {
-                "auto" => Ok(json!("auto")),
-                "on" | "true" | "enabled" => Ok(json!("on")),
-                "off" | "false" | "disabled" => Ok(json!("off")),
-                _ => Err(format!(
-                    "invalid sandbox.mode `{text}` (expected auto, on, or off)"
-                )),
-            },
+            "permission_mode" => {
+                if text.eq_ignore_ascii_case("prompt") {
+                    Ok(json!("ask"))
+                } else {
+                    freedas_core::config::PermissionMode::parse(text)
+                        .map(|mode| json!(mode.as_str()))
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid permission_mode `{text}` (expected auto, ask/prompt/manual, or bypass)"
+                            )
+                        })
+                }
+            }
+            "sandbox.mode" => {
+                if text.eq_ignore_ascii_case("auto") {
+                    Ok(json!("auto"))
+                } else if eq_any_ascii_ci(text, &["on", "true", "enabled"]) {
+                    Ok(json!("on"))
+                } else if eq_any_ascii_ci(text, &["off", "false", "disabled"]) {
+                    Ok(json!("off"))
+                } else {
+                    Err(format!(
+                        "invalid sandbox.mode `{text}` (expected auto, on, or off)"
+                    ))
+                }
+            }
             "sandbox.policy" => freedas_core::config::normalize_sandbox_policy(text)
                 .map(|s| json!(s))
                 .map_err(|e| e.to_string()),
-            "sandbox.network" => match text.to_ascii_lowercase().as_str() {
-                "allow" => Ok(json!("allow")),
-                "deny" => Ok(json!("deny")),
-                _ => Err(format!(
-                    "invalid sandbox.network `{text}` (expected allow or deny)"
-                )),
-            },
-            "tui.notification_method" => match text.to_ascii_lowercase().as_str() {
-                "auto" => Ok(json!("auto")),
-                "osc9" => Ok(json!("osc9")),
-                "bel" => Ok(json!("bel")),
-                "off" | "none" => Ok(json!("off")),
-                _ => Err(format!(
-                    "invalid tui.notification_method `{text}` (expected auto, osc9, bel, or off)"
-                )),
-            },
-            "model"
-            | "small_model"
-            | "variant"
-            | "theme"
-            | "workspace"
-            | "profile"
-            | "tui.collaboration_mode"
+            "sandbox.network" => freedas_core::config::normalize_sandbox_network(text)
+                .map(|s| json!(s))
+                .map_err(|e| e.to_string()),
+            "tui.notification_method" => {
+                if text.eq_ignore_ascii_case("none") {
+                    Ok(json!("off"))
+                } else {
+                    freedas_core::config::normalize_notification_method(text)
+                        .map(|s| json!(s))
+                        .map_err(|e| e.to_string())
+                }
+            }
+            "model" | "small_model" => {
+                if text.is_empty() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(json!(freedas_core::config::normalize_model_alias(text)))
+                }
+            }
+            "variant" | "theme" | "workspace" | "profile" | "tui.collaboration_mode"
                 if text.is_empty() =>
             {
                 Ok(Value::Null)
@@ -387,16 +402,29 @@ pub(crate) fn set_path(root: &mut Value, path: &str, value: Value) {
 }
 
 pub(crate) fn filter(query: &str, rows: &[Row]) -> Vec<Row> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return rows.to_vec();
     }
+    if trimmed.is_ascii() {
+        return rows
+            .iter()
+            .filter(|row| {
+                crate::contains_ascii_ci(row.category, trimmed)
+                    || crate::contains_ascii_ci(&row.key, trimmed)
+                    || crate::contains_ascii_ci(&row.path, trimmed)
+                    || crate::contains_ascii_ci(&value_text(row), trimmed)
+            })
+            .cloned()
+            .collect();
+    }
+    let lower = trimmed.to_lowercase();
     rows.iter()
         .filter(|row| {
-            row.category.to_lowercase().contains(&query)
-                || row.key.to_lowercase().contains(&query)
-                || row.path.to_lowercase().contains(&query)
-                || value_text(row).to_lowercase().contains(&query)
+            row.category.to_lowercase().contains(&lower)
+                || row.key.to_lowercase().contains(&lower)
+                || row.path.to_lowercase().contains(&lower)
+                || value_text(row).to_lowercase().contains(&lower)
         })
         .cloned()
         .collect()
@@ -691,87 +719,6 @@ mod tests {
     use super::*;
     use freedas_core::config::PermissionRule;
 
-    fn strip_jsonc_for_test(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut chars = text.chars().peekable();
-        let mut in_string = false;
-        let mut escaped = false;
-        while let Some(c) = chars.next() {
-            if in_string {
-                out.push(c);
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            match c {
-                '"' => {
-                    in_string = true;
-                    out.push(c);
-                }
-                '/' if chars.peek() == Some(&'/') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if c == '\n' {
-                            out.push('\n');
-                            break;
-                        }
-                    }
-                }
-                '/' if chars.peek() == Some(&'*') => {
-                    chars.next();
-                    let mut prev = '\0';
-                    for c in chars.by_ref() {
-                        if prev == '*' && c == '/' {
-                            break;
-                        }
-                        prev = c;
-                    }
-                }
-                _ => out.push(c),
-            }
-        }
-        let chars = out.chars().collect::<Vec<_>>();
-        let mut cleaned = String::with_capacity(out.len());
-        let mut in_string = false;
-        let mut escaped = false;
-        let mut i = 0;
-        while i < chars.len() {
-            let c = chars[i];
-            if in_string {
-                cleaned.push(c);
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    in_string = false;
-                }
-                i += 1;
-                continue;
-            }
-            if c == '"' {
-                in_string = true;
-            } else if c == ',' {
-                let mut next = i + 1;
-                while next < chars.len() && chars[next].is_whitespace() {
-                    next += 1;
-                }
-                if next < chars.len() && (chars[next] == '}' || chars[next] == ']') {
-                    i += 1;
-                    continue;
-                }
-            }
-            cleaned.push(c);
-            i += 1;
-        }
-        cleaned
-    }
-
     #[test]
     fn flatten_covers_every_category() {
         let rows = flatten(&Config::default());
@@ -1009,6 +956,22 @@ mod tests {
         assert_eq!(parse_edit_value(row("max_steps"), "25").unwrap(), json!(25));
         assert!(parse_edit_value(row("max_steps"), "-5").is_err());
         assert_eq!(parse_edit_value(row("variant"), "").unwrap(), Value::Null);
+        assert_eq!(
+            parse_edit_value(row("model"), "Auto").unwrap(),
+            json!("freedas/auto")
+        );
+        assert_eq!(
+            parse_edit_value(row("small_model"), "auto-cheap").unwrap(),
+            json!("freedas/auto-cheap")
+        );
+        assert_eq!(
+            parse_edit_value(row("sandbox.network"), "ALLOW").unwrap(),
+            json!("allow")
+        );
+        assert_eq!(
+            parse_edit_value(row("tui.notification_method"), "none").unwrap(),
+            json!("off")
+        );
     }
 
     #[test]
@@ -1033,7 +996,7 @@ mod tests {
         save(&paths, "snapshots", json!(false)).unwrap();
         let raw = std::fs::read_to_string(paths.global_config()).unwrap();
         assert!(raw.contains("// keep me"), "comment lost:\n{raw}");
-        let written: Value = serde_json::from_str(&strip_jsonc_for_test(&raw)).unwrap();
+        let written: Value = freedas_core::config::parse_jsonc_value(&raw).unwrap();
         assert_eq!(written["snapshots"], json!(false));
         assert_eq!(written["model"], json!("freedas/auto"));
         let reloaded = freedas_core::config::load(&paths, true).unwrap();
