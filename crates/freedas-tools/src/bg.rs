@@ -262,6 +262,43 @@ async fn pump_pipe<R: AsyncRead + Unpin>(
     notify.notify_waiters();
 }
 
+const MAX_FINISHED_RETAINED: usize = MAX_BG_PROCESSES;
+
+struct SpawnResourceGuard {
+    private_tmp: Option<PathBuf>,
+    mount_guard: Option<freedas_sandbox::SyntheticMountGuard>,
+}
+
+impl SpawnResourceGuard {
+    fn new(
+        private_tmp: Option<PathBuf>,
+        mount_guard: Option<freedas_sandbox::SyntheticMountGuard>,
+    ) -> Self {
+        Self {
+            private_tmp,
+            mount_guard,
+        }
+    }
+
+    fn take(
+        &mut self,
+    ) -> (
+        Option<PathBuf>,
+        Option<freedas_sandbox::SyntheticMountGuard>,
+    ) {
+        (self.private_tmp.take(), self.mount_guard.take())
+    }
+}
+
+impl Drop for SpawnResourceGuard {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.private_tmp.take() {
+            let _ = std::fs::remove_dir_all(tmp);
+        }
+        self.mount_guard.take();
+    }
+}
+
 /// Spawn a prepared `tokio::process::Command` in background mode, wait up to
 /// `yield_ms` for initial output or fast completion, and return a handle if
 /// the process is still running.
@@ -273,6 +310,7 @@ pub async fn spawn_background(
     mount_guard: Option<freedas_sandbox::SyntheticMountGuard>,
     yield_ms: u64,
 ) -> Result<BgPoll> {
+    let mut resources = SpawnResourceGuard::new(private_tmp, mount_guard);
     // Reap completed entries before checking the live process cap.
     reap_finished().await;
     {
@@ -321,6 +359,7 @@ pub async fn spawn_background(
         ));
     }
 
+    let (entry_tmp, entry_mount) = resources.take();
     let id = format!("bg_{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let entry = Arc::new(BgEntry {
         id: id.clone(),
@@ -334,8 +373,8 @@ pub async fn spawn_background(
         open_pipes,
         notify,
         exit_code: Arc::new(Mutex::new(None)),
-        private_tmp,
-        mount_guard: Mutex::new(mount_guard),
+        private_tmp: entry_tmp,
+        mount_guard: Mutex::new(entry_mount),
     });
 
     let wait = Duration::from_millis(yield_ms.clamp(50, 30_000));
@@ -449,6 +488,20 @@ async fn reap_finished() {
     for e in entries {
         let _ = e.refresh_exit().await;
     }
+    // Keep recently finished un-polled sessions available while bounding stale history.
+    let mut table = TABLE.lock().expect("bg table");
+    let mut finished: Vec<(i64, String)> = table
+        .iter()
+        .filter(|(_, e)| e.exit_code.lock().ok().and_then(|g| *g).is_some())
+        .map(|(k, e)| (e.started_at_ms, k.clone()))
+        .collect();
+    if finished.len() > MAX_FINISHED_RETAINED {
+        finished.sort_by_key(|(ts, _)| *ts);
+        let evict = finished.len() - MAX_FINISHED_RETAINED;
+        for (_, key) in finished.into_iter().take(evict) {
+            table.remove(&key);
+        }
+    }
 }
 
 /// Snapshot of tracked background processes (optionally filtered to one session).
@@ -512,15 +565,24 @@ pub fn stop_all_blocking(session_id: Option<&str>) -> usize {
         std::thread::sleep(Duration::from_millis(10));
     }
     for entry in &victims {
-        #[cfg(unix)]
-        if let Some(pid) = entry.pid
-            && entry
-                .child
-                .try_lock()
-                .is_ok_and(|mut c| c.try_wait().ok().flatten().is_none())
-        {
-            unsafe {
-                crate::killpg(pid as i32, 9);
+        let still_alive = entry
+            .child
+            .try_lock()
+            .is_ok_and(|mut c| c.try_wait().ok().flatten().is_none());
+        if still_alive {
+            #[cfg(unix)]
+            if let Some(pid) = entry.pid {
+                unsafe {
+                    crate::killpg(pid as i32, 9);
+                }
+            }
+            if let Ok(mut c) = entry.child.try_lock() {
+                for _ in 0..20 {
+                    if c.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
         }
         if let Ok(mut guard) = entry.exit_code.lock()
@@ -643,5 +705,30 @@ mod tests {
         let out = big.drain_text();
         assert!(out.starts_with("[... 11 bytes truncated ...]\n"));
         assert!(out.ends_with("xz"));
+    }
+
+    #[tokio::test]
+    async fn spawn_cleans_private_tmp_on_spawn_error() {
+        let parent = tempfile::tempdir().unwrap();
+        let private_tmp = parent.path().join("sandbox-tmp");
+        std::fs::create_dir_all(&private_tmp).unwrap();
+        std::fs::write(private_tmp.join("marker"), "x").unwrap();
+
+        let cmd = tokio::process::Command::new("/nonexistent/freedas-missing-bin");
+        let err = spawn_background(
+            "ses_spawn_err",
+            "missing",
+            cmd,
+            Some(private_tmp.clone()),
+            None,
+            100,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("spawn:"), "{err}");
+        assert!(
+            !private_tmp.exists(),
+            "failed spawn must clean up private_tmp directory"
+        );
     }
 }

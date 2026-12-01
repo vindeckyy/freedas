@@ -197,6 +197,7 @@ impl Tool for ApplyPatchTool {
 
         let mut target_hashes: Vec<(PathBuf, String)> = Vec::new();
         let mut staged: Vec<Staged> = Vec::new();
+        let mut touched_sources: Vec<PathBuf> = Vec::new();
         let mut write_targets: Vec<PathBuf> = Vec::new();
 
         for op in &ops {
@@ -212,16 +213,22 @@ impl Tool for ApplyPatchTool {
 
             match op {
                 CodexOp::Add { path, lines } => {
-                    if tokio::fs::symlink_metadata(&abs).await.is_ok() {
-                        return Err(FreedasError::Tool(format!(
-                            "add target already exists: {path}"
-                        )));
-                    }
                     if write_targets.contains(&abs) {
                         return Err(FreedasError::Tool(format!(
                             "apply_patch: multiple operations write {path}"
                         )));
                     }
+                    if touched_sources.contains(&abs) {
+                        return Err(FreedasError::Tool(format!(
+                            "apply_patch: conflicting operations on {path}"
+                        )));
+                    }
+                    if tokio::fs::symlink_metadata(&abs).await.is_ok() {
+                        return Err(FreedasError::Tool(format!(
+                            "add target already exists: {path}"
+                        )));
+                    }
+                    touched_sources.push(abs.clone());
                     write_targets.push(abs.clone());
                     let mut new_text = lines.join("\n");
                     if !lines.is_empty() {
@@ -236,6 +243,11 @@ impl Tool for ApplyPatchTool {
                     });
                 }
                 CodexOp::Delete { path } => {
+                    if touched_sources.contains(&abs) || write_targets.contains(&abs) {
+                        return Err(FreedasError::Tool(format!(
+                            "apply_patch: conflicting operations on {path}"
+                        )));
+                    }
                     let exists = tokio::fs::metadata(&abs)
                         .await
                         .map(|m| m.is_file())
@@ -250,6 +262,7 @@ impl Tool for ApplyPatchTool {
                     if crate::is_stale(ctx, &abs, &h) {
                         return Err(FreedasError::StaleRead(format!("{path} changed on disk")));
                     }
+                    touched_sources.push(abs.clone());
                     target_hashes.push((abs.clone(), h));
                     staged.push(Staged::Delete {
                         rel: path.clone(),
@@ -262,6 +275,16 @@ impl Tool for ApplyPatchTool {
                     move_to,
                     hunks,
                 } => {
+                    if touched_sources.contains(&abs) {
+                        return Err(FreedasError::Tool(format!(
+                            "apply_patch: conflicting operations on {path}"
+                        )));
+                    }
+                    if move_to.is_none() && write_targets.contains(&abs) {
+                        return Err(FreedasError::Tool(format!(
+                            "apply_patch: multiple operations write {path}"
+                        )));
+                    }
                     let raw = tokio::fs::read(&abs).await.map_err(|e| {
                         FreedasError::Tool(format!("update target unreadable: {path}: {e}"))
                     })?;
@@ -288,16 +311,22 @@ impl Tool for ApplyPatchTool {
                                 "apply_patch: move destination is the source: {dest}"
                             )));
                         }
-                        if tokio::fs::symlink_metadata(&dest_abs).await.is_ok() {
-                            return Err(FreedasError::Tool(format!(
-                                "move destination already exists: {dest}"
-                            )));
-                        }
                         if write_targets.contains(&dest_abs) {
                             return Err(FreedasError::Tool(format!(
                                 "apply_patch: multiple operations write {dest}"
                             )));
                         }
+                        if touched_sources.contains(&dest_abs) {
+                            return Err(FreedasError::Tool(format!(
+                                "apply_patch: conflicting operations on {dest}"
+                            )));
+                        }
+                        if tokio::fs::symlink_metadata(&dest_abs).await.is_ok() {
+                            return Err(FreedasError::Tool(format!(
+                                "move destination already exists: {dest}"
+                            )));
+                        }
+                        touched_sources.push(abs.clone());
                         write_targets.push(dest_abs.clone());
                         staged.push(Staged::MoveWrite {
                             old_rel: path.clone(),
@@ -309,11 +338,7 @@ impl Tool for ApplyPatchTool {
                             new_text,
                         });
                     } else {
-                        if write_targets.contains(&abs) {
-                            return Err(FreedasError::Tool(format!(
-                                "apply_patch: multiple operations write {path}"
-                            )));
-                        }
+                        touched_sources.push(abs.clone());
                         write_targets.push(abs.clone());
                         staged.push(Staged::Write {
                             rel: path.clone(),
@@ -1717,18 +1742,24 @@ fn apply_hunks_in_memory(path: &str, original: &str, hunks: &[CodexHunk]) -> Res
     Ok(out)
 }
 
-/// Normalize Unicode punctuation variants to ASCII for tolerant patch matching.
-fn normalize_punct(s: &str) -> String {
-    s.trim()
+/// Fold Unicode punctuation/whitespace variants to ASCII without allocating.
+#[inline]
+fn fold_punct_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        other => other,
+    }
+}
+
+#[inline]
+fn eq_normalized_punct(a: &str, b: &str) -> bool {
+    a.trim()
         .chars()
-        .map(|c| match c {
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            other => other,
-        })
-        .collect()
+        .map(fold_punct_char)
+        .eq(b.trim().chars().map(fold_punct_char))
 }
 
 /// 4-tier sequence matcher: exact -> trim_end -> trim -> Unicode punctuation fold.
@@ -1767,9 +1798,7 @@ fn seek_sequence(lines: &[String], needle: &[&str], from: usize, eof: bool) -> O
     {
         return Some(i);
     }
-    range.find(|&i| {
-        (0..needle.len()).all(|j| normalize_punct(&lines[i + j]) == normalize_punct(needle[j]))
-    })
+    range.find(|&i| (0..needle.len()).all(|j| eq_normalized_punct(&lines[i + j], needle[j])))
 }
 
 /// Translate Codex ops into a unified diff `patch -p1` can consume. Kept for
@@ -2465,5 +2494,77 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("multiple writable roots"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn codex_patch_rejects_conflicting_multi_ops_atomically_and_folds_unicode_punct() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+
+        let cases = [
+            // Duplicate delete after valid update to another file.
+            "*** Begin Patch\n\
+*** Update File: a.txt\n\
+@@\n\
+-one\n\
++ONE\n\
+*** Delete File: b.txt\n\
+*** Delete File: b.txt\n\
+*** End Patch\n",
+            // Update followed by delete on the same file.
+            "*** Begin Patch\n\
+*** Update File: a.txt\n\
+@@\n\
+-one\n\
++ONE\n\
+*** Update File: b.txt\n\
+@@\n\
+-two\n\
++TWO\n\
+*** Delete File: b.txt\n\
+*** End Patch\n",
+            // Same source moved twice to distinct destinations.
+            "*** Begin Patch\n\
+*** Update File: b.txt\n\
+*** Move to: c.txt\n\
+@@\n\
+-two\n\
++C\n\
+*** Update File: b.txt\n\
+*** Move to: d.txt\n\
+@@\n\
+-two\n\
++D\n\
+*** End Patch\n",
+        ];
+
+        for patch in cases {
+            let err = ApplyPatchTool
+                .execute(&json!({ "patch": patch }), &ctx(&root))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("conflicting operations"),
+                "unexpected error for conflicting ops: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.txt")).unwrap(),
+                "one\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("b.txt")).unwrap(),
+                "two\n"
+            );
+            assert!(!root.join("c.txt").exists());
+            assert!(!root.join("d.txt").exists());
+        }
+
+        let lines = vec!["\u{00A0}let s = \u{201C}hi\u{201D}; // a \u{2014} b ".to_string()];
+        assert_eq!(
+            seek_sequence(&lines, &["let s = \"hi\"; // a - b"], 0, false),
+            Some(0)
+        );
     }
 }
