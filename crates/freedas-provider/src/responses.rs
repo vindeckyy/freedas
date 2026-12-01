@@ -524,14 +524,21 @@ impl SseHandler for ResponsesHandler {
 }
 
 pub(crate) fn map_reasoning_effort(variant: &str) -> Option<&'static str> {
-    match variant.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => Some("none"),
-        "minimal" => Some("minimal"),
-        "low" => Some("low"),
-        "medium" | "med" => Some("medium"),
-        "high" => Some("high"),
-        "xhigh" | "max" => Some("xhigh"),
-        _ => None,
+    let v = variant.trim();
+    if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off") {
+        Some("none")
+    } else if v.eq_ignore_ascii_case("minimal") {
+        Some("minimal")
+    } else if v.eq_ignore_ascii_case("low") {
+        Some("low")
+    } else if v.eq_ignore_ascii_case("medium") || v.eq_ignore_ascii_case("med") {
+        Some("medium")
+    } else if v.eq_ignore_ascii_case("high") {
+        Some("high")
+    } else if v.eq_ignore_ascii_case("xhigh") || v.eq_ignore_ascii_case("max") {
+        Some("xhigh")
+    } else {
+        None
     }
 }
 

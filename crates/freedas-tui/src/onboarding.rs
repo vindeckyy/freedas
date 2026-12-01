@@ -133,62 +133,11 @@ pub(crate) fn find_git_or_project_root(cwd: &Path, markers: &[String]) -> Option
         .map(Path::to_path_buf)
 }
 
-/// Strip `//` and `/* */` comments from JSONC so `serde_json` can inspect top-level keys.
-fn strip_jsonc_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == '/' && i + 1 < chars.len() {
-            if chars[i + 1] == '/' {
-                i += 2;
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if chars[i + 1] == '*' {
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(chars.len());
-                continue;
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
-}
-
 fn config_file_mcp_names(path: &Path) -> BTreeSet<String> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return BTreeSet::new();
     };
-    let stripped = strip_jsonc_comments(&raw);
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&stripped) else {
+    let Ok(val) = freedas_core::config::parse_jsonc_value(&raw) else {
         return BTreeSet::new();
     };
     val.get("mcp")
@@ -1548,6 +1497,19 @@ mod tests {
             picker.handle_key(key(KeyCode::Esc)),
             Some(LoginPickerAction::Cancel)
         );
+        let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
+    }
+
+    #[test]
+    fn trust_prompt_detects_project_mcp_in_jsonc_with_comments_and_trailing_commas() {
+        let paths = temp_paths("trust-jsonc-trailing-comma");
+        std::fs::write(
+            paths.project_root.join("freedas.jsonc"),
+            "// project MCP config\n{\n  /* trailing comma */ \"mcp\": { \"local\": { \"command\": [\"node\"], }, },\n}\n",
+        )
+        .unwrap();
+        let cfg = Config::default();
+        assert!(should_prompt_trust(&paths, &cfg));
         let _ = std::fs::remove_dir_all(paths.home.parent().unwrap());
     }
 }

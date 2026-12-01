@@ -1273,11 +1273,14 @@ fn read_substituted_file(base: &Path, rel: &str) -> Result<String, FreedasError>
     Ok(text)
 }
 
+/// Parse a JSONC string (comments and trailing commas allowed) into a `serde_json::Value`.
+pub fn parse_jsonc_value(text: &str) -> std::result::Result<serde_json::Value, String> {
+    jsonc_parser::parse_to_serde_value(text, &jsonc_parser::ParseOptions::default())
+        .map_err(|e| e.to_string())
+}
+
 fn parse_jsonc(text: &str, path: &Path) -> Result<serde_json::Value, FreedasError> {
-    let json: serde_json::Value =
-        jsonc_parser::parse_to_serde_value(text, &jsonc_parser::ParseOptions::default())
-            .map_err(|e| FreedasError::Config(format!("{}: {e}", path.display())))?;
-    Ok(json)
+    parse_jsonc_value(text).map_err(|e| FreedasError::Config(format!("{}: {e}", path.display())))
 }
 
 /// Top-level config keys whose values are security-sensitive: network

@@ -1088,13 +1088,19 @@ pub(crate) fn apply_chat_completions_limits(
 
 /// Shared variant-to-thinking-budget mapping used by Anthropic and Gemini.
 pub(crate) fn variant_thinking_budget(variant: &str) -> Option<u32> {
-    match variant.trim().to_ascii_lowercase().as_str() {
-        "minimal" => Some(1024),
-        "low" => Some(2048),
-        "medium" | "med" => Some(8192),
-        "high" => Some(16384),
-        "xhigh" | "max" => Some(32768),
-        _ => None,
+    let v = variant.trim();
+    if v.eq_ignore_ascii_case("minimal") {
+        Some(1024)
+    } else if v.eq_ignore_ascii_case("low") {
+        Some(2048)
+    } else if v.eq_ignore_ascii_case("medium") || v.eq_ignore_ascii_case("med") {
+        Some(8192)
+    } else if v.eq_ignore_ascii_case("high") {
+        Some(16384)
+    } else if v.eq_ignore_ascii_case("xhigh") || v.eq_ignore_ascii_case("max") {
+        Some(32768)
+    } else {
+        None
     }
 }
 
