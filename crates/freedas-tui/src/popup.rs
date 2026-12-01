@@ -88,7 +88,13 @@ pub(crate) fn rank_with_scratch(
     if limit == 0 || rows.is_empty() {
         return Vec::new();
     }
-    let query = query.to_lowercase();
+    let query_cow: std::borrow::Cow<'_, str> =
+        if query.is_ascii() && !query.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Borrowed(query)
+        } else {
+            std::borrow::Cow::Owned(query.to_lowercase())
+        };
+    let query = query_cow.as_ref();
     if query.is_empty() {
         return (0..rows.len().min(limit)).collect();
     }
@@ -105,12 +111,12 @@ pub(crate) fn rank_with_scratch(
         let basename = key.rsplit('/').next().unwrap_or(key);
         let stem = basename.split('.').next().unwrap_or(basename);
 
-        if key.starts_with(&query) {
+        if key.starts_with(query) {
             let exact_key = key == query;
             let exact_stem = basename == query || stem == query;
             scratch.prefix.push((exact_key, exact_stem, depth, len, i));
-        } else if is_subsequence(&query, key)
-            && let Some(score) = fuzzy_score_with_scratch(&query, key, scratch)
+        } else if is_subsequence(query, key)
+            && let Some(score) = fuzzy_score_with_scratch(query, key, scratch)
         {
             scratch.fuzzy.push((score, depth, len, i));
         }
@@ -757,6 +763,42 @@ pub(crate) fn draw_completion_with_hint(
     draw_completion_scrollable(f, anchor, rows, picks, selected, &mut off, hint);
 }
 
+fn format_row_line(
+    prefix: Option<Span<'static>>,
+    row: &Row,
+    max_w: usize,
+    is_selected: bool,
+) -> Line<'static> {
+    let prefix_w = prefix
+        .as_ref()
+        .map_or(0, |s| UnicodeWidthStr::width(s.content.as_ref()));
+    let body_w = max_w.saturating_sub(prefix_w);
+    let mut spans = Vec::with_capacity(3);
+    if let Some(p) = prefix {
+        spans.push(p);
+    }
+    if row.detail.is_empty() || body_w == 0 {
+        spans.push(Span::raw(truncate_width(&row.display, body_w)));
+    } else {
+        let disp = truncate_width(&row.display, body_w);
+        let disp_w = UnicodeWidthStr::width(disp.as_str());
+        spans.push(Span::raw(disp));
+        let rem = body_w.saturating_sub(disp_w + 2);
+        if rem >= 4 {
+            spans.push(Span::styled(
+                format!("  {}", truncate_width(&row.detail, rem)),
+                style::dim(),
+            ));
+        }
+    }
+    let line = Line::from(spans);
+    if is_selected {
+        line.style(style::selected())
+    } else {
+        line
+    }
+}
+
 /// Scrollable slash/`@`/`$` completion popup keeping `MENU_ROWS` as a viewport
 /// window over all ranked matches and showing a range indicator (`1-8/N`).
 pub(crate) fn draw_completion_scrollable(
@@ -803,31 +845,7 @@ pub(crate) fn draw_completion_scrollable(
     let lines: Vec<Line> = picks[offset..end]
         .iter()
         .enumerate()
-        .map(|(rel, &i)| {
-            let row = &rows[i];
-            let mut line = if row.detail.is_empty() || max_w == 0 {
-                Line::from(truncate_width(&row.display, max_w))
-            } else {
-                let disp = truncate_width(&row.display, max_w);
-                let disp_w = UnicodeWidthStr::width(disp.as_str());
-                let rem = max_w.saturating_sub(disp_w + 2);
-                if rem < 4 {
-                    Line::from(disp)
-                } else {
-                    Line::from(vec![
-                        Span::raw(disp),
-                        Span::styled(
-                            format!("  {}", truncate_width(&row.detail, rem)),
-                            style::dim(),
-                        ),
-                    ])
-                }
-            };
-            if offset + rel == sel {
-                line = line.style(style::selected());
-            }
-            line
-        })
+        .map(|(rel, &i)| format_row_line(None, &rows[i], max_w, offset + rel == sel))
         .collect();
     f.render_widget(Clear, rect);
     f.render_widget(block, rect);
@@ -965,30 +983,23 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
             || picker.kind == Kind::Mcp
             || picker.active.is_some()
             || !picker.active_values.is_empty();
+        let max_w = list_area.width as usize;
         let lines: Vec<Line> = picks[vis_offset..vis_end]
             .iter()
             .enumerate()
             .map(|(rel, &i)| {
                 let row = &picker.rows[i];
-                let mut spans = Vec::new();
-                if show_dot {
+                let prefix = if show_dot {
                     let on = picker.active.as_deref() == Some(row.value.as_str())
                         || picker.active_values.contains(row.value.as_str());
-                    spans.push(Span::styled(
+                    Some(Span::styled(
                         if on { "● " } else { "  " },
                         if on { style::accent() } else { style::dim() },
-                    ));
-                }
-                spans.push(Span::raw(row.display.clone()));
-                if !row.detail.is_empty() {
-                    spans.push(Span::styled(format!("  {}", row.detail), style::dim()));
-                }
-                let line = Line::from(spans);
-                if vis_offset + rel == sel {
-                    line.style(style::selected())
+                    ))
                 } else {
-                    line
-                }
+                    None
+                };
+                format_row_line(prefix, row, max_w, vis_offset + rel == sel)
             })
             .collect();
         f.render_widget(Paragraph::new(lines), list_area);
@@ -1691,5 +1702,40 @@ mod tests {
         assert_eq!(picker.selected, 1);
         assert!(picker.handle_key(kev(KeyCode::Char('p'), KeyModifiers::CONTROL), None));
         assert_eq!(picker.selected, 0);
+    }
+
+    #[test]
+    fn draw_picker_truncates_long_details_cleanly_within_area() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut picker = Picker::new(
+            Kind::Models,
+            "Models",
+            vec![detailed_row(
+                "m1",
+                "provider/model-name",
+                "very long model description that overflows a 40-column modal list",
+                "m1",
+            )],
+        );
+        picker.active = Some("m1".into());
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal
+            .draw(|f| draw_picker(f, f.area(), &picker))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("● provider/model-name"), "{screen}");
+        assert!(
+            screen.contains('…'),
+            "overflowing detail must truncate with ellipsis: {screen}"
+        );
+        assert!(!screen.contains("40-column modal list"), "{screen}");
     }
 }
