@@ -854,14 +854,7 @@ pub(crate) fn draw_search(
     ])
     .areas(inner);
     let keep = input_area.width.saturating_sub(4).max(1) as usize;
-    let shown: String = query
-        .chars()
-        .rev()
-        .take(keep)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let shown = trailing_chars(query, keep);
     let input = Line::from(vec![
         Span::styled("> ", style::accent()),
         Span::raw(shown),
@@ -1146,7 +1139,7 @@ pub(crate) fn pin_scroll_for_live_growth(
     (next_scroll, Some((total_lines, width)))
 }
 
-fn pop_search_word(query: &mut String) {
+pub(crate) fn pop_search_word(query: &mut String) {
     while query.ends_with(char::is_whitespace) {
         query.pop();
     }
@@ -1159,7 +1152,7 @@ fn pop_search_word(query: &mut String) {
     }
 }
 
-fn edit_overlay_search_query(query: &mut String, key: KeyEvent) -> bool {
+pub(crate) fn edit_overlay_search_query(query: &mut String, key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
@@ -1181,12 +1174,22 @@ fn edit_overlay_search_query(query: &mut String, key: KeyEvent) -> bool {
             query.pop();
             true
         }
-        KeyCode::Char(c) if !ctrl && !alt => {
+        KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
             query.push(c);
             true
         }
         _ => false,
     }
+}
+
+fn trailing_chars(s: &str, keep: usize) -> String {
+    s.chars()
+        .rev()
+        .take(keep)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 #[derive(Default)]
@@ -1930,14 +1933,7 @@ pub(crate) fn draw_transcript_find(
     ])
     .areas(inner);
     let keep = input_area.width.saturating_sub(4).max(1) as usize;
-    let shown: String = query
-        .chars()
-        .rev()
-        .take(keep)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let shown = trailing_chars(query, keep);
     let count_hint = if lines.is_empty() {
         " (0 matches)".to_string()
     } else {

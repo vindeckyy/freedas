@@ -1335,20 +1335,50 @@ impl HistorySearchState {
         if self.query.is_empty() {
             return;
         }
-        while self.query.chars().last().is_some_and(char::is_whitespace) {
-            self.query.pop();
-        }
-        while self
-            .query
-            .chars()
-            .last()
-            .is_some_and(|c| !c.is_whitespace())
-        {
-            self.query.pop();
-        }
+        view::pop_search_word(&mut self.query);
         self.selected = 0;
         self.recompute(history);
     }
+}
+
+/// Shared key navigation for read-only pager overlays (`/help` and `?` shortcuts).
+/// Returns `true` when `Ctrl+C` closed the overlay so the caller clears `quit_armed`.
+fn handle_pager_overlay_key(
+    open: &mut bool,
+    scroll: &mut u16,
+    key: KeyEvent,
+    page_step: u16,
+) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if ctrl && key.code == KeyCode::Char('c') {
+        *open = false;
+        return true;
+    }
+    if alt {
+        return false;
+    }
+    match (key.code, ctrl) {
+        (KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q'), false) => {
+            *open = false;
+        }
+        (KeyCode::Up | KeyCode::Char('k'), false) | (KeyCode::Char('p'), true) => {
+            *scroll = scroll.saturating_sub(1);
+        }
+        (KeyCode::Down | KeyCode::Char('j'), false) | (KeyCode::Char('n'), true) => {
+            *scroll = scroll.saturating_add(1);
+        }
+        (KeyCode::PageUp, false) => {
+            *scroll = scroll.saturating_sub(page_step);
+        }
+        (KeyCode::PageDown, false) => {
+            *scroll = scroll.saturating_add(page_step);
+        }
+        (KeyCode::Home | KeyCode::Char('g'), false) => *scroll = 0,
+        (KeyCode::End | KeyCode::Char('G'), false) => *scroll = u16::MAX,
+        _ => {}
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9987,7 +10017,9 @@ fn event_loop(
                                 KeyCode::Char('b') if alt => panel.edit_word_left(),
                                 KeyCode::Char('f') if alt => panel.edit_word_right(),
                                 KeyCode::Left => panel.edit_left(),
+                                KeyCode::Char('b') if ctrl && !alt => panel.edit_left(),
                                 KeyCode::Right => panel.edit_right(),
+                                KeyCode::Char('f') if ctrl && !alt => panel.edit_right(),
                                 KeyCode::Home => panel.edit_home(),
                                 KeyCode::Char('a') if ctrl => panel.edit_home(),
                                 KeyCode::End => panel.edit_end(),
@@ -9996,6 +10028,8 @@ fn event_loop(
                                 KeyCode::Char('w') if ctrl => panel.edit_delete_word(),
                                 KeyCode::Char('u') if ctrl => panel.edit_clear_to_start(),
                                 KeyCode::Char('k') if ctrl => panel.edit_kill_to_end(),
+                                KeyCode::Char('h') if ctrl && !alt => panel.edit_backspace(),
+                                KeyCode::Char('d') if ctrl && !alt => panel.edit_delete(),
                                 KeyCode::Backspace => panel.edit_backspace(),
                                 KeyCode::Delete => panel.edit_delete(),
                                 KeyCode::Enter => {
@@ -10014,7 +10048,7 @@ fn event_loop(
                                     };
                                     apply_and_refresh!(panel, &path, value);
                                 }
-                                KeyCode::Char(c) if !ctrl => panel.edit_insert(c),
+                                KeyCode::Char(c) if !ctrl && !alt => panel.edit_insert(c),
                                 _ => {}
                             }
                             continue;
@@ -10037,12 +10071,7 @@ fn event_loop(
                                 (KeyCode::Down, false) | (KeyCode::Char('n'), true) if !alt => {
                                     panel.move_by(1)
                                 }
-                                (KeyCode::Backspace, false) => {
-                                    panel.query.pop();
-                                    panel.selected = 0;
-                                }
-                                (KeyCode::Char(c), false) => {
-                                    panel.query.push(c);
+                                _ if view::edit_overlay_search_query(&mut panel.query, key) => {
                                     panel.selected = 0;
                                 }
                                 _ => {}
@@ -10128,24 +10157,8 @@ fn event_loop(
                     }
 
                     if help_open {
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            help_open = false;
+                        if handle_pager_overlay_key(&mut help_open, &mut help_scroll, key, 5) {
                             quit_armed = None;
-                            continue;
-                        }
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
-                                help_open = false;
-                            }
-                            KeyCode::PageUp | KeyCode::Up => {
-                                help_scroll = help_scroll.saturating_sub(5)
-                            }
-                            KeyCode::PageDown | KeyCode::Down => {
-                                help_scroll = help_scroll.saturating_add(5)
-                            }
-                            KeyCode::Home => help_scroll = 0,
-                            KeyCode::End => help_scroll = u16::MAX,
-                            _ => {}
                         }
                         continue;
                     }
@@ -10187,69 +10200,39 @@ fn event_loop(
                             let centered = bottom_dist.saturating_sub(last_pane_height / 2);
                             Some(centered.min(u16::MAX as usize) as u16)
                         };
+                        let sync_find_scroll =
+                            |tr: &mut Transcript,
+                             target_sel: usize,
+                             h: &[(usize, String)],
+                             cur_scroll: &mut u16| {
+                                let total = tr.display_segments("", last_frame_width)[0].len();
+                                if let Some(s) = jump_scroll(total, target_sel, h) {
+                                    *cur_scroll = s;
+                                }
+                            };
                         match key.code {
                             KeyCode::Esc => keep = false,
                             KeyCode::Enter => {
-                                let total =
-                                    transcript.display_segments("", last_frame_width)[0].len();
-                                if let Some(s) = jump_scroll(total, selected, &hits) {
-                                    scroll = s;
-                                }
+                                sync_find_scroll(&mut transcript, selected, &hits, &mut scroll);
                                 keep = false;
                             }
-                            KeyCode::Up => {
+                            KeyCode::Up | KeyCode::Char('p')
+                                if key.code == KeyCode::Up || ctrl || alt =>
+                            {
                                 selected = selected.saturating_sub(1);
-                                let total =
-                                    transcript.display_segments("", last_frame_width)[0].len();
-                                if let Some(s) = jump_scroll(total, selected, &hits) {
-                                    scroll = s;
-                                }
+                                sync_find_scroll(&mut transcript, selected, &hits, &mut scroll);
                             }
-                            KeyCode::Down => {
+                            KeyCode::Down | KeyCode::Char('n')
+                                if key.code == KeyCode::Down || ctrl || alt =>
+                            {
                                 selected = (selected + 1).min(hits.len().saturating_sub(1));
-                                let total =
-                                    transcript.display_segments("", last_frame_width)[0].len();
-                                if let Some(s) = jump_scroll(total, selected, &hits) {
-                                    scroll = s;
-                                }
+                                sync_find_scroll(&mut transcript, selected, &hits, &mut scroll);
                             }
-                            KeyCode::Char('n') if ctrl || alt => {
-                                selected = (selected + 1).min(hits.len().saturating_sub(1));
-                                let total =
-                                    transcript.display_segments("", last_frame_width)[0].len();
-                                if let Some(s) = jump_scroll(total, selected, &hits) {
-                                    scroll = s;
-                                }
-                            }
-                            KeyCode::Char('p') if ctrl || alt => {
-                                selected = selected.saturating_sub(1);
-                                let total =
-                                    transcript.display_segments("", last_frame_width)[0].len();
-                                if let Some(s) = jump_scroll(total, selected, &hits) {
-                                    scroll = s;
-                                }
-                            }
-                            KeyCode::Backspace => {
-                                query.pop();
+                            _ if view::edit_overlay_search_query(&mut query, key) => {
                                 selected = 0;
                                 let next_hits =
                                     transcript.find_display_hits(&query, last_frame_width);
-                                let total =
-                                    transcript.display_segments("", last_frame_width)[0].len();
-                                if let Some(s) = jump_scroll(total, 0, &next_hits) {
-                                    scroll = s;
-                                }
-                            }
-                            KeyCode::Char(c) if !ctrl => {
-                                query.push(c);
-                                selected = 0;
-                                let next_hits =
-                                    transcript.find_display_hits(&query, last_frame_width);
-                                let total =
-                                    transcript.display_segments("", last_frame_width)[0].len();
-                                if let Some(s) = jump_scroll(total, 0, &next_hits) {
-                                    scroll = s;
-                                }
+                                sync_find_scroll(&mut transcript, 0, &next_hits, &mut scroll);
                             }
                             _ => {}
                         }
@@ -10262,24 +10245,13 @@ fn event_loop(
                     }
 
                     if shortcuts_open {
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            shortcuts_open = false;
+                        if handle_pager_overlay_key(
+                            &mut shortcuts_open,
+                            &mut shortcuts_scroll,
+                            key,
+                            3,
+                        ) {
                             quit_armed = None;
-                            continue;
-                        }
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
-                                shortcuts_open = false;
-                            }
-                            KeyCode::PageUp | KeyCode::Up => {
-                                shortcuts_scroll = shortcuts_scroll.saturating_sub(3);
-                            }
-                            KeyCode::PageDown | KeyCode::Down => {
-                                shortcuts_scroll = shortcuts_scroll.saturating_add(3);
-                            }
-                            KeyCode::Home => shortcuts_scroll = 0,
-                            KeyCode::End => shortcuts_scroll = u16::MAX,
-                            _ => {}
                         }
                         continue;
                     }
@@ -10305,12 +10277,18 @@ fn event_loop(
                                 }
                                 close = true;
                             }
-                            KeyCode::Up => s.selected = s.selected.saturating_sub(1),
-                            KeyCode::Char('r') if ctrl && !alt => {
+                            KeyCode::Up | KeyCode::Char('p')
+                                if (key.code == KeyCode::Up || ctrl) && !alt =>
+                            {
+                                s.selected = s.selected.saturating_sub(1);
+                            }
+                            KeyCode::Down | KeyCode::Char('n')
+                                if (key.code == KeyCode::Down || ctrl) && !alt =>
+                            {
                                 s.selected =
                                     (s.selected + 1).min(s.matches.len().saturating_sub(1));
                             }
-                            KeyCode::Down => {
+                            KeyCode::Char('r') if ctrl && !alt => {
                                 s.selected =
                                     (s.selected + 1).min(s.matches.len().saturating_sub(1));
                             }
@@ -10326,7 +10304,9 @@ fn event_loop(
                             KeyCode::Backspace if alt => {
                                 s.pop_word(&history);
                             }
-                            KeyCode::Backspace => {
+                            KeyCode::Backspace | KeyCode::Char('h')
+                                if (key.code == KeyCode::Backspace || ctrl) && !alt =>
+                            {
                                 s.pop_char(&history);
                             }
                             KeyCode::Char(c) if !ctrl && !alt => {
@@ -19699,5 +19679,86 @@ mod keymap_tests {
             CompletionKeyAction::Consumed
         );
         assert_eq!(slash_selected, 0);
+    }
+
+    #[test]
+    fn pager_overlay_and_search_query_support_emacs_and_vim_keys() {
+        let mut open = true;
+        let mut scroll = 0u16;
+        assert!(!handle_pager_overlay_key(
+            &mut open,
+            &mut scroll,
+            KeyEvent::from(KeyCode::Char('j')),
+            5
+        ));
+        assert_eq!(scroll, 1);
+        assert!(!handle_pager_overlay_key(
+            &mut open,
+            &mut scroll,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            5
+        ));
+        assert_eq!(scroll, 2);
+        assert!(!handle_pager_overlay_key(
+            &mut open,
+            &mut scroll,
+            KeyEvent::from(KeyCode::Char('G')),
+            5
+        ));
+        assert_eq!(scroll, u16::MAX);
+        assert!(!handle_pager_overlay_key(
+            &mut open,
+            &mut scroll,
+            KeyEvent::from(KeyCode::Char('g')),
+            5
+        ));
+        assert_eq!(scroll, 0);
+        assert!(!handle_pager_overlay_key(
+            &mut open,
+            &mut scroll,
+            KeyEvent::from(KeyCode::PageDown),
+            5
+        ));
+        assert_eq!(scroll, 5);
+        assert!(!handle_pager_overlay_key(
+            &mut open,
+            &mut scroll,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            5
+        ));
+        assert_eq!(scroll, 4);
+        assert!(!handle_pager_overlay_key(
+            &mut open,
+            &mut scroll,
+            KeyEvent::from(KeyCode::Char('q')),
+            5
+        ));
+        assert!(!open);
+
+        let mut open2 = true;
+        assert!(handle_pager_overlay_key(
+            &mut open2,
+            &mut scroll,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            5
+        ));
+        assert!(!open2);
+
+        let mut q = String::from("alpha beta");
+        assert!(view::edit_overlay_search_query(
+            &mut q,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)
+        ));
+        assert_eq!(q, "alpha ");
+        assert!(view::edit_overlay_search_query(
+            &mut q,
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL)
+        ));
+        assert_eq!(q, "alpha");
+        assert!(view::edit_overlay_search_query(
+            &mut q,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ));
+        assert_eq!(q, "");
     }
 }

@@ -935,7 +935,7 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
     ])
     .areas(inner);
     let keep = input_area.width.saturating_sub(4).max(1) as usize;
-    let (before, after, _) = picker.filter.visible_parts(keep);
+    let (before, after, cursor_col) = picker.filter.visible_parts(keep);
     let input = Line::from(vec![
         Span::styled("> ", style::accent()),
         Span::raw(before),
@@ -943,6 +943,11 @@ pub(crate) fn draw_picker(f: &mut Frame, area: Rect, picker: &Picker) {
         Span::raw(after),
     ]);
     f.render_widget(Paragraph::new(input), input_area);
+    let cx = input_area
+        .x
+        .saturating_add(2 + cursor_col as u16)
+        .min(input_area.x + input_area.width.saturating_sub(1));
+    f.set_cursor_position((cx, input_area.y));
     if picks.is_empty() {
         if list_area.height > 0 {
             f.render_widget(Paragraph::new(empty_lines), list_area);
@@ -1668,6 +1673,8 @@ mod tests {
         terminal
             .draw(|f| draw_picker(f, f.area(), &picker))
             .unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!(pos.x, 9); // centered 80 inside 90 -> x=5, inner.x=6, "> " (2) + cursor_col 1 = 9
         let screen: String = terminal
             .backend()
             .buffer()
