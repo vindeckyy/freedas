@@ -1309,13 +1309,12 @@ fn decompress_static_completion(gz: &[u8]) -> String {
 }
 
 pub(crate) fn static_completion_gz_for(shell: &str) -> Option<&'static [u8]> {
-    match shell.trim().to_ascii_lowercase().as_str() {
-        "bash" => Some(STATIC_COMPLETION_BASH_GZ),
-        "zsh" => Some(STATIC_COMPLETION_ZSH_GZ),
-        "fish" => Some(STATIC_COMPLETION_FISH_GZ),
-        "powershell" | "pwsh" => Some(STATIC_COMPLETION_POWERSHELL_GZ),
-        "elvish" => Some(STATIC_COMPLETION_ELVISH_GZ),
-        _ => None,
+    match completion::ShellKind::parse(shell).ok()? {
+        completion::ShellKind::Bash => Some(STATIC_COMPLETION_BASH_GZ),
+        completion::ShellKind::Zsh => Some(STATIC_COMPLETION_ZSH_GZ),
+        completion::ShellKind::Fish => Some(STATIC_COMPLETION_FISH_GZ),
+        completion::ShellKind::PowerShell => Some(STATIC_COMPLETION_POWERSHELL_GZ),
+        completion::ShellKind::Elvish => Some(STATIC_COMPLETION_ELVISH_GZ),
     }
 }
 

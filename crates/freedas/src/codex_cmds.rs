@@ -85,12 +85,16 @@ fn config_has_inline_secrets(cfg: &Config, raw: Option<&str>) -> bool {
         return true;
     }
     raw.is_some_and(|text| {
-        let lower = text.to_ascii_lowercase();
-        lower.contains("\"api_key\"")
-            || lower.contains("\"token\"")
-            || lower.contains("\"secret\"")
-            || lower.contains("\"password\"")
-            || lower.contains("\"authorization\"")
+        const SECRET_JSON_KEYS: &[&str] = &[
+            "\"api_key\"",
+            "\"token\"",
+            "\"secret\"",
+            "\"password\"",
+            "\"authorization\"",
+        ];
+        SECRET_JSON_KEYS
+            .iter()
+            .any(|k| freedas_core::contains_ascii_ci(text, k))
     })
 }
 
@@ -1222,11 +1226,30 @@ const FEATURES: &[FeatureDef] = &[
     },
 ];
 
+fn eq_feature_key(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    ab.len() == bb.len()
+        && ab.iter().zip(bb.iter()).all(|(&x, &y)| {
+            let nx = if x == b'_' {
+                b'-'
+            } else {
+                x.to_ascii_lowercase()
+            };
+            let ny = if y == b'_' {
+                b'-'
+            } else {
+                y.to_ascii_lowercase()
+            };
+            nx == ny
+        })
+}
+
 fn lookup_feature(key: &str) -> Option<&'static FeatureDef> {
-    let norm = key.trim().to_ascii_lowercase();
+    let trimmed = key.trim();
     FEATURES
         .iter()
-        .find(|f| f.name == norm || f.path == norm || f.name.replace('_', "-") == norm)
+        .find(|f| eq_feature_key(f.name, trimmed) || f.path.eq_ignore_ascii_case(trimmed))
 }
 
 pub enum FeaturesAction<'a> {

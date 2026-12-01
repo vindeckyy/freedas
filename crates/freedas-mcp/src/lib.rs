@@ -436,7 +436,7 @@ pub async fn cached_connect_with_approval_in(
 }
 
 fn is_auth_failure(message: &str) -> bool {
-    message.contains("401") || message.to_lowercase().contains("unauthorized")
+    message.contains("401") || freedas_core::contains_ascii_ci(message, "unauthorized")
 }
 
 async fn refreshed_credential(paths: &freedas_core::paths::Paths, name: &str) -> Option<String> {

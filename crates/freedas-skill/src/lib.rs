@@ -79,8 +79,12 @@ fn autoinvoke_value(v: &serde_json::Value) -> bool {
     match v {
         serde_json::Value::Bool(b) => *b,
         serde_json::Value::String(s) => {
-            let s = s.trim().to_ascii_lowercase();
-            !(s == "false" || s == "0" || s == "no" || s == "off" || s.is_empty())
+            let trimmed = s.trim();
+            !(trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("no")
+                || trimmed.eq_ignore_ascii_case("off"))
         }
         serde_json::Value::Number(n) => n.as_i64().unwrap_or(1) != 0,
         serde_json::Value::Null => true,

@@ -99,16 +99,13 @@ pub fn sniff_image_mime(bytes: &[u8], path: &std::path::Path) -> Option<&'static
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg" | "jpeg") => Some("image/jpeg"),
-        Some("gif") => Some("image/gif"),
-        Some("webp") => Some("image/webp"),
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("png") => Some("image/png"),
+        Some(ext) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => {
+            Some("image/jpeg")
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("gif") => Some("image/gif"),
+        Some(ext) if ext.eq_ignore_ascii_case("webp") => Some("image/webp"),
         _ => None,
     }
 }

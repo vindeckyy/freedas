@@ -5116,8 +5116,8 @@ fn redact_mcp_headers(headers: &std::collections::BTreeMap<String, String>) -> s
     let mut map = serde_json::Map::new();
     for (k, v) in headers {
         let redacted = if k.eq_ignore_ascii_case("authorization")
-            || k.to_ascii_lowercase().contains("token")
-            || k.to_ascii_lowercase().contains("secret")
+            || freedas_core::contains_ascii_ci(k, "token")
+            || freedas_core::contains_ascii_ci(k, "secret")
         {
             if v.contains("{env:") {
                 v.clone()
@@ -5551,9 +5551,9 @@ impl freedas_tools::PermissionApprover for StdinApprover {
         let _ = std::io::stderr().flush();
         let mut line = String::new();
         let _ = std::io::stdin().lock().read_line(&mut line);
-        match line.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => freedas_tools::PermissionReply::Once,
-            "a" | "always" => freedas_tools::PermissionReply::Always,
+        match parse_attach_permission_answer(&line) {
+            "once" => freedas_tools::PermissionReply::Once,
+            "always" => freedas_tools::PermissionReply::Always,
             _ => freedas_tools::PermissionReply::Reject,
         }
     }
@@ -5828,10 +5828,13 @@ async fn attach_run(opts: AttachRun) -> Result<i32, Box<dyn std::error::Error>> 
 }
 
 fn parse_attach_permission_answer(input: &str) -> &'static str {
-    match input.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => "once",
-        "a" | "always" => "always",
-        _ => "reject",
+    let ans = input.trim();
+    if ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
+        "once"
+    } else if ans.eq_ignore_ascii_case("a") || ans.eq_ignore_ascii_case("always") {
+        "always"
+    } else {
+        "reject"
     }
 }
 
@@ -6401,7 +6404,8 @@ fn confirm(question: &str) -> bool {
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
-    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    let ans = line.trim();
+    ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes")
 }
 
 /// Append a value to an array section of a config file.

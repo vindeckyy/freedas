@@ -24,7 +24,7 @@ pub fn generate(cmd: &clap::Command, shell: &str, bin_names: &[&str]) -> Result<
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellKind {
+pub(crate) enum ShellKind {
     Bash,
     Zsh,
     Fish,
@@ -33,16 +33,23 @@ enum ShellKind {
 }
 
 impl ShellKind {
-    fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "bash" => Ok(Self::Bash),
-            "zsh" => Ok(Self::Zsh),
-            "fish" => Ok(Self::Fish),
-            "powershell" | "pwsh" => Ok(Self::PowerShell),
-            "elvish" => Ok(Self::Elvish),
-            other => Err(format!(
-                "unsupported shell '{other}'; expected one of: bash, zsh, fish, powershell, elvish"
-            )),
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("bash") {
+            Ok(Self::Bash)
+        } else if trimmed.eq_ignore_ascii_case("zsh") {
+            Ok(Self::Zsh)
+        } else if trimmed.eq_ignore_ascii_case("fish") {
+            Ok(Self::Fish)
+        } else if trimmed.eq_ignore_ascii_case("powershell") || trimmed.eq_ignore_ascii_case("pwsh")
+        {
+            Ok(Self::PowerShell)
+        } else if trimmed.eq_ignore_ascii_case("elvish") {
+            Ok(Self::Elvish)
+        } else {
+            Err(format!(
+                "unsupported shell '{trimmed}'; expected one of: bash, zsh, fish, powershell, elvish"
+            ))
         }
     }
 }
