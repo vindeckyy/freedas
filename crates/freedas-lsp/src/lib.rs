@@ -93,18 +93,17 @@ fn resolve_in(path: &OsString, bin: &str) -> Option<PathBuf> {
     })
 }
 
-/// Re-resolve `server` at spawn time: the binary must still be on the
+/// Re-resolve `server` at spawn time: the binary must be a bare name on the
 /// allowlist and resolve to the same canonical absolute path on PATH. Never
-/// spawn a name the shell would resolve for us.
+/// spawn a user/model-supplied path or a name the shell would resolve for us.
 fn resolve_server(server: &str) -> Option<PathBuf> {
-    let name = Path::new(server).file_name()?.to_str()?;
-    if !SERVERS.contains(&name) {
+    if server.contains(['/', '\\']) || !SERVERS.contains(&server) {
         return None;
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    resolve_in(&path, name)
+    resolve_in(&path, server)
         .and_then(|p| p.canonicalize().ok())
-        .filter(|abs| abs.file_name().and_then(|f| f.to_str()) == Some(name))
+        .filter(|abs| abs.file_name().and_then(|f| f.to_str()) == Some(server))
 }
 
 fn spawn_permit() -> &'static tokio::sync::Semaphore {
@@ -120,6 +119,8 @@ pub fn workspace_root(file: &Path) -> PathBuf {
 
 /// Same crawl, but never above `ceiling`: a marker planted in an ancestor the
 /// tool was not granted must not lift the server's working directory there.
+/// When `file` lies outside `ceiling`, returns `ceiling` so the server's
+/// working directory stays clamped inside the granted root.
 pub fn workspace_root_within(file: &Path, ceiling: &Path) -> PathBuf {
     const MANIFESTS: [&str; 6] = [
         "Cargo.toml",
@@ -132,8 +133,12 @@ pub fn workspace_root_within(file: &Path, ceiling: &Path) -> PathBuf {
     let ceiling = ceiling
         .canonicalize()
         .unwrap_or_else(|_| ceiling.to_path_buf());
-    let mut cur = file.parent();
-    let fallback = cur.unwrap_or(file).to_path_buf();
+    let file_abs = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let mut cur = file_abs.parent();
+    let fallback = cur
+        .filter(|dir| dir.starts_with(&ceiling))
+        .unwrap_or(&ceiling)
+        .to_path_buf();
     while let Some(dir) = cur {
         if !dir.starts_with(&ceiling) {
             break;
@@ -213,11 +218,59 @@ pub enum Op {
     Definition { line: u32, col: u32 },
 }
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn killpg(pgrp: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+/// Ensures an aborted/cancelled LSP request still kills the child's entire
+/// process group immediately, rather than leaving helper daemons running.
+struct ChildGroupGuard(Option<tokio::process::Child>);
+
+impl ChildGroupGuard {
+    fn kill_group_now(&self) {
+        #[cfg(unix)]
+        if let Some(child) = &self.0
+            && let Some(pid) = child.id()
+        {
+            unsafe { killpg(pid as std::ffi::c_int, 9) };
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.kill_group_now();
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group_now();
+        if let Some(mut child) = self.0.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
 /// Start `server` on `file`, run the initialize handshake, perform `op`, and
 /// shut the server down. `line`/`col` are zero-based, as LSP wants. The
 /// server's working directory never leaves `allowed_root`.
 pub async fn lsp_request(
     server: &str,
+    file: &Path,
+    allowed_root: &Path,
+    op: Op,
+) -> Result<Option<Value>, String> {
+    let bin = resolve_server(server).ok_or_else(|| format!("{server} not found on PATH"))?;
+    lsp_request_with_bin(server, &bin, file, allowed_root, op).await
+}
+
+async fn lsp_request_with_bin(
+    server: &str,
+    bin: &Path,
     file: &Path,
     allowed_root: &Path,
     op: Op,
@@ -232,10 +285,20 @@ pub async fn lsp_request(
         .canonicalize()
         .map_err(|e| format!("{}: {e}", allowed_root.display()))?;
     let root = workspace_root_within(&abs, &granted);
-    // Bounded read: an open + take() avoids the metadata-then-read window.
+    // Bounded read: an open + metadata + take() avoids reading devices/dirs or huge files.
     let mut f = tokio::fs::File::open(&abs)
         .await
         .map_err(|e| format!("{}: {e}", abs.display()))?;
+    let meta = f
+        .metadata()
+        .await
+        .map_err(|e| format!("{}: {e}", abs.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", abs.display()));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{} too large (>1 MiB)", abs.display()));
+    }
     let mut bytes = Vec::new();
     (&mut f)
         .take(MAX_FILE_BYTES + 1)
@@ -246,17 +309,18 @@ pub async fn lsp_request(
         return Err(format!("{} too large (>1 MiB)", abs.display()));
     }
     let text = String::from_utf8(bytes).map_err(|_| format!("{} is not utf-8", abs.display()))?;
-    let bin = resolve_server(server).ok_or_else(|| format!("{server} not found on PATH"))?;
     let _permit = spawn_permit()
         .acquire()
         .await
         .map_err(|_| "lsp spawn pool closed")?;
-    let mut cmd = Command::new(&bin);
+    let mut cmd = Command::new(bin);
     cmd.current_dir(&root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     // The server is untrusted code; it gets a scrubbed environment (PATH to
     // find its own helpers, HOME/TMPDIR/LANG for sane defaults) — never the
     // provider keys sitting in ours.
@@ -277,6 +341,7 @@ pub async fn lsp_request(
     let mut child = cmd.spawn().map_err(|e| format!("spawn {server}: {e}"))?;
     let stdin = child.stdin.take().ok_or("server has no stdin")?;
     let stdout = child.stdout.take().ok_or("server has no stdout")?;
+    let guard = ChildGroupGuard(Some(child));
     let mut conn = Conn {
         stdin,
         reader: BufReader::new(stdout),
@@ -288,7 +353,7 @@ pub async fn lsp_request(
     };
     let result = tokio::time::timeout(EXCHANGE_TIMEOUT, exchange).await;
     drop(conn);
-    let _ = child.kill().await;
+    guard.shutdown().await;
     match result {
         Ok(r) => r,
         Err(_) => Err(format!("{server} timed out")),
@@ -349,15 +414,21 @@ async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Optio
         if let Some((key, val)) = line.split_once(':')
             && key.trim().eq_ignore_ascii_case("content-length")
         {
+            if len.is_some() {
+                return None;
+            }
             len = val.trim().parse::<usize>().ok();
         }
     }
     let len = len?;
-    if len > MAX_FRAME_BYTES {
+    if len == 0 || len > MAX_FRAME_BYTES {
         return None;
     }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).await.ok()?;
+    let mut body = Vec::with_capacity(len.min(64 * 1024));
+    reader.take(len as u64).read_to_end(&mut body).await.ok()?;
+    if body.len() != len {
+        return None;
+    }
     serde_json::from_slice(&body).ok()
 }
 
@@ -404,9 +475,7 @@ async fn handshake(conn: &mut Conn, root: &Path, file: &Path, text: &str) -> Res
                 }
             };
         }
-        if let (Some(id), Some(_)) = (msg.get("id"), msg.get("method")) {
-            refuse_request(conn, id).await?;
-        }
+        maybe_refuse_request(conn, &msg).await?;
     }
 }
 
@@ -436,9 +505,7 @@ async fn run_op(conn: &mut Conn, file: &Path, op: Op) -> Result<Option<Value>, S
             return Err(format!("{method} timed out"));
         };
         if msg.get("method").is_some() {
-            if let Some(id) = msg.get("id") {
-                refuse_request(conn, id).await?;
-            }
+            maybe_refuse_request(conn, &msg).await?;
             continue;
         }
         if msg.get("id").and_then(Value::as_i64) != Some(2) {
@@ -470,9 +537,7 @@ async fn collect_diagnostics(conn: &mut Conn, file: &Path) -> Result<Value, Stri
                 }
             }
             Some(_) => {
-                if let Some(id) = msg.get("id") {
-                    refuse_request(conn, id).await?;
-                }
+                maybe_refuse_request(conn, &msg).await?;
             }
             None => {}
         }
@@ -483,6 +548,13 @@ async fn collect_diagnostics(conn: &mut Conn, file: &Path) -> Result<Value, Stri
         file.display(),
         COLLECT.as_secs()
     ))
+}
+
+async fn maybe_refuse_request(conn: &mut Conn, msg: &Value) -> Result<(), String> {
+    if let (Some(id), Some(_)) = (msg.get("id"), msg.get("method")) {
+        refuse_request(conn, id).await?;
+    }
+    Ok(())
 }
 
 async fn wait(conn: &mut Conn, deadline: tokio::time::Instant) -> Option<Value> {
@@ -567,8 +639,10 @@ mod tests {
 
     #[test]
     fn unknown_server_name_rejected() {
-        // Absolute paths and non-allowlist names must not spawn.
+        // Path-qualified and non-allowlist names must not spawn.
         assert!(resolve_server("/bin/sh").is_none());
+        assert!(resolve_server("/usr/bin/rust-analyzer").is_none());
+        assert!(resolve_server("./rust-analyzer").is_none());
         assert!(resolve_server("definitely-not-an-lsp").is_none());
     }
 
@@ -661,5 +735,155 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("freedas-lsp-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn workspace_root_within_clamps_external_files() {
+        let dir = TestDir::new("clamp-ext");
+        let granted = dir.path().join("granted");
+        let outside = dir.path().join("outside").join("nested");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let ext_file = outside.join("lib.rs");
+        std::fs::write(&ext_file, "").unwrap();
+        assert_eq!(
+            workspace_root_within(&ext_file, &granted),
+            granted.canonicalize().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_frame_rejects_duplicate_content_length_and_truncated_body() {
+        let dup = b"Content-Length: 17\r\nContent-Length: 17\r\n\r\n{\"jsonrpc\":\"2.0\"}";
+        let mut reader = BufReader::new(&dup[..]);
+        assert!(read_frame(&mut reader).await.is_none());
+
+        let trunc = b"Content-Length: 8388608\r\n\r\n{\"jsonrpc\"";
+        let mut reader = BufReader::new(&trunc[..]);
+        assert!(read_frame(&mut reader).await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_request_round_trips_diagnostics_and_kills_cancelled_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("round-trip");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname=\"p\"\n").unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let ok_srv = dir.path().join("ok-lsp.py");
+        std::fs::write(
+            &ok_srv,
+            r#"#!/usr/bin/env python3
+import json, sys
+def read_msg():
+    n = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode().strip()
+        if not s:
+            break
+        if s.lower().startswith("content-length:"):
+            n = int(s.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode())
+def send_msg(obj):
+    raw = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode() + raw)
+    sys.stdout.buffer.flush()
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "textDocument/didOpen":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": [{"message": "unused", "severity": 2, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}]}})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_srv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = lsp_request_with_bin("rust-analyzer", &ok_srv, &file, &root, Op::Diagnostics)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res[0]["message"], "unused");
+
+        let hang_srv = dir.path().join("hang-lsp.sh");
+        let pid_file = dir.path().join("grandchild.pid");
+        std::fs::write(
+            &hang_srv,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hang_srv, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fut = lsp_request_with_bin("rust-analyzer", &hang_srv, &file, &root, Op::Diagnostics);
+        tokio::select! {
+            _ = fut => panic!("hanging lsp unexpectedly finished"),
+            _ = async {
+                for _ in 0..200 {
+                    if std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .is_some()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("hanging lsp never wrote grandchild pid");
+            } => {}
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        unsafe extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let mut reaped = false;
+        for _ in 0..50 {
+            if unsafe { kill(pid, 0) } == -1 {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(reaped, "grandchild pid {pid} survived lsp cancellation");
     }
 }
