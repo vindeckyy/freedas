@@ -2646,7 +2646,10 @@ pub async fn run(
                     {
                         arr.push(serde_json::json!(id));
                     }
-                    std::fs::write(&state, serde_json::to_string_pretty(&v)?)?;
+                    freedas_core::write_atomic_0600(
+                        &state,
+                        serde_json::to_string_pretty(&v)?.as_bytes(),
+                    )?;
                     println!("shared {id} (daemon applies it on its next 2s poll)");
                     Ok(0)
                 }
@@ -2656,7 +2659,10 @@ pub async fn run(
                         if let Some(arr) = v["shared"].as_array_mut() {
                             arr.retain(|s| s != &serde_json::json!(id));
                         }
-                        std::fs::write(&state, serde_json::to_string_pretty(&v)?)?;
+                        freedas_core::write_atomic_0600(
+                            &state,
+                            serde_json::to_string_pretty(&v)?.as_bytes(),
+                        )?;
                     }
                     println!("unshared {id} (daemon applies it on its next 2s poll)");
                     Ok(0)

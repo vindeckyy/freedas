@@ -148,7 +148,7 @@ pub async fn start(opts: DaemonOptions) -> Result<(), String> {
     let paths = opts.paths;
     std::fs::create_dir_all(&paths.state_dir).map_err(|e| format!("state dir: {e}"))?;
     let pid_path = paths.state_dir.join("relay.pid");
-    std::fs::write(&pid_path, std::process::id().to_string())
+    freedas_core::write_atomic_0600(&pid_path, std::process::id().to_string().as_bytes())
         .map_err(|e| format!("pid file: {e}"))?;
     let machine = machine_id_in(&paths.state_dir);
 

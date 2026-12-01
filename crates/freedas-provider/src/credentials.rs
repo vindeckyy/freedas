@@ -1,7 +1,6 @@
 //! Provider credential storage: env first, then a 0600 JSON file.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub fn credentials_path(data_dir: &Path) -> PathBuf {
@@ -46,61 +45,15 @@ fn repair_mode(path: &Path) {
 #[cfg(not(unix))]
 fn repair_mode(_path: &Path) {}
 
-/// Write via a 0600 temp file, fsync, then rename, so a crash cannot leave a
-/// half-written or world-readable credential file.
-fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "tmp".into());
-    // Random suffix + create_new: no predictable tmp path, no silent truncation.
-    let tmp = parent.join(format!(
-        ".{name}-{}-{:016x}.tmp",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    let write_outcome = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if write_outcome.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return write_outcome;
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        // The temp file holds the secrets: a failed rename must not leave it
-        // behind.
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
 /// Same atomic 0600 write for a caller-chosen file (oauth.json and friends).
 pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    write_atomic_0600(path, text.as_bytes())
+    freedas_core::write_atomic_0600(path, text.as_bytes())
 }
 
 fn write_all(data_dir: &Path, all: &BTreeMap<String, String>) -> std::io::Result<()> {
     let path = credentials_path(data_dir);
     let text = serde_json::to_string_pretty(all).map_err(std::io::Error::other)?;
-    write_atomic_0600(&path, text.as_bytes())
+    freedas_core::write_atomic_0600(&path, text.as_bytes())
 }
 
 pub fn store(data_dir: &Path, provider: &str, api_key: &str) -> std::io::Result<()> {

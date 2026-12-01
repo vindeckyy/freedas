@@ -10,7 +10,6 @@ pub use daemon::{DaemonOptions, start, stop};
 
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -101,27 +100,8 @@ pub fn machine_id_in(dir: &Path) -> String {
         }
     }
     let id = ulid::Ulid::new().to_string();
-    let _ = std::fs::create_dir_all(dir);
-    let _ = write_private(&path, &id);
+    let _ = freedas_core::write_atomic_0600(&path, id.as_bytes());
     id
-}
-
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(contents.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
 }
 
 /// Live relay connection. The socket is driven by two background tasks:

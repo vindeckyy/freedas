@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::FreedasError;
 use crate::paths::Paths;
+use crate::write_atomic_0600 as write_atomic;
 
 /// How tool permission asks are resolved. `Bypass` approves everything not
 /// explicitly denied, `Auto` keeps asks (and auto-rejects them headless), and
@@ -2982,44 +2983,6 @@ pub fn remember_rule(
         )
     })?;
     write_atomic(&path, updated.as_bytes())
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}-{stamp}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    {
-        // Config files can hold credentials (mcp headers/environment), so
-        // create them owner-only rather than inheriting a permissive umask.
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
 }
 
 #[cfg(test)]
