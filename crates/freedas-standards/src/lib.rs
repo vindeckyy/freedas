@@ -75,10 +75,11 @@ fn detect_commands_in(project_root: &Path, path: Option<&OsStr>) -> Vec<String> 
         cmds.push("cargo test --workspace".into());
     } else if project_root.join("package.json").exists() && has("npm") {
         // `npm test` fails with "missing script" when package.json has none.
-        let scripts = std::fs::read_to_string(project_root.join("package.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.get("scripts").cloned());
+        let scripts =
+            freedas_core::read_capped_utf8(&project_root.join("package.json"), 256 * 1024, true)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("scripts").cloned());
         let script = |name: &str| {
             scripts
                 .as_ref()
@@ -214,8 +215,9 @@ async fn run_gate_with_budget(
             .env_clear()
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
             .kill_on_drop(true);
+        #[cfg(unix)]
+        gate_cmd.process_group(0);
         for (k, v) in gate_env() {
             gate_cmd.env(k, v);
         }
@@ -233,21 +235,35 @@ async fn run_gate_with_budget(
         // stream is drained so the child never blocks on a full pipe.
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let out_task = tokio::spawn(async move { read_capped(stdout, MAX_GATE_OUTPUT).await });
-        let err_task = tokio::spawn(async move { read_capped(stderr, MAX_GATE_OUTPUT).await });
+        let mut out_task = tokio::spawn(async move { read_capped(stdout, MAX_GATE_OUTPUT).await });
+        let mut err_task = tokio::spawn(async move { read_capped(stderr, MAX_GATE_OUTPUT).await });
+        let mut pgid_guard = ChildGroupGuard {
+            pid,
+            out_abort: out_task.abort_handle(),
+            err_abort: err_task.abort_handle(),
+        };
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                kill_group(pid);
-                out_task.abort();
-                err_task.abort();
+                pgid_guard.kill_and_abort();
                 failures.push(format!("`{cmd}` cancelled"));
                 break;
             }
             waited = tokio::time::timeout(remaining, child.wait()) => match waited {
                 Ok(Ok(status)) => {
-                    let o = out_task.await.unwrap_or_default();
-                    let e = err_task.await.unwrap_or_default();
+                    pgid_guard.disarm();
+                    let (o, e) = match tokio::time::timeout(Duration::from_secs(2), async {
+                        tokio::join!(&mut out_task, &mut err_task)
+                    })
+                    .await
+                    {
+                        Ok((out, err)) => (out.unwrap_or_default(), err.unwrap_or_default()),
+                        Err(_) => {
+                            out_task.abort();
+                            err_task.abort();
+                            (Vec::new(), Vec::new())
+                        }
+                    };
                     if status.success() {
                         continue;
                     }
@@ -264,15 +280,12 @@ async fn run_gate_with_budget(
                     break;
                 }
                 Ok(Err(e)) => {
-                    out_task.abort();
-                    err_task.abort();
+                    pgid_guard.kill_and_abort();
                     failures.push(format!("`{cmd}` could not run: {e}"));
                     break;
                 }
                 Err(_) => {
-                    kill_group(pid);
-                    out_task.abort();
-                    err_task.abort();
+                    pgid_guard.kill_and_abort();
                     failures.push(format!(
                         "`{cmd}` timed out after {}s",
                         budget.as_secs()
@@ -308,6 +321,32 @@ fn gate_env() -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Kills the spawned process group and aborts pipe readers if the gate future
+/// is cancelled, times out, or is dropped before completion.
+struct ChildGroupGuard {
+    pid: Option<u32>,
+    out_abort: tokio::task::AbortHandle,
+    err_abort: tokio::task::AbortHandle,
+}
+
+impl ChildGroupGuard {
+    fn kill_and_abort(&mut self) {
+        kill_group(self.pid.take());
+        self.out_abort.abort();
+        self.err_abort.abort();
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_abort();
+    }
 }
 
 /// Kill the whole process group; killing only the shell leaves its children running.
@@ -503,5 +542,76 @@ mod tests {
                 "gate env leaked {k}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_json_ignores_symlinks_and_oversized_files() {
+        let bin = fake_bin("npm");
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.json");
+        std::fs::write(&target, r#"{"scripts":{"test":"vitest"}}"#).unwrap();
+        let pkg = dir.path().join("package.json");
+        std::os::unix::fs::symlink(&target, &pkg).unwrap();
+        assert!(detect_commands_in(dir.path(), Some(bin.path().as_os_str())).is_empty());
+
+        std::fs::remove_file(&pkg).unwrap();
+        let oversized = format!(
+            r#"{{"scripts":{{"test":"vitest"}},"pad":"{}"}}"#,
+            "x".repeat(300 * 1024)
+        );
+        std::fs::write(&pkg, oversized).unwrap();
+        assert!(detect_commands_in(dir.path(), Some(bin.path().as_os_str())).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_child_group_guard_kills_background_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; wait")
+            .arg("--")
+            .arg(&pid_file)
+            .process_group(0)
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let leader_pid = child.id();
+        let out_task = tokio::spawn(async {});
+        let err_task = tokio::spawn(async {});
+        let guard = ChildGroupGuard {
+            pid: leader_pid,
+            out_abort: out_task.abort_handle(),
+            err_abort: err_task.abort_handle(),
+        };
+
+        let mut grandchild_pid = None;
+        for _ in 0..40 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                grandchild_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let grandchild_pid = grandchild_pid.expect("grandchild pid should be written");
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        assert_eq!(unsafe { kill(grandchild_pid, 0) }, 0);
+
+        drop(guard);
+        let _ = child.wait().await;
+        let mut dead = false;
+        for _ in 0..40 {
+            if unsafe { kill(grandchild_pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(dead, "dropping guard must kill process group grandchild");
     }
 }

@@ -114,29 +114,54 @@ struct ShareState {
     mtime: Option<SystemTime>,
 }
 
+/// Fail closed when `relay.json` exists but is a symlink, unreadable, oversized,
+/// invalid JSON, or specifies an unknown exposure scope.
 fn read_share(paths: &Paths) -> ShareState {
-    use std::io::Read;
-
     let file = paths.state_dir.join("relay.json");
-    let mtime = std::fs::metadata(&file)
-        .and_then(|meta| meta.modified())
-        .ok();
-    let parsed = std::fs::File::open(&file).ok().and_then(|f| {
-        let mut buf = Vec::new();
-        f.take(MAX_SHARE_BYTES + 1).read_to_end(&mut buf).ok()?;
-        (buf.len() as u64 <= MAX_SHARE_BYTES)
-            .then(|| serde_json::from_slice::<Value>(&buf).ok())
-            .flatten()
-    });
-    let scope = match parsed.as_ref().and_then(|value| value["scope"].as_str()) {
-        // Only `machine` and `session` are valid; anything else would be
-        // rejected at hello, so fall back to exposing everything.
-        Some("session") => "session".to_owned(),
-        _ => "machine".to_owned(),
+    let meta = match std::fs::symlink_metadata(&file) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ShareState {
+                scope: "machine".to_owned(),
+                shared: HashSet::new(),
+                mtime: None,
+            };
+        }
+        Err(_) => {
+            return ShareState {
+                scope: "session".to_owned(),
+                shared: HashSet::new(),
+                mtime: None,
+            };
+        }
     };
-    let shared = parsed
-        .as_ref()
-        .and_then(|value| value["shared"].as_array())
+    let mtime = meta.modified().ok();
+    let fail_closed = || ShareState {
+        scope: "session".to_owned(),
+        shared: HashSet::new(),
+        mtime,
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return fail_closed();
+    }
+    let Ok(bytes) = freedas_core::read_capped_bytes(&file, MAX_SHARE_BYTES as usize, true) else {
+        return fail_closed();
+    };
+    let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+        return fail_closed();
+    };
+    let Some(obj) = parsed.as_object() else {
+        return fail_closed();
+    };
+    let scope = match obj.get("scope") {
+        None | Some(Value::Null) => "machine".to_owned(),
+        Some(Value::String(s)) if s == "machine" => "machine".to_owned(),
+        Some(Value::String(s)) if s == "session" => "session".to_owned(),
+        _ => return fail_closed(),
+    };
+    let shared = obj
+        .get("shared")
+        .and_then(|v| v.as_array())
         .map(|ids| {
             ids.iter()
                 .filter_map(|id| id.as_str().map(str::to_owned))
@@ -211,15 +236,15 @@ fn parse_daemon_pid(text: &str) -> Option<u32> {
 /// Stop a running daemon: SIGTERM its pid, then drop `relay.json` and the pid file.
 pub fn stop(paths: &Paths) -> Result<(), String> {
     let pid_path = paths.state_dir.join("relay.pid");
-    if let Ok(text) = std::fs::read_to_string(&pid_path) {
-        if let Some(pid) = parse_daemon_pid(&text) {
-            let _ = std::process::Command::new("kill")
-                .arg("-TERM")
-                .arg(pid.to_string())
-                .status();
-        }
-        let _ = std::fs::remove_file(&pid_path);
+    if let Ok(text) = freedas_core::read_capped_utf8(&pid_path, 64, true)
+        && let Some(pid) = parse_daemon_pid(&text)
+    {
+        let _ = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status();
     }
+    let _ = std::fs::remove_file(&pid_path);
     let _ = std::fs::remove_file(paths.state_dir.join("relay.json"));
     Ok(())
 }
@@ -546,6 +571,24 @@ fn register_run_cancel(cancels: &CancelMap, session_id: &str, cancel: Cancellati
     run_id
 }
 
+fn project_config_disabled() -> bool {
+    std::env::var("FREEDAS_DISABLE_PROJECT_CONFIG")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn load_prompt_config(
+    paths: &Paths,
+    project_root: &Path,
+    disable_project: bool,
+) -> Result<(Paths, freedas_core::Config), String> {
+    let mut session_paths = paths.clone();
+    session_paths.project_root = project_root.to_path_buf();
+    let config = freedas_core::config::load(&session_paths, disable_project)
+        .map_err(|err| format!("failed to load config: {err}"))?;
+    Ok((session_paths, config))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_prompt(
     paths: &Paths,
@@ -572,6 +615,7 @@ fn spawn_prompt(
     let seqs = seqs.clone();
     let cancels = cancels.clone();
     let rules = rules.clone();
+    let disable_project = project_config_disabled();
     let approver: Arc<dyn PermissionApprover> = Arc::new(RelayApprover {
         session_id: session_id.clone(),
         sender: sender.clone(),
@@ -599,8 +643,27 @@ fn spawn_prompt(
             let Ok(db) = freedas_db::Db::open(&paths.db_path()) else {
                 return;
             };
-            let config = freedas_core::config::load(&paths, false).unwrap_or_default();
-            let runner = Runner::with_builtin_catalog(Arc::new(db), paths.clone(), config);
+            let (session_paths, config) =
+                match load_prompt_config(&paths, &project_root, disable_project) {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        let _ = send_event(
+                            &sender,
+                            &seqs,
+                            &session_id,
+                            json!({
+                                "type": "session.error",
+                                "sessionID": session_id,
+                                "error": error,
+                            }),
+                        );
+                        guard
+                            .settled
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                };
+            let runner = Runner::with_builtin_catalog(Arc::new(db), session_paths, config);
             let progress: ProgressSink = {
                 let sender = sender.clone();
                 let seqs = seqs.clone();
@@ -899,5 +962,89 @@ mod tests {
         assert!(cursors.is_empty());
         assert!(usage.is_empty());
         assert!(seqs.lock().unwrap().is_empty());
+    }
+
+    fn test_paths(root: &Path) -> Paths {
+        Paths {
+            home: root.join("home"),
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            cache_dir: root.join("cache"),
+            bin_dir: root.join("bin"),
+            project_root: root.join("project"),
+        }
+    }
+
+    #[test]
+    fn read_share_fails_closed_on_corrupt_unknown_or_symlinked_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+
+        // Missing file preserves default machine scope.
+        assert_eq!(read_share(&paths).scope, "machine");
+
+        let relay_json = paths.state_dir.join("relay.json");
+        std::fs::write(&relay_json, "{not valid json").unwrap();
+        let share = read_share(&paths);
+        assert_eq!(share.scope, "session");
+        assert!(share.shared.is_empty());
+
+        std::fs::write(&relay_json, r#"{"scope":"everything","shared":["ses_1"]}"#).unwrap();
+        let share = read_share(&paths);
+        assert_eq!(share.scope, "session");
+        assert!(share.shared.is_empty());
+
+        std::fs::write(&relay_json, r#"{"scope":"session","shared":["ses_1"]}"#).unwrap();
+        let share = read_share(&paths);
+        assert_eq!(share.scope, "session");
+        assert!(share.shared.contains("ses_1"));
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.json");
+            std::fs::write(&target, r#"{"scope":"machine"}"#).unwrap();
+            std::fs::remove_file(&relay_json).unwrap();
+            std::os::unix::fs::symlink(&target, &relay_json).unwrap();
+            let share = read_share(&paths);
+            assert_eq!(share.scope, "session");
+            assert!(share.shared.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_ignores_symlinked_pid_file_and_unlinks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let outside = dir.path().join("outside.pid");
+        std::fs::write(&outside, "99999999").unwrap();
+        let pid_path = paths.state_dir.join("relay.pid");
+        std::os::unix::fs::symlink(&outside, &pid_path).unwrap();
+
+        stop(&paths).unwrap();
+        assert!(!pid_path.exists());
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn load_prompt_config_respects_project_root_and_fails_closed_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = test_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+        let other_project = dir.path().join("other_project");
+        std::fs::create_dir_all(&other_project).unwrap();
+        std::fs::write(other_project.join("freedas.json"), "{invalid json").unwrap();
+
+        assert!(load_prompt_config(&paths, &other_project, false).is_err());
+        let (loaded_paths, _) = load_prompt_config(&paths, &other_project, true).unwrap();
+        assert_eq!(loaded_paths.project_root, other_project);
+
+        paths.project_root = other_project.clone();
+        std::fs::write(paths.config_dir.join("freedas.json"), "{broken global").unwrap();
+        assert!(load_prompt_config(&paths, &other_project, true).is_err());
     }
 }

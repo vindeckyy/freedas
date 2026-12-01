@@ -10,12 +10,16 @@ pub use daemon::{DaemonOptions, start, stop};
 
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_MACHINE_ID_BYTES: usize = 256;
 
 /// Frames larger than this are replaced by a marker event on the wire.
 pub const MAX_FRAME: usize = 1024 * 1024;
@@ -91,11 +95,19 @@ pub fn machine_id() -> String {
 }
 
 /// Read or create `machine-id` in `dir`; the file is written mode 0600.
+fn is_valid_machine_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn machine_id_in(dir: &Path) -> String {
     let path = dir.join("machine-id");
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    if let Ok(text) = freedas_core::read_capped_utf8(&path, MAX_MACHINE_ID_BYTES, true) {
         let id = text.trim();
-        if !id.is_empty() {
+        if is_valid_machine_id(id) {
             return id.to_owned();
         }
     }
@@ -106,10 +118,19 @@ pub fn machine_id_in(dir: &Path) -> String {
 
 /// Live relay connection. The socket is driven by two background tasks:
 /// one writes queued frames and heartbeats, one pumps decoded frames into
-/// the receiving channel.
+/// the receiving channel. Dropping the connection aborts both tasks.
 pub struct RelayConnection {
     outgoing: mpsc::Sender<RelayFrame>,
     incoming: mpsc::Receiver<RelayFrame>,
+    writer: tokio::task::JoinHandle<()>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RelayConnection {
+    fn drop(&mut self) {
+        self.writer.abort();
+        self.reader.abort();
+    }
 }
 
 impl RelayConnection {
@@ -155,30 +176,52 @@ pub async fn connect(url: &str, token: &str, machine_id: &str) -> Result<RelayCo
 /// Reject cleartext `ws://` to non-loopback hosts. `wss://` is always allowed;
 /// `ws://` is only allowed for loopback hosts used by local tests and dev.
 fn check_url(url: &str) -> Result<(), String> {
-    if url.starts_with("wss://") {
+    if freedas_core::starts_with_ascii_ci(url, "wss://") {
         return Ok(());
     }
-    if !url.starts_with("ws://") {
+    if !freedas_core::starts_with_ascii_ci(url, "ws://") {
         return Err("relay url must start with wss:// or ws://".to_string());
     }
     let after = &url["ws://".len()..];
-    let host = after
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .rsplit('@')
-        .next()
-        .unwrap_or_default();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.split(']').next())
-        .unwrap_or_else(|| host.split(':').next().unwrap_or_default());
-    if host == "localhost"
-        || host == "::1"
-        || host == "0:0:0:0:0:0:0:1"
-        || host == "127.0.0.1"
-        || host.starts_with("127.")
+    let authority = after.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('\\')
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
+        return Err("invalid relay url".to_string());
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or_default();
+    let (host, port) = if let Some(inner) = hostport.strip_prefix('[') {
+        let Some((ipv6, rest)) = inner.split_once(']') else {
+            return Err("invalid relay url".to_string());
+        };
+        let port = match rest {
+            "" => "",
+            _ => rest
+                .strip_prefix(':')
+                .ok_or_else(|| "invalid relay url".to_string())?,
+        };
+        if !ipv6
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err("relay requires wss:// for non-loopback hosts".to_string());
+        }
+        (ipv6, port)
+    } else {
+        if hostport.contains(']') {
+            return Err("invalid relay url".to_string());
+        }
+        hostport.split_once(':').unwrap_or((hostport, ""))
+    };
+    if !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid relay url".to_string());
+    }
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if is_loopback {
         Ok(())
     } else {
         Err("relay requires wss:// for non-loopback hosts".to_string())
@@ -192,20 +235,37 @@ pub async fn connect_scoped(
     machine_id: &str,
     scope: &str,
 ) -> Result<RelayConnection, String> {
+    connect_scoped_with_timeout(url, token, machine_id, scope, CONNECT_TIMEOUT).await
+}
+
+async fn connect_scoped_with_timeout(
+    url: &str,
+    token: &str,
+    machine_id: &str,
+    scope: &str,
+    timeout: Duration,
+) -> Result<RelayConnection, String> {
     if scope != "machine" && scope != "session" {
         return Err("unknown relay scope".to_string());
     }
     check_url(url)?;
-    let (ws, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(|err| match err {
-            tokio_tungstenite::tungstenite::Error::Http(response)
-                if matches!(response.status().as_u16(), 401 | 403) =>
-            {
-                "forbidden".to_string()
-            }
-            other => other.to_string(),
-        })?;
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
+    let (ws, _) = tokio::time::timeout(
+        timeout,
+        tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false),
+    )
+    .await
+    .map_err(|_| "relay connect timed out".to_string())?
+    .map_err(|err| match err {
+        tokio_tungstenite::tungstenite::Error::Http(response)
+            if matches!(response.status().as_u16(), 401 | 403) =>
+        {
+            "forbidden".to_string()
+        }
+        other => other.to_string(),
+    })?;
     let (mut sink, mut stream) = ws.split();
 
     let hello = RelayFrame::Hello {
@@ -214,14 +274,15 @@ pub async fn connect_scoped(
         scope: scope.to_owned(),
         token: token.to_owned(),
     };
-    sink.send(Message::Text(hello.to_json().into()))
+    tokio::time::timeout(timeout, sink.send(Message::Text(hello.to_json().into())))
         .await
+        .map_err(|_| "relay handshake timed out".to_string())?
         .map_err(|err| err.to_string())?;
 
     let (outgoing, mut outgoing_rx) = mpsc::channel::<RelayFrame>(256);
     let (incoming_tx, incoming) = mpsc::channel::<RelayFrame>(256);
 
-    tokio::spawn(async move {
+    let writer = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.tick().await; // the first tick is immediate
         loop {
@@ -245,14 +306,16 @@ pub async fn connect_scoped(
         }
     });
 
-    tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         while let Some(message) = stream.next().await {
             let text = match message {
-                Ok(Message::Text(text)) => text.as_str().to_owned(),
-                Ok(Message::Binary(bytes)) => match String::from_utf8(bytes.to_vec()) {
-                    Ok(text) => text,
-                    Err(_) => continue,
-                },
+                Ok(Message::Text(text)) if text.len() <= MAX_FRAME => text.as_str().to_owned(),
+                Ok(Message::Binary(bytes)) if bytes.len() <= MAX_FRAME => {
+                    match String::from_utf8(bytes.to_vec()) {
+                        Ok(text) => text,
+                        Err(_) => continue,
+                    }
+                }
                 Ok(Message::Close(_)) | Err(_) => break,
                 _ => continue,
             };
@@ -264,7 +327,12 @@ pub async fn connect_scoped(
         }
     });
 
-    Ok(RelayConnection { outgoing, incoming })
+    Ok(RelayConnection {
+        outgoing,
+        incoming,
+        writer,
+        reader,
+    })
 }
 
 #[cfg(test)]
@@ -349,5 +417,72 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn machine_id_ignores_symlink_and_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "01AN4Z07BY79KA1307SR9X4MV3").unwrap();
+        let id_path = dir.path().join("machine-id");
+        std::os::unix::fs::symlink(&target, &id_path).unwrap();
+
+        let id = machine_id_in(dir.path());
+        assert_ne!(id, "01AN4Z07BY79KA1307SR9X4MV3");
+        assert!(
+            !std::fs::symlink_metadata(&id_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn check_url_allows_only_true_loopback_ws_and_any_wss() {
+        assert!(check_url("wss://relay.example.com/ws").is_ok());
+        assert!(check_url("WSS://relay.example.com:8443/ws").is_ok());
+        assert!(check_url("ws://localhost:4098/ws").is_ok());
+        assert!(check_url("ws://LOCALHOST/ws").is_ok());
+        assert!(check_url("ws://127.0.0.1:4098/ws").is_ok());
+        assert!(check_url("ws://127.0.1.1:4098").is_ok());
+        assert!(check_url("ws://[::1]:4098/ws").is_ok());
+        assert!(check_url("ws://[0:0:0:0:0:0:0:1]/ws").is_ok());
+
+        for bad in [
+            "http://localhost:4098/ws",
+            "ws://127.evil.com/ws",
+            "ws://127.0.0.1.attacker.test/ws",
+            "ws://localhost.evil.com/ws",
+            "ws://example.com/ws",
+            "ws://[::1/ws",
+            "ws://localhost\\@evil.com/ws",
+            "ws://127.0.0.1:abc/ws",
+        ] {
+            assert!(check_url(bad).is_err(), "expected {bad} to be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_scoped_times_out_on_stalled_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = match connect_scoped_with_timeout(
+            &format!("ws://{addr}/ws"),
+            "tok",
+            "01AN4Z07BY79KA1307SR9X4MV3",
+            "machine",
+            Duration::from_millis(100),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected stalled handshake to time out"),
+            Err(err) => err,
+        };
+        assert!(err.contains("timed out"), "unexpected error: {err}");
     }
 }
