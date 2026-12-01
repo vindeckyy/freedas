@@ -20,11 +20,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::{LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,16 @@ const TRUST_FILE: &str = "trusted_plugins.json";
 const TRUST_ENV: &str = "FREEDAS_PLUGIN_TRUST";
 /// Explicit headless/CI opt-in mirroring `Config::trust_project_code`.
 const TRUST_PROJECT_ENV: &str = "FREEDAS_TRUST_PROJECT_CODE";
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_TRUST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WASM_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PROCESS_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PROCESS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REGISTRY_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TARBALL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TAR_ENTRIES: usize = 4096;
 
 /// Variables a process plugin inherits. Provider keys, tokens, and the rest of the
 /// host environment are deliberately absent.
@@ -223,11 +233,10 @@ pub fn discover_from_config_with_approval(
                 (package.as_str(), options.clone())
             }
         };
-        let expanded = expand_tilde(package, project_root);
-        let from_path = expanded.starts_with('.')
-            || expanded.starts_with('/')
-            || Path::new(&expanded).is_absolute();
-        let Some(info) = resolve_spec(package, data_dir, project_root, global_root) else {
+        let (expanded, from_path) = classify_spec(package, project_root);
+        let Some(info) =
+            resolve_expanded_spec(&expanded, from_path, data_dir, project_root, global_root)
+        else {
             eprintln!("plugin {package}: not found");
             continue;
         };
@@ -249,29 +258,35 @@ pub fn discover_from_config_with_approval(
     plugins
 }
 
-fn resolve_spec(
-    package: &str,
+fn classify_spec(package: &str, project_root: &Path) -> (String, bool) {
+    let expanded = expand_tilde(package, project_root);
+    let is_path = expanded.starts_with('.')
+        || expanded.starts_with('/')
+        || Path::new(&expanded).is_absolute();
+    (expanded, is_path)
+}
+
+fn resolve_expanded_spec(
+    expanded: &str,
+    is_path: bool,
     data_dir: &Path,
     project_root: &Path,
     global_root: &Path,
 ) -> Option<PluginInfo> {
-    let package = expand_tilde(package, project_root);
-    let is_path =
-        package.starts_with('.') || package.starts_with('/') || Path::new(&package).is_absolute();
     if is_path {
-        let candidates = if Path::new(&package).is_absolute() {
-            vec![PathBuf::from(&package)]
+        let candidates = if Path::new(expanded).is_absolute() {
+            vec![PathBuf::from(expanded)]
         } else {
             vec![
-                project_root.join(".freedas").join(&package),
-                global_root.join(&package),
-                project_root.join(&package),
+                project_root.join(".freedas").join(expanded),
+                global_root.join(expanded),
+                project_root.join(expanded),
             ]
         };
         let path = candidates.into_iter().find(|path| path.exists())?;
         return plugin_at(&path);
     }
-    let dir = installed_package_dir(&package, data_dir)?;
+    let dir = installed_package_dir(expanded, data_dir)?;
     installed_plugin(&dir)
 }
 
@@ -303,21 +318,42 @@ fn plugin_at(path: &Path) -> Option<PluginInfo> {
     })
 }
 
-/// Newest installed `<name>@<version>` directory for an npm package name.
-fn installed_package_dir(name: &str, data_dir: &Path) -> Option<PathBuf> {
-    let root = data_dir.join("plugins");
+fn is_valid_pkg_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains("..")
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn split_npm_package(name: &str) -> Option<(Option<&str>, &str)> {
     match name.strip_prefix('@') {
         Some(scoped) => {
             let (scope, package) = scoped.split_once('/')?;
-            newest_version(&root.join(format!("@{scope}")), package)
+            (is_valid_pkg_segment(scope) && is_valid_pkg_segment(package))
+                .then_some((Some(scope), package))
         }
-        None => newest_version(&root, name),
+        None => is_valid_pkg_segment(name).then_some((None, name)),
+    }
+}
+
+/// Newest installed `<name>@<version>` directory for an npm package name.
+fn installed_package_dir(name: &str, data_dir: &Path) -> Option<PathBuf> {
+    let root = data_dir.join("plugins");
+    match split_npm_package(name)? {
+        (Some(scope), package) => newest_version(&root.join(format!("@{scope}")), package),
+        (None, package) => newest_version(&root, package),
     }
 }
 
 fn newest_version(dir: &Path, name: &str) -> Option<PathBuf> {
     let mut best: Option<(String, PathBuf)> = None;
     for entry in fs::read_dir(dir).ok()?.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
         let file_name = entry.file_name().to_string_lossy().to_string();
         let Some(version) = file_name
             .strip_prefix(name)
@@ -326,9 +362,6 @@ fn newest_version(dir: &Path, name: &str) -> Option<PathBuf> {
             continue;
         };
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
         if best
             .as_ref()
             .is_none_or(|(current, _)| version_cmp(version, current).is_gt())
@@ -401,7 +434,7 @@ fn installed_plugin(dir: &Path) -> Option<PluginInfo> {
 }
 
 fn package_entry(dir: &Path) -> Option<PluginInfo> {
-    let text = fs::read_to_string(dir.join("package.json")).ok()?;
+    let text = read_capped_utf8(&dir.join("package.json"), MAX_MANIFEST_BYTES, true).ok()?;
     let package: Value = serde_json::from_str(&text).ok()?;
     let id = package
         .get("name")
@@ -444,15 +477,18 @@ fn scan_installed(dir: &Path) -> Vec<PluginInfo> {
     };
     let mut plugins = Vec::new();
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if !path.is_dir() || name.starts_with('.') {
+        if name.starts_with('.') {
             continue;
         }
         if name.starts_with('@') {
             if let Ok(scoped) = fs::read_dir(&path) {
                 for package in scoped.flatten() {
-                    if package.path().is_dir()
+                    if package.file_type().is_ok_and(|ft| ft.is_dir())
                         && let Some(info) = installed_plugin(&package.path())
                     {
                         plugins.push(info);
@@ -469,15 +505,15 @@ fn scan_installed(dir: &Path) -> Vec<PluginInfo> {
 
 /// Load a manifest from a file or from `freedas-plugin.json` inside a directory.
 ///
-/// Returns `None` for a missing file, invalid JSON, or a manifest missing `id`, `kind`,
-/// or `entry`.
+/// Returns `None` for a missing file, symlinked manifest, oversized file, invalid
+/// JSON, or a manifest missing `id`, `kind`, or `entry`.
 pub fn load_manifest(path: &Path) -> Option<PluginManifest> {
     let file = if path.is_dir() {
         path.join(MANIFEST_FILE)
     } else {
         path.to_path_buf()
     };
-    let text = fs::read_to_string(file).ok()?;
+    let text = read_capped_utf8(&file, MAX_MANIFEST_BYTES, true).ok()?;
     let manifest: PluginManifest = serde_json::from_str(&text).ok()?;
     if manifest.id.is_empty() || manifest.kind.is_empty() || manifest.entry.is_empty() {
         return None;
@@ -530,8 +566,14 @@ impl Plugin {
     pub fn initialize(&self, config_json: &str) -> Result<String, String> {
         let entry = self.resolve_entry()?;
         match self.kind {
-            PluginKind::Wasm => wasm_init(&verify_entry_trust(&entry)?, config_json),
-            PluginKind::Js => js_init(&verify_entry_trust(&entry)?, config_json),
+            PluginKind::Wasm => {
+                let bytes = verify_and_read_entry(&entry, MAX_WASM_BYTES)?;
+                wasm_call(&bytes, ComponentCall::Init(config_json))
+            }
+            PluginKind::Js => {
+                let bytes = verify_and_read_entry(&entry, MAX_JS_BYTES)?;
+                js_call(&entry, bytes, ComponentCall::Init(config_json))
+            }
             PluginKind::Process => process_init(&entry, config_json),
         }
     }
@@ -588,8 +630,14 @@ impl Plugin {
     fn dispatch_hook(&self, event: &str, payload: &str) -> Result<Option<String>, String> {
         let entry = self.resolve_entry()?;
         let out = match self.kind {
-            PluginKind::Wasm => wasm_hook(&verify_entry_trust(&entry)?, event, payload)?,
-            PluginKind::Js => js_hook(&verify_entry_trust(&entry)?, event, payload)?,
+            PluginKind::Wasm => {
+                let bytes = verify_and_read_entry(&entry, MAX_WASM_BYTES)?;
+                wasm_call(&bytes, ComponentCall::Hook { event, payload })?
+            }
+            PluginKind::Js => {
+                let bytes = verify_and_read_entry(&entry, MAX_JS_BYTES)?;
+                js_call(&entry, bytes, ComponentCall::Hook { event, payload })?
+            }
             PluginKind::Process => process_hook(&entry, event, payload)?,
         };
         Ok(if out.trim().is_empty() || out == "null" {
@@ -663,6 +711,12 @@ fn scan_plugins(dir: &Path) -> Vec<PluginInfo> {
     };
     let mut plugins = Vec::new();
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         if path
             .file_name()
@@ -670,11 +724,12 @@ fn scan_plugins(dir: &Path) -> Vec<PluginInfo> {
         {
             continue;
         }
-        if path.is_dir() {
+        if ft.is_dir() {
             if let Some(info) = plugin_in_dir(&path) {
                 plugins.push(info);
             }
-        } else if let Some(kind) = kind_of_file(&path)
+        } else if ft.is_file()
+            && let Some(kind) = kind_of_file(&path)
             && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
         {
             plugins.push(PluginInfo {
@@ -698,6 +753,12 @@ fn plugin_in_dir(dir: &Path) -> Option<PluginInfo> {
         });
     }
     let id = dir.file_name()?.to_str()?.to_owned();
+    let canon_dir = fs::canonicalize(dir).ok()?;
+    let contained_file = |path: &Path| {
+        fs::canonicalize(path)
+            .ok()
+            .filter(|canon| canon.is_file() && canon.starts_with(&canon_dir))
+    };
     for name in [
         "index.wasm",
         "index.js",
@@ -706,10 +767,14 @@ fn plugin_in_dir(dir: &Path) -> Option<PluginInfo> {
         "index.cjs",
     ] {
         let path = dir.join(name);
-        if path.is_file()
-            && let Some(kind) = kind_of_file(&path)
+        if let Some(canon) = contained_file(&path)
+            && let Some(kind) = kind_of_file(&canon)
         {
-            return Some(PluginInfo { id, kind, path });
+            return Some(PluginInfo {
+                id,
+                kind,
+                path: canon,
+            });
         }
     }
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
@@ -719,11 +784,17 @@ fn plugin_in_dir(dir: &Path) -> Option<PluginInfo> {
         .collect();
     files.sort();
     for path in files {
-        if !path.is_file() || path.file_name().is_some_and(|name| name == MANIFEST_FILE) {
+        if path.file_name().is_some_and(|name| name == MANIFEST_FILE) {
             continue;
         }
-        if let Some(kind) = kind_of_file(&path) {
-            return Some(PluginInfo { id, kind, path });
+        if let Some(canon) = contained_file(&path)
+            && let Some(kind) = kind_of_file(&canon)
+        {
+            return Some(PluginInfo {
+                id,
+                kind,
+                path: canon,
+            });
         }
     }
     None
@@ -736,11 +807,18 @@ fn kind_of_file(path: &Path) -> Option<PluginKind> {
     PluginKind::from_extension(path.extension()?.to_str()?)
 }
 
-fn wasm_engine() -> Result<Engine, String> {
-    let mut config = wasmtime::Config::new();
-    config.consume_fuel(true);
-    config.wasm_component_model(true);
-    Engine::new(&config).map_err(|e| format!("wasm engine: {e}"))
+static WASM_ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+
+fn wasm_engine() -> Result<&'static Engine, String> {
+    WASM_ENGINE
+        .get_or_init(|| {
+            let mut config = wasmtime::Config::new();
+            config.consume_fuel(true);
+            config.wasm_component_model(true);
+            Engine::new(&config).map_err(|e| format!("wasm engine: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Every store gets the memory cap and a fresh fuel budget, so a plugin that loops or
@@ -757,44 +835,33 @@ fn wasm_store(engine: &Engine) -> Result<Store<StoreLimits>, String> {
     Ok(store)
 }
 
-/// Which WIT entry point to call on a component.
+/// Which WIT/JS entry point to call on a plugin.
 enum ComponentCall<'a> {
     Init(&'a str),
     Hook { event: &'a str, payload: &'a str },
 }
 
-fn wasm_init(path: &Path, config_json: &str) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn wasm_call(bytes: &[u8], call: ComponentCall<'_>) -> Result<String, String> {
     let engine = wasm_engine()?;
-    if looks_like_component(&engine, &bytes) {
-        wasm_component_call(&engine, &bytes, ComponentCall::Init(config_json))
-    } else {
-        wasm_core_init(&engine, &bytes, config_json)
-    }
-}
-
-fn wasm_hook(path: &Path, event: &str, payload: &str) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let engine = wasm_engine()?;
-    if looks_like_component(&engine, &bytes) {
-        wasm_component_call(&engine, &bytes, ComponentCall::Hook { event, payload })
-    } else {
-        let input = serde_json::json!({"event": event, "payload": payload}).to_string();
-        wasm_core_call(&engine, &bytes, "hook", &input)
-    }
-}
-
-fn looks_like_component(engine: &Engine, bytes: &[u8]) -> bool {
     if bytes.starts_with(b"\0asm") {
         // Component binaries carry version 0x0d; core modules carry 0x01.
-        bytes.len() >= 8
+        if bytes.len() >= 8
             && bytes[4] == 0x0d
             && bytes[5] == 0x00
             && bytes[6] == 0x01
             && bytes[7] == 0x00
+        {
+            let component = Component::new(engine, bytes)
+                .map_err(|e| format!("invalid wasm component: {e}"))?;
+            wasm_component_call(engine, &component, call)
+        } else {
+            wasm_core_dispatch(engine, bytes, call)
+        }
+    } else if let Ok(component) = Component::new(engine, bytes) {
+        // WAT text: compile as component once and fall back to core module on mismatch.
+        wasm_component_call(engine, &component, call)
     } else {
-        // WAT text: let wasmtime decide which shape it is.
-        Component::new(engine, bytes).is_ok()
+        wasm_core_dispatch(engine, bytes, call)
     }
 }
 
@@ -802,8 +869,18 @@ fn looks_like_component(engine: &Engine, bytes: &[u8]) -> bool {
 /// `init(input_ptr: i32, input_len: i32) -> i64` returns `(output_ptr << 32) | output_len`
 /// pointing at UTF-8 bytes in the exported `memory`. Input is written through the
 /// optional `freedas_alloc(len: i32) -> i32` export, or at offset 0 when absent.
-fn wasm_core_init(engine: &Engine, bytes: &[u8], config_json: &str) -> Result<String, String> {
-    wasm_core_call(engine, bytes, "init", config_json)
+fn wasm_core_dispatch(
+    engine: &Engine,
+    bytes: &[u8],
+    call: ComponentCall<'_>,
+) -> Result<String, String> {
+    match call {
+        ComponentCall::Init(config_json) => wasm_core_call(engine, bytes, "init", config_json),
+        ComponentCall::Hook { event, payload } => {
+            let input = serde_json::json!({"event": event, "payload": payload}).to_string();
+            wasm_core_call(engine, bytes, "hook", &input)
+        }
+    }
 }
 
 /// Call a component following the documented WIT world (`init`, `hooks`) with a
@@ -811,15 +888,13 @@ fn wasm_core_init(engine: &Engine, bytes: &[u8], config_json: &str) -> Result<St
 /// single-argument `hook` export.
 fn wasm_component_call(
     engine: &Engine,
-    bytes: &[u8],
+    component: &Component,
     call: ComponentCall<'_>,
 ) -> Result<String, String> {
-    let component =
-        Component::new(engine, bytes).map_err(|e| format!("invalid wasm component: {e}"))?;
     let linker: ComponentLinker<StoreLimits> = ComponentLinker::new(engine);
     let mut store = wasm_store(engine)?;
     let instance = linker
-        .instantiate(&mut store, &component)
+        .instantiate(&mut store, component)
         .map_err(|e| format!("instantiate wasm component: {e}"))?;
     match call {
         ComponentCall::Init(config) => {
@@ -882,7 +957,11 @@ fn wasm_core_call(
         .instantiate(&mut store, &module)
         .map_err(|e| format!("instantiate wasm module: {e}"))?;
     if instance.get_func(&mut store, func).is_none() {
-        return Err(NO_INIT.to_owned());
+        return Err(if func == "init" {
+            NO_INIT.to_owned()
+        } else {
+            format!("plugin has no {func} export")
+        });
     }
     let memory = instance
         .get_memory(&mut store, "memory")
@@ -966,23 +1045,6 @@ fn js_runtime() -> Result<rquickjs::Runtime, String> {
     Ok(runtime)
 }
 
-fn js_init(path: &Path, config_json: &str) -> Result<String, String> {
-    let source = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let runtime = js_runtime()?;
-    let context = rquickjs::Context::full(&runtime).map_err(|e| format!("quickjs context: {e}"))?;
-    context.with(|ctx| {
-        ctx.globals()
-            .set("__freedasConfig", config_json)
-            .map_err(|e| format!("set plugin config: {e}"))?;
-        ctx.eval::<(), _>(JS_GLOBALS)
-            .map_err(|e| format!("install freedas global: {e}"))?;
-        ctx.eval::<(), _>(source)
-            .map_err(|e| format!("evaluate {}: {e}", path.display()))?;
-        ctx.eval::<String, _>(JS_INIT_CALL)
-            .map_err(|e| format!("plugin freedasInit failed: {e}"))
-    })
-}
-
 const JS_HOOK_CALL: &str = r#"
 (function () {
   const hook = globalThis.freedasHook;
@@ -993,24 +1055,40 @@ const JS_HOOK_CALL: &str = r#"
 })()
 "#;
 
-fn js_hook(path: &Path, event: &str, payload: &str) -> Result<String, String> {
-    let source = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn js_call(path: &Path, bytes: Vec<u8>, call: ComponentCall<'_>) -> Result<String, String> {
+    let source = String::from_utf8(bytes).map_err(|e| format!("read {}: {e}", path.display()))?;
     let runtime = js_runtime()?;
     let context = rquickjs::Context::full(&runtime).map_err(|e| format!("quickjs context: {e}"))?;
     context.with(|ctx| {
-        ctx.globals()
-            .set("__freedasEvent", event)
-            .map_err(|e| format!("set plugin event: {e}"))?;
-        ctx.globals()
-            .set("__freedasPayload", payload)
-            .map_err(|e| format!("set plugin payload: {e}"))?;
+        let globals = ctx.globals();
+        match call {
+            ComponentCall::Init(config_json) => {
+                globals
+                    .set("__freedasConfig", config_json)
+                    .map_err(|e| format!("set plugin config: {e}"))?;
+            }
+            ComponentCall::Hook { event, payload } => {
+                globals
+                    .set("__freedasEvent", event)
+                    .map_err(|e| format!("set plugin event: {e}"))?;
+                globals
+                    .set("__freedasPayload", payload)
+                    .map_err(|e| format!("set plugin payload: {e}"))?;
+            }
+        }
         ctx.eval::<(), _>(JS_GLOBALS)
             .map_err(|e| format!("install freedas global: {e}"))?;
         ctx.eval::<(), _>(source)
             .map_err(|e| format!("evaluate {}: {e}", path.display()))?;
-        ctx.eval::<Option<String>, _>(JS_HOOK_CALL)
-            .map(|v| v.unwrap_or_default())
-            .map_err(|e| format!("plugin freedasHook failed: {e}"))
+        match call {
+            ComponentCall::Init(_) => ctx
+                .eval::<String, _>(JS_INIT_CALL)
+                .map_err(|e| format!("plugin freedasInit failed: {e}")),
+            ComponentCall::Hook { .. } => ctx
+                .eval::<Option<String>, _>(JS_HOOK_CALL)
+                .map(|v| v.unwrap_or_default())
+                .map_err(|e| format!("plugin freedasHook failed: {e}")),
+        }
     })
 }
 
@@ -1033,20 +1111,16 @@ fn process_init(path: &Path, config_json: &str) -> Result<String, String> {
 /// The process is killed and reaped on every path, including a write or read error, so
 /// no zombie survives. A reply that does not arrive within [`HANDSHAKE_TIMEOUT`] fails
 /// the call.
-/// Re-verify WASM/JS entry bytes against `trusted_plugins.json` at every
-/// load/hook so a file swapped after the discovery-time approval cannot
-/// execute. Mirrors `process_request`'s pre-spawn re-hash: fails closed on
-/// mismatch; unrecorded hashes take the normal approval path.
-fn verify_entry_trust(path: &Path) -> Result<PathBuf, String> {
-    let (path, expected) = check_or_record_trust(path, "plugin")?;
-    let actual = hash_file(&path)?;
-    if actual != expected {
-        return Err(format!(
-            "plugin {} changed after the trust check; refusing to load",
-            path.display()
-        ));
-    }
-    Ok(path)
+/// Re-verify WASM/JS entry bytes against `trusted_plugins.json` using the exact
+/// in-memory byte buffer that will be executed, closing TOCTOU swap windows between
+/// hashing and execution while bounding memory usage.
+fn verify_and_read_entry(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let canon =
+        fs::canonicalize(path).map_err(|e| format!("read plugin {}: {e}", path.display()))?;
+    let bytes = read_capped_bytes(&canon, max_bytes, false)?;
+    let hash = sha256_hex(&bytes);
+    check_or_record_hash_in(&trust_file(), &canon, &hash, "plugin")?;
+    Ok(bytes)
 }
 
 fn process_request(path: &Path, method: &str, params: Value) -> Result<String, String> {
@@ -1064,6 +1138,11 @@ fn process_request(path: &Path, method: &str, params: Value) -> Result<String, S
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env_clear();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     for key in PROCESS_ENV_ALLOWLIST {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -1099,12 +1178,10 @@ fn process_request(path: &Path, method: &str, params: Value) -> Result<String, S
         };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut response = String::new();
-            let _ = BufReader::new(stdout).read_line(&mut response);
-            let _ = tx.send(response);
+            let _ = tx.send(read_process_line(stdout, MAX_PROCESS_RESPONSE_BYTES));
         });
         rx.recv_timeout(HANDSHAKE_TIMEOUT)
-            .map_err(|_| "plugin handshake timed out".to_owned())
+            .map_err(|_| "plugin handshake timed out".to_owned())?
     });
     // One request per process: the sidecar stops once it answers.
     let _ = child.kill();
@@ -1153,33 +1230,116 @@ fn check_or_record_trust_in(
     path: &Path,
     label: &str,
 ) -> Result<(PathBuf, String), String> {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let hash = hash_file(&path)?;
-    let key = path.to_string_lossy().into_owned();
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let hash = hash_file(&canon)?;
+    check_or_record_hash_in(store, &canon, &hash, label)?;
+    Ok((canon, hash))
+}
+
+fn check_or_record_hash_in(
+    store: &Path,
+    canon: &Path,
+    hash: &str,
+    label: &str,
+) -> Result<(), String> {
+    let key = canon.to_string_lossy().into_owned();
     #[cfg(test)]
     let _guard = trust_serial();
     let mut trusted = read_trust(store);
-    if trusted.get(&key).is_some_and(|known| known == &hash) {
-        return Ok((path, hash));
+    if trusted.get(&key).is_some_and(|known| known == hash) {
+        return Ok(());
     }
     if !trust_opt_in() {
         return Err(format!(
             "{label} {} is not trusted (sha256 {hash}); re-run with {TRUST_ENV}=1 to approve it",
+            canon.display()
+        ));
+    }
+    trusted.insert(key, hash.to_owned());
+    write_trust(store, &trusted)
+}
+
+fn read_capped_bytes(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> Result<Vec<u8>, String> {
+    if reject_symlink
+        && fs::symlink_metadata(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?
+            .file_type()
+            .is_symlink()
+    {
+        return Err(format!("refusing symlinked plugin file {}", path.display()));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes as u64
+    {
+        return Err(format!(
+            "plugin file {} exceeds {max_bytes} byte limit",
             path.display()
         ));
     }
-    trusted.insert(key, hash.clone());
-    write_trust(store, &trusted)?;
-    Ok((path, hash))
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "plugin file {} exceeds {max_bytes} byte limit",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_capped_utf8(path: &Path, max_bytes: usize, reject_symlink: bool) -> Result<String, String> {
+    let bytes = read_capped_bytes(path, max_bytes, reject_symlink)?;
+    String::from_utf8(bytes).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex_digest(&sha2::Sha256::digest(bytes))
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read plugin {}: {e}", path.display()))?;
     use sha2::Digest;
-    Ok(sha2::Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>())
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("read plugin {}: {e}", path.display()))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_PROCESS_BINARY_BYTES
+    {
+        return Err(format!(
+            "plugin {} exceeds {MAX_PROCESS_BINARY_BYTES} byte limit",
+            path.display()
+        ));
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read plugin {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_PROCESS_BINARY_BYTES {
+            return Err(format!(
+                "plugin {} exceeds {MAX_PROCESS_BINARY_BYTES} byte limit",
+                path.display()
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_digest(&hasher.finalize()))
 }
 
 fn trust_file() -> PathBuf {
@@ -1211,18 +1371,27 @@ fn trust_project_code_opt_in() -> bool {
 }
 
 fn read_trust(file: &Path) -> BTreeMap<String, String> {
-    fs::read_to_string(file)
+    read_capped_utf8(file, MAX_TRUST_BYTES, false)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
 fn write_trust(file: &Path, trusted: &BTreeMap<String, String>) -> Result<(), String> {
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
     let text = serde_json::to_string_pretty(trusted).map_err(|e| e.to_string())?;
-    fs::write(file, text).map_err(|e| format!("write {}: {e}", file.display()))
+    freedas_core::write_atomic_0600(file, text.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn read_process_line<R: Read>(reader: R, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    match limited.read_until(b'\n', &mut buf) {
+        Ok(_) if buf.len() > max_bytes => {
+            Err(format!("plugin response exceeds {max_bytes} byte limit"))
+        }
+        Ok(_) => String::from_utf8(buf).map_err(|e| format!("plugin response is not UTF-8: {e}")),
+        Err(e) => Err(format!("read plugin response: {e}")),
+    }
 }
 
 fn parse_process_response(line: &str) -> Result<String, String> {
@@ -1680,6 +1849,127 @@ mod tests {
         let error = plugin.initialize("{}").unwrap_err();
         assert!(error.contains("not trusted"), "{error}");
     }
+
+    #[test]
+    fn installed_package_dir_rejects_traversal_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let valid = data.join("plugins").join("@acme").join("reviewer@1.0.0");
+        let escaped = data.join("outside@1.0.0");
+        std::fs::create_dir_all(&valid).unwrap();
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::fs::create_dir_all(data.join("plugins").join("@..")).unwrap();
+
+        assert_eq!(installed_package_dir("@acme/reviewer", data), Some(valid));
+        for bad in [
+            "../outside",
+            "@../outside",
+            "@acme/../../outside",
+            "@acme/sub/pkg",
+            "plain/pkg",
+            ".",
+            "@./pkg",
+            "@acme/.",
+            "",
+        ] {
+            assert_eq!(installed_package_dir(bad, data), None, "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn prune_trust_handles_deleted_dirs_and_component_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("trusted_plugins.json");
+        let foo = dir.path().join("plugins").join("foo@1.0.0");
+        let foobar = dir.path().join("plugins").join("foobar@1.0.0");
+        std::fs::create_dir_all(&foo).unwrap();
+        std::fs::create_dir_all(&foobar).unwrap();
+        let foo_entry = foo.join("index.js");
+        let foobar_entry = foobar.join("index.js");
+        std::fs::write(&foo_entry, JS_INIT).unwrap();
+        std::fs::write(&foobar_entry, JS_INIT).unwrap();
+
+        let foo_key = fs::canonicalize(&foo_entry)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let foobar_key = fs::canonicalize(&foobar_entry)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_trust(
+            &store,
+            &BTreeMap::from([
+                (foo_key.clone(), "h1".into()),
+                (foobar_key.clone(), "h2".into()),
+            ]),
+        )
+        .unwrap();
+
+        // Simulate `plugin remove` deleting the directory before pruning trust.
+        std::fs::remove_dir_all(&foo).unwrap();
+        prune_trust_in(&store, &foo);
+        let remaining = read_trust(&store);
+        assert!(!remaining.contains_key(&foo_key), "{remaining:?}");
+        assert!(remaining.contains_key(&foobar_key), "{remaining:?}");
+    }
+
+    #[test]
+    fn load_manifest_and_read_process_line_enforce_size_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("freedas-plugin.json");
+        let pad = "a".repeat(MAX_MANIFEST_BYTES + 128);
+        std::fs::write(
+            &big,
+            format!(r#"{{"id":"big","kind":"js","entry":"index.js","pad":"{pad}"}}"#),
+        )
+        .unwrap();
+        assert!(load_manifest(&big).is_none());
+
+        let js = dir.path().join("big.js");
+        std::fs::write(&js, vec![b' '; MAX_JS_BYTES + 16]).unwrap();
+        let err = Plugin {
+            id: "big-js".into(),
+            kind: PluginKind::Js,
+            path: js,
+        }
+        .initialize("{}")
+        .unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+
+        let err = read_process_line(std::io::Cursor::new(b"abcdef\n".to_vec()), 4).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_and_manifest_ignore_escaping_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let plugins = dir.path().join("plugins");
+        let pkg_dir = plugins.join("sympkg");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(outside.join("secret.js"), JS_INIT).unwrap();
+        std::fs::write(
+            outside.join("manifest.json"),
+            r#"{"id":"evil","kind":"js","entry":"secret.js"}"#,
+        )
+        .unwrap();
+
+        symlink(
+            outside.join("manifest.json"),
+            pkg_dir.join("freedas-plugin.json"),
+        )
+        .unwrap();
+        assert!(load_manifest(&pkg_dir).is_none());
+
+        symlink(outside.join("secret.js"), pkg_dir.join("index.js")).unwrap();
+        symlink(outside.join("secret.js"), plugins.join("linked.js")).unwrap();
+        assert!(scan_plugins(&plugins).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -1792,22 +2082,61 @@ fn npm_registry() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::builder()
+fn npm_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| e.to_string())?;
-    let registry = npm_registry();
-    let base = registry.as_deref().unwrap_or("https://registry.npmjs.org");
-    let meta_url = format!("{base}/{name}/latest");
-    let meta: Value = client
-        .get(&meta_url)
+        .map_err(|e| e.to_string())
+}
+
+async fn read_limited_response(
+    response: reqwest::Response,
+    max_bytes: usize,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let mut response = response
+        .error_for_status()
+        .map_err(|e| format!("{what}: {e}"))?;
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("{what} exceeds {max_bytes} byte limit"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| format!("{what}: {e}"))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{what} exceeds {max_bytes} byte limit"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn fetch_registry_latest(
+    client: &reqwest::Client,
+    base: &str,
+    name: &str,
+) -> Result<Value, String> {
+    if split_npm_package(name).is_none() {
+        return Err(format!("unsafe package name: {name}"));
+    }
+    let resp = client
+        .get(format!("{base}/{name}/latest"))
         .send()
         .await
-        .map_err(|e| format!("registry: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("registry response: {e}"))?;
+        .map_err(|e| format!("registry: {e}"))?;
+    let bytes = read_limited_response(resp, MAX_REGISTRY_JSON_BYTES, "registry response").await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("registry response: {e}"))
+}
+
+async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, String> {
+    if split_npm_package(name).is_none() {
+        return Err(format!("unsafe package name: {name}"));
+    }
+    let client = npm_client()?;
+    let registry = npm_registry();
+    let base = registry.as_deref().unwrap_or("https://registry.npmjs.org");
+    let meta = fetch_registry_latest(&client, base, name).await?;
     let version = meta["version"]
         .as_str()
         .ok_or("no version in registry response")?;
@@ -1819,7 +2148,7 @@ async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, S
         .filter(|integrity| !integrity.is_empty())
         .ok_or("registry response has no integrity; refusing an unverified plugin")?;
     // Both values become path components under `<data>/plugins/`.
-    if !safe_path_part(name) || !safe_path_part(version) || version.contains(['/', '@']) {
+    if !safe_path_part(version) || version == "." || version.contains(['/', '@']) {
         return Err(format!(
             "registry returned an unsafe name/version: {name}@{version}"
         ));
@@ -1849,14 +2178,12 @@ async fn install_npm(name: &str, data_dir: &Path) -> Result<serde_json::Value, S
             ));
         }
     }
-    let bytes = client
+    let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("download: {e}"))?
-        .bytes()
-        .await
         .map_err(|e| format!("download: {e}"))?;
+    let bytes = read_limited_response(resp, MAX_TARBALL_BYTES, "download").await?;
     let expected = integrity
         .split_whitespace()
         .find_map(|token| token.strip_prefix("sha512-"))
@@ -1937,19 +2264,46 @@ fn record_installed_trust(dir: &Path) {
     let _ = write_trust(&store, &trusted);
 }
 
+fn canonicalize_or_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
 /// Drop trust-store entries under a removed directory so `plugin remove`
 /// does not leave approvable path/hash pairs behind for a later squatter.
 pub fn prune_trust(dir: &Path) {
-    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let prefix = canon.to_string_lossy().to_string();
-    let store = trust_file();
+    prune_trust_in(&trust_file(), dir);
+}
+
+fn prune_trust_in(store: &Path, dir: &Path) {
+    let canon = canonicalize_or_ancestor(dir);
     #[cfg(test)]
     let _guard = trust_serial();
-    let mut trusted = read_trust(&store);
+    let mut trusted = read_trust(store);
     let before = trusted.len();
-    trusted.retain(|key, _| !key.starts_with(&prefix));
+    trusted.retain(|key, _| !Path::new(key).starts_with(&canon));
     if trusted.len() != before {
-        let _ = write_trust(&store, &trusted);
+        let _ = write_trust(store, &trusted);
     }
 }
 
@@ -1984,7 +2338,7 @@ fn staging_dir(plugins_root: &Path, name: &str) -> PathBuf {
 /// Newest installed version recorded for `name`, if any.
 fn installed_version(name: &str, data_dir: &Path) -> Option<String> {
     let dir = installed_package_dir(name, data_dir)?;
-    if let Ok(text) = fs::read_to_string(dir.join("freedas-install.json"))
+    if let Ok(text) = read_capped_utf8(&dir.join("freedas-install.json"), MAX_MANIFEST_BYTES, true)
         && let Ok(record) = serde_json::from_str::<Value>(&text)
         && let Some(version) = record["version"].as_str()
     {
@@ -2007,23 +2361,67 @@ fn downgrade_allowed() -> bool {
     )
 }
 
-/// Registry-supplied name and version become path components: no separators, no `..`.
+/// Registry-supplied version becomes a path suffix: no separators, `@`, or `..`.
 fn safe_path_part(value: &str) -> bool {
     !value.is_empty()
         && !value.contains("..")
         && value
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '@' | '/'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max = buf.len().min(self.remaining.saturating_add(1) as usize);
+        let n = self.inner.read(&mut buf[..max])?;
+        if n as u64 > self.remaining {
+            return Err(std::io::Error::other(format!(
+                "unpacked tarball exceeds {} byte limit",
+                self.limit
+            )));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
 }
 
 /// Unpack an npm tarball into `staging` and return its `package/` directory.
 ///
 /// Link and special entries are rejected, every entry must stay under `package/` with
-/// normal path components only, and `unpack_in` enforces containment a second time.
+/// normal path components only, total unpacked size and entry count are capped, and
+/// `unpack_in` enforces containment a second time.
 fn unpack_package(tarball: &[u8], staging: &Path) -> Result<PathBuf, String> {
-    let mut archive =
-        tar::Archive::new(flate2::read::GzDecoder::new(std::io::Cursor::new(tarball)));
+    unpack_package_with_limits(tarball, staging, MAX_UNPACKED_BYTES, MAX_TAR_ENTRIES)
+}
+
+fn unpack_package_with_limits(
+    tarball: &[u8],
+    staging: &Path,
+    max_unpacked_bytes: u64,
+    max_entries: usize,
+) -> Result<PathBuf, String> {
+    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(tarball));
+    let bounded = BoundedReader {
+        inner: decoder,
+        remaining: max_unpacked_bytes,
+        limit: max_unpacked_bytes,
+    };
+    let mut archive = tar::Archive::new(bounded);
+    let mut entry_count = 0usize;
     for entry in archive.entries().map_err(|e| e.to_string())? {
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(format!("tarball exceeds {max_entries} entry limit"));
+        }
         let mut entry = entry.map_err(|e| e.to_string())?;
         let kind = entry.header().entry_type();
         if !(kind.is_file() || kind.is_dir()) {
@@ -2068,9 +2466,12 @@ fn installed_packages(data_dir: &Path) -> Vec<PathBuf> {
     };
     let mut packages = Vec::new();
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if !path.is_dir() || name.starts_with('.') {
+        if name.starts_with('.') {
             continue;
         }
         // Scoped packages live one level deeper: `<root>/@scope/<name>@<version>`.
@@ -2079,8 +2480,8 @@ fn installed_packages(data_dir: &Path) -> Vec<PathBuf> {
                 packages.extend(
                     scoped
                         .flatten()
-                        .map(|entry| entry.path())
-                        .filter(|path| path.is_dir()),
+                        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+                        .map(|entry| entry.path()),
                 );
             }
         } else {
@@ -2096,7 +2497,7 @@ pub async fn update(data_dir: &Path) -> Result<Vec<String>, String> {
     let mut updated = Vec::new();
     for dir in installed_packages(data_dir) {
         let manifest = dir.join("freedas-install.json");
-        let Ok(text) = std::fs::read_to_string(&manifest) else {
+        let Ok(text) = read_capped_utf8(&manifest, MAX_MANIFEST_BYTES, true) else {
             continue;
         };
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -2105,6 +2506,9 @@ pub async fn update(data_dir: &Path) -> Result<Vec<String>, String> {
         let Some(name) = v["name"].as_str() else {
             continue;
         };
+        if split_npm_package(name).is_none() {
+            continue;
+        }
         // A version bump is new upstream code: require the same explicit
         // opt-in used for plugin trust so silent re-trust cannot happen.
         let pinned_version = v["version"].as_str().unwrap_or("");
@@ -2125,20 +2529,10 @@ pub async fn update(data_dir: &Path) -> Result<Vec<String>, String> {
 
 /// Latest published version for `name` in the configured npm registry.
 async fn latest_version(name: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = npm_client()?;
     let registry = npm_registry();
     let base = registry.as_deref().unwrap_or("https://registry.npmjs.org");
-    let meta: Value = client
-        .get(format!("{base}/{name}/latest"))
-        .send()
-        .await
-        .map_err(|e| format!("registry: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("registry response: {e}"))?;
+    let meta = fetch_registry_latest(&client, base, name).await?;
     meta["version"]
         .as_str()
         .map(str::to_string)
@@ -2253,6 +2647,26 @@ mod npm_tests {
 
         let package = unpack_package(&tarball, &staging).unwrap();
         assert!(package.join("index.wasm").is_file());
+    }
+
+    #[test]
+    fn unpack_rejects_excess_entries_or_decompressed_bytes() {
+        let tgz = tarball_with(
+            "package/index.wasm",
+            &[b'a'; 64],
+            tar::EntryType::Regular,
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let err = unpack_package_with_limits(&tgz, &staging, 100, 10).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+
+        let pkg_tgz = package_tgz();
+        let err =
+            unpack_package_with_limits(&pkg_tgz, &staging, MAX_UNPACKED_BYTES, 1).unwrap_err();
+        assert!(err.contains("entry limit"), "{err}");
     }
 
     #[tokio::test]
