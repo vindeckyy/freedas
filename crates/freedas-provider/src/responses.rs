@@ -192,9 +192,10 @@ fn normalize_reasoning_item(item: &serde_json::Value) -> Option<serde_json::Valu
 }
 
 fn is_responses_reasoning_model(model_id: &str) -> bool {
-    let lower = model_id.trim().to_ascii_lowercase();
-    let short = lower.rsplit('/').next().unwrap_or(&lower);
-    crate::is_openai_reasoning_chat_model(model_id) || short.contains("codex")
+    let trimmed = model_id.trim();
+    let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    crate::is_openai_reasoning_chat_model(model_id)
+        || freedas_core::contains_ascii_ci(short, "codex")
 }
 
 impl ResponsesHandler {

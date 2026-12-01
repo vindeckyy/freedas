@@ -293,35 +293,42 @@ pub(crate) fn status_right_with_config(
     }
     let mut parts = Vec::with_capacity(items.len());
     for raw in items {
-        let key = raw.trim().to_ascii_lowercase().replace('_', "-");
-        let seg = match key.as_str() {
-            "session" | "session-id" => Some(
+        let k = raw.trim();
+        let any_key = |keys: &[&str]| keys.iter().any(|c| status_key_eq(k, c));
+        let seg = if any_key(&["session", "session-id"]) {
+            Some(
                 data.session
                     .map(short_id)
                     .unwrap_or_else(|| "new".to_string()),
-            ),
-            "collab" | "collab-mode" | "collaboration-mode" | "plan" => {
-                data.collab_plan.then(|| "plan".to_string())
-            }
-            "mode" | "permission" | "permissions" | "permission-mode" => {
-                Some(permission_mode_label(data.auto, data.manual).to_string())
-            }
-            "sandbox" => Some(format!("sandbox {}", on_off(data.sandbox))),
-            "relay" => Some(format!("relay {}", on_off(data.relay))),
-            "ctx" | "context" | "context-used" | "context-remaining" => {
-                data.context_pct.map(|pct| format!("ctx {pct}%"))
-            }
-            "model" | "model-with-reasoning" => Some(data.model.to_string()),
-            "agent" => Some(data.agent.to_string()),
-            "branch" | "git-branch" => Some(data.branch.to_string()),
-            "project" | "cwd" | "current-dir" => Some(data.project.to_string()),
-            "usage" | "tokens" | "used-tokens" => Some(format!(
+            )
+        } else if any_key(&["collab", "collab-mode", "collaboration-mode", "plan"]) {
+            data.collab_plan.then(|| "plan".to_string())
+        } else if any_key(&["mode", "permission", "permissions", "permission-mode"]) {
+            Some(permission_mode_label(data.auto, data.manual).to_string())
+        } else if any_key(&["sandbox"]) {
+            Some(format!("sandbox {}", on_off(data.sandbox)))
+        } else if any_key(&["relay"]) {
+            Some(format!("relay {}", on_off(data.relay)))
+        } else if any_key(&["ctx", "context", "context-used", "context-remaining"]) {
+            data.context_pct.map(|pct| format!("ctx {pct}%"))
+        } else if any_key(&["model", "model-with-reasoning"]) {
+            Some(data.model.to_string())
+        } else if any_key(&["agent"]) {
+            Some(data.agent.to_string())
+        } else if any_key(&["branch", "git-branch"]) {
+            Some(data.branch.to_string())
+        } else if any_key(&["project", "cwd", "current-dir"]) {
+            Some(data.project.to_string())
+        } else if any_key(&["usage", "tokens", "used-tokens"]) {
+            Some(format!(
                 "{} in / {} out",
                 short_tokens(data.usage.0),
                 short_tokens(data.usage.1)
-            )),
-            "cost" => Some(format!("${:.2}", data.usage.2)),
-            _ => None,
+            ))
+        } else if any_key(&["cost"]) {
+            Some(format!("${:.2}", data.usage.2))
+        } else {
+            None
         };
         if let Some(s) = seg
             && !s.is_empty()
@@ -330,6 +337,20 @@ pub(crate) fn status_right_with_config(
         }
     }
     truncate(&parts.join(" · "), width as usize)
+}
+
+fn status_key_eq(raw: &str, canonical: &str) -> bool {
+    let r = raw.as_bytes();
+    let c = canonical.as_bytes();
+    r.len() == c.len()
+        && r.iter().zip(c.iter()).all(|(&rb, &cb)| {
+            let norm = if rb == b'_' {
+                b'-'
+            } else {
+                rb.to_ascii_lowercase()
+            };
+            norm == cb
+        })
 }
 
 /// Right-aligned footer status: session, collaboration mode, permission mode, sandbox, relay.
@@ -892,38 +913,73 @@ pub(crate) fn draw_search(
     }
 }
 
-fn highlight_query_line(line: &str, query: &str, base: Style) -> Line<'static> {
-    let q = query.trim();
+fn push_highlighted_spans(
+    out: &mut Vec<Span<'static>>,
+    text: &str,
+    q: &str,
+    base: Style,
+    hl: Style,
+) {
     if q.is_empty() {
-        return Line::styled(line.to_string(), base);
+        out.push(Span::styled(text.to_string(), base));
+        return;
     }
-    let lower_line = line.to_lowercase();
+    if q.is_ascii() {
+        let mut idx = 0usize;
+        while idx < text.len() {
+            if let Some(rel) = freedas_core::find_ascii_ci(&text[idx..], q) {
+                let byte_pos = idx + rel;
+                if byte_pos > idx {
+                    out.push(Span::styled(text[idx..byte_pos].to_string(), base));
+                }
+                out.push(Span::styled(
+                    text[byte_pos..byte_pos + q.len()].to_string(),
+                    hl,
+                ));
+                idx = byte_pos + q.len();
+            } else {
+                out.push(Span::styled(text[idx..].to_string(), base));
+                break;
+            }
+        }
+        return;
+    }
+    let lower_text = text.to_lowercase();
     let lower_q = q.to_lowercase();
     if lower_q.is_empty() {
-        return Line::styled(line.to_string(), base);
+        out.push(Span::styled(text.to_string(), base));
+        return;
     }
-    let hl = style::warning().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-    let mut spans = Vec::new();
     let mut idx = 0usize;
-    while idx < line.len() {
-        if let Some(rel) = lower_line[idx..].find(&lower_q) {
-            // Byte offsets can differ on case-folding; slice carefully.
+    while idx < text.len() {
+        if let Some(rel) = lower_text[idx..].find(&lower_q) {
+            // Byte offsets can differ on Unicode case-folding; slice carefully.
             let byte_pos = idx + rel;
-            if line.is_char_boundary(byte_pos) && line.is_char_boundary(byte_pos + q.len()) {
+            if text.is_char_boundary(byte_pos) && text.is_char_boundary(byte_pos + q.len()) {
                 if byte_pos > idx {
-                    spans.push(Span::styled(line[idx..byte_pos].to_string(), base));
+                    out.push(Span::styled(text[idx..byte_pos].to_string(), base));
                 }
-                spans.push(Span::styled(
-                    line[byte_pos..byte_pos + q.len()].to_string(),
+                out.push(Span::styled(
+                    text[byte_pos..byte_pos + q.len()].to_string(),
                     hl,
                 ));
                 idx = byte_pos + q.len();
                 continue;
             }
         }
-        spans.push(Span::styled(line[idx..].to_string(), base));
+        out.push(Span::styled(text[idx..].to_string(), base));
         break;
     }
+}
+
+fn highlight_query_line(line: &str, query: &str, base: Style) -> Line<'static> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Line::styled(line.to_string(), base);
+    }
+    let hl = style::warning().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    let mut spans = Vec::new();
+    push_highlighted_spans(&mut spans, line, q, base, hl);
     Line::from(spans)
 }
 
@@ -976,48 +1032,58 @@ fn line_flat_text(line: &Line<'_>) -> String {
     line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
+fn line_starts_with(line: &Line<'_>, prefix: &str) -> bool {
+    let mut rem = prefix.as_bytes();
+    for span in &line.spans {
+        if rem.is_empty() {
+            return true;
+        }
+        let s = span.content.as_bytes();
+        let take = s.len().min(rem.len());
+        if s[..take] != rem[..take] {
+            return false;
+        }
+        rem = &rem[take..];
+    }
+    rem.is_empty()
+}
+
+fn line_contains_query(line: &Line<'_>, q: &str, unicode_q: Option<&str>) -> bool {
+    if let Some(uq) = unicode_q {
+        return line
+            .spans
+            .iter()
+            .any(|s| s.content.to_lowercase().contains(uq))
+            || (line.spans.len() > 1 && line_flat_text(line).to_lowercase().contains(uq));
+    }
+    line.spans
+        .iter()
+        .any(|s| freedas_core::contains_ascii_ci(&s.content, q))
+        || (line.spans.len() > 1 && freedas_core::contains_ascii_ci(&line_flat_text(line), q))
+}
+
 fn highlight_line_spans(line: Line<'static>, query: &str) -> (Line<'static>, bool) {
     let q = query.trim();
     if q.is_empty() {
         return (line, false);
     }
-    let lower_q = q.to_lowercase();
-    if lower_q.is_empty() {
-        return (line, false);
-    }
-    let flat = line_flat_text(&line);
-    if !flat.to_lowercase().contains(&lower_q) {
+    let unicode_q = (!q.is_ascii()).then(|| q.to_lowercase());
+    if !line_contains_query(&line, q, unicode_q.as_deref()) {
         return (line, false);
     }
     let hl = style::warning().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     let mut new_spans = Vec::with_capacity(line.spans.len() + 2);
     for span in line.spans {
         let text = span.content.as_ref();
-        let lower_span = text.to_lowercase();
-        if !lower_span.contains(&lower_q) {
+        let span_matches = match unicode_q.as_deref() {
+            Some(uq) => text.to_lowercase().contains(uq),
+            None => freedas_core::contains_ascii_ci(text, q),
+        };
+        if !span_matches {
             new_spans.push(span);
             continue;
         }
-        let base = span.style;
-        let mut idx = 0usize;
-        while idx < text.len() {
-            if let Some(rel) = lower_span[idx..].find(&lower_q) {
-                let byte_pos = idx + rel;
-                if text.is_char_boundary(byte_pos) && text.is_char_boundary(byte_pos + q.len()) {
-                    if byte_pos > idx {
-                        new_spans.push(Span::styled(text[idx..byte_pos].to_string(), base));
-                    }
-                    new_spans.push(Span::styled(
-                        text[byte_pos..byte_pos + q.len()].to_string(),
-                        hl,
-                    ));
-                    idx = byte_pos + q.len();
-                    continue;
-                }
-            }
-            new_spans.push(Span::styled(text[idx..].to_string(), base));
-            break;
-        }
+        push_highlighted_spans(&mut new_spans, text, q, span.style, hl);
     }
     let mut out = Line::from(new_spans);
     out.style = line.style;
@@ -1026,15 +1092,16 @@ fn highlight_line_spans(line: Line<'static>, query: &str) -> (Line<'static>, boo
 }
 
 fn collect_segment_matches(segments: &[&[Line<'static>]], query: &str) -> Vec<usize> {
-    let q = query.trim().to_lowercase();
+    let q = query.trim();
     if q.is_empty() {
         return Vec::new();
     }
+    let unicode_q = (!q.is_ascii()).then(|| q.to_lowercase());
     let mut hits = Vec::new();
     let mut idx = 0usize;
     for seg in segments {
         for line in *seg {
-            if line_flat_text(line).to_lowercase().contains(&q) {
+            if line_contains_query(line, q, unicode_q.as_deref()) {
                 hits.push(idx);
             }
             idx += 1;
@@ -1049,10 +1116,11 @@ fn transcript_jump_targets(segments: &[&[Line<'static>]]) -> Vec<usize> {
     let mut idx = 0usize;
     for seg in segments {
         for line in *seg {
-            let flat = line_flat_text(line);
-            if flat.starts_with("› ") {
+            if line_starts_with(line, "› ") {
                 user_turns.push(idx);
-            } else if flat.starts_with("⏺ ") || flat.starts_with("✔ ") || flat.starts_with("✖ ")
+            } else if line_starts_with(line, "⏺ ")
+                || line_starts_with(line, "✔ ")
+                || line_starts_with(line, "✖ ")
             {
                 tool_turns.push(idx);
             }
@@ -1071,10 +1139,9 @@ fn diff_jump_targets(lines: &[Line<'static>]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(idx, line)| {
-            let flat = line_flat_text(line);
-            (flat.starts_with("diff --git ")
-                || flat.starts_with("@@")
-                || flat.starts_with("Untracked files:"))
+            (line_starts_with(line, "diff --git ")
+                || line_starts_with(line, "@@")
+                || line_starts_with(line, "Untracked files:"))
             .then_some(idx)
         })
         .collect()
@@ -3230,5 +3297,27 @@ mod tests {
 
         let row_narrow = render_row(38, &hint, &right_idle);
         assert!(row_narrow.contains(&right_idle), "{row_narrow}");
+    }
+
+    #[test]
+    fn search_highlight_and_jump_targets_handle_multispan_lines() {
+        let user_line = Line::from(vec![Span::raw("›"), Span::raw(" fix Cargo.toml")]);
+        let tool_line = Line::from(vec![Span::raw("✔"), Span::raw(" built Cargo")]);
+        let seg: &[Line<'static>] = &[user_line.clone(), tool_line.clone()];
+        assert_eq!(transcript_jump_targets(&[seg]), vec![0]);
+
+        let diff_line = Line::from(vec![Span::raw("diff "), Span::raw("--git a/x b/x")]);
+        assert_eq!(diff_jump_targets(&[diff_line]), vec![0]);
+
+        let (hl, matched) = highlight_line_spans(user_line, "cargo");
+        assert!(matched);
+        assert_eq!(hl.spans.len(), 4);
+        assert_eq!(hl.spans[2].content.as_ref(), "Cargo");
+
+        let cross_span = Line::from(vec![Span::raw("car"), Span::raw("go")]);
+        assert_eq!(collect_segment_matches(&[&[cross_span]], "CARGO"), vec![0]);
+
+        let qline = highlight_query_line("Note İ TEST", "test", Style::default());
+        assert_eq!(line_flat_text(&qline), "Note İ TEST");
     }
 }

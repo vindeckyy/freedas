@@ -493,7 +493,8 @@ fn provider_for_model_config_inner(
             let env_responses = std::env::var("FREEDAS_OPENAI_WIRE_API")
                 .map(|v| v.eq_ignore_ascii_case("responses"))
                 .unwrap_or(false);
-            let codex_model = model_id.is_some_and(|id| id.to_ascii_lowercase().contains("codex"));
+            let codex_model =
+                model_id.is_some_and(|id| freedas_core::contains_ascii_ci(id, "codex"));
             if env_responses || codex_model {
                 let client = responses::OpenAiResponses::new(&base, key);
                 Some(std::sync::Arc::new(if is_loopback_url(&base) {
@@ -1052,14 +1053,13 @@ pub fn is_openai_reasoning_chat_model(model_id: &str) -> bool {
     let trimmed = model_id.trim();
     let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let base = short.split(':').next().unwrap_or(short);
-    let lower = base.to_ascii_lowercase();
-    lower.starts_with("gpt-5")
-        || lower == "o1"
-        || lower.starts_with("o1-")
-        || lower == "o3"
-        || lower.starts_with("o3-")
-        || lower == "o4"
-        || lower.starts_with("o4-")
+    freedas_core::starts_with_ascii_ci(base, "gpt-5")
+        || base.eq_ignore_ascii_case("o1")
+        || freedas_core::starts_with_ascii_ci(base, "o1-")
+        || base.eq_ignore_ascii_case("o3")
+        || freedas_core::starts_with_ascii_ci(base, "o3-")
+        || base.eq_ignore_ascii_case("o4")
+        || freedas_core::starts_with_ascii_ci(base, "o4-")
 }
 
 /// Populate Chat Completions `temperature` and token-limit parameters,
@@ -3174,15 +3174,17 @@ pub mod gemini {
     }
 
     fn is_gemini_3_or_newer(model_id: &str) -> bool {
-        let lower = model_id.trim().to_ascii_lowercase();
-        let short = lower.rsplit('/').next().unwrap_or(&lower);
-        if let Some(rest) = short.strip_prefix("gemini-")
-            && let Some(major) = rest
+        let trimmed = model_id.trim();
+        let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        if freedas_core::starts_with_ascii_ci(short, "gemini-") {
+            let rest = &short["gemini-".len()..];
+            if let Some(major) = rest
                 .split(|c: char| !c.is_ascii_digit())
                 .next()
                 .and_then(|d| d.parse::<u32>().ok())
-        {
-            return major >= 3;
+            {
+                return major >= 3;
+            }
         }
         false
     }
@@ -3191,14 +3193,21 @@ pub mod gemini {
         model_id: &str,
         variant: &str,
     ) -> Option<(serde_json::Value, Option<u32>)> {
-        let norm = variant.trim().to_ascii_lowercase();
+        let v = variant.trim();
         if is_gemini_3_or_newer(model_id) {
-            let level = match norm.as_str() {
-                "minimal" => "MINIMAL",
-                "low" => "LOW",
-                "medium" | "med" => "MEDIUM",
-                "high" | "xhigh" | "max" => "HIGH",
-                _ => return None,
+            let level = if v.eq_ignore_ascii_case("minimal") {
+                "MINIMAL"
+            } else if v.eq_ignore_ascii_case("low") {
+                "LOW"
+            } else if v.eq_ignore_ascii_case("medium") || v.eq_ignore_ascii_case("med") {
+                "MEDIUM"
+            } else if v.eq_ignore_ascii_case("high")
+                || v.eq_ignore_ascii_case("xhigh")
+                || v.eq_ignore_ascii_case("max")
+            {
+                "HIGH"
+            } else {
+                return None;
             };
             return Some((
                 serde_json::json!({
@@ -3208,8 +3217,8 @@ pub mod gemini {
                 None,
             ));
         }
-        let mut budget = super::variant_thinking_budget(&norm)?;
-        if model_id.to_ascii_lowercase().contains("flash") {
+        let mut budget = super::variant_thinking_budget(v)?;
+        if freedas_core::contains_ascii_ci(model_id, "flash") {
             budget = budget.min(24576);
         }
         Some((

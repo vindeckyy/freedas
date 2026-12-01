@@ -736,11 +736,11 @@ pub fn model_info_for_discovered(provider: &str, id: &str) -> ModelInfo {
     model_info_for_discovered_with_context(provider, id, None)
 }
 
-fn has_model_token(lower: &str, token: &str) -> bool {
+fn has_model_token(id: &str, token: &str) -> bool {
     let is_sep = |b: u8| matches!(b, b'-' | b'_' | b'/' | b'.' | b':');
-    let bytes = lower.as_bytes();
+    let bytes = id.as_bytes();
     let mut start = 0;
-    while let Some(rel) = lower[start..].find(token) {
+    while let Some(rel) = freedas_core::find_ascii_ci(&id[start..], token) {
         let idx = start + rel;
         let end = idx + token.len();
         let left_ok = idx == 0 || is_sep(bytes[idx - 1]);
@@ -753,26 +753,31 @@ fn has_model_token(lower: &str, token: &str) -> bool {
     false
 }
 
-fn discovered_model_supports_reasoning(lower: &str) -> bool {
-    lower.contains("r1")
-        || lower.contains("think")
-        || lower.contains("reasoner")
-        || lower.contains("qwq")
-        || lower.contains("qwen3")
-        || lower.contains("gpt-5")
-        || lower.contains("gpt-oss")
-        || has_model_token(lower, "o1")
-        || has_model_token(lower, "o3")
-        || has_model_token(lower, "o4")
-        || lower.contains("claude-3.7")
-        || lower.contains("claude-3-7")
-        || lower.contains("claude-sonnet-4")
-        || lower.contains("claude-opus-4")
-        || lower.contains("claude-haiku-4")
-        || lower.contains("claude-sonnet-5")
-        || lower.contains("claude-opus-5")
-        || lower.contains("gemini-2.5")
-        || lower.contains("gemini-3")
+fn discovered_model_supports_reasoning(id: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "r1",
+        "think",
+        "reasoner",
+        "qwq",
+        "qwen3",
+        "gpt-5",
+        "gpt-oss",
+        "claude-3.7",
+        "claude-3-7",
+        "claude-sonnet-4",
+        "claude-opus-4",
+        "claude-haiku-4",
+        "claude-sonnet-5",
+        "claude-opus-5",
+        "gemini-2.5",
+        "gemini-3",
+    ];
+    KEYWORDS
+        .iter()
+        .any(|kw| freedas_core::contains_ascii_ci(id, kw))
+        || ["o1", "o3", "o4"]
+            .iter()
+            .any(|tok| has_model_token(id, tok))
 }
 
 /// Build a [`ModelInfo`] entry for a dynamically discovered local or custom model,
@@ -782,12 +787,10 @@ pub fn model_info_for_discovered_with_context(
     id: &str,
     context_override: Option<u64>,
 ) -> ModelInfo {
-    let lower = id.to_ascii_lowercase();
-    let reasoning = discovered_model_supports_reasoning(&lower);
-    let vision = lower.contains("vl")
-        || lower.contains("vision")
-        || lower.contains("llava")
-        || lower.contains("pixtral");
+    let reasoning = discovered_model_supports_reasoning(id);
+    let vision = ["vl", "vision", "llava", "pixtral"]
+        .iter()
+        .any(|kw| freedas_core::contains_ascii_ci(id, kw));
     let context = context_override.filter(|&c| c > 0).unwrap_or(128_000);
     ModelInfo {
         provider: Cow::Owned(provider.to_string()),
