@@ -2015,8 +2015,16 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
             "theme",
             "switch TUI color theme (dark, light, high-contrast, mono)",
         ),
+        (
+            "statusline",
+            "inspect or set footer status items (default, off, or comma list)",
+        ),
         ("vim", "toggle Vim modal editing in the composer"),
         ("status", "session, model, token, and cost totals"),
+        (
+            "warnings",
+            "inspect or clear retained session warnings and errors",
+        ),
         ("debug", "paths, providers, MCP, and last error"),
         (
             "debug-config",
@@ -3964,7 +3972,7 @@ fn statusline_shows_relay(statusline: Option<&[String]>) -> bool {
         None => true,
         Some(items) => items
             .iter()
-            .any(|raw| raw.trim().eq_ignore_ascii_case("relay")),
+            .any(|raw| view::canonical_statusline_item(raw) == Some("relay")),
     }
 }
 
@@ -3994,12 +4002,9 @@ fn visible_usage_or_relay_changed(
         return true;
     }
     let status_has_usage = statusline.is_some_and(|items| {
-        items.iter().any(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().replace('_', "-").as_str(),
-                "usage" | "tokens" | "used-tokens" | "cost"
-            )
-        })
+        items
+            .iter()
+            .any(|raw| matches!(view::canonical_statusline_item(raw), Some("usage" | "cost")))
     });
     let check_status = next_relay != prev_relay || (status_has_usage && next_usage != prev_usage);
     if !check_status {
@@ -5462,6 +5467,33 @@ fn slash_arg_rows_for_model_with_extras(
                 )
             })
             .collect(),
+        "statusline" => {
+            let mut rows = vec![
+                popup::detailed_row(
+                    "default",
+                    "default",
+                    "restore built-in footer segments",
+                    "default",
+                ),
+                popup::detailed_row("off", "off", "hide right-hand footer status", "off"),
+                popup::detailed_row(
+                    "model,branch,ctx,mode",
+                    "model,branch,ctx,mode",
+                    "compact model, branch, context, and mode preset",
+                    "model,branch,ctx,mode",
+                ),
+            ];
+            for &(name, desc) in view::STATUSLINE_ITEMS {
+                rows.push(popup::detailed_row(name, name, desc, name));
+            }
+            rows
+        }
+        "warnings" => vec![popup::detailed_row(
+            "clear",
+            "clear",
+            "clear retained session warnings",
+            "clear",
+        )],
         _ => Vec::new(),
     }
 }
@@ -6794,6 +6826,8 @@ fn is_safe_mid_run_slash(draft: &str) -> bool {
                     | "copy"
                     | "raw"
                     | "theme"
+                    | "statusline"
+                    | "warnings"
                     | "vim"
                     | "goal"
                     | "search"
@@ -7059,6 +7093,72 @@ fn push_plugins_info(
     }
 }
 
+const MAX_RETAINED_WARNINGS: usize = 64;
+
+fn push_retained_warning(warnings: &mut Vec<String>, msg: String) {
+    if warnings.last().is_some_and(|prev| prev == &msg) {
+        return;
+    }
+    if warnings.len() >= MAX_RETAINED_WARNINGS {
+        warnings.remove(0);
+    }
+    warnings.push(msg);
+}
+
+fn push_warnings_info(warnings: &[String], last_error: Option<&str>, transcript: &mut Transcript) {
+    if warnings.is_empty() && last_error.is_none() {
+        transcript.push("no warnings".into());
+        return;
+    }
+    for w in warnings {
+        transcript.push(format!("! {w}"));
+    }
+    if let Some(err) = last_error
+        && warnings.last().is_none_or(|w| w != err)
+    {
+        transcript.push(format!("last_error: {err}"));
+    }
+    transcript.push("hint: /warnings clear to reset".into());
+}
+
+fn format_statusline_summary(items: Option<&[String]>) -> String {
+    match items {
+        None => "default (session, collab, mode, sandbox, relay, ctx)".to_string(),
+        Some([]) => "off".to_string(),
+        Some(list) => list.join(", "),
+    }
+}
+
+fn parse_statusline_args(raw: &str) -> Result<Option<Vec<String>>, String> {
+    let trimmed = raw.trim();
+    if eq_any_ascii_ci(trimmed, &["default", "reset", "null"]) {
+        return Ok(None);
+    }
+    if eq_any_ascii_ci(trimmed, &["off", "none", "clear"]) {
+        return Ok(Some(Vec::new()));
+    }
+    let mut out = Vec::new();
+    for tok in trimmed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+    {
+        let Some(canonical) = view::canonical_statusline_item(tok) else {
+            let valid: Vec<&str> = view::STATUSLINE_ITEMS.iter().map(|(k, _)| *k).collect();
+            return Err(format!(
+                "unknown statusline item `{tok}` (use: {}, default, or off)",
+                valid.join(", ")
+            ));
+        };
+        if !out.iter().any(|existing: &String| existing == canonical) {
+            out.push(canonical.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err("usage: /statusline <items|default|off>".into());
+    }
+    Ok(Some(out))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReviewPickerEnter {
     OpenSubmenu(popup::Kind),
@@ -7193,6 +7293,7 @@ fn event_loop(
     let mut last_message: Option<String> = None;
     let mut last_prompt: Option<String> = None;
     let mut last_error: Option<String> = None;
+    let mut retained_warnings: Vec<String> = Vec::new();
     let mut trust_prompt: Option<onboarding::TrustPromptState> =
         if onboarding::should_prompt_trust(&paths, &cfg) {
             Some(onboarding::TrustPromptState::new(&paths, &cfg))
@@ -8962,11 +9063,14 @@ fn event_loop(
                 Some(Outcome::Failed(e)) if e == "cancelled" => {}
                 Some(Outcome::Failed(e)) => {
                     last_error = Some(e.clone());
+                    push_retained_warning(&mut retained_warnings, e.clone());
                     transcript.push_error(format!("error: {e}"));
                 }
                 None => {
-                    last_error = Some("run ended without a result".to_string());
-                    transcript.push("run ended without a result".to_string());
+                    let msg = "run ended without a result".to_string();
+                    last_error = Some(msg.clone());
+                    push_retained_warning(&mut retained_warnings, msg.clone());
+                    transcript.push(msg);
                 }
             }
             if interrupted {
@@ -11329,6 +11433,7 @@ fn event_loop(
                                         &mut attached_images,
                                     );
                                     for warn in check_at_mention_warnings(&project_root, &steered) {
+                                        push_retained_warning(&mut retained_warnings, warn.clone());
                                         transcript.push(warn);
                                     }
                                     if !steered.is_empty() || !steered_images.is_empty() {
@@ -11411,6 +11516,7 @@ fn event_loop(
                                         large_pastes.clear();
                                         attached_images.clear();
                                         last_error = None;
+                                        retained_warnings.clear();
                                         transcript.push("new session".into());
                                     }
                                     "sessions" | "resume" | "continue" => {
@@ -13320,6 +13426,78 @@ fn event_loop(
                                             &mut transcript,
                                         );
                                     }
+                                    "warnings" => {
+                                        if args.trim().eq_ignore_ascii_case("clear") {
+                                            retained_warnings.clear();
+                                            last_error = None;
+                                            transcript.push("warnings cleared".into());
+                                        } else {
+                                            push_warnings_info(
+                                                &retained_warnings,
+                                                last_error.as_deref(),
+                                                &mut transcript,
+                                            );
+                                        }
+                                    }
+                                    "statusline" => {
+                                        if args.trim().is_empty() {
+                                            transcript.push(format!(
+                                                "statusline: {}",
+                                                format_statusline_summary(
+                                                    cfg.tui.statusline.as_deref()
+                                                )
+                                            ));
+                                            let names: Vec<&str> = view::STATUSLINE_ITEMS
+                                                .iter()
+                                                .map(|(k, _)| *k)
+                                                .collect();
+                                            transcript.push(format!(
+                                                "items: {} (usage: /statusline <items|default|off>)",
+                                                names.join(", ")
+                                            ));
+                                        } else {
+                                            match parse_statusline_args(args) {
+                                                Ok(parsed) => {
+                                                    let val = parsed
+                                                        .as_ref()
+                                                        .map(|items| serde_json::json!(items))
+                                                        .unwrap_or(serde_json::Value::Null);
+                                                    let label = format_statusline_summary(
+                                                        parsed.as_deref(),
+                                                    );
+                                                    match save_setting_with(
+                                                        &paths,
+                                                        &load_opts,
+                                                        "tui.statusline",
+                                                        val,
+                                                    ) {
+                                                        Ok((next, next_layers)) => {
+                                                            reload_into(
+                                                                &mut cfg,
+                                                                &mut layers,
+                                                                &mut runner,
+                                                                &paths,
+                                                                &db,
+                                                                &auth_snapshot,
+                                                                next,
+                                                                next_layers,
+                                                            );
+                                                            transcript.push(format!(
+                                                                "statusline -> {label}"
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            cfg.tui.statusline = parsed;
+                                                            transcript.push(format!(
+                                                                "statusline -> {label} (session only: {e})"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                Err(msg) => transcript.push(msg),
+                                            }
+                                        }
+                                    }
                                     "skills" | "skill" => {
                                         let cmds = ensure_commands(
                                             &mut commands,
@@ -13877,6 +14055,7 @@ fn event_loop(
                                 continue;
                             }
                             for warn in check_at_mention_warnings(&project_root, &prompt) {
+                                push_retained_warning(&mut retained_warnings, warn.clone());
                                 transcript.push(warn);
                             }
                             transcript
@@ -14516,6 +14695,8 @@ mod keymap_tests {
             "plugins",
             "keymap",
             "shortcuts",
+            "statusline",
+            "warnings",
             "cd",
             "pwd",
             "archive",
@@ -20091,5 +20272,37 @@ mod keymap_tests {
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)
         ));
         assert_eq!(q, "");
+    }
+
+    #[test]
+    fn statusline_and_warnings_helpers_validate_and_retain() {
+        assert_eq!(parse_statusline_args("default"), Ok(None));
+        assert_eq!(parse_statusline_args("off"), Ok(Some(Vec::new())));
+        assert_eq!(
+            parse_statusline_args("model, git_branch ctx mode model"),
+            Ok(Some(vec![
+                "model".to_string(),
+                "branch".to_string(),
+                "ctx".to_string(),
+                "mode".to_string(),
+            ]))
+        );
+        assert!(parse_statusline_args("unknown_seg").is_err());
+        assert_eq!(format_statusline_summary(Some(&[])), "off");
+
+        let mut warnings = Vec::new();
+        push_retained_warning(&mut warnings, "first warning".into());
+        push_retained_warning(&mut warnings, "first warning".into());
+        push_retained_warning(&mut warnings, "second warning".into());
+        assert_eq!(warnings.len(), 2);
+
+        let mut transcript = Transcript::new();
+        push_warnings_info(&warnings, Some("second warning"), &mut transcript);
+        assert!(transcript.find_lines("first warning").len() == 1);
+        assert!(transcript.find_lines("last_error:").is_empty());
+
+        let mut empty = Transcript::new();
+        push_warnings_info(&[], None, &mut empty);
+        assert_eq!(empty.find_lines("no warnings").len(), 1);
     }
 }

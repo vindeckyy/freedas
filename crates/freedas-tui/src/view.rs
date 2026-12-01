@@ -268,6 +268,54 @@ pub(crate) struct StatuslineData<'a> {
     pub context_pct: Option<u8>,
 }
 
+/// Canonical statusline segment names and their short descriptions.
+pub(crate) const STATUSLINE_ITEMS: &[(&str, &str)] = &[
+    ("session", "short active session ID"),
+    ("collab", "active collaboration mode (plan)"),
+    ("mode", "permission mode (auto/manual)"),
+    ("sandbox", "sandbox on/off indicator"),
+    ("relay", "remote relay on/off indicator"),
+    ("ctx", "remaining context percentage"),
+    ("model", "active model and reasoning variant"),
+    ("agent", "active primary agent"),
+    ("branch", "current git branch"),
+    ("project", "active project directory name"),
+    ("usage", "input/output token counts"),
+    ("cost", "session cost total"),
+];
+
+/// Map a configured statusline segment or alias to its canonical key without allocating.
+pub(crate) fn canonical_statusline_item(raw: &str) -> Option<&'static str> {
+    let k = raw.trim();
+    const ALIASES: &[(&[&str], &str)] = &[
+        (&["session", "session-id"], "session"),
+        (
+            &["collab", "collab-mode", "collaboration-mode", "plan"],
+            "collab",
+        ),
+        (
+            &["mode", "permission", "permissions", "permission-mode"],
+            "mode",
+        ),
+        (&["sandbox"], "sandbox"),
+        (&["relay"], "relay"),
+        (
+            &["ctx", "context", "context-used", "context-remaining"],
+            "ctx",
+        ),
+        (&["model", "model-with-reasoning"], "model"),
+        (&["agent"], "agent"),
+        (&["branch", "git-branch"], "branch"),
+        (&["project", "cwd", "current-dir"], "project"),
+        (&["usage", "tokens", "used-tokens"], "usage"),
+        (&["cost"], "cost"),
+    ];
+    ALIASES
+        .iter()
+        .find(|(names, _)| names.iter().any(|c| status_key_eq(k, c)))
+        .map(|(_, canonical)| *canonical)
+}
+
 /// Format right-aligned footer status according to `cfg.tui.statusline`.
 /// When `statusline` is `None`, keeps the built-in default layout intact.
 /// When `Some([])`, hides the statusline.
@@ -293,42 +341,28 @@ pub(crate) fn status_right_with_config(
     }
     let mut parts = Vec::with_capacity(items.len());
     for raw in items {
-        let k = raw.trim();
-        let any_key = |keys: &[&str]| keys.iter().any(|c| status_key_eq(k, c));
-        let seg = if any_key(&["session", "session-id"]) {
-            Some(
+        let seg = match canonical_statusline_item(raw) {
+            Some("session") => Some(
                 data.session
                     .map(short_id)
                     .unwrap_or_else(|| "new".to_string()),
-            )
-        } else if any_key(&["collab", "collab-mode", "collaboration-mode", "plan"]) {
-            data.collab_plan.then(|| "plan".to_string())
-        } else if any_key(&["mode", "permission", "permissions", "permission-mode"]) {
-            Some(permission_mode_label(data.auto, data.manual).to_string())
-        } else if any_key(&["sandbox"]) {
-            Some(format!("sandbox {}", on_off(data.sandbox)))
-        } else if any_key(&["relay"]) {
-            Some(format!("relay {}", on_off(data.relay)))
-        } else if any_key(&["ctx", "context", "context-used", "context-remaining"]) {
-            data.context_pct.map(|pct| format!("ctx {pct}%"))
-        } else if any_key(&["model", "model-with-reasoning"]) {
-            Some(data.model.to_string())
-        } else if any_key(&["agent"]) {
-            Some(data.agent.to_string())
-        } else if any_key(&["branch", "git-branch"]) {
-            Some(data.branch.to_string())
-        } else if any_key(&["project", "cwd", "current-dir"]) {
-            Some(data.project.to_string())
-        } else if any_key(&["usage", "tokens", "used-tokens"]) {
-            Some(format!(
+            ),
+            Some("collab") => data.collab_plan.then(|| "plan".to_string()),
+            Some("mode") => Some(permission_mode_label(data.auto, data.manual).to_string()),
+            Some("sandbox") => Some(format!("sandbox {}", on_off(data.sandbox))),
+            Some("relay") => Some(format!("relay {}", on_off(data.relay))),
+            Some("ctx") => data.context_pct.map(|pct| format!("ctx {pct}%")),
+            Some("model") => Some(data.model.to_string()),
+            Some("agent") => Some(data.agent.to_string()),
+            Some("branch") => Some(data.branch.to_string()),
+            Some("project") => Some(data.project.to_string()),
+            Some("usage") => Some(format!(
                 "{} in / {} out",
                 short_tokens(data.usage.0),
                 short_tokens(data.usage.1)
-            ))
-        } else if any_key(&["cost"]) {
-            Some(format!("${:.2}", data.usage.2))
-        } else {
-            None
+            )),
+            Some("cost") => Some(format!("${:.2}", data.usage.2)),
+            _ => None,
         };
         if let Some(s) = seg
             && !s.is_empty()
