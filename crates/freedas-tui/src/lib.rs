@@ -2992,6 +2992,17 @@ fn open_picker(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Tab / Shift+Tab in a picker: only the Models picker uses it, to cycle the
+/// highlighted model's reasoning level (wrapping at both ends).
+fn models_picker_tab(picker: &mut popup::Picker, key: KeyEvent) {
+    if picker.kind == popup::Kind::Models {
+        picker.cycle_variant(
+            key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_picker_with_extras(
     kind: popup::Kind,
     paths: &Paths,
@@ -3044,6 +3055,11 @@ fn open_picker_with_extras(
                 })
                 .collect();
             picker.active = active_model.or(cfg.model.as_deref()).map(str::to_string);
+            if let Some(active) = picker.active.as_deref()
+                && let Some(pos) = picker.rows.iter().position(|r| r.value == active)
+            {
+                picker.selected = pos;
+            }
             picker
         }
         popup::Kind::Permissions => {
@@ -6865,6 +6881,11 @@ fn event_loop(
                 &auth_snapshot,
                 &history,
             );
+            // A background refresh rebuilds the rows: keep what the user typed,
+            // the highlighted model and its Tab-chosen reasoning level.
+            if let Some(old) = picker.as_ref().filter(|p| p.kind == popup::Kind::Models) {
+                next.restore_browsing(old);
+            }
             next.follow(variant.as_deref());
             picker = Some(next);
             if $refresh
@@ -10023,9 +10044,7 @@ fn event_loop(
                             KeyCode::Tab | KeyCode::BackTab => {
                                 // Only the Models picker uses Tab: it cycles
                                 // the selected model's reasoning level.
-                                if active.kind == popup::Kind::Models {
-                                    active.cycle_variant(key.code == KeyCode::BackTab);
-                                }
+                                models_picker_tab(active, key);
                             }
                             KeyCode::Enter => {
                                 if matches!(
@@ -16448,6 +16467,95 @@ mod keymap_tests {
         );
         assert!(variant.is_none());
         assert!(cfg.variant.is_none());
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn models_picker_tab_cycles_reasoning_wraps_and_enter_value_persists() {
+        let paths = temp_paths("models-tab");
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let load_opts = freedas_core::config::LoadOptions {
+            disable_project: true,
+            ..Default::default()
+        };
+        let (mut cfg, _) = freedas_core::config::load_detailed(&paths, &load_opts).unwrap();
+        cfg.providers.insert(
+            "mockprov".into(),
+            freedas_core::config::CustomProviderConfig {
+                base_url: "http://127.0.0.1:18080/v1".into(),
+                wire_api: "chat".into(),
+                env_key: None,
+                headers: Default::default(),
+                models: Vec::new(),
+                model_context_window: None,
+            },
+        );
+        let auth = freedas_provider::AuthSnapshot::load(&paths.data_dir);
+        let key = |code: KeyCode, mods: KeyModifiers| KeyEvent::new(code, mods);
+
+        // Discovered custom reasoning model (`think` in the id) lists levels.
+        let with_levels = "mockprov/qwen3-think".to_string();
+        let mut picker = open_picker_with_extras(
+            popup::Kind::Models,
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &[],
+            "build",
+            Some(&with_levels),
+            &auth,
+            std::slice::from_ref(&with_levels),
+        );
+        // Opening with an active model preselects that row.
+        assert_eq!(
+            picker.chosen().map(|r| r.value.as_str()),
+            Some("mockprov/qwen3-think")
+        );
+        // Walk to the first model that lists reasoning variants.
+        let target = picker
+            .rows
+            .iter()
+            .position(|r| picker.variants.get(&r.value).is_some_and(|v| v.len() > 1))
+            .expect("a builtin model with reasoning variants");
+        picker.selected = target;
+        picker.follow(None);
+        let list = picker.variants[&picker.chosen().unwrap().value].clone();
+        // Opening with no applied level lands on the last level (e.g. `max`).
+        assert_eq!(picker.variant_label(), list.last().map(String::as_str));
+
+        // Tab from the last level must move (wrap to the first), never no-op.
+        models_picker_tab(&mut picker, key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(picker.variant_label(), Some(list[0].as_str()));
+        models_picker_tab(&mut picker, key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(picker.variant_label(), Some(list[1].as_str()));
+        // Shift+Tab arrives as BackTab (or Tab+SHIFT): walks back and wraps.
+        models_picker_tab(&mut picker, key(KeyCode::BackTab, KeyModifiers::SHIFT));
+        models_picker_tab(&mut picker, key(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(picker.variant_label(), list.last().map(String::as_str));
+        // Other pickers ignore Tab.
+        let mut perms = open_picker_with_extras(
+            popup::Kind::Permissions,
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &[],
+            "build",
+            None,
+            &auth,
+            &[],
+        );
+        models_picker_tab(&mut perms, key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(perms.variant_label(), None);
+
+        // Enter applies the Tab-chosen level: it is persisted through the same
+        // setting the event loop saves.
+        models_picker_tab(&mut picker, key(KeyCode::Tab, KeyModifiers::NONE));
+        let picked = picker.variant_label().unwrap().to_string();
+        assert_eq!(picked, list[0]);
+        save_setting_with(&paths, &load_opts, "variant", serde_json::json!(picked)).unwrap();
+        let (reloaded, _) = freedas_core::config::load_detailed(&paths, &load_opts).unwrap();
+        assert_eq!(reloaded.variant.as_deref(), Some(list[0].as_str()));
 
         std::fs::remove_dir_all(&paths.project_root).ok();
     }

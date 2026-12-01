@@ -521,7 +521,8 @@ impl Picker {
     /// the model's last variant (typically `max`).
     pub(crate) fn follow(&mut self, preferred: Option<&str>) {
         let value = self.chosen().map(|row| row.value.clone());
-        if value == self.last_value {
+        if value == self.last_value && (self.variant.is_some() || self.chosen_variants().is_empty())
+        {
             return;
         }
         self.last_value = value.clone();
@@ -541,18 +542,53 @@ impl Picker {
         };
     }
 
-    /// Tab/Shift+Tab over the chosen model's variants; clamps at both ends.
+    /// Carry the browsing state (filter, chosen row, cycled variant) over from
+    /// `old` after the rows were rebuilt, so a background refresh never wipes
+    /// what the user typed or Tab-selected.
+    pub(crate) fn restore_browsing(&mut self, old: &Picker) {
+        let old_value = old.chosen().map(|row| row.value.clone());
+        let old_label = old.variant_label().map(str::to_string);
+        self.filter = old.filter.clone();
+        let picks = self.picks();
+        let at = old_value
+            .as_ref()
+            .and_then(|v| picks.iter().position(|&i| &self.rows[i].value == v));
+        self.selected = at.unwrap_or(0);
+        self.last_value = self.chosen().map(|row| row.value.clone());
+        if at.is_some() {
+            self.variant = old_label
+                .and_then(|l| self.chosen_variants().iter().position(|v| *v == l))
+                .or_else(|| {
+                    (!self.chosen_variants().is_empty()).then(|| self.chosen_variants().len() - 1)
+                });
+        } else {
+            self.last_value = None;
+        }
+    }
+
+    /// Tab/Shift+Tab over the chosen model's variants; wraps at both ends.
     pub(crate) fn cycle_variant(&mut self, back: bool) {
         let len = self.chosen_variants().len();
         if len == 0 {
             self.variant = None;
             return;
         }
-        let index = self.variant.unwrap_or(len - 1);
-        self.variant = Some(if back {
-            index.saturating_sub(1)
-        } else {
-            (index + 1).min(len - 1)
+        self.variant = Some(match self.variant {
+            None => {
+                if back {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+            Some(i) => {
+                let index = i.min(len - 1);
+                if back {
+                    (index + len - 1) % len
+                } else {
+                    (index + 1) % len
+                }
+            }
         });
     }
 
@@ -596,9 +632,9 @@ impl Picker {
                 true
             }
             _ => {
-                let prev_len = self.filter.text.len();
+                let prev_text = self.filter.text.clone();
                 if self.filter.handle_key(key) {
-                    if self.filter.text.len() != prev_len {
+                    if self.filter.text != prev_text {
                         self.selected = 0;
                         self.follow(default_variant);
                     }
@@ -1128,20 +1164,42 @@ mod tests {
     }
 
     #[test]
-    fn variant_cycling_clamps_and_resets_on_row_change() {
+    fn variant_cycling_wraps_and_resets_on_row_change() {
         let mut picker = models_picker();
         picker.follow(Some("max"));
         assert_eq!(picker.variant_label(), Some("max"));
-        // Forward clamps at the last variant; backward walks down.
+        // Tab wraps from the last variant to the first, then walks up.
         picker.cycle_variant(false);
+        assert_eq!(picker.variant_label(), Some("low"));
+        picker.cycle_variant(false);
+        assert_eq!(picker.variant_label(), Some("medium"));
+        // Shift+Tab walks down and wraps from the first to the last.
+        picker.cycle_variant(true);
+        assert_eq!(picker.variant_label(), Some("low"));
+        picker.cycle_variant(true);
         assert_eq!(picker.variant_label(), Some("max"));
         picker.cycle_variant(true);
         assert_eq!(picker.variant_label(), Some("high"));
-        picker.cycle_variant(true);
-        picker.cycle_variant(true);
+        // A full lap of Tab returns to the start.
+        for _ in 0..4 {
+            picker.cycle_variant(false);
+        }
+        assert_eq!(picker.variant_label(), Some("high"));
+        // A stale out-of-range index recovers instead of panicking.
+        picker.variant = Some(99);
+        picker.cycle_variant(false);
         assert_eq!(picker.variant_label(), Some("low"));
         picker.cycle_variant(true);
+        assert_eq!(picker.variant_label(), Some("max"));
+
+        // When variant is None, cycling starts cleanly: forward picks 0, backward picks len - 1.
+        picker.variant = None;
+        picker.cycle_variant(false);
         assert_eq!(picker.variant_label(), Some("low"));
+        picker.variant = None;
+        picker.cycle_variant(true);
+        assert_eq!(picker.variant_label(), Some("max"));
+
         // Moving to another model resets: the preferred variant wins when the
         // new model lists it; a model with no variants selects none.
         picker.selected = 2;
@@ -1157,6 +1215,32 @@ mod tests {
         picker.selected = 0;
         picker.follow(Some("turbo"));
         assert_eq!(picker.variant_label(), Some("max"));
+    }
+
+    #[test]
+    fn restore_browsing_keeps_filter_row_and_cycled_variant() {
+        let mut old = models_picker();
+        old.follow(Some("max"));
+        old.cycle_variant(false);
+        assert_eq!(old.variant_label(), Some("low"));
+        // Refresh adds a row in front; the chosen model and level survive.
+        let mut next = models_picker();
+        next.rows.insert(
+            0,
+            detailed_row("0/new", "0/new", "N · mid · 1K · $0/$0 per 1M", "0/new"),
+        );
+        next.restore_browsing(&old);
+        next.follow(Some("max"));
+        assert_eq!(next.chosen().map(|r| r.value.as_str()), Some("a/x"));
+        assert_eq!(next.variant_label(), Some("low"));
+        // A typed filter survives too.
+        let mut old = models_picker();
+        old.filter.insert_str("b/y");
+        old.follow(None);
+        let mut next = models_picker();
+        next.restore_browsing(&old);
+        assert_eq!(next.filter.text, "b/y");
+        assert_eq!(next.chosen().map(|r| r.value.as_str()), Some("b/y"));
     }
 
     fn render(picker: &Picker) -> String {
