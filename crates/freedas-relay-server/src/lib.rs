@@ -675,6 +675,10 @@ async fn events(
                 .and_then(|value| value.parse().ok())
         })
         .unwrap_or(0);
+    // Subscribe BEFORE snapshotting `history` so live frames arriving while
+    // `replay` is built are never lost in the subscribe-after-read window; any
+    // overlap is deduplicated against `last`.
+    let rx = state.events.subscribe();
     let session_filter = params
         .get("session_id")
         .or_else(|| params.get("sessionID"))
@@ -729,17 +733,11 @@ async fn events(
         })
         .collect();
     let stream = futures::stream::unfold(
-        (
-            state.events.subscribe(),
-            queue,
-            last,
-            session_filter,
-            state.clone(),
-        ),
-        |(mut rx, mut queue, mut last, filter, state)| async move {
+        (rx, queue, last, since_seq, session_filter, state.clone()),
+        |(mut rx, mut queue, mut last, since_seq, filter, state)| async move {
             loop {
                 if let Some(item) = queue.pop_front() {
-                    return Some((item, (rx, queue, last, filter, state)));
+                    return Some((item, (rx, queue, last, since_seq, filter, state)));
                 }
                 match rx.recv().await {
                     Ok(RelayFrame::Event {
@@ -752,9 +750,10 @@ async fn events(
                         if !state.exposes(&session_id) {
                             continue;
                         }
-                        last.entry(session_id.clone())
-                            .and_modify(|entry| *entry = (*entry).max(seq))
-                            .or_insert(seq);
+                        if seq <= last.get(&session_id).copied().unwrap_or(since_seq) {
+                            continue;
+                        }
+                        last.insert(session_id.clone(), seq);
                         if let Some(filter) = &filter
                             && &session_id != filter
                         {
@@ -769,7 +768,7 @@ async fn events(
                         let item = Ok(SseEvent::default()
                             .id(format!("{session_id}:{seq}"))
                             .data(data));
-                        return Some((item, (rx, queue, last, filter, state)));
+                        return Some((item, (rx, queue, last, since_seq, filter, state)));
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -785,7 +784,7 @@ async fn events(
                                 .map(|session_id| {
                                     (
                                         session_id.clone(),
-                                        last.get(session_id).copied().unwrap_or(0),
+                                        last.get(session_id).copied().unwrap_or(since_seq),
                                     )
                                 })
                                 .collect()
@@ -1742,5 +1741,92 @@ mod tests {
                 message: "forbidden".to_owned()
             })
         );
+    }
+
+    #[tokio::test]
+    async fn events_deduplicates_replayed_frames_and_streams_new_ones() {
+        let (events_tx, _) = broadcast::channel(16);
+        let state = RelayState {
+            token: "secret".to_owned(),
+            machine_tokens: Arc::new(HashMap::new()),
+            machine_scopes: Arc::new(HashMap::new()),
+            tickets: Arc::new(Mutex::new(HashMap::new())),
+            seen: Arc::new(Mutex::new(HashMap::new())),
+            events: events_tx,
+            machines: Arc::new(Mutex::new(HashMap::new())),
+            next_conn: Arc::new(AtomicU64::new(0)),
+            history: Arc::new(Mutex::new(HashMap::new())),
+            seqs: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let (outbound, _outbound_rx) = mpsc::channel(4);
+        state
+            .register("machine-a", "machine", outbound)
+            .expect("register");
+        state.record_event("machine-a", "ses_1");
+        let seq1 = state
+            .push_history(&RelayFrame::Event {
+                session_id: "ses_1".into(),
+                seq: 0,
+                event: serde_json::json!({ "type": "relay.prompt", "text": "one" }),
+            })
+            .unwrap();
+        assert_eq!(seq1, 1);
+
+        let router = build(state.clone());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/events?session_id=ses_1")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Stale broadcast of seq1 must be deduplicated against replay, while seq2 arrives live.
+        let _ = state.events.send(RelayFrame::Event {
+            session_id: "ses_1".into(),
+            seq: 1,
+            event: serde_json::json!({ "type": "relay.prompt", "text": "one" }),
+        });
+        let seq2 = state
+            .push_history(&RelayFrame::Event {
+                session_id: "ses_1".into(),
+                seq: 0,
+                event: serde_json::json!({ "type": "relay.prompt", "text": "two" }),
+            })
+            .unwrap();
+        let _ = state.events.send(RelayFrame::Event {
+            session_id: "ses_1".into(),
+            seq: seq2,
+            event: serde_json::json!({ "type": "relay.prompt", "text": "two" }),
+        });
+
+        let mut stream = response.into_body().into_data_stream();
+        let mut texts = Vec::new();
+        let mut buf = String::new();
+        while texts.len() < 2 {
+            let chunk = timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim_end_matches('\r').to_owned();
+                buf.drain(..=nl);
+                if let Some(json_str) = line.strip_prefix("data: ")
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
+                {
+                    texts.push((
+                        val["seq"].as_u64().unwrap(),
+                        val["event"]["text"].as_str().unwrap().to_owned(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(texts, vec![(1, "one".to_owned()), (2, "two".to_owned())]);
     }
 }

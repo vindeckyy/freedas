@@ -23,6 +23,28 @@ fn home_dir(get: &impl Fn(&str) -> Option<OsString>) -> PathBuf {
         .expect("home directory unavailable: set HOME or FREEDAS_HOME")
 }
 
+/// Home base for user-level discovery (`~/.config`, `~/.claude`, `~/.agents`).
+/// `FREEDAS_HOME` relocates it (tests, containers); otherwise `HOME`.
+pub fn home_base() -> Option<PathBuf> {
+    first_env(&|name| std::env::var_os(name), &["FREEDAS_HOME", "HOME"])
+}
+
+fn resolve_global_config_dir(
+    get: &impl Fn(&str) -> Option<OsString>,
+    home: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    first_env(get, &["FREEDAS_CONFIG_DIR"])
+        .or_else(|| env_path(get, "XDG_CONFIG_HOME").map(|dir| dir.join("freedas")))
+        .or_else(|| home.map(|h| h.join(".config").join("freedas")))
+}
+
+/// Global freedas config directory (`FREEDAS_CONFIG_DIR`, else
+/// `$XDG_CONFIG_HOME/freedas`, else `<home>/.config/freedas`). Empty values
+/// count as unset.
+pub fn global_config_dir(home: Option<&std::path::Path>) -> Option<PathBuf> {
+    resolve_global_config_dir(&|name| std::env::var_os(name), home)
+}
+
 fn xdg(
     get: &impl Fn(&str) -> Option<OsString>,
     home: &std::path::Path,
@@ -55,8 +77,8 @@ impl Paths {
 
     fn resolve_with(project_root: PathBuf, get: impl Fn(&str) -> Option<OsString>) -> Self {
         let home = home_dir(&get);
-        let config_dir = first_env(&get, &["FREEDAS_CONFIG_DIR"])
-            .unwrap_or_else(|| xdg(&get, &home, "XDG_CONFIG_HOME", "freedas", ".config"));
+        let config_dir = resolve_global_config_dir(&get, Some(&home))
+            .expect("config directory resolved when home is present");
         let data_dir = first_env(&get, &["FREEDAS_DATA"])
             .unwrap_or_else(|| xdg(&get, &home, "XDG_DATA_HOME", "freedas", ".local/share"));
         let state_dir = first_env(&get, &["FREEDAS_STATE"])

@@ -11371,6 +11371,8 @@ for line in sys.stdin:
         let _env = ScopedEnv::set(&[
             ("FREEDAS_TEST_PROVIDER", None),
             ("FREEDAS_HOME", Some(&home_str)),
+            ("FREEDAS_CONFIG_DIR", None),
+            ("XDG_CONFIG_HOME", None),
             ("OPENAI_API_KEY", None),
             ("ANTHROPIC_API_KEY", None),
             ("GEMINI_API_KEY", None),

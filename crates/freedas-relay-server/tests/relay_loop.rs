@@ -202,13 +202,17 @@ async fn daemon_registers_and_accepts_dashboard_prompts() {
         .send()
         .await
         .unwrap();
+    let mut sse_buf = String::new();
     'outer: for _ in 0..80 {
         let chunk = match tokio::time::timeout(Duration::from_millis(500), sse.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
             Ok(Ok(None)) => break,
             _ => continue,
         };
-        for line in String::from_utf8_lossy(&chunk).lines() {
+        sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(nl) = sse_buf.find('\n') {
+            let line = sse_buf[..nl].trim_end_matches('\r').to_owned();
+            sse_buf.drain(..=nl);
             let Some(data) = line.strip_prefix("data: ") else {
                 continue;
             };

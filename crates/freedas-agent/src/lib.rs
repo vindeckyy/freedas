@@ -28,13 +28,7 @@ const PLAN_QUICK_PROMPT: &str = "You are the Quick Plan agent. You are read-only
 const EXPLORE_PROMPT: &str = "You are an exploration subagent. Search and read the codebase. Return a compact map of relevant files with line references and one-line reasons. Do not propose edits or mutate files.";
 const GENERAL_PROMPT: &str = "You are a research subagent. Handle one self-contained slice of work with the tools you are given. Return findings and concrete next actions. You cannot launch more subagents.";
 
-/// Home base for `~/.claude`, `~/.agents`, and `~/.config` discovery.
-/// `FREEDAS_HOME` relocates it (tests, containers); otherwise `$HOME`.
-fn home_base() -> Option<PathBuf> {
-    std::env::var_os("FREEDAS_HOME")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-}
+use freedas_core::paths::{global_config_dir, home_base};
 
 pub fn builtin_agents() -> Vec<AgentDef> {
     vec![
@@ -138,8 +132,8 @@ fn project_config_disabled() -> bool {
 /// only load when the caller has decided the repo's code is trusted.
 fn agent_dirs(project_root: &Path, trust_project: bool) -> Vec<(PathBuf, bool)> {
     let mut dirs = Vec::new();
-    if let Some(home) = home_base() {
-        dirs.push((home.join(".config").join("freedas").join("agents"), true));
+    if let Some(cfg) = global_config_dir(home_base().as_deref()) {
+        dirs.push((cfg.join("agents"), true));
     }
     let project_dir = project_root.join(".freedas").join("agents");
     if !trust_project || project_config_disabled() {
@@ -340,7 +334,11 @@ fn parse_agent_file(path: &Path, base_dir: &Path) -> Result<AgentDef, String> {
         // Empty means `mode:` was absent; callers default it to `primary`
         // but `merged_agents` only replaces on presence.
         mode: fm.get("mode").cloned().unwrap_or_default(),
-        model: fm.get("model").cloned(),
+        model: fm
+            .get("model")
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+            .map(|m| freedas_core::config::normalize_model_alias(m).into_owned()),
         system: body,
         permissions: parse_permission_rules(&text)?,
         builtin: false,
@@ -786,8 +784,47 @@ mod tests {
         assert!(load_custom(dir.path(), true).is_empty());
     }
 
+    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvVarGuard {
+        fn apply(pairs: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                saved.push((*k, std::env::var_os(k)));
+                // SAFETY: protected by `TEST_ENV_LOCK` across env-sensitive agent tests.
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, prev) in self.saved.drain(..).rev() {
+                // SAFETY: protected by `TEST_ENV_LOCK` across env-sensitive agent tests.
+                unsafe {
+                    match prev {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn project_agents_are_loaded_last() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::apply(&[("FREEDAS_CONFIG_DIR", None), ("XDG_CONFIG_HOME", None)]);
         let dirs = agent_dirs(Path::new("/proj"), true);
         assert_eq!(
             dirs.last().map(|(d, _)| d),
@@ -801,6 +838,82 @@ mod tests {
                 "global agents must load before project agents: {dirs:?}"
             );
         }
+    }
+
+    #[test]
+    fn global_agents_follow_config_dir_overrides_and_normalize_model_aliases() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let td = tempfile::tempdir().unwrap();
+        let cfg_str = td.path().join("custom-cfg").to_string_lossy().into_owned();
+        let xdg_str = td.path().join("custom-xdg").to_string_lossy().into_owned();
+        let home_str = td.path().join("custom-home").to_string_lossy().into_owned();
+        {
+            let _env = EnvVarGuard::apply(&[
+                ("FREEDAS_CONFIG_DIR", Some(&cfg_str)),
+                ("XDG_CONFIG_HOME", Some(&xdg_str)),
+                ("FREEDAS_HOME", Some(&home_str)),
+            ]);
+            let dirs = agent_dirs(Path::new("/proj"), true);
+            assert_eq!(dirs[0].0, PathBuf::from(&cfg_str).join("agents"));
+        }
+        {
+            let _env = EnvVarGuard::apply(&[
+                ("FREEDAS_CONFIG_DIR", None),
+                ("XDG_CONFIG_HOME", Some(&xdg_str)),
+                ("FREEDAS_HOME", Some(&home_str)),
+            ]);
+            let dirs = agent_dirs(Path::new("/proj"), true);
+            assert_eq!(
+                dirs[0].0,
+                PathBuf::from(&xdg_str).join("freedas").join("agents")
+            );
+        }
+        {
+            let _env = EnvVarGuard::apply(&[
+                ("FREEDAS_CONFIG_DIR", Some("")),
+                ("XDG_CONFIG_HOME", Some("")),
+                ("FREEDAS_HOME", Some(&home_str)),
+            ]);
+            let dirs = agent_dirs(Path::new("/proj"), true);
+            assert_eq!(
+                dirs[0].0,
+                PathBuf::from(&home_str)
+                    .join(".config")
+                    .join("freedas")
+                    .join("agents")
+            );
+        }
+
+        let _env = EnvVarGuard::apply(&[
+            ("FREEDAS_CONFIG_DIR", Some(&cfg_str)),
+            ("XDG_CONFIG_HOME", None),
+            ("FREEDAS_HOME", Some(&home_str)),
+        ]);
+        let proj_agents = td.path().join("proj/.freedas/agents");
+        std::fs::create_dir_all(&proj_agents).unwrap();
+        std::fs::write(
+            proj_agents.join("alias-auto.md"),
+            "---\ndescription: Auto alias\nmode: subagent\nmodel: auto\n---\nPrompt.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_agents.join("alias-cheap.md"),
+            "---\ndescription: Cheap alias\nmode: subagent\nmodel: auto-cheap\n---\nPrompt.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_agents.join("alias-blank.md"),
+            "---\ndescription: Blank model\nmode: subagent\nmodel:   \n---\nPrompt.\n",
+        )
+        .unwrap();
+        let custom = load_custom(&td.path().join("proj"), true);
+        let by_id = |id: &str| custom.iter().find(|a| a.id == id).unwrap().clone();
+        assert_eq!(by_id("alias-auto").model.as_deref(), Some("freedas/auto"));
+        assert_eq!(
+            by_id("alias-cheap").model.as_deref(),
+            Some("freedas/auto-cheap")
+        );
+        assert_eq!(by_id("alias-blank").model, None);
     }
 
     #[test]

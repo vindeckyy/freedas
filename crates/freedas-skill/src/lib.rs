@@ -149,27 +149,7 @@ fn parse_skill_file(path: &Path, fallback_id: String) -> Option<Skill> {
     })
 }
 
-/// Home base for `~/.claude`, `~/.agents`, and `~/.config` discovery.
-/// `FREEDAS_HOME` relocates it (tests, containers); otherwise `$HOME`.
-/// Global config directory, resolved exactly as `freedas_core::Paths` does:
-/// `FREEDAS_CONFIG_DIR`, else `$XDG_CONFIG_HOME/freedas`, else
-/// `<home>/.config/freedas`. Empty values count as unset.
-fn global_config_dir(home: Option<&Path>) -> Option<PathBuf> {
-    let env = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    if let Some(dir) = env("FREEDAS_CONFIG_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    if let Some(xdg) = env("XDG_CONFIG_HOME") {
-        return Some(PathBuf::from(xdg).join("freedas"));
-    }
-    home.map(|h| h.join(".config").join("freedas"))
-}
-
-fn home_base() -> Option<PathBuf> {
-    std::env::var_os("FREEDAS_HOME")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-}
+use freedas_core::paths::{global_config_dir, home_base};
 
 pub fn discover(project_root: &Path) -> Vec<Skill> {
     discover_with(project_root, &[], false)

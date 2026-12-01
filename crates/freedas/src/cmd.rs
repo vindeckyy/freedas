@@ -1253,7 +1253,8 @@ fn handle_agent_cmd(
             }
             let mut fm = format!("---\ndescription: {description}\nmode: {mode}\n");
             if !model.trim().is_empty() {
-                fm.push_str(&format!("model: {}\n", model.trim()));
+                let normalized = config::normalize_model_alias(&model);
+                fm.push_str(&format!("model: {normalized}\n"));
             }
             let mut rules = Vec::new();
             for spec in &permission {
