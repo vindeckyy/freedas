@@ -32,7 +32,7 @@ pub fn load(data_dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
 /// Make the credential file private again. A file that another user can read
 /// is a leak; the write path already hardens it, so the read path must too.
 #[cfg(unix)]
-fn repair_mode(path: &Path) {
+pub(crate) fn repair_mode(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
@@ -46,7 +46,7 @@ fn repair_mode(path: &Path) {
 }
 
 #[cfg(not(unix))]
-fn repair_mode(_path: &Path) {}
+pub(crate) fn repair_mode(_path: &Path) {}
 
 /// Same atomic 0600 write for a caller-chosen file (oauth.json and friends).
 pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
@@ -307,10 +307,10 @@ pub fn api_key_for(data_dir: &Path, provider: &str) -> Option<String> {
 /// for providers that persist a refresh token + token URL as plain keys.
 /// Returns `None` when the provider has no refresh path, so the caller asks
 /// for a re-login.
-async fn read_json_capped(
+pub(crate) async fn read_bytes_capped(
     mut resp: reqwest::Response,
     what: &str,
-) -> Result<serde_json::Value, String> {
+) -> Result<Vec<u8>, String> {
     if resp
         .content_length()
         .is_some_and(|len| len > MAX_CRED_RESPONSE_BYTES as u64)
@@ -324,7 +324,23 @@ async fn read_json_capped(
         }
         out.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&out).map_err(|e| format!("{what}: {e}"))
+    Ok(out)
+}
+
+pub(crate) async fn read_text_capped(
+    resp: reqwest::Response,
+    what: &str,
+) -> Result<String, String> {
+    let bytes = read_bytes_capped(resp, what).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) async fn read_json_capped(
+    resp: reqwest::Response,
+    what: &str,
+) -> Result<serde_json::Value, String> {
+    let bytes = read_bytes_capped(resp, what).await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{what}: {e}"))
 }
 
 pub async fn refresh_stored(data_dir: &Path, provider: &str) -> Option<String> {
@@ -446,7 +462,7 @@ pub fn parse_token_response(status: u16, body: &serde_json::Value) -> DevicePoll
     }
 }
 
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     if !crate::strict_endpoint_url_ok(url) {
         return;
     }

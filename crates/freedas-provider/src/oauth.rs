@@ -202,18 +202,7 @@ fn check_endpoint_url(val: String) -> Result<String, String> {
     if !val.contains("://") {
         return Ok(val);
     }
-    if val.starts_with("https://") {
-        return Ok(val);
-    }
-    if let Ok(u) = reqwest::Url::parse(&val)
-        && u.scheme() == "http"
-        && let Some(host) = u.host_str()
-        && (host == "localhost"
-            || host == "127.0.0.1"
-            || host.starts_with("127.")
-            || host == "::1"
-            || host == "[::1]")
-    {
+    if crate::strict_endpoint_url_ok(&val) {
         return Ok(val);
     }
     Err(format!("refusing non-https endpoint URL: {val}"))
@@ -750,19 +739,7 @@ fn random_state() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-fn open_browser(url: &str) {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    std::process::Command::new(opener)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok();
-}
+use crate::credentials::open_browser;
 
 /// Merge hook-computed headers under the rule's declared headers.
 fn hook_headers(hook: Option<HeadersHook>, data_dir: &std::path::Path) -> Vec<(String, String)> {
@@ -781,7 +758,7 @@ fn kimi_headers(data_dir: &std::path::Path) -> Vec<(String, String)> {
     // Stable per-device id persisted under the data dir (0600: fingerprint header).
     let device_id = {
         let path = data_dir.join("kimi-device-id");
-        match std::fs::read_to_string(&path) {
+        match freedas_core::read_capped_utf8(&path, 4096, true) {
             Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
             _ => {
                 let id = uuid::Uuid::new_v4().simple().to_string();
@@ -816,7 +793,7 @@ fn is_valid_xai_token_endpoint(endpoint: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(endpoint) else {
         return false;
     };
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return false;
     }
     let host = url.host_str().unwrap_or_default().trim_end_matches('.');
@@ -837,7 +814,7 @@ async fn xai_token_endpoint() -> Result<String, String> {
             resp.status()
         ));
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let body = crate::credentials::read_json_capped(resp, "xAI OIDC discovery").await?;
     let endpoint = body["token_endpoint"]
         .as_str()
         .unwrap_or_default()
@@ -937,7 +914,9 @@ async fn post_token_request(
             .await
             .map_err(|e| format!("{provider} request to {url} failed: {e}"))?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = crate::credentials::read_text_capped(resp, error_kind)
+            .await
+            .unwrap_or_default();
         let body = serde_json::from_str::<serde_json::Value>(&text)
             .unwrap_or(serde_json::Value::String(text.clone()));
         if !(200..300).contains(&status) && error_kind != "device-auth" {
@@ -979,7 +958,7 @@ async fn apply_userinfo(
     }
     if let Ok(resp) = req.send().await
         && resp.status().is_success()
-        && let Ok(body) = resp.json::<serde_json::Value>().await
+        && let Ok(body) = crate::credentials::read_json_capped(resp, "OAuth userinfo").await
     {
         if let Some(p) = ui.email
             && credentials.email.is_none()
@@ -1178,7 +1157,12 @@ async fn start_callback_server(
                     "{provider}: redirect URI override must use http:// or https://, got: {uri}"
                 ));
             }
-            let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(format!(
+                    "{provider}: redirect URI override must not include credentials"
+                ));
+            }
+            let loopback = crate::is_loopback_url(&uri);
             if loopback && parsed.scheme() != "http" {
                 return Err(format!(
                     "{provider}: loopback redirect URI overrides must use http://, got: {uri}"
@@ -1631,6 +1615,14 @@ async fn device_code_login<'a>(
             provider.id
         ));
     };
+    if !crate::strict_endpoint_url_ok(&verification_uri) {
+        return Err(format!(
+            "{} device authorization returned unsafe verification URL",
+            provider.id
+        ));
+    }
+    let verification_uri_complete =
+        str_at(r.verification_uri_complete).filter(|u| crate::strict_endpoint_url_ok(u));
     let mut interval = num_at(r.interval)
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(1.0, 60.0))
@@ -1651,14 +1643,14 @@ async fn device_code_login<'a>(
         "{base_instructions}\n\nCode: {user_code}\nOnly approve this code ({user_code}) on the verification page; it expires in ~{expires_mins} min. Do not approve a different code."
     );
     host.auth(
-        str_at(r.verification_uri_complete)
+        verification_uri_complete
             .as_deref()
             .unwrap_or(&verification_uri),
         None,
         Some(&instructions),
     );
     if host.open_browser
-        && let Some(uri) = str_at(r.verification_uri_complete)
+        && let Some(uri) = verification_uri_complete
     {
         open_browser(&uri);
     }
@@ -1812,7 +1804,11 @@ async fn validate_chat_completions(
         return Ok(());
     }
     let status = resp.status().as_u16();
-    let details = resp.text().await.unwrap_or_default().trim().to_string();
+    let details = crate::credentials::read_text_capped(resp, "API key validation")
+        .await
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let code = serde_json::from_str::<serde_json::Value>(&details)
         .ok()
         .and_then(|v| {
@@ -1867,7 +1863,11 @@ async fn validate_anthropic_messages(
         return Ok(());
     }
     let status = resp.status().as_u16();
-    let details = resp.text().await.unwrap_or_default().trim().to_string();
+    let details = crate::credentials::read_text_capped(resp, "API key validation")
+        .await
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     Err(if details.is_empty() {
         format!("{label} API key validation failed ({status})")
     } else {
@@ -1896,7 +1896,11 @@ async fn validate_models_endpoint(
         return Ok(());
     }
     let status = resp.status().as_u16();
-    let details = resp.text().await.unwrap_or_default().trim().to_string();
+    let details = crate::credentials::read_text_capped(resp, "API key validation")
+        .await
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     Err(if details.is_empty() {
         format!("{label} API key validation failed ({status})")
     } else {
@@ -2237,7 +2241,9 @@ async fn zai_mint_key(mut credentials: OAuthCredentials) -> Result<OAuthCredenti
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let body = crate::credentials::read_json_capped(resp, "Z.ai token mint")
+        .await
+        .map_err(|e| e.to_string())?;
     let data = zai_unwrap(body, "business login")?;
     let biz_token = scalar_string(data.get("access_token"))
         .or_else(|| scalar_string(data.get("accessToken")))
@@ -2622,6 +2628,7 @@ fn normalize_domain(input: &str) -> Option<String> {
     };
     reqwest::Url::parse(&with_scheme)
         .ok()
+        .filter(|u| u.scheme() == "https" && u.username().is_empty() && u.password().is_none())
         .and_then(|u| u.host_str().map(str::to_string))
         .filter(|h| !h.is_empty())
 }
@@ -2674,7 +2681,9 @@ async fn login_github_copilot(host: &mut LoginHost<'_>) -> Result<OAuthCredentia
             "github device authorization failed: {status} {text}"
         ));
     }
-    let dev: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let dev = crate::credentials::read_json_capped(resp, "github device authorization")
+        .await
+        .map_err(|e| e.to_string())?;
     let (Some(device_code), Some(user_code), Some(verification_uri)) = (
         dev["device_code"].as_str(),
         dev["user_code"].as_str(),
@@ -2682,8 +2691,19 @@ async fn login_github_copilot(host: &mut LoginHost<'_>) -> Result<OAuthCredentia
     ) else {
         return Err("github device authorization response missing required fields".into());
     };
-    let mut interval = dev["interval"].as_f64().unwrap_or(5.0).max(1.0);
-    let expires_in = dev["expires_in"].as_f64().unwrap_or(900.0);
+    if !crate::strict_endpoint_url_ok(verification_uri) {
+        return Err("github device authorization returned unsafe verification URL".into());
+    }
+    let mut interval = dev["interval"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(5.0)
+        .clamp(1.0, 60.0);
+    let expires_in = dev["expires_in"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(900.0)
+        .clamp(1.0, 3600.0);
     let expires_mins = (expires_in / 60.0).ceil().max(1.0) as u64;
     host.auth(
         verification_uri,
@@ -2883,7 +2903,7 @@ fn login_devin_cli() -> Result<String, String> {
     }
     candidates.dedup();
     for file in &candidates {
-        let Ok(text) = std::fs::read_to_string(file) else {
+        let Ok(text) = freedas_core::read_capped_utf8(file, 256 * 1024, true) else {
             continue;
         };
         // Minimal TOML surface: `windsurf_api_key = "…"` and `api_server_url`.
@@ -2911,6 +2931,9 @@ fn login_devin_cli() -> Result<String, String> {
         if !server.is_empty() {
             let host_ok = reqwest::Url::parse(&server)
                 .ok()
+                .filter(|u| {
+                    u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
+                })
                 .and_then(|u| u.host_str().map(str::to_string))
                 .is_some_and(|h| {
                     h == "server.codeium.com" || h == "server.enterprise.windsurf.com"
@@ -3252,6 +3275,9 @@ async fn login_alibaba_coding_plan(host: &mut LoginHost<'_>) -> Result<OAuthCred
             if custom.is_empty() {
                 return Err("custom URL is required for option 3".into());
             }
+            if !crate::strict_endpoint_url_ok(&custom) {
+                return Err(format!("refusing non-https custom endpoint URL: {custom}"));
+            }
             (
                 custom,
                 INTL_AUTH.to_string(),
@@ -3331,6 +3357,9 @@ async fn login_alibaba_token_plan(host: &mut LoginHost<'_>) -> Result<String, St
             let custom = custom.trim().trim_end_matches('/').to_string();
             if custom.is_empty() {
                 return Err("custom URL is required for option 3".into());
+            }
+            if !crate::strict_endpoint_url_ok(&custom) {
+                return Err(format!("refusing non-https custom endpoint URL: {custom}"));
             }
             (
                 custom,
@@ -3497,14 +3526,32 @@ async fn login_kilo(host: &mut LoginHost<'_>) -> Result<OAuthCredentials, String
         }
         return Err(format!("failed to initiate device authorization: {status}"));
     }
-    let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let (Some(code), Some(url), Some(expires)) = (
+    let data = crate::credentials::read_json_capped(resp, "Kilo device authorization")
+        .await
+        .map_err(|e| e.to_string())?;
+    let (Some(code), Some(url), Some(expires_raw)) = (
         data["code"].as_str(),
         data["verificationUrl"].as_str(),
         data["expiresIn"].as_f64(),
     ) else {
         return Err("Kilo device authorization response missing required fields".into());
     };
+    if code.is_empty() || code == "." || code == ".." || code.contains(['/', '\\', '?', '#']) {
+        return Err("Kilo device authorization returned invalid device code".into());
+    }
+    if !crate::strict_endpoint_url_ok(url) {
+        return Err("Kilo device authorization returned unsafe verification URL".into());
+    }
+    let expires = if expires_raw.is_finite() && expires_raw > 0.0 {
+        expires_raw.clamp(1.0, 3600.0)
+    } else {
+        600.0
+    };
+    let mut poll_url = reqwest::Url::parse(BASE).map_err(|e| e.to_string())?;
+    poll_url
+        .path_segments_mut()
+        .map_err(|_| "invalid Kilo base URL".to_string())?
+        .extend(["codes", code]);
     let expires_mins = (expires / 60.0).ceil().max(1.0) as u64;
     host.auth(url, None, Some(&format!("Enter code: {code}\n\nCode: {code}\nOnly approve this code ({code}) on the verification page; it expires in ~{expires_mins} min. Do not approve a different code.")));
     if host.open_browser {
@@ -3516,7 +3563,7 @@ async fn login_kilo(host: &mut LoginHost<'_>) -> Result<OAuthCredentials, String
             return Err("authentication timed out. Please try again.".into());
         }
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        let poll = client.get(format!("{BASE}/codes/{code}")).send().await;
+        let poll = client.get(poll_url.clone()).send().await;
         let Ok(poll) = poll else { continue };
         let status = poll.status().as_u16();
         match status {
@@ -3528,7 +3575,9 @@ async fn login_kilo(host: &mut LoginHost<'_>) -> Result<OAuthCredentials, String
             }
             _ => {}
         }
-        let body: serde_json::Value = poll.json().await.unwrap_or_default();
+        let body = crate::credentials::read_json_capped(poll, "Kilo poll")
+            .await
+            .unwrap_or_default();
         match body["status"].as_str() {
             Some("approved") => {
                 if let Some(token) = body["token"].as_str().filter(|t| !t.is_empty()) {
@@ -3663,7 +3712,9 @@ async fn login_openai_codex_device<'a>(
         if !(200..300).contains(&status) {
             return Err(format!("device token polling failed: {status}"));
         }
-        let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let body = crate::credentials::read_json_capped(resp, "Codex device poll")
+            .await
+            .map_err(|e| e.to_string())?;
         let (Some(code), Some(verifier)) = (
             body["authorization_code"].as_str(),
             body["code_verifier"].as_str(),
@@ -3685,10 +3736,14 @@ async fn login_openai_codex_device<'a>(
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
+            let text = crate::credentials::read_text_capped(resp, "Codex token exchange")
+                .await
+                .unwrap_or_default();
             return Err(format!("token exchange failed: {status} {text}"));
         }
-        let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let body = crate::credentials::read_json_capped(resp, "Codex token exchange")
+            .await
+            .map_err(|e| e.to_string())?;
         let (Some(access), Some(refresh), Some(expires_in)) = (
             body["access_token"].as_str(),
             body["refresh_token"].as_str(),
@@ -3742,7 +3797,9 @@ async fn login_mistral_vibe(host: &mut LoginHost<'_>) -> Result<String, String> 
             resp.status()
         ));
     }
-    let started: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let started = crate::credentials::read_json_capped(resp, "Mistral sign-in")
+        .await
+        .map_err(|e| e.to_string())?;
     let process_id = started["process_id"]
         .as_str()
         .unwrap_or_default()
@@ -3758,6 +3815,11 @@ async fn login_mistral_vibe(host: &mut LoginHost<'_>) -> Result<String, String> 
         .to_string();
     if process_id.is_empty() || sign_in_url.is_empty() || poll_url.is_empty() {
         return Err("failed to start Mistral browser sign-in: malformed response".into());
+    }
+    if !crate::strict_endpoint_url_ok(&sign_in_url) {
+        return Err(format!(
+            "failed to start Mistral browser sign-in: unsafe URL {sign_in_url}"
+        ));
     }
     // Only console URLs at/below /api are valid poll targets.
     let poll_host = reqwest::Url::parse(&poll_url)
@@ -3838,7 +3900,9 @@ async fn login_mistral_vibe(host: &mut LoginHost<'_>) -> Result<String, String> 
             "failed to exchange Mistral sign-in for an API key: HTTP {status}"
         ));
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let body = crate::credentials::read_json_capped(resp, "Mistral key exchange")
+        .await
+        .map_err(|e| e.to_string())?;
     body["api_key"]
         .as_str()
         .filter(|k| !k.is_empty())
@@ -4037,7 +4101,9 @@ async fn snowflake_token(
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    let body = crate::credentials::read_json_capped(resp, "snowflake token")
+        .await
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         let detail = body["message"]
             .as_str()
@@ -4053,7 +4119,7 @@ async fn snowflake_token(
         return Err("snowflake token response missing access_token".into());
     }
     let expires = body["expires_in"].as_f64().unwrap_or(0.0);
-    if expires <= 0.0 {
+    if !expires.is_finite() || expires <= 0.0 {
         return Err("snowflake returned an invalid token lifetime".into());
     }
     Ok(OAuthCredentials {
@@ -4153,7 +4219,9 @@ async fn cursor_refresh(credentials: &OAuthCredentials) -> Result<OAuthCredentia
             resp.status()
         ));
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let body = crate::credentials::read_json_capped(resp, "Cursor token refresh")
+        .await
+        .map_err(|e| e.to_string())?;
     let mut out = credentials.clone();
     if let Some(a) = body["access_token"].as_str().filter(|s| !s.is_empty()) {
         out.access = a.to_string();
@@ -4382,6 +4450,8 @@ async fn refresh_request(
 // oauth.json store
 // ---------------------------------------------------------------------------
 
+const MAX_OAUTH_BYTES: usize = 4 * 1024 * 1024;
+
 fn oauth_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("oauth.json")
 }
@@ -4390,7 +4460,8 @@ pub fn load_oauth(
     data_dir: &std::path::Path,
 ) -> std::io::Result<BTreeMap<String, OAuthCredentials>> {
     let path = oauth_path(data_dir);
-    let text = match std::fs::read_to_string(&path) {
+    crate::credentials::repair_mode(&path);
+    let text = match freedas_core::read_capped_utf8(&path, MAX_OAUTH_BYTES, true) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(e),
         Ok(s) => s,
@@ -7607,6 +7678,47 @@ mod tests {
         assert!(is_valid_xai_token_endpoint("https://AUTH.X.AI./v1/token"));
         assert!(!is_valid_xai_token_endpoint("http://auth.x.ai/v1/token"));
         assert!(!is_valid_xai_token_endpoint("https://evil.com/token"));
+        assert!(!is_valid_xai_token_endpoint(
+            "https://user@auth.x.ai/v1/token"
+        ));
         assert_eq!(form_encode(&[("a b".into(), "1/2".into())]), "a+b=1%2F2");
+    }
+
+    #[test]
+    fn check_endpoint_url_rejects_spoofed_loopback_and_userinfo() {
+        assert!(check_endpoint_url("https://auth.example.com/token".into()).is_ok());
+        assert!(check_endpoint_url("http://127.0.0.1:8080/oauth".into()).is_ok());
+        assert!(check_endpoint_url("http://localhost:3000/callback".into()).is_ok());
+        assert!(check_endpoint_url("plain-client-id".into()).is_ok());
+        assert!(check_endpoint_url("http://127.evil.com/oauth".into()).is_err());
+        assert!(check_endpoint_url("https://user:pass@auth.example.com/token".into()).is_err());
+        assert!(check_endpoint_url("http://remote.example.com/oauth".into()).is_err());
+        assert_eq!(
+            normalize_domain("company.ghe.com"),
+            Some("company.ghe.com".into())
+        );
+        assert!(normalize_domain("http://company.ghe.com").is_none());
+        assert!(normalize_domain("https://user@company.ghe.com").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_oauth_rejects_symlink_without_chmodding_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_data_dir("oauth-symlink");
+        let outside = dir.join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let oauth_dir = dir.join("store");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, oauth_path(&oauth_dir)).unwrap();
+
+        let err = load_oauth(&oauth_dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
