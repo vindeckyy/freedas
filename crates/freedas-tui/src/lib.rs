@@ -3273,6 +3273,17 @@ fn models_picker_tab(picker: &mut popup::Picker, key: KeyEvent) {
     }
 }
 
+fn append_auto_model_row(rows: &mut Vec<popup::Row>) {
+    if !rows.is_empty() && !rows.iter().any(|r| r.value == "freedas/auto") {
+        rows.push(popup::detailed_row(
+            "freedas/auto",
+            "freedas/auto",
+            "auto router · selects from configured providers".to_string(),
+            "freedas/auto",
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_picker_with_extras(
     kind: popup::Kind,
@@ -3294,28 +3305,30 @@ fn open_picker_with_extras(
                 active_model,
                 extra_models,
             );
-            let mut picker = popup::Picker::new(
-                kind,
-                "Models",
-                models
-                    .iter()
-                    .map(|m| {
-                        popup::detailed_row(
-                            m.full_id(),
-                            m.full_id(),
-                            format!(
-                                "{} · {} · {}K · ${:.2}/${:.2} per 1M",
-                                m.name,
-                                m.tier,
-                                m.context / 1000,
-                                m.cost_input,
-                                m.cost_output
-                            ),
-                            m.full_id(),
-                        )
-                    })
-                    .collect(),
-            );
+            let mut rows: Vec<popup::Row> = models
+                .iter()
+                .map(|m| {
+                    popup::detailed_row(
+                        m.full_id(),
+                        m.full_id(),
+                        format!(
+                            "{} · {} · {}K · ${:.2}/${:.2} per 1M",
+                            m.name,
+                            m.tier,
+                            m.context / 1000,
+                            m.cost_input,
+                            m.cost_output
+                        ),
+                        m.full_id(),
+                    )
+                })
+                .collect();
+            append_auto_model_row(&mut rows);
+            let mut picker = popup::Picker::new(kind, "Models", rows);
+            if picker.rows.is_empty() {
+                picker.empty_message =
+                    Some("No models available; run /login or configure a provider.");
+            }
             picker.variants = models
                 .iter()
                 .map(|m| {
@@ -5224,17 +5237,21 @@ fn slash_arg_rows_for_model_with_extras(
         configured_catalog_for_tui_with_extras(auth_snapshot, paths, cfg, active_model, &combined)
     };
     match canonical_slash_arg_cmd(cmd) {
-        "model" => catalog()
-            .into_iter()
-            .map(|m| {
-                popup::detailed_row(
-                    m.full_id(),
-                    m.full_id(),
-                    format!("{} · {} · {}K", m.name, m.tier, m.context / 1000),
-                    m.full_id(),
-                )
-            })
-            .collect(),
+        "model" => {
+            let mut rows: Vec<popup::Row> = catalog()
+                .into_iter()
+                .map(|m| {
+                    popup::detailed_row(
+                        m.full_id(),
+                        m.full_id(),
+                        format!("{} · {} · {}K", m.name, m.tier, m.context / 1000),
+                        m.full_id(),
+                    )
+                })
+                .collect();
+            append_auto_model_row(&mut rows);
+            rows
+        }
         "variants" => {
             let model_id = active_model.or(cfg.model.as_deref());
             let mut rows: Vec<popup::Row> = active_model_variants(&catalog(), model_id)
@@ -17881,6 +17898,35 @@ mod keymap_tests {
         assert!(values.contains(&"mockprov/mock-1"), "{values:?}");
         assert!(values.contains(&"mockprov/mock-small"), "{values:?}");
         assert!(values.contains(&"mockprov/mock-active"), "{values:?}");
+        assert!(values.contains(&"freedas/auto"), "{values:?}");
+
+        let auto_picker = open_picker(
+            popup::Kind::Models,
+            &paths,
+            &paths.project_root,
+            &cfg,
+            &[],
+            "build",
+            Some("freedas/auto"),
+            &auth_snapshot,
+        );
+        assert_eq!(
+            auto_picker.chosen().map(|r| r.value.as_str()),
+            Some("freedas/auto")
+        );
+
+        let empty_picker = open_picker(
+            popup::Kind::Models,
+            &paths,
+            &paths.project_root,
+            &Config::default(),
+            &[],
+            "build",
+            None,
+            &auth_snapshot,
+        );
+        assert!(empty_picker.rows.is_empty());
+        assert!(empty_picker.empty_message.is_some());
 
         let completion_rows = slash_arg_rows_for_model(
             "model",
@@ -17896,6 +17942,7 @@ mod keymap_tests {
         assert!(comp_vals.contains(&"mockprov/mock-1"), "{comp_vals:?}");
         assert!(comp_vals.contains(&"mockprov/mock-small"), "{comp_vals:?}");
         assert!(comp_vals.contains(&"mockprov/mock-active"), "{comp_vals:?}");
+        assert!(comp_vals.contains(&"freedas/auto"), "{comp_vals:?}");
 
         let sid = db.create_session(&pid, "build", "custom", None).unwrap();
         db.set_session_model(&sid, "mockprov", "mock-1", None)

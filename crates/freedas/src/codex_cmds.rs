@@ -1627,11 +1627,12 @@ pub fn run_apply(
     }
 
     let summary = if let Some(sid) = session_id {
-        match db.get_session_any_project(sid)? {
-            Some(s) => s,
-            None => {
-                eprintln!("freedas: session {sid} not found");
-                return Ok(2);
+        let pid = db.ensure_project(project_root)?;
+        match crate::cmd::resolve_session_summary_with(db, &pid, sid, true, true, true, false)? {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                return Ok(code);
             }
         }
     } else {
@@ -2913,5 +2914,45 @@ mod tests {
             .unwrap();
         assert_eq!(ok_mcp.status, "ok", "{ok_mcp:?}");
         assert!(ok_mcp.detail.contains("ok_srv"), "{ok_mcp:?}");
+    }
+
+    #[test]
+    fn run_apply_resolves_unique_session_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+
+        let paths = Paths {
+            home: dir.path().join("home"),
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            bin_dir: dir.path().join("bin"),
+            project_root: root.clone(),
+        };
+        paths.ensure_dirs().unwrap();
+        let db = Db::open(&paths.db_path()).unwrap();
+        let pid = db.ensure_project(&root).unwrap();
+        let s1 = db
+            .create_session(&pid, "build", "Tango Apply", None)
+            .unwrap();
+        let _d1 = db.create_session(&pid, "build", "Dup Apply", None).unwrap();
+        let _d2 = db.create_session(&pid, "build", "Dup Apply", None).unwrap();
+
+        // Unique title resolves cleanly to `s1` (exits 1 for empty diff rather than 2 not-found).
+        let rc_title = run_apply(&paths, &db, &root, Some("Tango Apply"), true, false).unwrap();
+        assert_eq!(rc_title, 1);
+        let rc_exact = run_apply(&paths, &db, &root, Some(&s1), true, false).unwrap();
+        assert_eq!(rc_exact, 1);
+        // Ambiguous title fails cleanly with exit 2.
+        let rc_dup = run_apply(&paths, &db, &root, Some("Dup Apply"), true, false).unwrap();
+        assert_eq!(rc_dup, 2);
     }
 }

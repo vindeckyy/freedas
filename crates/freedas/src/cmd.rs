@@ -3115,7 +3115,7 @@ fn resolve_session_summary(
     resolve_session_summary_with(d, pid, query, all, include_non_interactive, false, false)
 }
 
-fn resolve_session_summary_with(
+pub(crate) fn resolve_session_summary_with(
     d: &Db,
     pid: &str,
     query: &str,
@@ -3144,10 +3144,6 @@ fn resolve_session_summary_with(
             offset: 0,
         })
     };
-    let mut rows = query_rows(SessionScope::Project(pid.to_string()))?;
-    if rows.is_empty() && all {
-        rows = query_rows(SessionScope::All)?;
-    }
     let pick_unique =
         |mut matches: Vec<SessionSummary>| -> Option<Result<SessionSummary, (i32, String)>> {
             match matches.len() {
@@ -3161,15 +3157,25 @@ fn resolve_session_summary_with(
                 ))),
             }
         };
-    if let Some(res) = pick_unique(rows.iter().filter(|s| s.title == query).cloned().collect()) {
+    let resolve_in = |rows: &[SessionSummary]| {
+        pick_unique(rows.iter().filter(|s| s.title == query).cloned().collect()).or_else(|| {
+            pick_unique(
+                rows.iter()
+                    .filter(|s| s.title.eq_ignore_ascii_case(query))
+                    .cloned()
+                    .collect(),
+            )
+        })
+    };
+    let proj_rows = query_rows(SessionScope::Project(pid.to_string()))?;
+    if let Some(res) = resolve_in(&proj_rows) {
         return Ok(res);
     }
-    if let Some(res) = pick_unique(
-        rows.into_iter()
-            .filter(|s| s.title.eq_ignore_ascii_case(query))
-            .collect(),
-    ) {
-        return Ok(res);
+    if all {
+        let all_rows = query_rows(SessionScope::All)?;
+        if let Some(res) = resolve_in(&all_rows) {
+            return Ok(res);
+        }
     }
     Ok(Err((2, format!("freedas: session {query} not found"))))
 }
@@ -9031,6 +9037,21 @@ mod tests {
             0
         );
         assert!(d.get_session_any_project(&s1).unwrap().is_none());
+
+        // Cross-project exact title resolves even when current project has a substring match.
+        let other_root = dir.join("other-proj");
+        std::fs::create_dir_all(&other_root).unwrap();
+        let other_pid = d.ensure_project(&other_root).unwrap();
+        let _sub = d
+            .create_session(&pid, "build", "Sprint Draft", None)
+            .unwrap();
+        let exact_other = d
+            .create_session(&other_pid, "build", "Sprint", None)
+            .unwrap();
+        let resolved = resolve_session_summary_with(&d, &pid, "Sprint", true, true, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.id, exact_other);
 
         std::fs::remove_dir_all(&dir).ok();
     }
