@@ -195,6 +195,8 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "raw",
     "status",
     "statusline",
+    "presets",
+    "preset",
     "debug",
     "debug-config",
     "changelog",

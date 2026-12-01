@@ -206,6 +206,9 @@ pub struct TuiConfig {
     /// Terminal notification transport (`"auto"`, `"osc9"`, `"bel"`, `"off"`).
     #[serde(default = "default_notification_method")]
     pub notification_method: String,
+    /// Named reusable prompts and slash commands invoked via `/presets <name>`.
+    #[serde(default)]
+    pub presets: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for TuiConfig {
@@ -216,6 +219,7 @@ impl Default for TuiConfig {
             collaboration_mode: None,
             notifications: TuiNotifications::default(),
             notification_method: default_notification_method(),
+            presets: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -3465,7 +3469,8 @@ mod tests {
                 "tui": {
                     "no_alt_screen": true,
                     "statusline": ["model", "git-branch"],
-                    "collaboration_mode": "plan"
+                    "collaboration_mode": "plan",
+                    "presets": {"fix-tests": "Run cargo test and fix any failure"}
                 },
                 "project_doc_max_bytes": 65536,
                 "project_doc_fallback_filenames": ["TEAM.md"],
@@ -3479,6 +3484,10 @@ mod tests {
             Some(&["model".to_string(), "git-branch".to_string()][..])
         );
         assert_eq!(custom.tui.collaboration_mode.as_deref(), Some("plan"));
+        assert_eq!(
+            custom.tui.presets.get("fix-tests").map(String::as_str),
+            Some("Run cargo test and fix any failure")
+        );
         assert_eq!(custom.project_doc_max_bytes, 65536);
         assert_eq!(custom.project_doc_fallback_filenames, vec!["TEAM.md"]);
         assert_eq!(custom.project_root_markers, vec![".hg", ".git"]);

@@ -1943,7 +1943,7 @@ fn one_line(text: &str, max: usize) -> String {
 /// `/help` text, shared with the Ctrl+P keybinding.
 fn help_lines(commands: &[SlashCommand]) -> Vec<String> {
     let mut out = vec![
-        "session: /new /clear /sessions /resume /rename /title /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /mention /search /editor /image /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /status /debug /debug-config /changelog /help /exit /quit".to_string(),
+        "session: /new /clear /sessions /resume /rename /title /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /mention /search /editor /image /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /presets /status /debug /debug-config /changelog /help /exit /quit".to_string(),
         "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /approvals /sandbox /variant /variants /mcp /mcps /hooks /skills /ps /stop /login /logout /credits /usage /cost /workspace /org /remote /update /code-standards /ui-standards".to_string(),
         "review: /review /standards-review /standards-audit /ui-review /ui-audit /quick-plan /deep-plan".to_string(),
         "keys: Enter submit (or steer while running) · !<cmd> shell · Shift/Alt+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down multiline or history · PgUp/PgDn scroll · Tab agent/queue/reasoning · Shift+Tab Default/Plan mode · ? shortcuts".to_string(),
@@ -2009,6 +2009,11 @@ fn builtin_commands() -> &'static [(&'static str, &'static str)] {
             "copy last reply (default), transcript (/copy all), or code (/copy code)",
         ),
         ("raw", "toggle raw selectable view (disables mouse capture)"),
+        (
+            "presets",
+            "save, list, or load reusable prompt presets (alias: preset)",
+        ),
+        ("preset", "alias for /presets"),
         ("timestamps", "toggle message timestamps"),
         ("thinking", "show or hide reasoning"),
         (
@@ -5085,6 +5090,7 @@ fn canonical_slash_arg_cmd(cmd: &str) -> &str {
         "agent" | "agents" => "agent",
         "mcp" | "mcps" => "mcp",
         "memory" | "memories" => "memories",
+        "preset" | "presets" => "presets",
         "plugin" | "plugins" => "plugins",
         "keymap" | "shortcuts" => "keymap",
         "permissions" | "approvals" => "permissions",
@@ -5494,6 +5500,7 @@ fn slash_arg_rows_for_model_with_extras(
             "clear retained session warnings",
             "clear",
         )],
+        "presets" => preset_arg_rows(&cfg.tui.presets),
         _ => Vec::new(),
     }
 }
@@ -6827,6 +6834,8 @@ fn is_safe_mid_run_slash(draft: &str) -> bool {
                     | "raw"
                     | "theme"
                     | "statusline"
+                    | "presets"
+                    | "preset"
                     | "warnings"
                     | "vim"
                     | "goal"
@@ -7157,6 +7166,119 @@ fn parse_statusline_args(raw: &str) -> Result<Option<Vec<String>>, String> {
         return Err("usage: /statusline <items|default|off>".into());
     }
     Ok(Some(out))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PresetsAction<'a> {
+    OpenOrList,
+    List,
+    Save { name: &'a str, body: &'a str },
+    Delete { name: &'a str },
+    Load { name: &'a str },
+}
+
+fn is_valid_preset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !eq_any_ascii_ci(name, &["list", "ls", "save", "delete", "rm", "run", "help"])
+}
+
+fn parse_presets_command(raw: &str) -> Result<PresetsAction<'_>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(PresetsAction::OpenOrList);
+    }
+    let (head, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((h, r)) => (h, r.trim()),
+        None => (trimmed, ""),
+    };
+    if head.eq_ignore_ascii_case("list") || head.eq_ignore_ascii_case("ls") {
+        return Ok(PresetsAction::List);
+    }
+    if head.eq_ignore_ascii_case("save") {
+        let Some((name, body)) = rest.split_once(char::is_whitespace) else {
+            return Err("usage: /presets save <name> <prompt or /command>".into());
+        };
+        let body = body.trim();
+        if !is_valid_preset_name(name) {
+            return Err(format!(
+                "invalid preset name `{name}` (use letters, digits, '-' or '_')"
+            ));
+        }
+        if body.is_empty() {
+            return Err("usage: /presets save <name> <prompt or /command>".into());
+        }
+        return Ok(PresetsAction::Save { name, body });
+    }
+    if head.eq_ignore_ascii_case("delete") || head.eq_ignore_ascii_case("rm") {
+        if rest.is_empty() || rest.contains(char::is_whitespace) {
+            return Err("usage: /presets delete <name>".into());
+        }
+        return Ok(PresetsAction::Delete { name: rest });
+    }
+    if head.eq_ignore_ascii_case("run") {
+        if rest.is_empty() || rest.contains(char::is_whitespace) {
+            return Err("usage: /presets <name>".into());
+        }
+        return Ok(PresetsAction::Load { name: rest });
+    }
+    if !rest.is_empty() {
+        return Err("usage: /presets <name> | save <name> <prompt> | delete <name> | list".into());
+    }
+    Ok(PresetsAction::Load { name: head })
+}
+
+fn preset_arg_rows(presets: &std::collections::BTreeMap<String, String>) -> Vec<popup::Row> {
+    let mut rows: Vec<popup::Row> = presets
+        .iter()
+        .map(|(name, body)| popup::detailed_row(name, name, one_line(body, 64), name))
+        .collect();
+    rows.push(popup::detailed_row(
+        "list",
+        "list",
+        "show all saved presets",
+        "list",
+    ));
+    rows.push(popup::detailed_row(
+        "save",
+        "save",
+        "save <name> <prompt or /command>",
+        "save ",
+    ));
+    if presets.is_empty() {
+        rows.push(popup::detailed_row(
+            "delete",
+            "delete",
+            "delete <name>",
+            "delete ",
+        ));
+    } else {
+        for name in presets.keys() {
+            let cmd = format!("delete {name}");
+            rows.push(popup::detailed_row(
+                &cmd,
+                &cmd,
+                format!("delete preset '{name}'"),
+                &cmd,
+            ));
+        }
+    }
+    rows
+}
+
+fn format_presets_lines(presets: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    if presets.is_empty() {
+        return vec!["no presets saved (usage: /presets save <name> <prompt or /command>)".into()];
+    }
+    let mut lines = vec![format!("presets ({}):", presets.len())];
+    for (name, body) in presets {
+        lines.push(format!("· {name}: {}", one_line(body, 72)));
+    }
+    lines.push("hint: /presets <name> loads into composer · /presets delete <name> removes".into());
+    lines
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13439,6 +13561,109 @@ fn event_loop(
                                             );
                                         }
                                     }
+                                    "presets" | "preset" => match parse_presets_command(args) {
+                                        Ok(PresetsAction::OpenOrList) => {
+                                            if cfg.tui.presets.is_empty() {
+                                                for line in format_presets_lines(&cfg.tui.presets) {
+                                                    transcript.push(line);
+                                                }
+                                            } else {
+                                                composer.set("/presets ".to_string());
+                                                slash_dismissed = None;
+                                                slash_selected = 0;
+                                                slash_scroll = 0;
+                                            }
+                                        }
+                                        Ok(PresetsAction::List) => {
+                                            for line in format_presets_lines(&cfg.tui.presets) {
+                                                transcript.push(line);
+                                            }
+                                        }
+                                        Ok(PresetsAction::Save { name, body }) => {
+                                            let path = format!("tui.presets.{name}");
+                                            let val = serde_json::Value::String(body.to_string());
+                                            match save_setting_with(&paths, &load_opts, &path, val)
+                                            {
+                                                Ok((next, next_layers)) => {
+                                                    reload_into(
+                                                        &mut cfg,
+                                                        &mut layers,
+                                                        &mut runner,
+                                                        &paths,
+                                                        &db,
+                                                        &auth_snapshot,
+                                                        next,
+                                                        next_layers,
+                                                    );
+                                                    slash_arg_cache.invalidate();
+                                                    transcript
+                                                        .push(format!("preset '{name}' saved"));
+                                                }
+                                                Err(e) => {
+                                                    cfg.tui
+                                                        .presets
+                                                        .insert(name.to_string(), body.to_string());
+                                                    slash_arg_cache.invalidate();
+                                                    transcript.push(format!(
+                                                        "preset '{name}' saved (session only: {e})"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Ok(PresetsAction::Delete { name }) => {
+                                            if !cfg.tui.presets.contains_key(name) {
+                                                transcript.push(format!("unknown preset '{name}'"));
+                                            } else {
+                                                let path = format!("tui.presets.{name}");
+                                                match save_setting_with(
+                                                    &paths,
+                                                    &load_opts,
+                                                    &path,
+                                                    serde_json::Value::Null,
+                                                ) {
+                                                    Ok((next, next_layers)) => {
+                                                        reload_into(
+                                                            &mut cfg,
+                                                            &mut layers,
+                                                            &mut runner,
+                                                            &paths,
+                                                            &db,
+                                                            &auth_snapshot,
+                                                            next,
+                                                            next_layers,
+                                                        );
+                                                        slash_arg_cache.invalidate();
+                                                        transcript.push(format!(
+                                                            "preset '{name}' deleted"
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        cfg.tui.presets.remove(name);
+                                                        slash_arg_cache.invalidate();
+                                                        transcript.push(format!(
+                                                                "preset '{name}' deleted (session only: {e})"
+                                                            ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(PresetsAction::Load { name }) => {
+                                            if let Some(body) = cfg.tui.presets.get(name) {
+                                                composer.set(body.clone());
+                                                slash_dismissed = None;
+                                                file_dismissed = None;
+                                                skill_dismissed = None;
+                                                transcript.push(format!(
+                                                    "preset '{name}' loaded into composer"
+                                                ));
+                                            } else {
+                                                transcript.push(format!(
+                                                        "unknown preset '{name}' (run /presets list to inspect saved presets)"
+                                                    ));
+                                            }
+                                        }
+                                        Err(msg) => transcript.push(msg),
+                                    },
                                     "statusline" => {
                                         if args.trim().is_empty() {
                                             transcript.push(format!(
@@ -20304,5 +20529,62 @@ mod keymap_tests {
         let mut empty = Transcript::new();
         push_warnings_info(&[], None, &mut empty);
         assert_eq!(empty.find_lines("no warnings").len(), 1);
+    }
+
+    #[test]
+    fn presets_command_parses_saves_loads_and_lists() {
+        assert_eq!(parse_presets_command(""), Ok(PresetsAction::OpenOrList));
+        assert_eq!(parse_presets_command("  list "), Ok(PresetsAction::List));
+        assert_eq!(
+            parse_presets_command("save fix-tests cargo test --locked"),
+            Ok(PresetsAction::Save {
+                name: "fix-tests",
+                body: "cargo test --locked",
+            })
+        );
+        assert_eq!(
+            parse_presets_command("delete fix-tests"),
+            Ok(PresetsAction::Delete { name: "fix-tests" })
+        );
+        assert_eq!(
+            parse_presets_command("rm fix-tests"),
+            Ok(PresetsAction::Delete { name: "fix-tests" })
+        );
+        assert_eq!(
+            parse_presets_command("fix-tests"),
+            Ok(PresetsAction::Load { name: "fix-tests" })
+        );
+        assert!(parse_presets_command("save bad.name hi").is_err());
+        assert!(parse_presets_command("save list hi").is_err());
+        assert!(parse_presets_command("save missing-body").is_err());
+        assert!(parse_presets_command("unknown extra").is_err());
+
+        let mut presets = std::collections::BTreeMap::new();
+        assert!(format_presets_lines(&presets)[0].contains("no presets saved"));
+        presets.insert(
+            "fix-tests".into(),
+            "Run cargo test and explain the root cause".into(),
+        );
+        let rows = preset_arg_rows(&presets);
+        assert_eq!(rows[0].value, "fix-tests");
+        let lines = format_presets_lines(&presets);
+        assert!(lines[0].contains("presets (1):"));
+        assert!(lines[1].contains("fix-tests"));
+
+        let paths = temp_paths("presets-persist");
+        let saved = save_setting(
+            &paths,
+            "tui.presets.fix-tests",
+            serde_json::json!("cargo test --locked"),
+        )
+        .unwrap();
+        assert_eq!(
+            saved.tui.presets.get("fix-tests").map(String::as_str),
+            Some("cargo test --locked")
+        );
+        let cleared =
+            save_setting(&paths, "tui.presets.fix-tests", serde_json::Value::Null).unwrap();
+        assert!(!cleared.tui.presets.contains_key("fix-tests"));
+        std::fs::remove_dir_all(&paths.project_root).ok();
     }
 }
