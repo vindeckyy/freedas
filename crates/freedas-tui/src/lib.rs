@@ -1913,12 +1913,12 @@ fn one_line(text: &str, max: usize) -> String {
 /// `/help` text, shared with the Ctrl+P keybinding.
 fn help_lines(commands: &[SlashCommand]) -> Vec<String> {
     let mut out = vec![
-        "session: /new /sessions /rename /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /search /editor /image /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /status /debug /debug-config /changelog /help /exit".to_string(),
-        "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /approvals /sandbox /variants /mcps /hooks /ps /stop /login /logout /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
+        "session: /new /clear /sessions /resume /rename /fork /archive /unarchive /delete /compact /recap /btw /goal /undo /redo /diff /mention /search /editor /image /move /cd /pwd /worktree /export /copy /raw /timestamps /thinking /status /debug /debug-config /changelog /help /exit /quit".to_string(),
+        "setup: /init /sync /config /theme /vim /agents /plan /model /permissions /approvals /sandbox /variant /variants /mcp /mcps /hooks /skills /ps /stop /login /logout /credits /usage /workspace /org /remote /update /code-standards /ui-standards".to_string(),
         "review: /review /standards-review /standards-audit /ui-review /ui-audit /quick-plan /deep-plan".to_string(),
-        "keys: Enter submit (or steer while running) · !<cmd> shell · Shift/Alt+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down multiline or history · PgUp/PgDn scroll · Tab agent/queue · Shift+Tab Default/Plan mode · ? shortcuts".to_string(),
+        "keys: Enter submit (or steer while running) · !<cmd> shell · Shift/Alt+Enter/Ctrl+J newline · Esc interrupt or clear · Up/Down multiline or history · PgUp/PgDn scroll · Tab agent/queue/reasoning · Shift+Tab Default/Plan mode · ? shortcuts".to_string(),
         "keys: Ctrl+R/Ctrl+S history search · Ctrl+F transcript search · Ctrl+T transcript · Ctrl+G editor · Ctrl+Y copy last · Alt+R raw view · Ctrl+V/Alt+V paste image · /vim modal keys".to_string(),
-        "completion: / commands and args · @ files (fuzzy) · $ skills · Up/Down move · Tab/Enter complete · Esc dismiss".to_string(),
+        "completion: / commands and args · @ files (fuzzy) · $ skills · Up/Down/Ctrl+P/N move · Tab/Enter complete · Esc dismiss".to_string(),
         "permission prompt: a/1 allow once · A/2 always · p/3 allow prefix · d/4/Esc deny".to_string(),
         "commands:".to_string(),
     ];
@@ -3093,18 +3093,26 @@ fn open_review_picker(kind: popup::Kind, root: &std::path::Path) -> popup::Picke
     }
 }
 
-fn merged_custom_history_models(cfg: &Config, db: &Db, seen: &[String]) -> Vec<String> {
-    let mut history = if cfg.providers.is_empty() {
-        Vec::new()
-    } else {
-        db.distinct_session_models().unwrap_or_default()
-    };
+fn merged_custom_history_models(db: &Db, seen: &[String]) -> Vec<String> {
+    let mut history = db.distinct_session_models().unwrap_or_default();
     for m in seen {
         if !history.contains(m) {
             history.push(m.clone());
         }
     }
     history
+}
+
+fn configured_catalog_with_history(
+    auth_snapshot: Option<&freedas_provider::AuthSnapshot>,
+    paths: &Paths,
+    cfg: &Config,
+    db: &Db,
+    active_model: Option<&str>,
+    seen: &[String],
+) -> Vec<freedas_catalog::ModelInfo> {
+    let history = merged_custom_history_models(db, seen);
+    configured_catalog_for_tui_with_extras(auth_snapshot, paths, cfg, active_model, &history)
 }
 
 fn configured_catalog_for_tui_with_extras(
@@ -5233,8 +5241,7 @@ fn slash_arg_rows_for_model_with_extras(
     extra_models: &[String],
 ) -> Vec<popup::Row> {
     let catalog = || {
-        let combined = merged_custom_history_models(cfg, db, extra_models);
-        configured_catalog_for_tui_with_extras(auth_snapshot, paths, cfg, active_model, &combined)
+        configured_catalog_with_history(auth_snapshot, paths, cfg, db, active_model, extra_models)
     };
     match canonical_slash_arg_cmd(cmd) {
         "model" => {
@@ -7238,7 +7245,7 @@ fn event_loop(
 
     macro_rules! open_models_picker {
         ($refresh:expr) => {{
-            let history = merged_custom_history_models(&cfg, &db, &seen_custom_models);
+            let history = merged_custom_history_models(&db, &seen_custom_models);
             let mut next = open_picker_with_extras(
                 popup::Kind::Models,
                 &paths,
@@ -11917,17 +11924,13 @@ fn event_loop(
                                             {
                                                 seen_custom_models.push(prev.to_string());
                                             }
-                                            let history = merged_custom_history_models(
-                                                &cfg,
-                                                &db,
-                                                &seen_custom_models,
-                                            );
-                                            let catalog = configured_catalog_for_tui_with_extras(
+                                            let catalog = configured_catalog_with_history(
                                                 Some(&auth_snapshot),
                                                 &paths,
                                                 &cfg,
+                                                &db,
                                                 model.as_deref(),
-                                                &history,
+                                                &seen_custom_models,
                                             );
                                             apply_model_command(
                                                 args,
@@ -12040,17 +12043,13 @@ fn event_loop(
                                         }
                                     }
                                     "variant" | "variants" => {
-                                        let history = merged_custom_history_models(
-                                            &cfg,
-                                            &db,
-                                            &seen_custom_models,
-                                        );
-                                        let catalog = configured_catalog_for_tui_with_extras(
+                                        let catalog = configured_catalog_with_history(
                                             Some(&auth_snapshot),
                                             &paths,
                                             &cfg,
+                                            &db,
                                             model.as_deref(),
-                                            &history,
+                                            &seen_custom_models,
                                         );
                                         apply_variant_command(
                                             args,
@@ -17668,7 +17667,12 @@ mod keymap_tests {
     #[test]
     fn approvals_alias_and_safe_slash_include_image_and_permissions() {
         assert!(builtin_commands().iter().any(|(n, _)| *n == "approvals"));
-        assert!(help_lines(&[]).iter().any(|l| l.contains("/approvals")));
+        let h = help_lines(&[]).join("\n");
+        assert!(h.contains("/approvals"), "{h}");
+        assert!(h.contains("/skills"), "{h}");
+        assert!(h.contains("/mention"), "{h}");
+        assert!(h.contains("/variant"), "{h}");
+        assert!(h.contains("Ctrl+P/N"), "{h}");
         assert_eq!(canonical_slash_arg_cmd("approvals"), "permissions");
 
         let paths = temp_paths("approvals-alias");
@@ -19564,6 +19568,7 @@ mod keymap_tests {
         assert_eq!(full.model_provider.as_deref(), Some("openai"));
         assert_eq!(full.model_id.as_deref(), Some("o3"));
         assert_eq!(full.model_variant.as_deref(), Some("high"));
+        assert!(merged_custom_history_models(&db, &[]).contains(&"openai/o3".to_string()));
         assert_eq!(
             active_session_label(&db, Some(&sid)).as_deref(),
             Some(format!("Foxtrot ({sid})").as_str())

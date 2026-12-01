@@ -4638,7 +4638,7 @@ fn handle_models(
     cfg: &config::Config,
     json: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    let history_models = if !cfg.providers.is_empty() && p.db_path().exists() {
+    let history_models = if p.db_path().exists() {
         Db::open(&p.db_path())
             .ok()
             .and_then(|db| db.distinct_session_models().ok())
@@ -6950,6 +6950,29 @@ mod tests {
         assert!(text.contains("freedas login"), "{text}");
         assert_eq!(handle_models(&p, &cfg, false).unwrap(), 0);
         assert_eq!(handle_models(&p, &cfg, true).unwrap(), 0);
+
+        // Session-recorded built-in custom models appear in `freedas models` even when
+        // `cfg.providers` is empty (only `OPENAI_API_KEY` / stored credential configured).
+        freedas_provider::credentials::store(&p.data_dir, "openai", "sk-test-models").unwrap();
+        let db = Db::open(&p.db_path()).unwrap();
+        let pid = db.ensure_project(&root).unwrap();
+        let sid = db
+            .create_session(&pid, "build", "models-hist", None)
+            .unwrap();
+        db.set_session_model(&sid, "openai", "o3", Some("high"))
+            .unwrap();
+        let cat = freedas_provider::configured_catalog_with_extras(
+            &p.data_dir,
+            Some(&p.home),
+            Some(&cfg),
+            db.distinct_session_models()
+                .unwrap()
+                .iter()
+                .map(String::as_str),
+        );
+        assert!(cat.iter().any(|m| m.full_id() == "openai/o3"), "{cat:?}");
+        assert_eq!(handle_models(&p, &cfg, true).unwrap(), 0);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 

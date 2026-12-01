@@ -183,7 +183,7 @@ const COMPLETION_ITEMS: &[Shortcut] = &[
         desc: "Slash commands / project files / skills",
     },
     Shortcut {
-        keys: "Up / Down",
+        keys: "Up / Down / Ctrl+N / Ctrl+P",
         desc: "Move selection",
     },
     Shortcut {
