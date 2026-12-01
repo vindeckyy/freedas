@@ -24,13 +24,13 @@ impl Memory {
             return None;
         }
         // Never persist secrets: reject when redaction fires.
-        let redacted = freedas_core::redact::redact(text);
+        let redacted = freedas_core::redact::redact_cow(text);
         if redacted != text {
             return None;
         }
         // A forgotten text stays forgotten: tombstoned rows cannot be
         // re-imported or re-distilled.
-        if self.db.memory_tombstoned(&redacted) {
+        if self.db.memory_tombstoned(text) {
             return None;
         }
         // A row with project scope but NULL project_id is never recalled
@@ -42,13 +42,7 @@ impl Memory {
             "user"
         };
         self.db
-            .add_memory(
-                scope,
-                self.project_id.as_deref(),
-                kind,
-                &redacted,
-                confidence,
-            )
+            .add_memory(scope, self.project_id.as_deref(), kind, text, confidence)
             .ok()
     }
 }
@@ -94,12 +88,15 @@ pub fn parse_memory_import(text: &str) -> Vec<(String, String, Option<i64>)> {
         }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("## ") {
-            section = match rest.trim().to_lowercase().as_str() {
-                "instructions" | "preferences" => "preference",
-                "identity" | "career" | "projects" | "general" => "fact",
-                "decisions" | "decision" => "decision",
-                "lessons" | "lesson" => "lesson",
-                _ => "fact",
+            let heading = rest.trim();
+            section = if freedas_core::eq_any_ascii_ci(heading, &["instructions", "preferences"]) {
+                "preference"
+            } else if freedas_core::eq_any_ascii_ci(heading, &["decisions", "decision"]) {
+                "decision"
+            } else if freedas_core::eq_any_ascii_ci(heading, &["lessons", "lesson"]) {
+                "lesson"
+            } else {
+                "fact"
             };
             continue;
         }
@@ -111,20 +108,20 @@ pub fn parse_memory_import(text: &str) -> Vec<(String, String, Option<i64>)> {
         if let Some(idx) = bare.find(" - ") {
             let date = bare[..idx].trim_end_matches(']').trim_end();
             let is_date = date.len() == 10
-                && date.chars().nth(4) == Some('-')
-                && date.chars().nth(7) == Some('-')
-                && date.chars().all(|c| c.is_ascii_digit() || c == '-');
+                && date.as_bytes()[4] == b'-'
+                && date.as_bytes()[7] == b'-'
+                && date.bytes().all(|c| c.is_ascii_digit() || c == b'-');
             if is_date {
-                let body = bare[idx + 3..].trim().to_string();
+                let body = bare[idx + 3..].trim();
                 if !body.is_empty() && body.chars().count() <= MAX_IMPORT_RECORD_CHARS {
-                    out.push((section.to_string(), body, date_to_ms(date)));
+                    out.push((section.to_string(), body.to_string(), date_to_ms(date)));
                     continue;
                 }
             }
         }
-        let body = line.trim_start_matches("- ").trim().to_string();
+        let body = line.trim_start_matches("- ").trim();
         if !body.is_empty() && body.chars().count() <= MAX_IMPORT_RECORD_CHARS {
-            out.push((section.to_string(), body, None));
+            out.push((section.to_string(), body.to_string(), None));
         }
     }
     out

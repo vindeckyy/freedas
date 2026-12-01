@@ -56,53 +56,73 @@ fn entropy(s: &str) -> f64 {
 
 /// Redact opaque tokens that have no recognizable prefix: high-entropy
 /// base64-ish runs mixing case, digits, and symbols.
-fn redact_high_entropy(text: &str) -> String {
-    CANDIDATE_RE
-        .replace_all(text, |caps: &regex::Captures| {
-            let m = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
-            let has_lower = m.bytes().any(|b| b.is_ascii_lowercase());
-            let has_upper = m.bytes().any(|b| b.is_ascii_uppercase());
-            let has_digit = m.bytes().any(|b| b.is_ascii_digit());
-            let categories = [has_lower, has_upper, has_digit]
-                .iter()
-                .filter(|v| **v)
-                .count();
-            if categories >= 2 && entropy(m) >= 4.3 {
-                "[REDACTED]".to_string()
-            } else {
-                m.to_string()
-            }
-        })
-        .to_string()
+fn redact_high_entropy(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for m in CANDIDATE_RE.find_iter(text) {
+        let s = m.as_str();
+        let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
+        let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
+        let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+        let categories = usize::from(has_lower) + usize::from(has_upper) + usize::from(has_digit);
+        if categories >= 2 && entropy(s) >= 4.3 {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last..m.start()]);
+            buf.push_str("[REDACTED]");
+            last = m.end();
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+/// Borrowed when clean; allocates only if at least one secret pattern matches.
+pub fn redact_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut cur = std::borrow::Cow::Borrowed(text);
+    for re in SECRET_RES.iter() {
+        if let std::borrow::Cow::Owned(next) = re.replace_all(&cur, "$1[REDACTED]$2") {
+            cur = std::borrow::Cow::Owned(next);
+        }
+    }
+    match redact_high_entropy(&cur) {
+        std::borrow::Cow::Borrowed(_) => cur,
+        std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
+    }
 }
 
 pub fn redact(text: &str) -> String {
-    let mut out = text.to_owned();
-    for re in SECRET_RES.iter() {
-        out = re.replace_all(&out, "$1[REDACTED]$2").to_string();
-    }
-    redact_high_entropy(&out)
+    redact_cow(text).into_owned()
 }
 
+const SECRET_KEY_SUBSTRINGS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "api-key",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "private_key",
+    "privatekey",
+    "credential",
+    "authorization",
+    "cookie",
+    "session",
+];
+
 fn is_secret_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    k.contains("api_key")
-        || k.contains("apikey")
-        || k.contains("api-key")
-        || k.contains("secret")
-        || k.contains("token")
-        || k.contains("password")
-        || k.contains("passwd")
-        || k.contains("private_key")
-        || k.contains("privatekey")
-        || k.contains("credential")
-        || k.contains("authorization")
+    SECRET_KEY_SUBSTRINGS
+        .iter()
+        .any(|sub| crate::contains_ascii_ci(key, sub))
         // `auth` on its own, not inside a word: `author` is not a secret.
-        || k == "auth"
-        || k.starts_with("auth_")
-        || k.ends_with("_auth")
-        || k.contains("cookie")
-        || k.contains("session")
+        || key.eq_ignore_ascii_case("auth")
+        || crate::starts_with_ascii_ci(key, "auth_")
+        || crate::ends_with_ascii_ci(key, "_auth")
 }
 
 pub fn redact_value(value: &serde_json::Value) -> serde_json::Value {
@@ -116,7 +136,7 @@ pub fn redact_value(value: &serde_json::Value) -> serde_json::Value {
                 .map(|(k, v)| {
                     // `session`/`sessionID` keys hold session *records* in
                     // exports; only a scalar value can carry a credential.
-                    let secret = if k.to_ascii_lowercase().contains("session") {
+                    let secret = if crate::contains_ascii_ci(k, "session") {
                         !matches!(
                             v,
                             serde_json::Value::Object(_) | serde_json::Value::Array(_)
@@ -189,6 +209,10 @@ mod tests {
     fn redacts_high_entropy_blobs_only() {
         let blob = "Qm9ndXMgdG9rZW4gMTIzNDU2Nzg5MGFiY2RlZmdoaWo";
         assert!(redact(blob).contains("[REDACTED]"));
+        assert!(matches!(
+            redact_cow("src/components/session_transcript_panel.rs"),
+            std::borrow::Cow::Borrowed(_)
+        ));
         assert_eq!(
             redact("src/components/session_transcript_panel.rs"),
             "src/components/session_transcript_panel.rs"

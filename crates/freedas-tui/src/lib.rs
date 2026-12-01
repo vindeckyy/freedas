@@ -6879,19 +6879,7 @@ fn push_mcps_info(
     }
 }
 
-pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
-}
-
-pub(crate) fn eq_any_ascii_ci(s: &str, candidates: &[&str]) -> bool {
-    candidates.iter().any(|c| s.eq_ignore_ascii_case(c))
-}
+pub(crate) use freedas_core::{contains_ascii_ci, eq_any_ascii_ci};
 
 fn scan_plugin_dir_entries(
     dir: &std::path::Path,

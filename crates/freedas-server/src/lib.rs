@@ -6655,56 +6655,87 @@ fn relative(root: &std::path::Path, path: &std::path::Path) -> String {
 }
 
 async fn find_text(State(s): State<AppState>, Query(q): Query<FindQuery>) -> Json<Value> {
-    let pattern = q.pattern.unwrap_or_default().to_lowercase();
-    if pattern.is_empty() {
+    let raw_pattern = q.pattern.unwrap_or_default();
+    if raw_pattern.is_empty() {
         return Json(json!([]));
     }
-    let root = &s.paths.project_root;
-    let mut hits = Vec::new();
-    for path in walk_files(root, 5000) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if text.len() > 1024 * 1024 {
-            continue;
-        }
-        for (idx, line) in text.lines().enumerate() {
-            if line.to_lowercase().contains(&pattern) {
-                hits.push(json!({
-                    "path": relative(root, &path),
-                    "line": idx + 1,
-                    "text": line.chars().take(240).collect::<String>(),
-                }));
-                if hits.len() >= 100 {
-                    return Json(json!(hits));
+    let root = s.paths.project_root.clone();
+    let hits = tokio::task::spawn_blocking(move || {
+        let ascii = raw_pattern.is_ascii();
+        let unicode_pattern = (!ascii).then(|| raw_pattern.to_lowercase());
+        let mut hits = Vec::new();
+        for path in walk_files(&root, 5000) {
+            if !std::fs::metadata(&path).is_ok_and(|m| m.len() <= 1024 * 1024) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if text.len() > 1024 * 1024 {
+                continue;
+            }
+            let mut rel: Option<String> = None;
+            for (idx, line) in text.lines().enumerate() {
+                let matched = if ascii {
+                    freedas_core::contains_ascii_ci(line, &raw_pattern)
+                } else {
+                    line.to_lowercase()
+                        .contains(unicode_pattern.as_deref().unwrap_or_default())
+                };
+                if matched {
+                    hits.push(json!({
+                        "path": rel.get_or_insert_with(|| relative(&root, &path)).clone(),
+                        "line": idx + 1,
+                        "text": line.chars().take(240).collect::<String>(),
+                    }));
+                    if hits.len() >= 100 {
+                        return hits;
+                    }
                 }
             }
         }
-    }
+        hits
+    })
+    .await
+    .unwrap_or_default();
     Json(json!(hits))
 }
 
 async fn find_file(State(s): State<AppState>, Query(q): Query<FileFindQuery>) -> Json<Value> {
-    let query = q.query.unwrap_or_default().to_lowercase();
-    let root = &s.paths.project_root;
-    let (walk_cap, hit_cap) = if query.is_empty() {
-        (100, 20)
-    } else {
-        (20000, 200)
-    };
-    let mut hits = Vec::new();
-    for path in walk_files(root, walk_cap) {
-        let rel = relative(root, &path);
-        if query.is_empty() || rel.to_lowercase().contains(&query) {
-            hits.push(json!({
-                "path": rel,
-                "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            }));
-            if hits.len() >= hit_cap {
-                break;
+    let raw_query = q.query.unwrap_or_default();
+    let root = s.paths.project_root.clone();
+    let hits = tokio::task::spawn_blocking(move || {
+        let (walk_cap, hit_cap) = if raw_query.is_empty() {
+            (100, 20)
+        } else {
+            (20000, 200)
+        };
+        let ascii = raw_query.is_ascii();
+        let unicode_query = (!ascii).then(|| raw_query.to_lowercase());
+        let mut hits = Vec::new();
+        for path in walk_files(&root, walk_cap) {
+            let rel = relative(&root, &path);
+            let matched = raw_query.is_empty()
+                || if ascii {
+                    freedas_core::contains_ascii_ci(&rel, &raw_query)
+                } else {
+                    rel.to_lowercase()
+                        .contains(unicode_query.as_deref().unwrap_or_default())
+                };
+            if matched {
+                hits.push(json!({
+                    "path": rel,
+                    "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                }));
+                if hits.len() >= hit_cap {
+                    break;
+                }
             }
         }
-    }
+        hits
+    })
+    .await
+    .unwrap_or_default();
     Json(json!(hits))
 }
 

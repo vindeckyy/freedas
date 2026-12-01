@@ -5786,16 +5786,21 @@ const INJECTION_PATTERNS: &[&str] = &[
 ];
 
 fn explicit_preference(prompt: &str) -> Option<String> {
-    let lower = prompt.to_lowercase();
-    let explicit = ["remember", "from now on", "always", "never", "prefer"];
+    const EXPLICIT: &[&str] = &["remember", "from now on", "always", "never", "prefer"];
     // Store only the preference value: the span from the earliest trigger
     // onward, never the narration or surrounding context that preceded it.
-    let start = explicit.iter().filter_map(|t| lower.find(t)).min()?;
-    let tail = lower[start..].to_string();
-    if INJECTION_PATTERNS.iter().any(|p| tail.contains(p)) {
+    let start = EXPLICIT
+        .iter()
+        .filter_map(|t| freedas_core::find_ascii_ci(prompt, t))
+        .min()?;
+    let tail = &prompt[start..];
+    if INJECTION_PATTERNS
+        .iter()
+        .any(|p| freedas_core::contains_ascii_ci(tail, p))
+    {
         return None;
     }
-    let text = prompt[start..].trim();
+    let text = tail.trim();
     (text.chars().count() >= 12).then(|| text.chars().take(500).collect())
 }
 
@@ -6884,6 +6889,10 @@ mod tests {
         assert_eq!(
             explicit_preference("Remember to use tabs, never spaces").as_deref(),
             Some("Remember to use tabs, never spaces")
+        );
+        assert_eq!(
+            explicit_preference("İİ always prefer cargo clippy clean").as_deref(),
+            Some("always prefer cargo clippy clean")
         );
         assert!(distill_records("ran fine", "just explain this").is_empty());
     }
