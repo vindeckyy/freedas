@@ -77,13 +77,16 @@ pub async fn list_pulls(
         .map_err(|error| format!("github: {error}"))?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::read_response_capped(response, crate::MAX_GITHUB_ERROR_BYTES, "github")
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         return Err(format!("github {status}: {}", bound(&body)));
     }
-    let body: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| format!("github: {error}"))?;
+    let bytes =
+        crate::read_response_capped(response, crate::MAX_GITHUB_JSON_BYTES, "github").await?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| format!("github: {error}"))?;
     Ok(body
         .as_array()
         .into_iter()
@@ -214,7 +217,9 @@ pub async fn post_review(
         for finding in elsewhere {
             body.push_str(&format!(
                 "- `{}`: **{}** {}\n",
-                finding.file, finding.severity, finding.title
+                finding.file,
+                finding.severity,
+                freedas_core::redact::redact(&finding.title)
             ));
         }
     }
@@ -245,7 +250,11 @@ pub async fn post_review(
             for finding in findings.iter().filter(|f| f.line > 0) {
                 fallback.push_str(&format!(
                     "- `{}:{}`: **{}** {}. {}\n",
-                    finding.file, finding.line, finding.severity, finding.title, finding.body
+                    finding.file,
+                    finding.line,
+                    finding.severity,
+                    freedas_core::redact::redact(&finding.title),
+                    freedas_core::redact::redact(&finding.body)
                 ));
             }
             let payload = serde_json::json!({
@@ -363,7 +372,14 @@ pub async fn request_reviewers(
         .await
         .map_err(|error| format!("request reviewers: {error}"))?;
     if response.status().as_u16() == 422 {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::read_response_capped(
+            response,
+            crate::MAX_GITHUB_ERROR_BYTES,
+            "request reviewers",
+        )
+        .await
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
         eprintln!(
             "freedas-review: request reviewers 422 for {repo}#{pr}: {}",
             bound(&body)
@@ -429,9 +445,14 @@ async fn send_review(
 async fn check(response: reqwest::Response, what: &str) -> Result<serde_json::Value, String> {
     let status = response.status();
     if status.is_success() {
-        return Ok(response.json().await.unwrap_or_default());
+        let bytes =
+            crate::read_response_capped(response, crate::MAX_GITHUB_JSON_BYTES, what).await?;
+        return Ok(serde_json::from_slice(&bytes).unwrap_or_default());
     }
-    let body = response.text().await.unwrap_or_default();
+    let body = crate::read_response_capped(response, crate::MAX_GITHUB_ERROR_BYTES, what)
+        .await
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     Err(format!("{what}: HTTP {status}: {}", bound(&body)))
 }
 
@@ -847,5 +868,94 @@ Z3K+yOKEmeE6F2oajJNW551v
         .unwrap_err();
         assert!(error.contains("github 403"), "{error}");
         assert!(error.contains("Resource not accessible"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn post_review_redacts_secrets_in_unlined_and_fallback_findings() {
+        use wiremock::Match;
+        use wiremock::matchers::body_string_contains;
+
+        struct WithoutComments;
+        impl Match for WithoutComments {
+            fn matches(&self, request: &wiremock::Request) -> bool {
+                !String::from_utf8_lossy(&request.body).contains("\"comments\"")
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/api/pulls/7/reviews"))
+            .and(body_string_contains("\"comments\""))
+            .respond_with(ResponseTemplate::new(422).set_body_string("position is invalid"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/api/pulls/7/reviews"))
+            .and(WithoutComments)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "html_url": "https://github.com/acme/api/pull/7#pullrequestreview-3"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz";
+        let findings = vec![
+            Finding {
+                file: "src/lib.rs".into(),
+                line: 0,
+                severity: "high".into(),
+                confidence: 5,
+                title: format!("leaked {secret}"),
+                body: "remove key".into(),
+                suggestion: None,
+            },
+            Finding {
+                file: "src/main.rs".into(),
+                line: 4,
+                severity: "high".into(),
+                confidence: 5,
+                title: "inline".into(),
+                body: format!("key {secret}"),
+                suggestion: None,
+            },
+        ];
+
+        post_review(
+            &reqwest::Client::new(),
+            &server.uri(),
+            "ghs_test",
+            "acme/api",
+            7,
+            "abc123",
+            "summary",
+            &findings,
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let retry_body = String::from_utf8_lossy(&requests[1].body);
+        assert!(
+            !retry_body.contains(secret),
+            "fallback review body must redact secrets: {retry_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_rejects_oversized_github_response() {
+        let server = MockServer::start().await;
+        let big = "a".repeat(crate::MAX_GITHUB_JSON_BYTES + 128);
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(big))
+            .mount(&server)
+            .await;
+
+        let err = app_slug(&reqwest::Client::new(), &server.uri(), "12345", TEST_KEY)
+            .await
+            .unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
     }
 }

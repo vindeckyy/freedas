@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 #[cfg(feature = "worker")]
 use hmac::{Hmac, KeyInit, Mac};
@@ -384,17 +386,130 @@ fn safe_path(root: &Path, entry: &str) -> Option<PathBuf> {
 
 /// Largest slice of a file sent to the model, in bytes.
 const MAX_READ_BYTES: u64 = 1024 * 1024;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(feature = "worker")]
+pub(crate) const MAX_GITHUB_JSON_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(feature = "worker")]
+pub(crate) const MAX_GITHUB_ERROR_BYTES: usize = 64 * 1024;
+#[cfg(not(feature = "worker"))]
+const MAX_GITHUB_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GITHUB_DIFF_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .user_agent("freedas")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+pub(crate) async fn read_response_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("{what}: response exceeds {max_bytes} byte limit"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("{what}: {error}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{what}: response exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+struct ChildGroupGuard(Option<u32>);
+
+impl ChildGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take() {
+            #[cfg(unix)]
+            unsafe {
+                killpg(pid as i32, 9);
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn killpg(pgrp: i32, sig: i32) -> i32;
+}
+
+async fn run_command_timeout(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+) -> Result<Result<std::process::Output, std::io::Error>, &'static str> {
+    cmd.kill_on_drop(true);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut guard = ChildGroupGuard(child.id());
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => {
+            guard.disarm();
+            Ok(res)
+        }
+        Err(_) => {
+            guard.kill_now();
+            Err("timed out")
+        }
+    }
+}
 
 /// First `max_lines` lines of at most [`MAX_READ_BYTES`] bytes, with whether
-/// the file continued. Binary files are rejected rather than dumped into the
-/// prompt.
+/// the file continued. Binary files and symlinks are rejected rather than dumped
+/// into the prompt.
 fn read_capped(path: &Path, max_lines: usize) -> std::io::Result<(String, bool)> {
     use std::io::Read;
 
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_READ_BYTES)
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_READ_BYTES).read_to_end(&mut bytes)?;
     if bytes.iter().take(8192).any(|&byte| byte == 0) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -612,11 +727,23 @@ async fn clone_linked(
     };
     let mut clone_cmd = tokio::process::Command::new("git");
     clone_cmd
-        .args(["clone", "--depth", "1", "--quiet", &url])
+        .args([
+            "clone",
+            "--depth",
+            "1",
+            "--quiet",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "protocol.file.allow=never",
+            &url,
+        ])
         .arg(dir.path());
     // Never pass the token on the command line: it is visible in `ps`.
     // Scrub helpers/prompts so the clone cannot hang or read unrelated creds.
     clone_cmd.env("GIT_TERMINAL_PROMPT", "0");
+    clone_cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    clone_cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     clone_cmd.env_remove("GIT_ASKPASS");
     clone_cmd.env_remove("SSH_ASKPASS");
     clone_cmd.env_remove("GIT_HTTP_EXTRAHEADER");
@@ -626,8 +753,7 @@ async fn clone_linked(
             format!("Authorization: Bearer {token}"),
         );
     }
-    let clone = tokio::time::timeout(std::time::Duration::from_secs(60), clone_cmd.output()).await;
-    match clone {
+    match run_command_timeout(clone_cmd, Duration::from_secs(60)).await {
         Ok(Ok(output)) if output.status.success() => {}
         Ok(Ok(output)) => {
             return Err(redact(
@@ -638,13 +764,13 @@ async fn clone_linked(
         Err(_) => return Err("git clone timed out".into()),
     }
 
-    let listing = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir.path())
-        .arg("ls-files")
-        .output()
-        .await
-        .map_err(|error| format!("git ls-files: {error}"))?;
+    let mut ls_cmd = tokio::process::Command::new("git");
+    ls_cmd.arg("-C").arg(dir.path()).arg("ls-files");
+    let listing = match run_command_timeout(ls_cmd, Duration::from_secs(15)).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(error)) => return Err(redact(format!("git ls-files: {error}"))),
+        Err(_) => return Err("git ls-files timed out".into()),
+    };
     let listing = String::from_utf8_lossy(&listing.stdout);
     let paths: Vec<&str> = listing
         .lines()
@@ -662,7 +788,9 @@ async fn clone_linked(
 
     for name in ["README.md", "readme.md", "README"] {
         let path = dir.path().join(name);
-        if !path.is_file() {
+        let ok_file = std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
+        if !ok_file {
             continue;
         }
         if let Ok((text, truncated)) = read_capped(&path, 100) {
@@ -739,12 +867,19 @@ async fn uncommitted_diff(root: &Path) -> Result<String, String> {
     Ok(diff)
 }
 
-/// Untracked files are capped like tracked ones; a multi-gigabyte build artifact
-/// must not be read into memory.
+/// Untracked files are capped like tracked ones; symlinks and multi-gigabyte
+/// artifacts must not be read into memory.
 async fn read_untracked(path: &Path) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
 
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let file = tokio::fs::File::open(path).await.ok()?;
+    if !file.metadata().await.ok()?.is_file() {
+        return None;
+    }
     let mut bytes = Vec::new();
     file.take(MAX_READ_BYTES)
         .read_to_end(&mut bytes)
@@ -863,12 +998,11 @@ async fn pr_diff(
         }
         return pinned_pr_diff(root, number, head_sha, token).await;
     }
-    let gh = tokio::process::Command::new("gh")
+    let mut gh_cmd = tokio::process::Command::new("gh");
+    gh_cmd
         .args(["pr", "diff", &number.to_string()])
-        .current_dir(root)
-        .output()
-        .await;
-    if let Ok(out) = gh
+        .current_dir(root);
+    if let Ok(Ok(out)) = run_command_timeout(gh_cmd, Duration::from_secs(30)).await
         && out.status.success()
     {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
@@ -891,18 +1025,21 @@ async fn pinned_pr_diff(
     };
     let remote = git_out(root, &["remote", "get-url", "origin"]).await?;
     let repo = github_repo(&remote).ok_or_else(|| format!("not a GitHub remote: {remote}"))?;
-    let client = reqwest::Client::new();
-    let pull: serde_json::Value = client
+    let client = http_client();
+    let pull_resp = client
         .get(format!("{api_base}/repos/{repo}/pulls/{number}"))
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "freedas")
         .bearer_auth(&token)
         .send()
         .await
-        .map_err(|e| format!("github: {e}"))?
-        .json()
-        .await
         .map_err(|e| format!("github: {e}"))?;
+    if !pull_resp.status().is_success() {
+        return Err(format!("github: HTTP {}", pull_resp.status()));
+    }
+    let pull_bytes = read_response_capped(pull_resp, MAX_GITHUB_JSON_BYTES, "github").await?;
+    let pull: serde_json::Value =
+        serde_json::from_slice(&pull_bytes).map_err(|e| format!("github: {e}"))?;
     let base = pull
         .pointer("/base/sha")
         .and_then(|sha| sha.as_str())
@@ -920,7 +1057,8 @@ async fn pinned_pr_diff(
     if !response.status().is_success() {
         return Err(format!("github: HTTP {}", response.status()));
     }
-    response.text().await.map_err(|e| format!("github: {e}"))
+    let diff_bytes = read_response_capped(response, MAX_GITHUB_DIFF_BYTES, "github").await?;
+    String::from_utf8(diff_bytes).map_err(|e| format!("github: {e}"))
 }
 
 /// Stored GitHub token, else `GITHUB_TOKEN`/`GH_TOKEN`.
@@ -939,7 +1077,7 @@ async fn github_pr_diff(root: &Path, number: u64) -> Result<String, String> {
     let token = github_token(root)?;
     let remote = git_out(root, &["remote", "get-url", "origin"]).await?;
     let repo = github_repo(&remote).ok_or_else(|| format!("not a GitHub remote: {remote}"))?;
-    let response = reqwest::Client::new()
+    let response = http_client()
         .get(format!("{api_base}/repos/{repo}/pulls/{number}"))
         .header("Accept", "application/vnd.github.v3.diff")
         .header("User-Agent", "freedas")
@@ -950,27 +1088,41 @@ async fn github_pr_diff(root: &Path, number: u64) -> Result<String, String> {
     if !response.status().is_success() {
         return Err(format!("github: HTTP {}", response.status()));
     }
-    response.text().await.map_err(|e| format!("github: {e}"))
+    let diff_bytes = read_response_capped(response, MAX_GITHUB_DIFF_BYTES, "github").await?;
+    String::from_utf8(diff_bytes).map_err(|e| format!("github: {e}"))
 }
 
 /// `owner/repo` from an HTTPS or SSH GitHub remote.
 fn github_repo(remote: &str) -> Option<String> {
-    let path = remote.trim().trim_end_matches(".git");
-    let tail = path.rsplit_once("github.com").map(|(_, tail)| tail)?;
-    let tail = tail.trim_start_matches([':', '/']);
-    let mut parts = tail.split('/');
+    let trimmed = remote.trim().trim_end_matches('/');
+    let path = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let (prefix, tail) = path.rsplit_once("github.com")?;
+    if !prefix.is_empty() && !prefix.ends_with(['/', '@']) {
+        return None;
+    }
+    let rest = tail.strip_prefix(':').or_else(|| tail.strip_prefix('/'))?;
+    let mut parts = rest.split('/');
     let owner = parts.next()?;
     let repo = parts.next()?;
-    (!owner.is_empty() && !repo.is_empty()).then(|| format!("{owner}/{repo}"))
+    if parts.next().is_some()
+        || owner.starts_with('.')
+        || repo.starts_with('.')
+        || !is_slug_segment(owner)
+        || !is_slug_segment(repo)
+    {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
 }
 
 async fn git_out(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = tokio::process::Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args).current_dir(root);
+    let out = match run_command_timeout(cmd, Duration::from_secs(30)).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(msg) => return Err(msg.to_string()),
+    };
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -1043,7 +1195,10 @@ fn parse_hunk(rest: &str) -> Option<(u32, u32)> {
 /// specific hunk line.
 fn in_diff(ranges: &[(String, u32, u32)], file: &str, line: u32) -> bool {
     ranges.iter().any(|(path, start, count)| {
-        path == file && *count > 0 && (line == 0 || (line >= *start && line < start + count))
+        path == file
+            && *count > 0
+            && (line == 0
+                || (line >= *start && u64::from(line) < u64::from(*start) + u64::from(*count)))
     })
 }
 
@@ -1197,7 +1352,8 @@ mod worker_impl {
     fn github_from_env() -> Option<GithubApp> {
         let app_id = std::env::var("FREEDAS_GITHUB_APP_ID").ok()?;
         let path = std::env::var("FREEDAS_GITHUB_PRIVATE_KEY_PATH").ok()?;
-        let private_key_pem = std::fs::read_to_string(path).ok()?;
+        let private_key_pem =
+            freedas_core::read_capped_utf8(Path::new(&path), 64 * 1024, false).ok()?;
         let api_base = std::env::var("FREEDAS_GITHUB_API_BASE")
             .ok()
             .filter(|base| !base.trim().is_empty())
@@ -1388,9 +1544,9 @@ mod worker_impl {
                 "no GitHub App installation owns {repo}; cannot post review"
             ));
         };
-        let client = reqwest::Client::new();
+        let client = http_client();
         let token = installation_token(
-            &client,
+            client,
             &app.api_base,
             &app.app_id,
             &app.private_key_pem,
@@ -1399,7 +1555,7 @@ mod worker_impl {
         .await?;
 
         let review_url = post_review(
-            &client,
+            client,
             &app.api_base,
             &token,
             repo,
@@ -1430,7 +1586,7 @@ mod worker_impl {
             "success"
         };
         if let Err(error) = create_check_run(
-            &client,
+            client,
             &app.api_base,
             &token,
             repo,
@@ -1442,10 +1598,10 @@ mod worker_impl {
         {
             errors.push(error);
         }
-        match app_bot_login(&client, &app.api_base, &app.app_id, &app.private_key_pem).await {
+        match app_bot_login(client, &app.api_base, &app.app_id, &app.private_key_pem).await {
             Ok(login) => {
                 if let Err(error) =
-                    request_reviewers(&client, &app.api_base, &token, repo, pr, &login).await
+                    request_reviewers(client, &app.api_base, &token, repo, pr, &login).await
                 {
                     errors.push(error);
                 }
@@ -1460,7 +1616,7 @@ mod worker_impl {
         if clean
             && should_approve(&policy, result.confidence, result.risk)
             && let Err(error) = submit_approval(
-                &client,
+                client,
                 &app.api_base,
                 &token,
                 repo,
@@ -1586,7 +1742,7 @@ mod worker_impl {
         installation_id: Option<i64>,
     ) -> Option<String> {
         installation_token(
-            &reqwest::Client::new(),
+            http_client(),
             &app.api_base,
             &app.app_id,
             &app.private_key_pem,
@@ -1741,7 +1897,12 @@ mod worker_impl {
             let model =
                 std::env::var("FREEDAS_REVIEW_MODEL").unwrap_or_else(|_| "freedas/auto".to_owned());
             Self {
-                client: reqwest::blocking::Client::new(),
+                client: reqwest::blocking::Client::builder()
+                    .connect_timeout(HTTP_CONNECT_TIMEOUT)
+                    .timeout(Duration::from_secs(180))
+                    .user_agent("freedas")
+                    .build()
+                    .unwrap_or_else(|_| reqwest::blocking::Client::new()),
                 url: chat_url(&gateway),
                 token,
                 model,
@@ -1750,6 +1911,8 @@ mod worker_impl {
         }
 
         fn message(&self, prompt: &str) -> String {
+            use std::io::Read;
+
             let body = serde_json::json!({
                 "model": self.model,
                 "temperature": 0,
@@ -1764,7 +1927,18 @@ mod worker_impl {
             }
             match request.send() {
                 Ok(response) if response.status().is_success() => {
-                    let value: serde_json::Value = response.json().unwrap_or_default();
+                    let mut bytes = Vec::new();
+                    if response
+                        .take((MAX_GITHUB_JSON_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)
+                        .is_err()
+                        || bytes.len() > MAX_GITHUB_JSON_BYTES
+                    {
+                        self.record_error("gateway: response exceeded size limit".into());
+                        return String::new();
+                    }
+                    let value: serde_json::Value =
+                        serde_json::from_slice(&bytes).unwrap_or_default();
                     value
                         .pointer("/choices/0/message/content")
                         .and_then(|content| content.as_str())
@@ -2394,5 +2568,43 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn github_repo_rejects_lookalike_hosts_and_query_fragments() {
+        assert_eq!(
+            github_repo("https://github.com/acme/api.git").as_deref(),
+            Some("acme/api")
+        );
+        assert_eq!(
+            github_repo("git@github.com:acme/api.git").as_deref(),
+            Some("acme/api")
+        );
+        assert_eq!(github_repo("https://evilgithub.com/acme/api.git"), None);
+        assert_eq!(
+            github_repo("https://github.com/acme/api?token=secret"),
+            None
+        );
+        assert_eq!(github_repo("https://github.com/acme/api/tree/main"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_capped_and_untracked_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret.txt");
+        std::fs::write(&target, "TOP_SECRET\n").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(read_capped(&link, 10).is_err());
+        assert!(read_untracked(&link).await.is_none());
+    }
+
+    #[test]
+    fn in_diff_handles_large_hunk_without_overflow() {
+        let ranges = diff_ranges("--- a/a.rs\n+++ b/a.rs\n@@ -1 +4294967290,10 @@\n");
+        assert!(in_diff(&ranges, "a.rs", u32::MAX));
+        assert!(!in_diff(&ranges, "a.rs", 1));
     }
 }
