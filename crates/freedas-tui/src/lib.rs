@@ -4158,14 +4158,28 @@ fn apply_setting(
     }
 }
 
+fn model_variants_for(
+    catalog: &[freedas_catalog::ModelInfo],
+    model_id: &str,
+) -> Option<Vec<String>> {
+    if let Some(m) = freedas_catalog::get_model(catalog, model_id)
+        .or_else(|| freedas_catalog::get_model(freedas_catalog::builtin(), model_id))
+    {
+        return Some(m.variants.iter().map(|v| v.to_string()).collect());
+    }
+    let (prov, id) = model_id.split_once('/')?;
+    let inferred = freedas_catalog::model_info_for_discovered(prov, id);
+    (!inferred.variants.is_empty())
+        .then(|| inferred.variants.iter().map(|v| v.to_string()).collect())
+}
+
 fn model_supports_variant(
     catalog: &[freedas_catalog::ModelInfo],
     model_id: &str,
     variant: &str,
 ) -> bool {
-    freedas_catalog::get_model(catalog, model_id)
-        .or_else(|| freedas_catalog::get_model(freedas_catalog::builtin(), model_id))
-        .is_some_and(|m| m.variants.iter().any(|v| v == variant))
+    model_variants_for(catalog, model_id)
+        .is_some_and(|variants| variants.iter().any(|v| v == variant))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4362,10 +4376,7 @@ fn active_model_variants(
     catalog: &[freedas_catalog::ModelInfo],
     model_id: Option<&str>,
 ) -> Option<Vec<String>> {
-    let mid = model_id?;
-    freedas_catalog::get_model(catalog, mid)
-        .or_else(|| freedas_catalog::get_model(freedas_catalog::builtin(), mid))
-        .map(|m| m.variants.iter().map(|v| v.to_string()).collect())
+    model_variants_for(catalog, model_id?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19160,6 +19171,11 @@ mod keymap_tests {
         assert_eq!(usage_of(&db, Some(&s1)), (4000, 129, 0.01));
         assert_eq!(usage_of(&db, Some(&s2)), (0, 0, 0.0));
         assert!(builtin_commands().iter().any(|(n, _)| *n == "mcp"));
+
+        // Non-catalog reasoning models preserve variants without needing `providers.<id>` entries.
+        assert!(model_supports_variant(&[], "openai/o3", "high"));
+        assert!(active_model_variants(&[], Some("openai/o3")).is_some());
+        assert!(!model_supports_variant(&[], "openai/gpt-4o", "high"));
 
         std::fs::remove_dir_all(&paths.project_root).ok();
     }

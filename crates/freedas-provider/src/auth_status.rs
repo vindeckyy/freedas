@@ -769,8 +769,7 @@ fn push_custom_model_if_active(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed);
-    if cfg.providers.contains_key(prov)
-        && cfg.provider_enabled(prov)
+    if cfg.provider_enabled(prov)
         && status
             .providers
             .iter()
@@ -799,9 +798,6 @@ fn append_configured_custom_models(
     let Some(cfg) = config else {
         return;
     };
-    if cfg.providers.is_empty() {
-        return;
-    }
     for (prov, custom) in &cfg.providers {
         for model_id in &custom.models {
             push_custom_model_if_active(out, status, cfg, prov, model_id);
@@ -1532,6 +1528,21 @@ mod tests {
         assert!(freedas_catalog::get_model(&with_history, "custommock/m1").is_some());
         assert!(freedas_catalog::get_model(&with_history, "custommock/m2").is_some());
         assert!(freedas_catalog::get_model(&with_history, "disabled/nope").is_none());
+
+        // Active built-in providers also retain non-catalog session/config models (e.g. openai/o3).
+        crate::credentials::save_api_key(&dir, "openai", "sk-openai-1").unwrap();
+        let mut builtin_cfg = Config {
+            model: Some("openai/o3".into()),
+            ..Default::default()
+        };
+        let cat_builtin = configured_catalog_with_extras(&dir, None, Some(&builtin_cfg), []);
+        let o3 = freedas_catalog::get_model(&cat_builtin, "openai/o3")
+            .expect("active builtin provider keeps configured non-catalog reasoning model");
+        assert!(o3.reasoning);
+        assert!(!o3.variants.is_empty());
+        builtin_cfg.model = Some("disabled/nope".into());
+        let cat_disabled = configured_catalog_with_extras(&dir, None, Some(&builtin_cfg), []);
+        assert!(freedas_catalog::get_model(&cat_disabled, "disabled/nope").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -248,6 +248,7 @@ pub(crate) fn allowed_values(path: &str) -> Option<&'static [&'static str]> {
         "sandbox.mode" => Some(&["auto", "on", "off"]),
         "sandbox.policy" => Some(&["workspace-write", "read-only", "full-access"]),
         "sandbox.network" => Some(&["deny", "allow"]),
+        "variant" => Some(&["low", "medium", "high", "max"]),
         "theme" => Some(&["dark", "light", "high-contrast", "mono"]),
         "tui.collaboration_mode" => Some(&["default", "plan"]),
         "tui.notification_method" => Some(&["auto", "osc9", "bel", "off"]),
@@ -1158,6 +1159,9 @@ mod tests {
         assert_eq!(cycle_allowed_value("theme", "", false), Some("dark"));
         assert_eq!(cycle_allowed_value("theme", "dark", false), Some("light"));
         assert_eq!(cycle_allowed_value("theme", "dark", true), Some("mono"));
+        assert_eq!(cycle_allowed_value("variant", "", false), Some("low"));
+        assert_eq!(cycle_allowed_value("variant", "high", false), Some("max"));
+        assert_eq!(cycle_allowed_value("variant", "low", true), Some("max"));
         assert_eq!(
             cycle_allowed_value("sandbox.policy", "workspace-write", false),
             Some("read-only")
