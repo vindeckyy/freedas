@@ -71,9 +71,12 @@
   `minimax-code`/`minimax-code-cn`, and local `vllm`, `llama.cpp`, and `litellm`
   endpoints, plus custom `providers.<name>` `wire_api` values (`chat`,
   `responses`, `anthropic`, `gemini`), `models`, `model_context_window`
-  (`context_limit` alias), live `/v1/models` probing, and HTTPS/loopback URL
-  enforcement on base URL env overrides (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`,
-  `GEMINI_BASE_URL`, `OPENAI_CODEX_BASE_URL`).
+  (`context_limit` alias), live `/v1/models` probing, strict loopback/HTTPS URL
+  enforcement without userinfo across base URL overrides (`OPENAI_BASE_URL`,
+  `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `OPENAI_CODEX_BASE_URL`), shared
+  same-host/no-downgrade HTTP redirects on `freedas_provider::http_client()`,
+  symlink-safe capped `credentials.json` reads (`4 MiB`), strict browser-launch
+  URI checks, and `4 MiB` capped control-plane credential JSON responses.
 - Unified `auto`/`default` (`freedas/auto`) and `auto-cheap`
   (`freedas/auto-cheap`) normalization across config, CLI, TUI, and server, and
   retained active catalog/session-history/custom models with discovered
@@ -103,7 +106,9 @@
   `bash` and `edit` rules.
 - Expanded OS sandbox containment (`freedas-sandbox`): `read-only`,
   `workspace-write`, and `full-access` postures, `--add-dir` /
-  `sandbox.writable_roots`, `.git` write protection, cleared env allowlist,
+  `sandbox.writable_roots`, `.git` write protection with bounded non-symlink
+  `gitdir`/`commondir` resolution (`64 KiB`), canonicalized `--chdir` root
+  matching, cleared env allowlist,
   process-group kill on cancel/timeout, and fail-closed headless enforcement
   when no working backend is installed.
 - Replaced `html2md` with a pure-Rust `html_md` converter, hardened `webfetch`

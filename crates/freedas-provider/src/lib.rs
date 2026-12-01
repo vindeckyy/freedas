@@ -585,12 +585,32 @@ fn provider_for_model_config_inner(
     }
 }
 /// Shared client: connect and idle timeouts keep a stalled provider from
-/// hanging a step forever.
+/// hanging a step forever, and redirect policy blocks cross-host and
+/// HTTPS-to-HTTP downgrade redirects so API keys and custom auth headers
+/// (`x-api-key`, `x-goog-api-key`) cannot leak via 302 responses.
 pub fn http_client() -> reqwest::Client {
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.stop();
+            }
+            let url = attempt.url();
+            if !matches!(url.scheme(), "http" | "https") {
+                return attempt.stop();
+            }
+            let first = attempt.previous().first();
+            if first.is_some_and(|u| u.scheme() == "https") && url.scheme() != "https" {
+                return attempt.stop();
+            }
+            if url.host_str() != first.and_then(|u| u.host_str()) {
+                return attempt.stop();
+            }
+            attempt.follow()
+        });
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(300))
+            .redirect(policy)
             .build()
             .expect("build reqwest client")
     });
@@ -950,24 +970,44 @@ pub(crate) fn usage_cost(
 pub fn is_loopback_url(url: &str) -> bool {
     reqwest::Url::parse(url).ok().is_some_and(|u| {
         matches!(u.scheme(), "http" | "https")
+            && u.username().is_empty()
+            && u.password().is_none()
             && u.host_str().is_some_and(|h| {
-                h == "localhost" || h.starts_with("127.") || h == "::1" || h == "[::1]"
+                h.eq_ignore_ascii_case("localhost")
+                    || h.strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(h)
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
             })
     })
 }
 
-/// Resolved endpoint URLs must be `https://`, except `http://` loopback for
-/// local dev servers and mocks — the same rule oauth's `check_endpoint_url`
-/// applies. Values without a `://` scheme marker pass through: they are bare
-/// hostnames or non-URL literals that get a scheme added downstream.
-pub fn endpoint_url_ok(url: &str) -> bool {
-    if !url.contains("://") {
-        return true;
+/// Strictly validate an explicit URL (must use `https://` without userinfo, or
+/// verified loopback `http://` for local dev servers/mocks).
+pub fn strict_endpoint_url_ok(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
     }
-    if url.starts_with("https://") {
+    if u.scheme() == "https" && u.host_str().is_some() {
         return true;
     }
     is_loopback_url(url)
+}
+
+/// Resolved endpoint URLs must be `https://`, except `http://` loopback for
+/// local dev servers and mocks (matching oauth's `check_endpoint_url`). Values
+/// without a `://` scheme marker pass through only when they look like bare
+/// hosts (no scheme-like `:` or leading `-`).
+pub fn endpoint_url_ok(url: &str) -> bool {
+    if !url.contains("://") {
+        let trimmed = url.trim();
+        return !trimmed.is_empty() && !trimmed.contains(':') && !trimmed.starts_with('-');
+    }
+    strict_endpoint_url_ok(url)
 }
 
 /// Normalize a gateway base so `FREEDAS_GATEWAY_URL=https://host` and
@@ -6499,5 +6539,25 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 4);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_and_endpoint_url_checks_reject_spoofs_and_userinfo() {
+        assert!(is_loopback_url("http://127.0.0.1:8080/v1"));
+        assert!(is_loopback_url("http://localhost:11434/v1"));
+        assert!(is_loopback_url("http://[::1]:8080/v1"));
+        assert!(!is_loopback_url("http://127.evil.com/v1"));
+        assert!(!is_loopback_url("http://user:pass@localhost:8080/v1"));
+
+        assert!(endpoint_url_ok("https://api.example.com/v1"));
+        assert!(endpoint_url_ok("api.internal"));
+        assert!(!endpoint_url_ok("http://127.evil.com/v1"));
+        assert!(!endpoint_url_ok("https://user:pass@api.example.com/v1"));
+        assert!(!endpoint_url_ok("javascript:alert(1)"));
+        assert!(!endpoint_url_ok("-a EvilApp"));
+
+        assert!(strict_endpoint_url_ok("https://api.example.com/v1"));
+        assert!(strict_endpoint_url_ok("http://127.0.0.1:8080"));
+        assert!(!strict_endpoint_url_ok("api.internal"));
     }
 }

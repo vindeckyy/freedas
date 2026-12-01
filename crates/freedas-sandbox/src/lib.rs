@@ -311,8 +311,10 @@ fn protected_write_subpaths(write_roots: &[PathBuf]) -> Vec<PathBuf> {
     for root in write_roots {
         let git_path = root.join(".git");
         push_prot_path(&mut out, git_path.clone());
-        if git_path.is_file()
-            && let Ok(text) = std::fs::read_to_string(&git_path)
+        const MAX_GITDIR_FILE_BYTES: usize = 64 * 1024;
+        if std::fs::symlink_metadata(&git_path)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            && let Ok(text) = freedas_core::read_capped_utf8(&git_path, MAX_GITDIR_FILE_BYTES, true)
             && let Some(raw) = text
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("gitdir:").map(str::trim))
@@ -326,8 +328,10 @@ fn protected_write_subpaths(write_roots: &[PathBuf]) -> Vec<PathBuf> {
             };
             push_prot_path(&mut out, resolved.clone());
             let commondir = resolved.join("commondir");
-            if commondir.is_file()
-                && let Ok(common_raw) = std::fs::read_to_string(&commondir)
+            if std::fs::symlink_metadata(&commondir)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                && let Ok(common_raw) =
+                    freedas_core::read_capped_utf8(&commondir, MAX_GITDIR_FILE_BYTES, true)
             {
                 let trimmed = common_raw.trim();
                 if !trimmed.is_empty() {
@@ -714,12 +718,13 @@ fn bwrap_command_with_mounts(
         // Canonicalize so `proj/../proj` or a symlinked cwd cannot pass a
         // lexical prefix check that the kernel would resolve differently.
         let canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
-        if policy
-            .write
-            .iter()
-            .chain(policy.read.iter())
-            .any(|root| canon.starts_with(root))
-        {
+        let allowed_roots = policy.write.iter().chain(policy.read.iter()).any(|root| {
+            canon.starts_with(root)
+                || std::fs::canonicalize(root)
+                    .ok()
+                    .is_some_and(|rc| canon.starts_with(&rc))
+        });
+        if allowed_roots {
             out.push("--chdir".to_string());
             out.push(cwd.to_string_lossy().to_string());
         }
@@ -2154,5 +2159,46 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_write_subpaths_skips_symlinked_or_oversized_gitdir_files() {
+        let base = std::env::temp_dir().join(format!("freedas-sbx-gitdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("target"),
+            "gitdir: /outside/should/not/follow\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("target"), ws.join(".git")).unwrap();
+
+        let subpaths = protected_write_subpaths(std::slice::from_ref(&ws));
+        assert!(
+            !subpaths
+                .iter()
+                .any(|p| p == Path::new("/outside/should/not/follow")),
+            "symlinked .git file must not resolve external gitdir target: {subpaths:?}"
+        );
+
+        let _ = std::fs::remove_file(ws.join(".git"));
+        std::fs::write(
+            ws.join(".git"),
+            format!("gitdir: /outside/huge\n{}", "x".repeat(70 * 1024)),
+        )
+        .unwrap();
+        let huge_subpaths = protected_write_subpaths(std::slice::from_ref(&ws));
+        assert!(
+            !huge_subpaths
+                .iter()
+                .any(|p| p == Path::new("/outside/huge")),
+            "oversized .git file must fail closed: {huge_subpaths:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

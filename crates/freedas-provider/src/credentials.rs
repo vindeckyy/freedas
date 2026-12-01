@@ -3,18 +3,21 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+const MAX_CREDENTIALS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CRED_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn credentials_path(data_dir: &Path) -> PathBuf {
     data_dir.join("credentials.json")
 }
 
-/// Read the credential file. Missing is empty; a corrupt file is an error so
-/// callers do not silently replace it on the next write.
+/// Read the credential file. Missing is empty; a corrupt, oversized, or symlinked
+/// file is an error so callers do not silently replace or dereference it.
 pub fn load(data_dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
     let path = credentials_path(data_dir);
     // The file holds every provider key: a mode that lets other users read
     // it is repaired on the way in, not only on the way out.
     repair_mode(&path);
-    match std::fs::read_to_string(&path) {
+    match freedas_core::read_capped_utf8(&path, MAX_CREDENTIALS_BYTES, true) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -31,10 +34,10 @@ pub fn load(data_dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
 #[cfg(unix)]
 fn repair_mode(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return;
     }
     if meta.permissions().mode() & 0o077 != 0 {
@@ -304,6 +307,26 @@ pub fn api_key_for(data_dir: &Path, provider: &str) -> Option<String> {
 /// for providers that persist a refresh token + token URL as plain keys.
 /// Returns `None` when the provider has no refresh path, so the caller asks
 /// for a re-login.
+async fn read_json_capped(
+    mut resp: reqwest::Response,
+    what: &str,
+) -> Result<serde_json::Value, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_CRED_RESPONSE_BYTES as u64)
+    {
+        return Err(format!("{what} exceeds {MAX_CRED_RESPONSE_BYTES} bytes"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{what}: {e}"))? {
+        if out.len().saturating_add(chunk.len()) > MAX_CRED_RESPONSE_BYTES {
+            return Err(format!("{what} exceeds {MAX_CRED_RESPONSE_BYTES} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&out).map_err(|e| format!("{what}: {e}"))
+}
+
 pub async fn refresh_stored(data_dir: &Path, provider: &str) -> Option<String> {
     let all = load(data_dir).ok()?;
     let refresh = all
@@ -312,7 +335,7 @@ pub async fn refresh_stored(data_dir: &Path, provider: &str) -> Option<String> {
     let url = all
         .get(&format!("{provider}-token-url"))
         .filter(|url| !url.is_empty())?;
-    if !crate::endpoint_url_ok(url) {
+    if !crate::strict_endpoint_url_ok(url) {
         eprintln!(
             "warning: stored token URL for {provider} is not https/loopback; skipping refresh"
         );
@@ -330,7 +353,7 @@ pub async fn refresh_stored(data_dir: &Path, provider: &str) -> Option<String> {
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body = read_json_capped(resp, "refresh token").await.ok()?;
     let token = body["access_token"].as_str().filter(|t| !t.is_empty())?;
     if let Some(new_refresh) = body["refresh_token"].as_str().filter(|t| !t.is_empty()) {
         let _ = store(data_dir, &format!("{provider}-refresh"), new_refresh);
@@ -424,6 +447,9 @@ pub fn parse_token_response(status: u16, body: &serde_json::Value) -> DevicePoll
 }
 
 fn open_browser(url: &str) {
+    if !crate::strict_endpoint_url_ok(url) {
+        return;
+    }
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -447,7 +473,7 @@ fn effective_control_base(explicit: &str, data_dir: &Path) -> String {
         if let Ok(url) = std::env::var(var) {
             let url = url.trim().to_string();
             if !url.is_empty() {
-                if !crate::endpoint_url_ok(&url) {
+                if !crate::strict_endpoint_url_ok(&url) {
                     eprintln!("warning: {var} is not https/loopback; ignoring");
                     continue;
                 }
@@ -460,7 +486,7 @@ fn effective_control_base(explicit: &str, data_dir: &Path) -> String {
     }
     let trimmed = explicit.trim();
     if !trimmed.is_empty() {
-        if crate::endpoint_url_ok(trimmed) {
+        if crate::strict_endpoint_url_ok(trimmed) {
             return trimmed.to_string();
         }
         eprintln!("warning: configured control URL is not https/loopback; using default");
@@ -489,7 +515,7 @@ async fn verify_device_workspace(base: &str, login: &DeviceLogin) -> Result<(), 
             resp.status()
         ));
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let body = read_json_capped(resp, "device workspace verification").await?;
     let rows: Vec<serde_json::Value> = match &body {
         serde_json::Value::Array(rows) => rows.clone(),
         serde_json::Value::Object(map) => map
@@ -529,17 +555,15 @@ pub async fn device_login(control_url: &str, data_dir: &Path) -> Result<DeviceLo
     let resolved = effective_control_base(control_url, data_dir);
     let base = resolved.trim_end_matches('/');
     let client = crate::http_client();
-    let code: serde_json::Value = client
+    let resp = client
         .post(format!("{base}/device/code"))
         .json(&serde_json::json!({}))
         .send()
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
-        .map_err(|e| format!("device/code: {e}"))?
-        .json()
-        .await
         .map_err(|e| format!("device/code: {e}"))?;
+    let code = read_json_capped(resp, "device/code").await?;
 
     let device_code = code["deviceCode"]
         .as_str()
@@ -547,11 +571,14 @@ pub async fn device_login(control_url: &str, data_dir: &Path) -> Result<DeviceLo
         .ok_or("device/code: missing deviceCode")?
         .to_string();
     let user_code = code["userCode"].as_str().unwrap_or_default().to_string();
-    let uri = code["verificationUriComplete"]
+    let raw_uri = code["verificationUriComplete"]
         .as_str()
         .or_else(|| code["verificationUri"].as_str())
-        .unwrap_or(base)
-        .to_string();
+        .unwrap_or(base);
+    if !crate::strict_endpoint_url_ok(raw_uri) {
+        return Err(format!("device/code: unsafe verification URL {raw_uri}"));
+    }
+    let uri = raw_uri.to_string();
     let mut interval = code["interval"].as_u64().filter(|v| *v > 0).unwrap_or(5);
     let expires_in = code["expiresIn"]
         .as_u64()
@@ -579,7 +606,9 @@ pub async fn device_login(control_url: &str, data_dir: &Path) -> Result<DeviceLo
             .await;
         if let Ok(resp) = poll {
             let status = resp.status().as_u16();
-            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            let body = read_json_capped(resp, "device/token")
+                .await
+                .unwrap_or_default();
             match parse_token_response(status, &body) {
                 DevicePoll::Approved(login) => {
                     verify_device_workspace(base, &login).await?;
@@ -606,7 +635,7 @@ pub fn control_base(data_dir: &Path) -> String {
         if let Ok(url) = std::env::var(var) {
             let trimmed = url.trim();
             if !trimmed.is_empty() {
-                if crate::endpoint_url_ok(trimmed) {
+                if crate::strict_endpoint_url_ok(trimmed) {
                     return trimmed.to_string();
                 }
                 eprintln!("warning: {var} is not https/loopback; ignoring");
@@ -618,7 +647,7 @@ pub fn control_base(data_dir: &Path) -> String {
             if let Some(url) = all.get("control_url")
                 && !url.is_empty()
             {
-                if crate::endpoint_url_ok(url) {
+                if crate::strict_endpoint_url_ok(url) {
                     return url.clone();
                 }
                 eprintln!("warning: stored control_url is not https/loopback; using default");
@@ -674,7 +703,7 @@ pub async fn control_get(
     if !resp.status().is_success() {
         return Err(format!("control plane returned {}", resp.status()));
     }
-    resp.json().await.map_err(|e| e.to_string())
+    read_json_capped(resp, "control plane response").await
 }
 
 #[cfg(test)]
@@ -860,6 +889,30 @@ mod tests {
         let too_big = vec![b'a'; 17 * 1024];
         let mut big_cursor = std::io::Cursor::new(too_big.as_slice());
         assert!(save_api_key_from_reader(&dir, "openai", &mut big_cursor).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_symlink_without_chmodding_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir();
+        let outside = dir.join("outside.json");
+        std::fs::write(&outside, r#"{"openai":"sk-outside"}"#).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cred_dir = dir.join("creds");
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, credentials_path(&cred_dir)).unwrap();
+
+        let err = load(&cred_dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o644,
+            "repair_mode must not chmod through a symlink target"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
