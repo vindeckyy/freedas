@@ -888,7 +888,8 @@ impl LoginPickerState {
                         }
                     }
                     _ => {
-                        if self.filter.handle_key(key) {
+                        let prev = self.filter.text.clone();
+                        if self.filter.handle_key(key) && self.filter.text != prev {
                             self.selected = 0;
                         }
                     }
@@ -1501,9 +1502,15 @@ mod tests {
     fn login_picker_tracks_filter_cursor_and_compacts_method_height() {
         let paths = temp_paths("login-cursor-compact");
         let mut picker = LoginPickerState::load(&paths.data_dir, None);
+        picker.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        let second_pick = picker.selected;
+        assert!(second_pick > 0);
+        picker.handle_key(key(KeyCode::Left));
+        assert_eq!(picker.selected, second_pick);
         for c in "open".chars() {
             picker.handle_key(key(KeyCode::Char(c)));
         }
+        assert_eq!(picker.selected, 0);
         picker.handle_key(key(KeyCode::Left));
         picker.handle_key(key(KeyCode::Left));
         let step1 = render_str(90, 22, |f, a| picker.draw(f, a));

@@ -1146,6 +1146,49 @@ pub(crate) fn pin_scroll_for_live_growth(
     (next_scroll, Some((total_lines, width)))
 }
 
+fn pop_search_word(query: &mut String) {
+    while query.ends_with(char::is_whitespace) {
+        query.pop();
+    }
+    while query
+        .chars()
+        .next_back()
+        .is_some_and(|ch| !ch.is_whitespace())
+    {
+        query.pop();
+    }
+}
+
+fn edit_overlay_search_query(query: &mut String, key: KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char('u') if ctrl && !alt => {
+            query.clear();
+            true
+        }
+        KeyCode::Char('w') if ctrl && !alt => {
+            pop_search_word(query);
+            true
+        }
+        KeyCode::Backspace if alt && !ctrl => {
+            pop_search_word(query);
+            true
+        }
+        KeyCode::Backspace | KeyCode::Char('h')
+            if (key.code == KeyCode::Backspace || ctrl) && !alt =>
+        {
+            query.pop();
+            true
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            query.push(c);
+            true
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TranscriptOverlayState {
     pub open: bool,
@@ -1250,13 +1293,7 @@ impl TranscriptOverlayState {
                         self.sync_search_jump(segments);
                     }
                 }
-                KeyCode::Backspace => {
-                    self.search_query.pop();
-                    self.search_selected = 0;
-                    self.sync_search_jump(segments);
-                }
-                KeyCode::Char(c) if !ctrl && !alt => {
-                    self.search_query.push(c);
+                _ if edit_overlay_search_query(&mut self.search_query, key) => {
                     self.search_selected = 0;
                     self.sync_search_jump(segments);
                 }
@@ -1650,18 +1687,7 @@ impl DiffOverlayState {
                         self.sync_search_jump();
                     }
                 }
-                KeyCode::Char('u') if ctrl && !alt => {
-                    self.search_query.clear();
-                    self.search_selected = 0;
-                    self.sync_search_jump();
-                }
-                KeyCode::Backspace => {
-                    self.search_query.pop();
-                    self.search_selected = 0;
-                    self.sync_search_jump();
-                }
-                KeyCode::Char(c) if !ctrl && !alt => {
-                    self.search_query.push(c);
+                _ if edit_overlay_search_query(&mut self.search_query, key) => {
                     self.search_selected = 0;
                     self.sync_search_jump();
                 }
@@ -2959,6 +2985,19 @@ mod tests {
         t_state.handle_key(KeyEvent::from(KeyCode::Char(']')), &segs);
         assert!(t_state.scroll < t_state.max_scroll);
         t_state.handle_key(KeyEvent::from(KeyCode::Char('/')), &segs);
+        for ch in "alpha beta".chars() {
+            t_state.handle_key(KeyEvent::from(KeyCode::Char(ch)), &segs);
+        }
+        t_state.handle_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &segs,
+        );
+        assert_eq!(t_state.search_query, "alpha ");
+        t_state.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &segs,
+        );
+        assert_eq!(t_state.search_query, "");
         for ch in "target".chars() {
             t_state.handle_key(KeyEvent::from(KeyCode::Char(ch)), &segs);
         }

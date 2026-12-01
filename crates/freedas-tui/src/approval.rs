@@ -208,16 +208,25 @@ impl TextField {
         self.text.replace_range(from..to, "");
     }
 
+    fn prev_word_start(&self) -> usize {
+        let cur = self.cursor.min(self.char_len());
+        let cur_byte = self.byte_idx(cur);
+        let mut step = 0usize;
+        let mut iter = self.text[..cur_byte].chars().rev().peekable();
+        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
+            iter.next();
+            step += 1;
+        }
+        while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
+            iter.next();
+            step += 1;
+        }
+        cur.saturating_sub(step)
+    }
+
     pub(crate) fn delete_word(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let cur = self.cursor.min(chars.len());
-        let mut start = cur;
-        while start > 0 && chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        while start > 0 && !chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
+        let cur = self.cursor.min(self.char_len());
+        let start = self.prev_word_start();
         if start == cur {
             return;
         }
@@ -225,6 +234,31 @@ impl TextField {
         let to = self.byte_idx(cur);
         self.text.replace_range(from..to, "");
         self.cursor = start;
+    }
+
+    pub(crate) fn word_backward(&mut self) {
+        self.cursor = self.prev_word_start();
+    }
+
+    pub(crate) fn word_forward(&mut self) {
+        let cur = self.cursor.min(self.char_len());
+        let cur_byte = self.byte_idx(cur);
+        let mut step = 0usize;
+        let mut iter = self.text[cur_byte..].chars().peekable();
+        while iter.peek().is_some_and(|ch| !ch.is_whitespace()) {
+            iter.next();
+            step += 1;
+        }
+        while iter.peek().is_some_and(|ch| ch.is_whitespace()) {
+            iter.next();
+            step += 1;
+        }
+        self.cursor = cur + step;
+    }
+
+    pub(crate) fn kill_to_end(&mut self) {
+        let idx = self.byte_idx(self.cursor.min(self.char_len()));
+        self.text.truncate(idx);
     }
 
     pub(crate) fn left(&mut self) {
@@ -256,7 +290,7 @@ impl TextField {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Backspace => {
-                if alt {
+                if alt && !ctrl {
                     self.delete_word();
                 } else {
                     self.backspace();
@@ -267,12 +301,20 @@ impl TextField {
                 self.delete();
                 true
             }
-            KeyCode::Left if !ctrl && !alt => {
-                self.left();
+            KeyCode::Left if !ctrl => {
+                if alt {
+                    self.word_backward();
+                } else {
+                    self.left();
+                }
                 true
             }
-            KeyCode::Right if !ctrl && !alt => {
-                self.right();
+            KeyCode::Right if !ctrl => {
+                if alt {
+                    self.word_forward();
+                } else {
+                    self.right();
+                }
                 true
             }
             KeyCode::Home => {
@@ -281,6 +323,34 @@ impl TextField {
             }
             KeyCode::End => {
                 self.end();
+                true
+            }
+            KeyCode::Char('h') if ctrl && !alt => {
+                self.backspace();
+                true
+            }
+            KeyCode::Char('d') if ctrl && !alt => {
+                self.delete();
+                true
+            }
+            KeyCode::Char('b') if ctrl && !alt => {
+                self.left();
+                true
+            }
+            KeyCode::Char('f') if ctrl && !alt => {
+                self.right();
+                true
+            }
+            KeyCode::Char('b') if alt && !ctrl => {
+                self.word_backward();
+                true
+            }
+            KeyCode::Char('f') if alt && !ctrl => {
+                self.word_forward();
+                true
+            }
+            KeyCode::Char('k') if ctrl && !alt => {
+                self.kill_to_end();
                 true
             }
             KeyCode::Char('u') if ctrl => {
@@ -2703,5 +2773,36 @@ mod tests {
             handle.join().unwrap(),
             ApprovalDecision::RejectWithFeedback("use cargo test".into())
         );
+    }
+
+    #[test]
+    fn text_field_supports_emacs_navigation_and_word_edits() {
+        let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let alt = |code: KeyCode| KeyEvent::new(code, KeyModifiers::ALT);
+        let mut field = TextField::with_text("alpha 界beta gamma");
+
+        // Ctrl+B / Alt+B / Alt+Left / Alt+F / Alt+Right / Ctrl+F / Ctrl+K / Ctrl+D / Ctrl+H.
+        assert!(field.handle_key(alt(KeyCode::Char('b'))));
+        assert!(field.handle_key(alt(KeyCode::Left)));
+        assert_eq!(field.cursor, 6); // start of "界beta"
+        assert!(field.handle_key(ctrl('f')));
+        assert_eq!(field.cursor, 7);
+        assert!(field.handle_key(ctrl('b')));
+        assert_eq!(field.cursor, 6);
+        assert!(field.handle_key(ctrl('d')));
+        assert_eq!(field.text, "alpha beta gamma");
+        assert!(field.handle_key(alt(KeyCode::Right)));
+        assert_eq!(field.cursor, 11); // start of "gamma"
+        assert!(field.handle_key(ctrl('k')));
+        assert_eq!(field.text, "alpha beta ");
+        assert!(field.handle_key(ctrl('h')));
+        assert_eq!(field.text, "alpha beta");
+        assert!(field.handle_key(ctrl('w')));
+        assert_eq!(field.text, "alpha ");
+        assert!(field.handle_key(ctrl('a')));
+        assert!(field.handle_key(alt(KeyCode::Char('f'))));
+        assert_eq!(field.cursor, 6);
+        assert!(field.handle_key(ctrl('u')));
+        assert_eq!(field.text, "");
     }
 }
