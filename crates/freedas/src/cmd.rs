@@ -427,7 +427,7 @@ async fn apply_oss_provider(
     explicit_model: Option<String>,
 ) -> Result<(Option<String>, bool), Box<dyn std::error::Error>> {
     if !cli.oss && cli.local_provider.is_none() {
-        return Ok((explicit_model, false));
+        return Ok((normalize_cli_model(explicit_model), false));
     }
     let provider = if let Some(lp) = &cli.local_provider {
         freedas_provider::normalize_provider_id(lp).to_string()
@@ -1461,15 +1461,33 @@ fn dispatch_sync_subcommand_with_paths(
     })())
 }
 
+fn normalize_cli_model(model: Option<String>) -> Option<String> {
+    model.map(|m| config::normalize_model_alias(&m).into_owned())
+}
+
+fn merge_cli_model(
+    cli_val: Option<String>,
+    sub_val: Option<String>,
+) -> Result<Option<String>, String> {
+    merge_cli_opt(
+        "--model",
+        normalize_cli_model(cli_val),
+        normalize_cli_model(sub_val),
+    )
+}
+
 /// Fast synchronous CLI entry for sync/read-only subcommands and plain
 /// interactive TUI startup: skips initializing a Tokio runtime when possible.
-fn validate_tui_launch_model(model: Option<&str>) -> Option<i32> {
-    let m = model?;
-    if let Err(e) = config::check_model(m) {
+fn validate_tui_launch_model(model: Option<&str>) -> Result<Option<String>, i32> {
+    let Some(m) = model else {
+        return Ok(None);
+    };
+    let normalized = config::normalize_model_alias(m).into_owned();
+    if let Err(e) = config::check_model(&normalized) {
         eprintln!("freedas: invalid --model `{m}`: {e}");
-        return Some(2);
+        return Err(2);
     }
-    None
+    Ok(Some(normalized))
 }
 
 pub fn try_run_cli_sync(
@@ -1498,9 +1516,10 @@ pub fn try_run_cli_sync(
                 return Ok(2);
             }
         };
-        if let Some(code) = validate_tui_launch_model(cli.model.as_deref()) {
-            return Ok(code);
-        }
+        let validated_model = match validate_tui_launch_model(cli.model.as_deref()) {
+            Ok(m) => m,
+            Err(code) => return Ok(code),
+        };
         let (initial_prompt, used_dash) = match resolve_tui_initial_prompt(root_prompt) {
             Ok(v) => v,
             Err((code, msg)) => {
@@ -1528,7 +1547,7 @@ pub fn try_run_cli_sync(
                 .agent
                 .clone()
                 .unwrap_or_else(|| cfg.default_agent.clone()),
-            model: cli.model.clone(),
+            model: validated_model,
             variant: cli.variant.clone(),
             auto,
             manual,
@@ -1631,7 +1650,7 @@ fn resolve_run_args(cli: &Cli, mut run_args: crate::RunArgs) -> Result<crate::Ru
     }
     run_args.fork = run_args.fork || cli.fork;
     run_args.worktree = merge_cli_worktree(cli.worktree.clone(), run_args.worktree)?;
-    run_args.model = merge_cli_opt("--model", cli.model.clone(), run_args.model)?;
+    run_args.model = merge_cli_model(cli.model.clone(), run_args.model)?;
     run_args.variant = merge_cli_opt("--variant", cli.variant.clone(), run_args.variant)?;
     if !cli.image.is_empty() && cli.image != run_args.image {
         if run_args.image.is_empty() {
@@ -1677,7 +1696,7 @@ fn resolve_review_cli_args(
                 .into(),
         );
     }
-    let model = merge_cli_opt("--model", cli.model.clone(), model)?;
+    let model = merge_cli_model(cli.model.clone(), model)?;
     let variant = merge_cli_opt("--variant", cli.variant.clone(), variant)?;
     let (auto, bypass, manual) =
         merge_permission_modes(cli, auto, dangerously_bypass_approvals_and_sandbox, manual)?;
@@ -1756,7 +1775,10 @@ pub async fn run(
                 eprintln!("freedas: --fork requires --continue or --session");
                 return Ok(2);
             }
-            if let Some(code) = validate_tui_launch_model(cli.model.as_deref()) {
+            if !cli.oss
+                && cli.local_provider.is_none()
+                && let Err(code) = validate_tui_launch_model(cli.model.as_deref())
+            {
                 return Ok(code);
             }
             let (initial_prompt, used_dash) = match resolve_tui_initial_prompt(root_prompt) {
@@ -3251,7 +3273,7 @@ fn resolve_resume_or_fork_args(
             "freedas {verb}: cannot combine -c/--continue, -S/--session, --fork, or --worktree"
         ));
     }
-    args.model = merge_cli_opt("--model", cli.model.clone(), args.model)?;
+    args.model = merge_cli_model(cli.model.clone(), args.model)?;
     args.variant = merge_cli_opt("--variant", cli.variant.clone(), args.variant)?;
     if !cli.image.is_empty() && cli.image != args.image {
         if args.image.is_empty() {
@@ -4028,9 +4050,7 @@ async fn execute_headless_run(
             format,
             title,
             agent,
-            model: model
-                .clone()
-                .or_else(|| cli.model.clone())
+            model: normalize_cli_model(model.clone().or_else(|| cli.model.clone()))
                 .filter(|m| m != "freedas/auto" && m != "freedas/auto-cheap"),
             variant,
             output_last_message: output_last_message.clone(),
@@ -9077,5 +9097,43 @@ mod tests {
         assert_eq!(resolved.id, exact_other);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cli_model_aliases_normalize_across_launch_and_subcommands() {
+        assert_eq!(validate_tui_launch_model(None), Ok(None));
+        assert_eq!(
+            validate_tui_launch_model(Some("auto")),
+            Ok(Some("freedas/auto".to_string()))
+        );
+        assert_eq!(
+            validate_tui_launch_model(Some(" default ")),
+            Ok(Some("freedas/auto".to_string()))
+        );
+        assert_eq!(
+            validate_tui_launch_model(Some("auto-cheap")),
+            Ok(Some("freedas/auto-cheap".to_string()))
+        );
+        assert_eq!(validate_tui_launch_model(Some("badmodel")), Err(2));
+
+        let cli_agree =
+            Cli::parse_from(["freedas", "-m", "auto", "run", "-m", "freedas/auto", "hi"]);
+        let Some(Commands::Run(run_agree)) = cli_agree.command.clone() else {
+            panic!("expected Run");
+        };
+        let merged_agree = resolve_run_args(&cli_agree, *run_agree).unwrap();
+        assert_eq!(merged_agree.model.as_deref(), Some("freedas/auto"));
+
+        let cli_conflict =
+            Cli::parse_from(["freedas", "-m", "auto", "run", "-m", "openai/o3", "hi"]);
+        let Some(Commands::Run(run_conflict)) = cli_conflict.command.clone() else {
+            panic!("expected Run");
+        };
+        assert!(resolve_run_args(&cli_conflict, *run_conflict).is_err());
+
+        let cli_rev = Cli::parse_from(["freedas", "-m", "auto-cheap", "review"]);
+        let merged_rev =
+            resolve_review_cli_args(&cli_rev, None, None, false, false, false).unwrap();
+        assert_eq!(merged_rev.model.as_deref(), Some("freedas/auto-cheap"));
     }
 }

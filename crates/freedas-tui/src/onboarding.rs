@@ -335,11 +335,11 @@ impl TrustPromptState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+            code if is_modal_nav_up(code, ctrl, alt) => {
                 self.selected = TrustChoice::Trust;
                 self.error = None;
             }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+            code if is_modal_nav_down(code, ctrl, alt) => {
                 self.selected = TrustChoice::Untrusted;
                 self.error = None;
             }
@@ -539,10 +539,10 @@ impl CwdMismatchState {
             return Some(CwdMismatchAction::Cancel);
         }
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+            code if is_modal_nav_up(code, ctrl, alt) => {
                 self.highlighted = self.highlighted.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+            code if is_modal_nav_down(code, ctrl, alt) => {
                 self.highlighted = (self.highlighted + 1).min(2);
             }
             KeyCode::Tab => {
@@ -644,6 +644,22 @@ impl CwdMismatchState {
         f.render_widget(Paragraph::new(visible), body_area);
         f.render_widget(Paragraph::new(hint).style(style::dim()), footer_area);
     }
+}
+
+/// Shared vertical navigation predicate for non-typing modal selectors.
+fn is_modal_nav_up(code: KeyCode, ctrl: bool, alt: bool) -> bool {
+    !alt && matches!(
+        (code, ctrl),
+        (KeyCode::Up | KeyCode::Char('k'), false) | (KeyCode::Char('p'), true)
+    )
+}
+
+/// Shared downward navigation predicate for non-typing modal selectors.
+fn is_modal_nav_down(code: KeyCode, ctrl: bool, alt: bool) -> bool {
+    !alt && matches!(
+        (code, ctrl),
+        (KeyCode::Down | KeyCode::Char('j'), false) | (KeyCode::Char('n'), true)
+    )
 }
 
 /// Human-readable label for a [`LoginMethodKind`].
@@ -892,14 +908,14 @@ impl LoginPickerState {
                     KeyCode::Esc | KeyCode::Left | KeyCode::BackTab => {
                         self.step = LoginStep::SelectProvider;
                     }
-                    KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                    code if is_modal_nav_up(code, ctrl, alt) => {
                         highlighted = highlighted.saturating_sub(1);
                         self.step = LoginStep::SelectMethod {
                             provider_idx,
                             highlighted,
                         };
                     }
-                    KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                    code if is_modal_nav_down(code, ctrl, alt) => {
                         highlighted = (highlighted + 1).min(len.saturating_sub(1));
                         self.step = LoginStep::SelectMethod {
                             provider_idx,
@@ -1279,8 +1295,24 @@ mod tests {
         assert_eq!(state.handle_key(key(KeyCode::Char('1')), &paths), None);
         assert!(!is_project_trust_decided(&paths, &state.trust_target));
 
-        // Moving to Untrusted and pressing Enter persists untrusted.
+        // Moving to Untrusted and back with Ctrl+P / Ctrl+N / Down works identically.
         assert_eq!(state.handle_key(key(KeyCode::Down), &paths), None);
+        assert_eq!(state.selected, TrustChoice::Untrusted);
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                &paths
+            ),
+            None
+        );
+        assert_eq!(state.selected, TrustChoice::Trust);
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                &paths
+            ),
+            None
+        );
         assert_eq!(state.selected, TrustChoice::Untrusted);
         assert_eq!(
             state.handle_key(key(KeyCode::Enter), &paths),
@@ -1329,6 +1361,16 @@ mod tests {
             state.handle_key(key(KeyCode::Enter)),
             Some(CwdMismatchAction::UpdateToCurrentCwd)
         );
+        state.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter)),
+            Some(CwdMismatchAction::Cancel)
+        );
+        state.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter)),
+            Some(CwdMismatchAction::UpdateToCurrentCwd)
+        );
         assert_eq!(
             state.handle_key(key(KeyCode::Esc)),
             Some(CwdMismatchAction::Cancel)
@@ -1362,6 +1404,24 @@ mod tests {
         let step2 = render_str(90, 22, |f, a| picker.draw(f, a));
         assert!(step2.contains("Sign in: openai"), "{step2}");
         assert!(step2.contains("[device code]"), "{step2}");
+
+        // Ctrl+N moves down to method index 1 and Ctrl+P returns to method index 0.
+        assert_eq!(
+            picker.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)),
+            None
+        );
+        assert!(matches!(
+            picker.step,
+            LoginStep::SelectMethod { highlighted: 1, .. }
+        ));
+        assert_eq!(
+            picker.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            None
+        );
+        assert!(matches!(
+            picker.step,
+            LoginStep::SelectMethod { highlighted: 0, .. }
+        ));
 
         // Pick method 3 (device code).
         let picked = picker.handle_key(key(KeyCode::Char('3')));

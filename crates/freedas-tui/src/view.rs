@@ -2398,20 +2398,28 @@ impl PlanPromptState {
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> PlanPromptAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+        match (key.code, ctrl) {
+            (KeyCode::Up | KeyCode::Char('k'), false) | (KeyCode::Char('p'), true) if !alt => {
                 self.selected = self.selected.saturating_sub(1);
                 PlanPromptAction::Pending
             }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+            (KeyCode::Down | KeyCode::Char('j'), false) | (KeyCode::Char('n'), true) if !alt => {
                 self.selected = (self.selected + 1).min(2);
                 PlanPromptAction::Pending
             }
-            KeyCode::Char('1') if !ctrl && !alt => PlanPromptAction::Implement,
-            KeyCode::Char('2') if !ctrl && !alt => PlanPromptAction::ClearAndImplement,
-            KeyCode::Char('3') | KeyCode::Esc if !ctrl && !alt => PlanPromptAction::StayInPlan,
-            KeyCode::Char('c') if ctrl => PlanPromptAction::StayInPlan,
-            KeyCode::Enter => match self.selected {
+            (KeyCode::Tab, false) if !alt => {
+                self.selected = (self.selected + 1) % 3;
+                PlanPromptAction::Pending
+            }
+            (KeyCode::BackTab, false) if !alt => {
+                self.selected = (self.selected + 2) % 3;
+                PlanPromptAction::Pending
+            }
+            (KeyCode::Char('1'), false) if !alt => PlanPromptAction::Implement,
+            (KeyCode::Char('2'), false) if !alt => PlanPromptAction::ClearAndImplement,
+            (KeyCode::Char('3') | KeyCode::Esc, false) if !alt => PlanPromptAction::StayInPlan,
+            (KeyCode::Char('c'), true) => PlanPromptAction::StayInPlan,
+            (KeyCode::Enter, _) => match self.selected {
                 0 => PlanPromptAction::Implement,
                 1 => PlanPromptAction::ClearAndImplement,
                 _ => PlanPromptAction::StayInPlan,
@@ -3039,6 +3047,26 @@ mod tests {
 
         assert_eq!(
             prompt.handle_key(KeyEvent::from(KeyCode::Down)),
+            PlanPromptAction::Pending
+        );
+        assert_eq!(prompt.selected, 1);
+        assert_eq!(
+            prompt.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)),
+            PlanPromptAction::Pending
+        );
+        assert_eq!(prompt.selected, 2);
+        assert_eq!(
+            prompt.handle_key(KeyEvent::from(KeyCode::Tab)),
+            PlanPromptAction::Pending
+        );
+        assert_eq!(prompt.selected, 0);
+        assert_eq!(
+            prompt.handle_key(KeyEvent::from(KeyCode::BackTab)),
+            PlanPromptAction::Pending
+        );
+        assert_eq!(prompt.selected, 2);
+        assert_eq!(
+            prompt.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
             PlanPromptAction::Pending
         );
         assert_eq!(prompt.selected, 1);

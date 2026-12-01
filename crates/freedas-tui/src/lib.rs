@@ -4404,10 +4404,10 @@ fn model_supports_variant(
 
 fn normalize_model_arg(arg: &str) -> Cow<'_, str> {
     let trimmed = arg.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "auto" | "default" | "clear" | "reset" => Cow::Borrowed("freedas/auto"),
-        "auto-cheap" => Cow::Borrowed("freedas/auto-cheap"),
-        _ => Cow::Borrowed(trimmed),
+    if trimmed.eq_ignore_ascii_case("clear") || trimmed.eq_ignore_ascii_case("reset") {
+        Cow::Borrowed("freedas/auto")
+    } else {
+        freedas_core::config::normalize_model_alias(trimmed)
     }
 }
 
@@ -13459,8 +13459,11 @@ fn event_loop(
                                                 }
                                             }
                                             if let Some(m) = &c.model {
-                                                match freedas_core::config::check_model(m) {
-                                                    Ok(()) => model = Some(m.clone()),
+                                                let resolved = normalize_model_arg(m);
+                                                match freedas_core::config::check_model(
+                                                    resolved.as_ref(),
+                                                ) {
+                                                    Ok(()) => model = Some(resolved.into_owned()),
                                                     Err(_) => transcript.push(format!(
                                                         "! /{other}: invalid model '{m}' ignored"
                                                     )),

@@ -2015,6 +2015,19 @@ pub fn check_model(model: &str) -> Result<(), FreedasError> {
     validate(model)
 }
 
+/// Expand shorthand auto-routing model aliases (`auto`, `default`, `auto-cheap`)
+/// into canonical `freedas/auto*` identifiers while trimming whitespace.
+pub fn normalize_model_alias(model: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = model.trim();
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("default") {
+        std::borrow::Cow::Borrowed("freedas/auto")
+    } else if trimmed.eq_ignore_ascii_case("auto-cheap") {
+        std::borrow::Cow::Borrowed("freedas/auto-cheap")
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+
 /// The global config file that was actually loaded: `.jsonc` overlays `.json`,
 /// so write to whichever one exists, defaulting to `freedas.json`.
 pub fn loaded_global_config(paths: &crate::paths::Paths) -> PathBuf {
@@ -2916,6 +2929,13 @@ mod tests {
         assert!(check_model("freedas/auto").is_ok());
         assert!(check_model("anthropic/claude-sonnet-5-5").is_ok());
         assert!(check_model("no-slash").is_err());
+        assert_eq!(normalize_model_alias("auto").as_ref(), "freedas/auto");
+        assert_eq!(normalize_model_alias(" Default ").as_ref(), "freedas/auto");
+        assert_eq!(
+            normalize_model_alias("auto-cheap").as_ref(),
+            "freedas/auto-cheap"
+        );
+        assert_eq!(normalize_model_alias(" openai/o3 ").as_ref(), "openai/o3");
     }
 
     #[test]
