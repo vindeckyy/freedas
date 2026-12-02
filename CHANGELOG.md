@@ -60,6 +60,12 @@
   `window_5h` aliases) to `tui.statusline` and `/statusline`, rendering a
   compact 5h/7d rolling usage summary from SQLite on startup, config
   reload, session switch, and turn updates with zero idle redraw overhead.
+- Unified TUI modal and overlay layering across draw, key, bracketed paste,
+  and mouse-wheel routing (`top_active_overlay` / `draw_overlay_stack`) so
+  `ApprovalModal` and security prompts cannot be hidden behind overlays while
+  capturing keys, background overlays never receive leaked pastes, and
+  `ApprovalModal::handle_paste` works inside permission, question, and
+  elicitation inputs.
 - Added `/archive`, `/unarchive`, `/delete`, `/recap`, `/btw` (`/side`), `/goal`,
   `/ps`, `/stop` (`/clean`), `/theme`, `/vim`, `/raw`, `/status`,
   `/debug-config`, `/presets` (`/preset` persisted in `tui.presets`),
@@ -110,7 +116,7 @@
   `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `OPENAI_CODEX_BASE_URL`), shared
   same-host/no-downgrade HTTP redirects on `freedas_provider::http_client()`,
   symlink-safe capped `credentials.json` reads (`4 MiB`), strict browser-launch
-  URI checks, strict OAuth/custom-endpoint HTTPS/loopback validation, safe browser launch and polling lifetime guards across OAuth flows, symlink-safe mode `0600` repaired `4 MiB` `oauth.json` reads, path-segment validation on Z.ai and Cloud Code Assist LRO polling, and `4 MiB` capped control-plane/OAuth/`models`/provider responses.
+  URI checks, strict OAuth/custom-endpoint HTTPS/loopback validation, safe browser launch and polling lifetime guards across OAuth flows, symlink-safe mode `0600` repaired `4 MiB` `oauth.json` reads, path-segment validation on Z.ai and Cloud Code Assist LRO polling, `4 MiB` capped control-plane/OAuth/`models`/provider error and retry reads, `SseSanitizedByteStream` (stripping split UTF-8 BOMs, failing fast on invalid UTF-8, and enforcing an `8 MiB` SSE event frame cap), and `.read_timeout` on `freedas-gateway` upstream requests so active streams stay alive past 300s.
 - Unified `auto`/`default` (`freedas/auto`) and `auto-cheap`
   (`freedas/auto-cheap`) normalization across config, CLI, TUI, and server, and
   retained active catalog/session-history/custom models with discovered
@@ -200,8 +206,10 @@
   config plugin paths, shared npm HTTP client (`10s` connect / `30s` timeout,
   same-host redirects without HTTPS downgrade, userinfo rejection, atomic
   `freedas-install.json` staging, and trust pinning for `package.json` `freedas`
-  entries), single-fetch npm updates with version/integrity trust gates, and
-  scoped `@scope/pkg` CLI `plugin remove` and `plugin update` handling.
+  entries), single-fetch npm updates with version/integrity trust gates,
+  `ChildGroupGuard` `killpg` cleanup on timeout/error/drop so plugin grandchild
+  processes cannot leak or stall stdout readers, and scoped `@scope/pkg` CLI
+  `plugin remove` and `plugin update` handling.
 
 ### Local server, ACP, and relay
 

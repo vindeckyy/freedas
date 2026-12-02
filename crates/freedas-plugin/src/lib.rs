@@ -35,6 +35,7 @@ use wasmtime::{Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBu
 const MANIFEST_FILE: &str = "freedas-plugin.json";
 const NO_INIT: &str = "plugin has no init export";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROCESS_REAP_TIMEOUT: Duration = Duration::from_millis(200);
 const WASM_FUEL: u64 = 200_000_000;
 const WASM_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const JS_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
@@ -1142,11 +1143,6 @@ fn process_init(path: &Path, config_json: &str) -> Result<String, String> {
     process_request(path, "initialize", serde_json::json!({ "config": config }))
 }
 
-/// Run one JSON-RPC request against a process plugin and parse the reply.
-///
-/// The process is killed and reaped on every path, including a write or read error, so
-/// no zombie survives. A reply that does not arrive within [`HANDSHAKE_TIMEOUT`] fails
-/// the call.
 /// Re-verify WASM/JS entry bytes against `trusted_plugins.json` using the exact
 /// in-memory byte buffer that will be executed, closing TOCTOU swap windows between
 /// hashing and execution while bounding memory usage. When `project_trusted` is set
@@ -1166,7 +1162,99 @@ fn verify_and_read_entry(
     Ok(bytes)
 }
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn killpg(pgrp: i32, sig: i32) -> i32;
+}
+
+/// Kill the spawned process group via `killpg` (no `/bin/kill` dependency) and
+/// reap the immediate child boundedly on timeout, early error, or drop.
+struct ChildGroupGuard(Option<std::process::Child>);
+
+impl ChildGroupGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.0.as_mut().and_then(|child| child.stdin.take())
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.0.as_mut().and_then(|child| child.stdout.take())
+    }
+
+    fn kill_and_reap(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        drop(child.stdin.take());
+        drop(child.stdout.take());
+        drop(child.stderr.take());
+        kill_process_group(child.id());
+        let _ = child.kill();
+        wait_bounded(&mut child, PROCESS_REAP_TIMEOUT);
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        // Direct killpg syscall: no /bin/kill dependency, no extra process.
+        // ESRCH (already reaped) is fine; the group is gone either way.
+        unsafe { killpg(pgid, 9) };
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn wait_bounded(child: &mut std::process::Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(None) => return,
+        }
+    }
+}
+
+fn wait_thread_bounded(handle: std::thread::JoinHandle<()>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
+/// Run one JSON-RPC request against a process plugin and parse the reply.
+///
+/// The entire process group is killed and reaped boundedly on every path,
+/// including write/read errors, timeouts, and drops, so neither grandchildren nor
+/// zombies survive. A reply that does not arrive within [`HANDSHAKE_TIMEOUT`]
+/// fails the call.
 fn process_request(path: &Path, method: &str, params: Value) -> Result<String, String> {
+    process_request_with_timeout(path, method, params, HANDSHAKE_TIMEOUT)
+}
+
+fn process_request_with_timeout(
+    path: &Path,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<String, String> {
     // Spawn the same canonical file whose hash was approved.
     let (path, expected) = ensure_process_trusted(path)?;
     let request = serde_json::json!({
@@ -1201,34 +1289,53 @@ fn process_request(path: &Path, method: &str, params: Value) -> Result<String, S
             path.display()
         ));
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", path.display()))?;
+    let mut guard = ChildGroupGuard::new(
+        command
+            .spawn()
+            .map_err(|e| format!("spawn {}: {e}", path.display()))?,
+    );
 
     let mut line = request.to_string().into_bytes();
     line.push(b'\n');
-    let written: Result<(), String> = match child.stdin.take() {
-        Some(mut stdin) => stdin
+    let deadline = Instant::now() + timeout;
+
+    let mut stdin = guard
+        .take_stdin()
+        .ok_or_else(|| "plugin stdin is unavailable".to_owned())?;
+    let stdout = guard
+        .take_stdout()
+        .ok_or_else(|| "plugin stdout is unavailable".to_owned())?;
+
+    let (write_tx, write_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let res = stdin
             .write_all(&line)
             .and_then(|()| stdin.flush())
-            .map_err(|e| format!("write to plugin: {e}")),
-        None => Err("plugin stdin is unavailable".to_owned()),
-    };
+            .map_err(|e| format!("write to plugin: {e}"));
+        drop(stdin);
+        let _ = write_tx.send(res);
+    });
+
+    let (read_tx, read_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _ = read_tx.send(read_process_line(stdout, MAX_PROCESS_RESPONSE_BYTES));
+    });
+
+    let written = write_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| "plugin handshake timed out".to_owned())
+        .and_then(|res| res);
     let read = written.and_then(|()| {
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => return Err("plugin stdout is unavailable".to_owned()),
-        };
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(read_process_line(stdout, MAX_PROCESS_RESPONSE_BYTES));
-        });
-        rx.recv_timeout(HANDSHAKE_TIMEOUT)
+        read_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| "plugin handshake timed out".to_owned())?
     });
-    // One request per process: the sidecar stops once it answers.
-    let _ = child.kill();
-    let _ = child.wait();
+
+    // One request per process: kill the entire process group and reap
+    // boundedly on every path before joining pipe I/O threads.
+    guard.kill_and_reap();
+    wait_thread_bounded(writer, PROCESS_REAP_TIMEOUT);
+    wait_thread_bounded(reader, PROCESS_REAP_TIMEOUT);
     parse_process_response(&read?)
 }
 
@@ -1863,6 +1970,157 @@ mod tests {
         let plugin = Plugin::new("untrusted-sidecar", PluginKind::Process, path);
         let error = plugin.initialize("{}").unwrap_err();
         assert!(error.contains("not trusted"), "{error}");
+    }
+
+    #[cfg(unix)]
+    fn sh_quote(path: &Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    fn write_trusted_shell_plugin(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        trust(&path);
+        path
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(pid_file: &Path) -> i32 {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "grandchild pid file {} was never written",
+            pid_file.display()
+        );
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe { kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn wait_until_dead(pid: i32) -> bool {
+        for _ in 0..50 {
+            if !process_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_request_timeout_kills_grandchild_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let tmp_pid_file = dir.path().join("grandchild.pid.tmp");
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > {}\nmv {} {}\nIFS= read -r _req\nwait\n",
+            sh_quote(&tmp_pid_file),
+            sh_quote(&tmp_pid_file),
+            sh_quote(&pid_file),
+        );
+        let path = write_trusted_shell_plugin(dir.path(), "hanging-sidecar", &script);
+
+        let started = Instant::now();
+        let err = process_request_with_timeout(
+            &path,
+            "initialize",
+            serde_json::json!({}),
+            Duration::from_millis(800),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "process_request blocked waiting on grandchild stdout: {:?}",
+            started.elapsed()
+        );
+
+        let grandchild_pid = wait_for_pid_file(&pid_file);
+        assert!(
+            wait_until_dead(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_request_reply_kills_background_grandchild_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let tmp_pid_file = dir.path().join("grandchild.pid.tmp");
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > {}\nmv {} {}\nIFS= read -r _req\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}}\\n'\n",
+            sh_quote(&tmp_pid_file),
+            sh_quote(&tmp_pid_file),
+            sh_quote(&pid_file),
+        );
+        let path = write_trusted_shell_plugin(dir.path(), "forking-sidecar", &script);
+
+        let started = Instant::now();
+        let result = process_request(&path, "initialize", serde_json::json!({})).unwrap();
+        assert_eq!(result, "ok");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "process_request took {:?}",
+            started.elapsed()
+        );
+
+        let grandchild_pid = wait_for_pid_file(&pid_file);
+        assert!(
+            wait_until_dead(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived process_request completion"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_group_guard_drop_kills_grandchild_process_group() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let tmp_pid_file = dir.path().join("grandchild.pid.tmp");
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; mv \"$1\" \"$2\"; wait")
+            .arg("--")
+            .arg(&tmp_pid_file)
+            .arg(&pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let guard = ChildGroupGuard::new(command.spawn().unwrap());
+
+        let grandchild_pid = wait_for_pid_file(&pid_file);
+        assert!(
+            process_alive(grandchild_pid),
+            "grandchild pid {grandchild_pid} should be alive before guard drop"
+        );
+
+        drop(guard);
+        assert!(
+            wait_until_dead(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived ChildGroupGuard drop"
+        );
     }
 
     #[test]

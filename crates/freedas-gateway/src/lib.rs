@@ -34,9 +34,13 @@ type ApiError = (StatusCode, Json<Value>);
 type ApiResult<T = Json<Value>> = Result<T, ApiError>;
 
 fn build_client() -> reqwest::Client {
+    build_client_with_read_timeout(UPSTREAM_REQUEST_TIMEOUT)
+}
+
+fn build_client_with_read_timeout(read_timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-        .timeout(UPSTREAM_REQUEST_TIMEOUT)
+        .read_timeout(read_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("gateway reqwest client")
@@ -81,6 +85,12 @@ impl AppState {
     /// the binary refuses to start this way without an explicit flag.
     pub fn with_insecure_no_auth(mut self) -> Self {
         self.insecure_no_auth = true;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_read_timeout(mut self, read_timeout: Duration) -> Self {
+        self.client = build_client_with_read_timeout(read_timeout);
         self
     }
 
@@ -2308,5 +2318,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    }
+
+    #[tokio::test]
+    async fn upstream_read_timeout_allows_active_trickle_but_aborts_idle_stall() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_trickle_upstream(
+            chunks: Vec<&'static str>,
+            delay: Duration,
+            hold_open: Option<Duration>,
+        ) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = sock.read(&mut req_buf).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for frame in chunks {
+                        let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                        if sock.write_all(chunk.as_bytes()).await.is_err()
+                            || sock.flush().await.is_err()
+                        {
+                            return;
+                        }
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
+                    if let Some(wait) = hold_open {
+                        tokio::time::sleep(wait).await;
+                    } else {
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                        let _ = sock.flush().await;
+                    }
+                }
+            });
+            addr
+        }
+
+        // 1. Active stream trickling past read_timeout total duration (225ms > 120ms) succeeds.
+        let trickle_addr = spawn_trickle_upstream(
+            vec![
+                "data: c1\n\n",
+                "data: c2\n\n",
+                "data: c3\n\n",
+                "data: c4\n\n",
+                "data: [DONE]\n\n",
+            ],
+            Duration::from_millis(45),
+            None,
+        )
+        .await;
+        let trickle_app = app_with_state(
+            AppState::new(format!("http://{trickle_addr}/v1"), None)
+                .with_upstream_key("openai", "sk-upstream")
+                .with_insecure_no_auth()
+                .with_read_timeout(Duration::from_millis(120)),
+        );
+        let resp = trickle_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", "Bearer sk-test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"openai/gpt-4o-mini","stream":true,"messages":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("data: c1"), "{text}");
+        assert!(text.contains("data: [DONE]"), "{text}");
+
+        // 2. Idle stalled upstream aborts at read_timeout.
+        let stall_addr = spawn_trickle_upstream(
+            vec!["data: first\n\n"],
+            Duration::ZERO,
+            Some(Duration::from_millis(500)),
+        )
+        .await;
+        let stall_app = app_with_state(
+            AppState::new(format!("http://{stall_addr}/v1"), None)
+                .with_upstream_key("openai", "sk-upstream")
+                .with_insecure_no_auth()
+                .with_read_timeout(Duration::from_millis(80)),
+        );
+        let resp2 = stall_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", "Bearer sk-test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"openai/gpt-4o-mini","stream":true,"messages":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let err = tokio::time::timeout(
+            Duration::from_millis(400),
+            to_bytes(resp2.into_body(), usize::MAX),
+        )
+        .await
+        .expect("stalled stream must abort at read_timeout");
+        assert!(err.is_err());
     }
 }

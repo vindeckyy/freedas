@@ -439,6 +439,16 @@ fn modal_nav_dir(code: KeyCode, ctrl: bool, alt: bool) -> Option<i8> {
     }
 }
 
+fn paste_into_field(field: &mut TextField, notice: &mut Option<String>, text: &str) -> bool {
+    let clean = crate::sanitize_single_line_paste(text);
+    if clean.is_empty() {
+        return false;
+    }
+    field.insert_str(&clean);
+    *notice = None;
+    true
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct QuestionState {
     pub prompt: QuestionPrompt,
@@ -547,6 +557,13 @@ impl QuestionState {
             _ => {}
         }
         None
+    }
+
+    pub(crate) fn handle_paste(&mut self, text: &str) -> bool {
+        if !self.freeform_active {
+            return false;
+        }
+        paste_into_field(&mut self.input, &mut self.notice, text)
     }
 }
 
@@ -803,6 +820,16 @@ impl ElicitationState {
             _ => {}
         }
         None
+    }
+
+    pub(crate) fn handle_paste(&mut self, text: &str) -> bool {
+        if self.raw_mode {
+            paste_into_field(&mut self.raw_input, &mut self.notice, text)
+        } else if self.editing && self.focus < self.fields.len() {
+            paste_into_field(&mut self.fields[self.focus].input, &mut self.notice, text)
+        } else {
+            false
+        }
     }
 }
 
@@ -1062,6 +1089,19 @@ impl ApprovalState {
         }
     }
 
+    pub(crate) fn handle_paste(&mut self, text: &str) -> bool {
+        match self {
+            Self::Permission(state) => {
+                if !state.feedback_active {
+                    return false;
+                }
+                paste_into_field(&mut state.feedback, &mut state.notice, text)
+            }
+            Self::Question(state) => state.handle_paste(text),
+            Self::Elicitation(state) => state.handle_paste(text),
+        }
+    }
+
     pub(crate) fn footer_hint(&self) -> &'static str {
         match self {
             Self::Permission(state) => {
@@ -1208,6 +1248,13 @@ impl ApprovalModal {
             handled: true,
             outcome: None,
         }
+    }
+
+    pub(crate) fn handle_paste(&mut self, text: &str) -> bool {
+        let Some((_, state)) = self.current.as_mut() else {
+            return false;
+        };
+        state.handle_paste(text)
     }
 
     pub(crate) fn cancel_all(&mut self) -> Option<String> {
@@ -2790,5 +2837,105 @@ mod tests {
         assert_eq!(field.cursor, 6);
         assert!(field.handle_key(ctrl('u')));
         assert_eq!(field.text, "");
+    }
+
+    #[test]
+    fn approval_modal_handle_paste_routes_into_active_fields_and_sanitizes() {
+        let mut closed = ApprovalModal::new();
+        assert!(!closed.handle_paste("ignored"));
+
+        // 1. PermissionModalState: ignored until feedback_active, then inserts sanitized paste.
+        let (approver_p, rx_p) = channel_approver();
+        let handle_p = std::thread::spawn(move || {
+            let req = PermissionRequest::new("bash", "echo hi", None);
+            approver_p.ask_permission(&req)
+        });
+        let mut modal_p = ApprovalModal::new();
+        let t0 = Instant::now();
+        modal_p.enqueue_at(rx_p.recv().unwrap(), t0);
+        assert!(!modal_p.handle_paste("should not paste yet"));
+
+        let past = t0 + Duration::from_millis(350);
+        modal_p.handle_key_at(key(KeyCode::Char('f')), past);
+        // Empty after stripping newline/escape sequences does not modify field.
+        assert!(!modal_p.handle_paste("\r\n\x1b[31m\x1b[0m\t"));
+        assert!(modal_p.handle_paste("use --locked\r\nplease\x1b[31m!\x1b[0m"));
+        let res_p = modal_p.handle_key_at(key(KeyCode::Enter), past);
+        assert!(res_p.outcome.is_some());
+        assert_eq!(
+            handle_p.join().unwrap(),
+            ApprovalDecision::RejectWithFeedback("use --lockedplease!".into())
+        );
+
+        // 2. QuestionState: ignored when choosing options, pastes into freeform input.
+        let (approver_q, rx_q) = channel_approver();
+        let prompt = QuestionPrompt {
+            question: "Target crate?".into(),
+            options: vec![QuestionOption {
+                label: "freedas-tui".into(),
+                description: "".into(),
+            }],
+            allow_freeform: true,
+        };
+        let handle_q = std::thread::spawn(move || approver_q.ask_question(&prompt));
+        let mut modal_q = ApprovalModal::new();
+        modal_q.enqueue(rx_q.recv().unwrap());
+        assert!(!modal_q.handle_paste("ignored in option mode"));
+        modal_q.handle_key(key(KeyCode::Char('f')));
+        assert!(modal_q.handle_paste("freedas-core\n"));
+        modal_q.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            handle_q.join().unwrap(),
+            QuestionReply::Answered(QuestionResponse {
+                selected: Vec::new(),
+                text: Some("freedas-core".into()),
+                declined: false,
+            })
+        );
+
+        // 3. ElicitationState: ignored when not editing, pastes into active field or raw JSON.
+        let (approver_e, rx_e) = channel_approver();
+        let req_e = ElicitationRequest::Form {
+            server: "srv".into(),
+            message: "Fill form".into(),
+            requested_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "note": { "type": "string" }
+                },
+                "required": ["note"]
+            }),
+        };
+        let handle_e = std::thread::spawn(move || approver_e.elicit(&req_e));
+        let mut modal_e = ApprovalModal::new();
+        modal_e.enqueue(rx_e.recv().unwrap());
+        assert!(!modal_e.handle_paste("not editing yet"));
+        modal_e.handle_key(key(KeyCode::Enter));
+        assert!(modal_e.handle_paste("line1\r\nline2"));
+        modal_e.handle_key(key(KeyCode::Enter));
+        modal_e.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(
+            handle_e.join().unwrap(),
+            ElicitationResponse::accept(Some(serde_json::json!({ "note": "line1line2" })))
+        );
+
+        // 4. ElicitationState raw JSON mode.
+        let (approver_r, rx_r) = channel_approver();
+        let req_r = ElicitationRequest::Form {
+            server: "srv".into(),
+            message: "Raw JSON".into(),
+            requested_schema: serde_json::json!({}),
+        };
+        let handle_r = std::thread::spawn(move || approver_r.elicit(&req_r));
+        let mut modal_r = ApprovalModal::new();
+        modal_r.enqueue(rx_r.recv().unwrap());
+        modal_r.handle_key(key(KeyCode::F(2)));
+        modal_r.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(modal_r.handle_paste(r#"{"k":"v"}"#));
+        modal_r.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            handle_r.join().unwrap(),
+            ElicitationResponse::accept(Some(serde_json::json!({ "k": "v" })))
+        );
     }
 }

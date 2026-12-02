@@ -2648,8 +2648,13 @@ async fn factory_droid_region(
         }
         Ok(r) if ctx.phase == "login" => {
             let status = r.status().as_u16();
-            let text = r.text().await.unwrap_or_default();
-            return Err(format!("Factory identity check failed ({status}): {text}"));
+            let text = crate::credentials::read_text_capped(r, "Factory identity check")
+                .await
+                .unwrap_or_else(|e| e);
+            return Err(format!(
+                "Factory identity check failed ({status}): {}",
+                crate::truncate_body(&text)
+            ));
         }
         Ok(_) => {}
         Err(e) if ctx.phase == "login" => {
@@ -2725,9 +2730,12 @@ async fn login_github_copilot(host: &mut LoginHost<'_>) -> Result<OAuthCredentia
         .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = crate::credentials::read_text_capped(resp, "github device authorization")
+            .await
+            .unwrap_or_else(|e| e);
         return Err(format!(
-            "github device authorization failed: {status} {text}"
+            "github device authorization failed: {status} {}",
+            crate::truncate_body(&text)
         ));
     }
     let dev = crate::credentials::read_json_capped(resp, "github device authorization")
@@ -3067,10 +3075,15 @@ async fn login_devin_windsurf(host: &mut LoginHost<'_>) -> Result<String, String
         .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("Windsurf code exchange failed: {status} {text}"));
+        let text = crate::credentials::read_text_capped(resp, "Windsurf code exchange")
+            .await
+            .unwrap_or_else(|e| e);
+        return Err(format!(
+            "Windsurf code exchange failed: {status} {}",
+            crate::truncate_body(&text)
+        ));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let bytes = crate::credentials::read_bytes_capped(resp, "Windsurf code exchange").await?;
     let api_key =
         proto_find_string(&bytes, 1).ok_or("Windsurf code exchange returned no API key")?;
     // The exchange returns the `g`-prefixed wire form (`gsk-ws-…`); the raw
@@ -3722,7 +3735,7 @@ async fn login_openai_codex_device<'a>(
             resp.status()
         ));
     }
-    let init: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let init = crate::credentials::read_json_capped(resp, "Codex device authorization").await?;
     let (Some(auth_id), Some(user_code)) =
         (init["device_auth_id"].as_str(), init["user_code"].as_str())
     else {

@@ -911,7 +911,9 @@ pub(crate) async fn send_with_retry_for(
                 Ok(resp) => {
                     retry_at = retry_after(&resp);
                     let status = resp.status().as_u16();
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = crate::credentials::read_text_capped(resp, "error response")
+                        .await
+                        .unwrap_or_else(|e| e);
                     http_error_for_provider(provider_id, status, &body)
                 }
                 Err(e) => network_error(&e),
@@ -1157,6 +1159,8 @@ pub(crate) trait SseHandler: Send {
 }
 
 pub(crate) const SSE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024;
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 struct IdleTimeoutStream<S> {
     inner: std::pin::Pin<Box<S>>,
@@ -1214,6 +1218,230 @@ where
     }
 }
 
+/// Sanitizes an upstream SSE byte stream before passing it to
+/// `eventsource_stream::EventStream`: strips leading UTF-8 BOMs across chunk
+/// boundaries (avoiding `eventsource_stream`'s `&string[1..]` panic), validates
+/// UTF-8 incrementally so invalid bytes fail immediately instead of buffering
+/// until EOF, and caps accumulated bytes between SSE event boundaries.
+struct SseSanitizedByteStream<S> {
+    inner: std::pin::Pin<Box<S>>,
+    max_event_bytes: usize,
+    bom_buf: Vec<u8>,
+    bom_done: bool,
+    bom_stripped_bytes: usize,
+    utf8_tail: Vec<u8>,
+    line_has_content: bool,
+    pending_cr: bool,
+    event_bytes: usize,
+    terminated: bool,
+}
+
+impl<S> SseSanitizedByteStream<S> {
+    fn new(inner: S) -> Self {
+        Self::with_max_event_bytes(inner, MAX_SSE_EVENT_BYTES)
+    }
+
+    fn with_max_event_bytes(inner: S, max_event_bytes: usize) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            max_event_bytes,
+            bom_buf: Vec::with_capacity(UTF8_BOM.len()),
+            bom_done: false,
+            bom_stripped_bytes: 0,
+            utf8_tail: Vec::with_capacity(4),
+            line_has_content: false,
+            pending_cr: false,
+            event_bytes: 0,
+            terminated: false,
+        }
+    }
+
+    fn invalid_utf8_error(detail: &str) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid UTF-8 in SSE stream: {detail}"),
+        )
+    }
+
+    fn validate_utf8_chunk(
+        &mut self,
+        mut input: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), std::io::Error> {
+        while !input.is_empty() {
+            if self.utf8_tail.is_empty() {
+                match std::str::from_utf8(input) {
+                    Ok(_) => {
+                        out.extend_from_slice(input);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        if err.error_len().is_some() {
+                            return Err(Self::invalid_utf8_error("invalid byte sequence"));
+                        }
+                        let valid_up_to = err.valid_up_to();
+                        out.extend_from_slice(&input[..valid_up_to]);
+                        self.utf8_tail.extend_from_slice(&input[valid_up_to..]);
+                        return Ok(());
+                    }
+                }
+            } else {
+                let take = (4 - self.utf8_tail.len()).min(input.len());
+                self.utf8_tail.extend_from_slice(&input[..take]);
+                input = &input[take..];
+                match std::str::from_utf8(&self.utf8_tail) {
+                    Ok(_) => {
+                        out.extend_from_slice(&self.utf8_tail);
+                        self.utf8_tail.clear();
+                    }
+                    Err(err) => {
+                        if err.error_len().is_some() {
+                            return Err(Self::invalid_utf8_error("invalid byte sequence"));
+                        }
+                        let valid_up_to = err.valid_up_to();
+                        out.extend_from_slice(&self.utf8_tail[..valid_up_to]);
+                        self.utf8_tail.drain(..valid_up_to);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_event_byte(&mut self) -> Result<(), std::io::Error> {
+        self.event_bytes = self.event_bytes.saturating_add(1);
+        if self.event_bytes > self.max_event_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("SSE event exceeds {} byte limit", self.max_event_bytes),
+            ));
+        }
+        Ok(())
+    }
+
+    fn track_frame_bounds(&mut self, bytes: &[u8]) -> Result<(), std::io::Error> {
+        for &b in bytes {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if b == b'\n' {
+                    self.push_event_byte()?;
+                    if self.line_has_content {
+                        self.line_has_content = false;
+                    } else {
+                        self.event_bytes = 0;
+                    }
+                    continue;
+                }
+                if self.line_has_content {
+                    self.line_has_content = false;
+                } else {
+                    self.event_bytes = 0;
+                }
+            }
+
+            self.push_event_byte()?;
+            match b {
+                b'\r' => self.pending_cr = true,
+                b'\n' => {
+                    if self.line_has_content {
+                        self.line_has_content = false;
+                    } else {
+                        self.event_bytes = 0;
+                    }
+                }
+                _ => self.line_has_content = true,
+            }
+        }
+        Ok(())
+    }
+
+    fn process_chunk(&mut self, chunk: &[u8]) -> Result<Option<Vec<u8>>, std::io::Error> {
+        let mut out = Vec::new();
+        let mut slice = chunk;
+        while !self.bom_done && !slice.is_empty() {
+            let need = UTF8_BOM.len() - self.bom_buf.len();
+            let take = need.min(slice.len());
+            self.bom_buf.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if !UTF8_BOM.starts_with(&self.bom_buf) {
+                self.bom_done = true;
+                let prefix = std::mem::take(&mut self.bom_buf);
+                self.validate_utf8_chunk(&prefix, &mut out)?;
+                self.validate_utf8_chunk(slice, &mut out)?;
+                slice = &[];
+            } else if self.bom_buf.len() == UTF8_BOM.len() {
+                self.bom_buf.clear();
+                self.bom_stripped_bytes = self.bom_stripped_bytes.saturating_add(UTF8_BOM.len());
+                if self.bom_stripped_bytes > self.max_event_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("SSE event exceeds {} byte limit", self.max_event_bytes),
+                    ));
+                }
+            }
+        }
+        if self.bom_done && !slice.is_empty() {
+            self.validate_utf8_chunk(slice, &mut out)?;
+        }
+        if out.is_empty() {
+            return Ok(None);
+        }
+        self.track_frame_bounds(&out)?;
+        Ok(Some(out))
+    }
+
+    fn finish(&self) -> Result<(), std::io::Error> {
+        if (!self.bom_done && !self.bom_buf.is_empty()) || !self.utf8_tail.is_empty() {
+            return Err(Self::invalid_utf8_error(
+                "incomplete trailing sequence at EOF",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<S, B> futures::Stream for SseSanitizedByteStream<S>
+where
+    S: futures::Stream<Item = Result<B, std::io::Error>>,
+    B: AsRef<[u8]>,
+{
+    type Item = Result<Vec<u8>, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        if self.terminated {
+            return Poll::Ready(None);
+        }
+        loop {
+            match self.inner.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => match self.process_chunk(chunk.as_ref()) {
+                    Ok(Some(out)) => return Poll::Ready(Some(Ok(out))),
+                    Ok(None) => continue,
+                    Err(err) => {
+                        self.terminated = true;
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                },
+                Poll::Ready(Some(Err(err))) => {
+                    self.terminated = true;
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(None) => {
+                    self.terminated = true;
+                    match self.finish() {
+                        Ok(()) => return Poll::Ready(None),
+                        Err(err) => return Poll::Ready(Some(Err(err))),
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
 /// Stream provider SSE through `handler`, emitting normalized events and
 /// stopping when the caller cancels or when a stream stalls past the idle timeout.
 pub(crate) fn sse_stream(
@@ -1234,7 +1462,8 @@ pub(crate) fn sse_stream_with_idle_timeout(
     use futures::future::Either;
 
     let timed_bytes = IdleTimeoutStream::new(resp.bytes_stream(), idle_timeout);
-    let events = eventsource_stream::EventStream::new(timed_bytes);
+    let sanitized_bytes = SseSanitizedByteStream::new(timed_bytes);
+    let events = eventsource_stream::EventStream::new(sanitized_bytes);
     let state = (
         Box::pin(events),
         std::collections::VecDeque::<Result<ChatEvent, ProviderError>>::new(),
@@ -6566,5 +6795,300 @@ mod tests {
         assert!(strict_endpoint_url_ok("https://api.example.com/v1"));
         assert!(strict_endpoint_url_ok("http://127.0.0.1:8080"));
         assert!(!strict_endpoint_url_ok("api.internal"));
+    }
+
+    struct RawTextSseHandler;
+    impl SseHandler for RawTextSseHandler {
+        fn event(&mut self, data: &str) -> Vec<Result<ChatEvent, ProviderError>> {
+            let d = data.trim();
+            if d == "[DONE]" {
+                return vec![Ok(ChatEvent::Finish {
+                    reason: "stop".into(),
+                })];
+            }
+            if d.is_empty() {
+                return Vec::new();
+            }
+            vec![Ok(ChatEvent::TextDelta(d.to_string()))]
+        }
+    }
+
+    async fn spawn_chunked_http_server(
+        status_line: &str,
+        content_type: &str,
+        chunks: Vec<(Vec<u8>, Duration)>,
+        hold_open: Option<Duration>,
+    ) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status_line = status_line.to_string();
+        let content_type = content_type.to_string();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                let head = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n"
+                );
+                if sock.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for (chunk, delay) in chunks {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let header = format!("{:x}\r\n", chunk.len());
+                    if sock.write_all(header.as_bytes()).await.is_err()
+                        || sock.write_all(&chunk).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                        || sock.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+                if let Some(wait) = hold_open {
+                    tokio::time::sleep(wait).await;
+                } else {
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                    let _ = sock.flush().await;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn sse_stream_strips_split_utf8_bom_without_panicking() {
+        let addr = spawn_chunked_http_server(
+            "200 OK",
+            "text/event-stream",
+            vec![
+                (vec![0xEF], Duration::ZERO),
+                (vec![0xBB], Duration::ZERO),
+                (vec![0xBF], Duration::ZERO),
+                (b"data: hello\n\n".to_vec(), Duration::ZERO),
+                (b"data: [DONE]\n\n".to_vec(), Duration::ZERO),
+            ],
+            None,
+        )
+        .await;
+
+        let resp = http_client()
+            .get(format!("http://{addr}/stream"))
+            .send()
+            .await
+            .unwrap();
+        let mut stream = sse_stream_with_idle_timeout(
+            resp,
+            CancellationToken::new(),
+            RawTextSseHandler,
+            Duration::from_secs(2),
+        );
+        let mut collected = String::new();
+        let mut finished = false;
+        while let Some(ev) = stream.next().await {
+            match ev.unwrap() {
+                ChatEvent::TextDelta(s) => collected.push_str(&s),
+                ChatEvent::Finish { reason } => {
+                    assert_eq!(reason, "stop");
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(collected, "hello");
+        assert!(finished);
+
+        // Valid non-BOM initial bytes starting with 0xEF 0xBB (e.g. U+FEEC = EF BB AC)
+        // and interior U+FEFF after the leading BOM are preserved intact.
+        let non_bom = SseSanitizedByteStream::new(futures::stream::iter(vec![
+            Ok::<_, std::io::Error>(vec![0xEF]),
+            Ok(vec![0xBB]),
+            Ok(vec![0xAC]),
+            Ok(b"\n\n".to_vec()),
+        ]));
+        let bytes: Vec<u8> = non_bom
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flat_map(|r| r.unwrap())
+            .collect();
+        assert_eq!(bytes, vec![0xEF, 0xBB, 0xAC, b'\n', b'\n']);
+
+        let interior_bom =
+            SseSanitizedByteStream::new(futures::stream::iter(vec![Ok::<_, std::io::Error>(
+                b"\xEF\xBB\xBFdata: \xEF\xBB\xBFok\n\n".to_vec(),
+            )]));
+        let preserved: Vec<u8> = interior_bom
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flat_map(|r| r.unwrap())
+            .collect();
+        assert_eq!(preserved, b"data: \xEF\xBB\xBFok\n\n");
+    }
+
+    #[tokio::test]
+    async fn sse_stream_rejects_oversized_unterminated_event() {
+        // Split boundaries (\n\n, \r\n\r\n, \r\r) reset the per-event counter.
+        let bounded_multi = SseSanitizedByteStream::with_max_event_bytes(
+            futures::stream::iter(vec![
+                Ok::<_, std::io::Error>(b"data: 1234567890\n".to_vec()),
+                Ok(b"\ndata: 1234567890\r\n\r".to_vec()),
+                Ok(b"\ndata: 1234567890\r\rdata: ok\n\n".to_vec()),
+            ]),
+            24,
+        );
+        let chunks: Result<Vec<_>, _> = bounded_multi
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect();
+        assert!(chunks.is_ok());
+
+        // An unterminated event exceeding the small cap fails cleanly.
+        let mut exceeded = SseSanitizedByteStream::with_max_event_bytes(
+            futures::stream::iter(vec![
+                Ok::<_, std::io::Error>(b"data: 1234567890\n\n".to_vec()),
+                Ok(b"data: 123456789012345".to_vec()),
+            ]),
+            20,
+        );
+        assert!(exceeded.next().await.unwrap().is_ok());
+        let err = exceeded.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("byte limit"), "{err}");
+
+        // End-to-end sse_stream_with_idle_timeout enforces MAX_SSE_EVENT_BYTES.
+        let chunk_payload = vec![b'a'; 1024 * 1024];
+        let mut chunks = vec![(b"data: ".to_vec(), Duration::ZERO)];
+        for _ in 0..9 {
+            chunks.push((chunk_payload.clone(), Duration::ZERO));
+        }
+        let addr = spawn_chunked_http_server("200 OK", "text/event-stream", chunks, None).await;
+        let resp = http_client()
+            .get(format!("http://{addr}/oversized"))
+            .send()
+            .await
+            .unwrap();
+        let mut stream = sse_stream_with_idle_timeout(
+            resp,
+            CancellationToken::new(),
+            RawTextSseHandler,
+            Duration::from_secs(5),
+        );
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind, "stream");
+        assert!(err.message.contains("byte limit"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_rejects_invalid_utf8_promptly_and_incomplete_eof() {
+        // 1. Multi-byte UTF-8 split across chunks decodes cleanly.
+        let split_utf8_addr = spawn_chunked_http_server(
+            "200 OK",
+            "text/event-stream",
+            vec![
+                (b"data: \xE2".to_vec(), Duration::ZERO),
+                (b"\x82\xAC \xF0\x9F".to_vec(), Duration::ZERO),
+                (b"\x91\x8D\n\n".to_vec(), Duration::ZERO),
+                (b"data: [DONE]\n\n".to_vec(), Duration::ZERO),
+            ],
+            None,
+        )
+        .await;
+        let resp = http_client()
+            .get(format!("http://{split_utf8_addr}/utf8"))
+            .send()
+            .await
+            .unwrap();
+        let mut ok_stream = sse_stream_with_idle_timeout(
+            resp,
+            CancellationToken::new(),
+            RawTextSseHandler,
+            Duration::from_secs(2),
+        );
+        let first = ok_stream.next().await.unwrap().unwrap();
+        assert!(matches!(first, ChatEvent::TextDelta(ref s) if s == "€ 👍"));
+
+        // 2. Invalid UTF-8 mid-stream fails promptly without waiting for EOF or idle_timeout.
+        let invalid_addr = spawn_chunked_http_server(
+            "200 OK",
+            "text/event-stream",
+            vec![
+                (b"data: before\n\n".to_vec(), Duration::ZERO),
+                (b"data: \xFFbad".to_vec(), Duration::from_millis(10)),
+            ],
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+        let resp2 = http_client()
+            .get(format!("http://{invalid_addr}/invalid"))
+            .send()
+            .await
+            .unwrap();
+        let mut bad_stream = sse_stream_with_idle_timeout(
+            resp2,
+            CancellationToken::new(),
+            RawTextSseHandler,
+            Duration::from_secs(3),
+        );
+        let first = bad_stream.next().await.unwrap().unwrap();
+        assert!(matches!(first, ChatEvent::TextDelta(ref s) if s == "before"));
+
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(Duration::from_millis(800), bad_stream.next())
+            .await
+            .expect("invalid UTF-8 must fail promptly before EOF/idle timeout")
+            .unwrap()
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(800));
+        assert_eq!(err.kind, "stream");
+        assert!(err.message.contains("invalid UTF-8"), "{}", err.message);
+
+        // 3. Incomplete trailing multi-byte sequence at EOF fails cleanly.
+        let mut eof_tail = SseSanitizedByteStream::new(futures::stream::iter(vec![
+            Ok::<_, std::io::Error>(b"data: hi".to_vec()),
+            Ok(vec![0xE2, 0x82]),
+        ]));
+        assert!(eof_tail.next().await.unwrap().is_ok());
+        let err = eof_tail.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("incomplete"), "{err}");
+
+        let mut eof_bom =
+            SseSanitizedByteStream::new(futures::stream::iter(vec![Ok::<_, std::io::Error>(
+                vec![0xEF, 0xBB],
+            )]));
+        let err = eof_bom.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn send_with_retry_for_caps_oversized_error_body() {
+        let oversized = vec![b'x'; 4 * 1024 * 1024 + 1024];
+        let addr = spawn_chunked_http_server(
+            "400 Bad Request",
+            "text/plain",
+            vec![(oversized, Duration::ZERO)],
+            None,
+        )
+        .await;
+
+        let cancel = CancellationToken::new();
+        let client = http_client();
+        let url = format!("http://{addr}/fail");
+        let err = send_with_retry_for(&cancel, Some("openai"), || client.get(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, "http");
+        assert_eq!(err.status, Some(400));
+        assert!(!err.retryable);
+        assert!(err.message.contains("exceeds"), "{}", err.message);
     }
 }

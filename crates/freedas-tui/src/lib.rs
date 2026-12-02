@@ -7290,12 +7290,538 @@ where
     changed
 }
 
-fn sanitize_single_line_paste(raw: &str) -> String {
-    let normalized = paste::normalize_pasted_text(raw);
+pub(crate) fn sanitize_single_line_paste(raw: &str) -> String {
+    let safe = approval::sanitize_text(raw);
+    let normalized = paste::normalize_pasted_text(&safe);
     normalized
         .chars()
         .filter(|c| !matches!(c, '\r' | '\n') && !c.is_control())
         .collect()
+}
+
+/// Interactive overlay/modal stack ordered from highest input priority (top)
+/// to lowest input priority (bottom). Drawing iterates the stack in reverse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveOverlay {
+    TrustPrompt,
+    CwdMismatch,
+    ApprovalModal,
+    PlanPrompt,
+    LoginPicker,
+    Backtrack,
+    SessionsPicker,
+    Settings,
+    Help,
+    DiffView,
+    TranscriptFind,
+    Shortcuts,
+    Search,
+    TranscriptOverlay,
+    Picker,
+}
+
+const OVERLAY_STACK_TOP_TO_BOTTOM: [ActiveOverlay; 15] = [
+    ActiveOverlay::TrustPrompt,
+    ActiveOverlay::CwdMismatch,
+    ActiveOverlay::ApprovalModal,
+    ActiveOverlay::PlanPrompt,
+    ActiveOverlay::LoginPicker,
+    ActiveOverlay::Backtrack,
+    ActiveOverlay::SessionsPicker,
+    ActiveOverlay::Settings,
+    ActiveOverlay::Help,
+    ActiveOverlay::DiffView,
+    ActiveOverlay::TranscriptFind,
+    ActiveOverlay::Shortcuts,
+    ActiveOverlay::Search,
+    ActiveOverlay::TranscriptOverlay,
+    ActiveOverlay::Picker,
+];
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OverlayPresence {
+    trust_prompt: bool,
+    cwd_mismatch: bool,
+    approval_modal: bool,
+    plan_prompt: bool,
+    login_picker: bool,
+    backtrack: bool,
+    sessions_picker: bool,
+    settings: bool,
+    help: bool,
+    diff_view: bool,
+    transcript_find: bool,
+    shortcuts: bool,
+    search: bool,
+    transcript_overlay: bool,
+    picker: bool,
+}
+
+impl OverlayPresence {
+    fn is_open(self, layer: ActiveOverlay) -> bool {
+        match layer {
+            ActiveOverlay::TrustPrompt => self.trust_prompt,
+            ActiveOverlay::CwdMismatch => self.cwd_mismatch,
+            ActiveOverlay::ApprovalModal => self.approval_modal,
+            ActiveOverlay::PlanPrompt => self.plan_prompt,
+            ActiveOverlay::LoginPicker => self.login_picker,
+            ActiveOverlay::Backtrack => self.backtrack,
+            ActiveOverlay::SessionsPicker => self.sessions_picker,
+            ActiveOverlay::Settings => self.settings,
+            ActiveOverlay::Help => self.help,
+            ActiveOverlay::DiffView => self.diff_view,
+            ActiveOverlay::TranscriptFind => self.transcript_find,
+            ActiveOverlay::Shortcuts => self.shortcuts,
+            ActiveOverlay::Search => self.search,
+            ActiveOverlay::TranscriptOverlay => self.transcript_overlay,
+            ActiveOverlay::Picker => self.picker,
+        }
+    }
+}
+
+fn top_active_overlay(presence: OverlayPresence) -> Option<ActiveOverlay> {
+    OVERLAY_STACK_TOP_TO_BOTTOM
+        .into_iter()
+        .find(|&layer| presence.is_open(layer))
+}
+
+struct OverlayStackDraw<'a> {
+    area: Rect,
+    composer_area: Rect,
+    content_width: usize,
+    vim_mode: bool,
+    live: &'a str,
+    cmds_slice: &'a [SlashCommand],
+    transcript: &'a mut Transcript,
+    trust_prompt: Option<&'a onboarding::TrustPromptState>,
+    cwd_mismatch: Option<&'a (onboarding::CwdMismatchState, PendingCwdResolution)>,
+    approval_modal: &'a approval::ApprovalModal,
+    plan_prompt: Option<&'a view::PlanPromptState>,
+    login_picker: Option<&'a onboarding::LoginPickerState>,
+    backtrack: Option<&'a BacktrackState>,
+    sessions_picker: Option<&'a sessions_picker::SessionsPicker>,
+    settings: Option<&'a config_panel::Panel>,
+    config_max_scroll: &'a mut u16,
+    help_open: bool,
+    help_text: &'a mut Option<Vec<String>>,
+    help_scroll: &'a mut u16,
+    diff_view: Option<&'a mut view::DiffOverlayState>,
+    transcript_find: Option<&'a (String, usize)>,
+    shortcuts_open: bool,
+    shortcuts_scroll: &'a mut u16,
+    search: Option<&'a HistorySearchState>,
+    transcript_overlay: &'a mut view::TranscriptOverlayState,
+    picker: Option<&'a popup::Picker>,
+}
+
+fn draw_overlay_stack(f: &mut Frame, mut ctx: OverlayStackDraw<'_>) {
+    for layer in OVERLAY_STACK_TOP_TO_BOTTOM.into_iter().rev() {
+        match layer {
+            ActiveOverlay::Picker => {
+                if let Some(active) = ctx.picker {
+                    popup::draw_picker(f, ctx.area, active);
+                }
+            }
+            ActiveOverlay::TranscriptOverlay => {
+                if ctx.transcript_overlay.open {
+                    let overlay_width = (ctx.area.width.saturating_sub(2)).max(1) as usize;
+                    let overlay_segments = ctx.transcript.display_segments(ctx.live, overlay_width);
+                    // The scroll is clamped to the content: the "jump to the top"
+                    // sentinel must become a real offset, or the next page down
+                    // would stay pinned at the top.
+                    let max_scroll = ctx.transcript_overlay.draw(f, ctx.area, &overlay_segments);
+                    ctx.transcript_overlay.scroll = ctx.transcript_overlay.scroll.min(max_scroll);
+                }
+            }
+            ActiveOverlay::Search => {
+                if let Some(s) = ctx.search {
+                    view::draw_inline_search(
+                        f,
+                        ctx.composer_area,
+                        &s.query,
+                        &s.matches,
+                        s.selected,
+                    );
+                }
+            }
+            ActiveOverlay::Shortcuts => {
+                if ctx.shortcuts_open {
+                    let max =
+                        shortcuts::draw_shortcuts(f, ctx.area, *ctx.shortcuts_scroll, ctx.vim_mode);
+                    *ctx.shortcuts_scroll = (*ctx.shortcuts_scroll).min(max);
+                }
+            }
+            ActiveOverlay::TranscriptFind => {
+                if let Some((query, selected)) = ctx.transcript_find {
+                    let hits = ctx.transcript.find_display_hits(query, ctx.content_width);
+                    let labels: Vec<String> = hits.into_iter().map(|(_, label)| label).collect();
+                    view::draw_transcript_find(
+                        f,
+                        ctx.area,
+                        query,
+                        &labels,
+                        (*selected).min(labels.len().saturating_sub(1)),
+                    );
+                }
+            }
+            ActiveOverlay::DiffView => {
+                if let Some(state) = ctx.diff_view.as_deref_mut() {
+                    let max = view::draw_diff_overlay_state(f, ctx.area, state);
+                    state.scroll = state.scroll.min(max);
+                }
+            }
+            ActiveOverlay::Help => {
+                if ctx.help_open {
+                    let lines = ensure_help_lines(ctx.help_text, ctx.cmds_slice);
+                    let max = view::draw_help(f, ctx.area, lines, *ctx.help_scroll);
+                    *ctx.help_scroll = (*ctx.help_scroll).min(max);
+                }
+            }
+            ActiveOverlay::Settings => {
+                if let Some(panel) = ctx.settings {
+                    *ctx.config_max_scroll = view::draw_config(f, ctx.area, panel);
+                }
+            }
+            ActiveOverlay::SessionsPicker => {
+                if let Some(sp) = ctx.sessions_picker {
+                    sp.draw(f, ctx.area);
+                }
+            }
+            ActiveOverlay::Backtrack => {
+                if let Some(bt) = ctx.backtrack {
+                    view::draw_backtrack(
+                        f,
+                        ctx.area,
+                        bt.current_can_undo(),
+                        &bt.current().preview(),
+                        bt.selected,
+                        bt.turn_idx,
+                        bt.entries.len(),
+                    );
+                }
+            }
+            ActiveOverlay::LoginPicker => {
+                if let Some(lp) = ctx.login_picker {
+                    lp.draw(f, ctx.area);
+                }
+            }
+            ActiveOverlay::PlanPrompt => {
+                if let Some(pp) = ctx.plan_prompt {
+                    view::draw_plan_prompt(f, ctx.area, pp);
+                }
+            }
+            ActiveOverlay::ApprovalModal => {
+                if ctx.approval_modal.is_open() {
+                    ctx.approval_modal.draw(f, ctx.area);
+                }
+            }
+            ActiveOverlay::CwdMismatch => {
+                if let Some((cm, _)) = ctx.cwd_mismatch {
+                    cm.draw(f, ctx.area);
+                }
+            }
+            ActiveOverlay::TrustPrompt => {
+                if let Some(tp) = ctx.trust_prompt {
+                    tp.draw(f, ctx.area);
+                }
+            }
+        }
+    }
+}
+
+struct OverlayPasteTarget<'a> {
+    trust_prompt: bool,
+    cwd_mismatch: bool,
+    approval_modal: &'a mut approval::ApprovalModal,
+    plan_prompt: bool,
+    login_picker: Option<&'a mut onboarding::LoginPickerState>,
+    backtrack: bool,
+    sessions_picker: Option<&'a mut sessions_picker::SessionsPicker>,
+    settings: Option<&'a mut config_panel::Panel>,
+    help_open: bool,
+    diff_view: Option<&'a mut view::DiffOverlayState>,
+    transcript_find: Option<&'a mut (String, usize)>,
+    shortcuts_open: bool,
+    search: Option<&'a mut HistorySearchState>,
+    transcript_overlay: &'a mut view::TranscriptOverlayState,
+    picker: Option<&'a mut popup::Picker>,
+    db: &'a Db,
+    history: &'a [String],
+    transcript: &'a mut Transcript,
+    live_text: &'a Mutex<String>,
+    last_frame_width: usize,
+    last_pane_height: usize,
+    scroll: &'a mut u16,
+    variant: Option<&'a str>,
+}
+
+impl OverlayPasteTarget<'_> {
+    fn presence(&self) -> OverlayPresence {
+        OverlayPresence {
+            trust_prompt: self.trust_prompt,
+            cwd_mismatch: self.cwd_mismatch,
+            approval_modal: self.approval_modal.is_open(),
+            plan_prompt: self.plan_prompt,
+            login_picker: self.login_picker.is_some(),
+            backtrack: self.backtrack,
+            sessions_picker: self.sessions_picker.is_some(),
+            settings: self.settings.is_some(),
+            help: self.help_open,
+            diff_view: self.diff_view.is_some(),
+            transcript_find: self.transcript_find.is_some(),
+            shortcuts: self.shortcuts_open,
+            search: self.search.is_some(),
+            transcript_overlay: self.transcript_overlay.open,
+            picker: self.picker.is_some(),
+        }
+    }
+}
+
+/// Route bracketed/raw paste strictly through `top_active_overlay`.
+/// Returns `true` when an active overlay owns the paste (including non-text modals,
+/// preventing background overlays or the composer from receiving leaked pastes).
+fn route_overlay_paste(target: OverlayPasteTarget<'_>, text: &str) -> bool {
+    let Some(top) = top_active_overlay(target.presence()) else {
+        return false;
+    };
+    match top {
+        ActiveOverlay::TrustPrompt
+        | ActiveOverlay::CwdMismatch
+        | ActiveOverlay::PlanPrompt
+        | ActiveOverlay::Backtrack
+        | ActiveOverlay::Help
+        | ActiveOverlay::Shortcuts => {}
+        ActiveOverlay::ApprovalModal => {
+            let _ = target.approval_modal.handle_paste(text);
+        }
+        ActiveOverlay::LoginPicker => {
+            if let Some(lp) = target.login_picker
+                && matches!(lp.step, onboarding::LoginStep::SelectProvider)
+            {
+                let clean = sanitize_single_line_paste(text);
+                if !clean.is_empty() {
+                    lp.filter.insert_str(&clean);
+                    lp.selected = 0;
+                }
+            }
+        }
+        ActiveOverlay::SessionsPicker => {
+            if let Some(sp) = target.sessions_picker {
+                sp.handle_paste(text, target.db);
+            }
+        }
+        ActiveOverlay::Settings => {
+            if let Some(panel) = target.settings {
+                let clean = sanitize_single_line_paste(text);
+                if !clean.is_empty() {
+                    if panel.editing.is_some() {
+                        panel.edit_insert_str(&clean);
+                    } else if panel.searching {
+                        panel.query.push_str(&clean);
+                        panel.selected = 0;
+                    }
+                }
+            }
+        }
+        ActiveOverlay::DiffView => {
+            if let Some(state) = target.diff_view {
+                state.handle_paste(text);
+            }
+        }
+        ActiveOverlay::TranscriptFind => {
+            if let Some((query, selected)) = target.transcript_find {
+                let clean = sanitize_single_line_paste(text);
+                if !clean.is_empty() {
+                    query.push_str(&clean);
+                    *selected = 0;
+                    let next_hits = target
+                        .transcript
+                        .find_display_hits(query, target.last_frame_width);
+                    let total = target
+                        .transcript
+                        .display_segments("", target.last_frame_width)[0]
+                        .len();
+                    if let Some((line_idx, _)) = next_hits.first() {
+                        let bottom_dist = total.saturating_sub(*line_idx + 1);
+                        let centered = bottom_dist.saturating_sub(target.last_pane_height / 2);
+                        *target.scroll = centered.min(u16::MAX as usize) as u16;
+                    }
+                }
+            }
+        }
+        ActiveOverlay::Search => {
+            if let Some(s) = target.search {
+                s.push_str(text, target.history);
+            }
+        }
+        ActiveOverlay::TranscriptOverlay => {
+            let live_snapshot = target.live_text.lock().unwrap().clone();
+            let overlay_width = target.last_frame_width.saturating_sub(2).max(1);
+            let segments = target
+                .transcript
+                .display_segments(&live_snapshot, overlay_width);
+            target.transcript_overlay.handle_paste(text, &segments);
+        }
+        ActiveOverlay::Picker => {
+            if let Some(active) = target.picker {
+                let clean = sanitize_single_line_paste(text);
+                if !clean.is_empty() {
+                    active.filter.insert_str(&clean);
+                    active.selected = 0;
+                    active.follow(target.variant);
+                }
+            }
+        }
+    }
+    true
+}
+
+struct OverlayScrollTarget<'a> {
+    trust_prompt: bool,
+    cwd_mismatch: bool,
+    approval_modal: bool,
+    plan_prompt: bool,
+    login_picker: bool,
+    backtrack: bool,
+    sessions_picker: bool,
+    settings: Option<&'a mut config_panel::Panel>,
+    help_open: bool,
+    help_scroll: &'a mut u16,
+    diff_view: Option<&'a mut view::DiffOverlayState>,
+    transcript_find: bool,
+    shortcuts_open: bool,
+    shortcuts_scroll: &'a mut u16,
+    search: bool,
+    transcript_overlay: &'a mut view::TranscriptOverlayState,
+    picker: Option<&'a mut popup::Picker>,
+    variant: Option<&'a str>,
+    transcript_scroll: &'a mut u16,
+}
+
+impl OverlayScrollTarget<'_> {
+    fn presence(&self) -> OverlayPresence {
+        OverlayPresence {
+            trust_prompt: self.trust_prompt,
+            cwd_mismatch: self.cwd_mismatch,
+            approval_modal: self.approval_modal,
+            plan_prompt: self.plan_prompt,
+            login_picker: self.login_picker,
+            backtrack: self.backtrack,
+            sessions_picker: self.sessions_picker,
+            settings: self.settings.is_some(),
+            help: self.help_open,
+            diff_view: self.diff_view.is_some(),
+            transcript_find: self.transcript_find,
+            shortcuts: self.shortcuts_open,
+            search: self.search,
+            transcript_overlay: self.transcript_overlay.open,
+            picker: self.picker.is_some(),
+        }
+    }
+}
+
+/// Route mouse wheel scroll strictly to `top_active_overlay` (or main transcript
+/// when no overlay is open), returning `true` when scroll state changed.
+fn route_mouse_scroll(target: OverlayScrollTarget<'_>, scroll_up: bool) -> bool {
+    match top_active_overlay(target.presence()) {
+        Some(ActiveOverlay::Settings) => {
+            if let Some(panel) = target.settings {
+                panel.move_by(if scroll_up { -3 } else { 3 });
+                return true;
+            }
+            false
+        }
+        Some(ActiveOverlay::Help) => {
+            *target.help_scroll = if scroll_up {
+                target.help_scroll.saturating_sub(3)
+            } else {
+                target.help_scroll.saturating_add(3)
+            };
+            true
+        }
+        Some(ActiveOverlay::DiffView) => {
+            if let Some(state) = target.diff_view {
+                state.scroll = if scroll_up {
+                    state.scroll.saturating_sub(3)
+                } else {
+                    state.scroll.saturating_add(3)
+                };
+                return true;
+            }
+            false
+        }
+        Some(ActiveOverlay::Shortcuts) => {
+            *target.shortcuts_scroll = if scroll_up {
+                target.shortcuts_scroll.saturating_sub(3)
+            } else {
+                target.shortcuts_scroll.saturating_add(3)
+            };
+            true
+        }
+        Some(ActiveOverlay::TranscriptOverlay) => {
+            target.transcript_overlay.scroll = if scroll_up {
+                target.transcript_overlay.scroll.saturating_add(3)
+            } else {
+                target.transcript_overlay.scroll.saturating_sub(3)
+            };
+            true
+        }
+        Some(ActiveOverlay::Picker) => {
+            if let Some(active) = target.picker {
+                if scroll_up {
+                    active.selected = active.selected.saturating_sub(1);
+                } else {
+                    active.selected =
+                        (active.selected + 1).min(active.picks().len().saturating_sub(1));
+                }
+                active.follow(target.variant);
+                return true;
+            }
+            false
+        }
+        Some(
+            ActiveOverlay::TrustPrompt
+            | ActiveOverlay::CwdMismatch
+            | ActiveOverlay::ApprovalModal
+            | ActiveOverlay::PlanPrompt
+            | ActiveOverlay::LoginPicker
+            | ActiveOverlay::Backtrack
+            | ActiveOverlay::SessionsPicker
+            | ActiveOverlay::TranscriptFind
+            | ActiveOverlay::Search,
+        ) => false,
+        None => {
+            *target.transcript_scroll = if scroll_up {
+                target.transcript_scroll.saturating_add(3)
+            } else {
+                target.transcript_scroll.saturating_sub(3)
+            };
+            true
+        }
+    }
+}
+
+fn handle_approval_modal_key(
+    approval_modal: &mut approval::ApprovalModal,
+    key: KeyEvent,
+    paths: &Paths,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    activity: &mut String,
+    transcript: &mut Transcript,
+) {
+    let res = approval_modal.handle_key(key);
+    if let Some(outcome) = res.outcome {
+        if let Some((action, resource)) = outcome.remember {
+            let _ = append_remembered_rule(paths, &action, &resource);
+        }
+        if outcome.cancel_run {
+            if let Some(token) = cancel {
+                token.cancel();
+            }
+            *activity = "interrupting".to_string();
+        }
+        transcript.push(outcome.summary);
+    }
 }
 
 fn is_plan_agent(agent: &str) -> bool {
@@ -8883,21 +9409,28 @@ fn event_loop(
         ) {
             file_scroll = 0;
         }
-        let modal_open = approval_modal.is_open()
-            || plan_prompt.is_some()
-            || trust_prompt.is_some()
-            || cwd_mismatch.is_some()
-            || login_picker.is_some()
-            || sessions_picker.is_some()
-            || backtrack.is_some()
-            || shortcuts_open
-            || help_open
-            || diff_view.is_some()
-            || transcript_find.is_some()
-            || search.is_some()
-            || transcript_overlay.open
-            || picker.is_some()
-            || settings.is_some();
+        macro_rules! current_overlay_presence {
+            () => {
+                OverlayPresence {
+                    trust_prompt: trust_prompt.is_some(),
+                    cwd_mismatch: cwd_mismatch.is_some(),
+                    approval_modal: approval_modal.is_open(),
+                    plan_prompt: plan_prompt.is_some(),
+                    login_picker: login_picker.is_some(),
+                    backtrack: backtrack.is_some(),
+                    sessions_picker: sessions_picker.is_some(),
+                    settings: settings.is_some(),
+                    help: help_open,
+                    diff_view: diff_view.is_some(),
+                    transcript_find: transcript_find.is_some(),
+                    shortcuts: shortcuts_open,
+                    search: search.is_some(),
+                    transcript_overlay: transcript_overlay.open,
+                    picker: picker.is_some(),
+                }
+            };
+        }
+        let modal_open = top_active_overlay(current_overlay_presence!()).is_some();
         sync_inline_viewport(terminal, *alt_screen, modal_open, &mut redraw);
         if redraw.take_redraw() {
             let draft_now = composer.text();
@@ -9254,43 +9787,49 @@ fn event_loop(
                     }
                     DrawPopup::None => {}
                 }
-                if let Some(active) = &picker {
-                    popup::draw_picker(f, area, active);
-                }
 
+                let top_overlay = top_active_overlay(current_overlay_presence!());
                 let state = FooterState {
-                    permission: approval_modal.is_open(),
-                    permission_hint: approval_modal.footer_hint(),
-                    plan_prompt: plan_prompt.is_some(),
-                    trust_prompt: trust_prompt.is_some(),
-                    cwd_mismatch: cwd_mismatch.is_some(),
-                    login_picker: login_picker.is_some(),
-                    login_picker_method: login_picker.as_ref().is_some_and(|lp| {
-                        matches!(lp.step, onboarding::LoginStep::SelectMethod { .. })
-                    }),
-                    login_picker_onboarding: login_picker.as_ref().is_some_and(|lp| lp.onboarding),
-                    sessions_picker: sessions_picker.is_some(),
-                    sessions_fork: sessions_picker.as_ref().is_some_and(|sp| sp.fork_on_pick),
-                    backtrack: backtrack.is_some(),
-                    shortcuts: shortcuts_open,
-                    help: help_open,
-                    diff_view: diff_view.is_some(),
-                    transcript_find: transcript_find.is_some(),
-                    search: search.is_some(),
-                    transcript: transcript_overlay.open,
+                    permission: top_overlay == Some(ActiveOverlay::ApprovalModal),
+                    permission_hint: (top_overlay == Some(ActiveOverlay::ApprovalModal))
+                        .then(|| approval_modal.footer_hint())
+                        .flatten(),
+                    plan_prompt: top_overlay == Some(ActiveOverlay::PlanPrompt),
+                    trust_prompt: top_overlay == Some(ActiveOverlay::TrustPrompt),
+                    cwd_mismatch: top_overlay == Some(ActiveOverlay::CwdMismatch),
+                    login_picker: top_overlay == Some(ActiveOverlay::LoginPicker),
+                    login_picker_method: (top_overlay == Some(ActiveOverlay::LoginPicker))
+                        && login_picker.as_ref().is_some_and(|lp| {
+                            matches!(lp.step, onboarding::LoginStep::SelectMethod { .. })
+                        }),
+                    login_picker_onboarding: (top_overlay == Some(ActiveOverlay::LoginPicker))
+                        && login_picker.as_ref().is_some_and(|lp| lp.onboarding),
+                    sessions_picker: top_overlay == Some(ActiveOverlay::SessionsPicker),
+                    sessions_fork: (top_overlay == Some(ActiveOverlay::SessionsPicker))
+                        && sessions_picker.as_ref().is_some_and(|sp| sp.fork_on_pick),
+                    backtrack: top_overlay == Some(ActiveOverlay::Backtrack),
+                    shortcuts: top_overlay == Some(ActiveOverlay::Shortcuts),
+                    help: top_overlay == Some(ActiveOverlay::Help),
+                    diff_view: top_overlay == Some(ActiveOverlay::DiffView),
+                    transcript_find: top_overlay == Some(ActiveOverlay::TranscriptFind),
+                    search: top_overlay == Some(ActiveOverlay::Search),
+                    transcript: top_overlay == Some(ActiveOverlay::TranscriptOverlay),
                     login: pending_login.is_some(),
                     sync: pending_sync.is_some(),
                     shell_mode,
                     shell_running: bg_jobs.iter().any(|j| j.tag == "shell"),
                     running: run_started.is_some(),
                     queued: queue.len(),
-                    picker: picker.is_some(),
-                    picker_models: picker
-                        .as_ref()
-                        .is_some_and(|p| p.kind == popup::Kind::Models),
-                    slash: matches!(draw_popup, DrawPopup::Command | DrawPopup::Arg),
-                    file: matches!(draw_popup, DrawPopup::File | DrawPopup::Skill)
-                        || file_loading_visible,
+                    picker: top_overlay == Some(ActiveOverlay::Picker),
+                    picker_models: (top_overlay == Some(ActiveOverlay::Picker))
+                        && picker
+                            .as_ref()
+                            .is_some_and(|p| p.kind == popup::Kind::Models),
+                    slash: top_overlay.is_none()
+                        && matches!(draw_popup, DrawPopup::Command | DrawPopup::Arg),
+                    file: top_overlay.is_none()
+                        && (matches!(draw_popup, DrawPopup::File | DrawPopup::Skill)
+                            || file_loading_visible),
                     quit_armed: quit_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
                     esc_armed: esc_armed.map(|t| t.elapsed() < ARMED).unwrap_or(false),
                     draft: !composer.is_empty(),
@@ -9330,22 +9869,7 @@ fn event_loop(
                     ),
                 );
 
-                let overlay = approval_modal.is_open()
-                    || plan_prompt.is_some()
-                    || trust_prompt.is_some()
-                    || cwd_mismatch.is_some()
-                    || login_picker.is_some()
-                    || sessions_picker.is_some()
-                    || backtrack.is_some()
-                    || shortcuts_open
-                    || help_open
-                    || diff_view.is_some()
-                    || transcript_find.is_some()
-                    || search.is_some()
-                    || transcript_overlay.open
-                    || picker.is_some()
-                    || settings.is_some();
-                if !overlay {
+                if top_overlay.is_none() {
                     f.set_cursor_position((
                         inner.x + (cursor_col as u16).min(inner.width.saturating_sub(1)),
                         inner.y
@@ -9354,74 +9878,37 @@ fn event_loop(
                                 .min(inner.height.saturating_sub(1)),
                     ));
                 }
-                if let Some(pp) = &plan_prompt {
-                    view::draw_plan_prompt(f, area, pp);
-                }
-                if let Some(sp) = &sessions_picker {
-                    sp.draw(f, area);
-                }
-                if let Some(lp) = &login_picker {
-                    lp.draw(f, area);
-                }
-                if let Some(bt) = &backtrack {
-                    view::draw_backtrack(
-                        f,
+                draw_overlay_stack(
+                    f,
+                    OverlayStackDraw {
                         area,
-                        bt.current_can_undo(),
-                        &bt.current().preview(),
-                        bt.selected,
-                        bt.turn_idx,
-                        bt.entries.len(),
-                    );
-                }
-                if let Some((cm, _)) = &cwd_mismatch {
-                    cm.draw(f, area);
-                }
-                if let Some(tp) = &trust_prompt {
-                    tp.draw(f, area);
-                }
-                if approval_modal.is_open() {
-                    approval_modal.draw(f, area);
-                }
-                if shortcuts_open {
-                    let max = shortcuts::draw_shortcuts(f, area, shortcuts_scroll, vim_mode);
-                    shortcuts_scroll = shortcuts_scroll.min(max);
-                }
-                if help_open {
-                    let lines = ensure_help_lines(&mut help_text, cmds_slice);
-                    let max = view::draw_help(f, area, lines, help_scroll);
-                    help_scroll = help_scroll.min(max);
-                }
-                if let Some(state) = diff_view.as_mut() {
-                    let max = view::draw_diff_overlay_state(f, area, state);
-                    state.scroll = state.scroll.min(max);
-                }
-                if let Some((query, selected)) = &transcript_find {
-                    let hits = transcript.find_display_hits(query, content_width);
-                    let labels: Vec<String> = hits.into_iter().map(|(_, label)| label).collect();
-                    view::draw_transcript_find(
-                        f,
-                        area,
-                        query,
-                        &labels,
-                        (*selected).min(labels.len().saturating_sub(1)),
-                    );
-                }
-                if let Some(s) = &search {
-                    view::draw_inline_search(f, chunks[4], &s.query, &s.matches, s.selected);
-                }
-                if transcript_overlay.open {
-                    let overlay_width = (area.width.saturating_sub(2)).max(1) as usize;
-                    let overlay_segments = transcript.display_segments(&live, overlay_width);
-                    // The scroll is clamped to the content: the "jump to the top"
-                    // sentinel must become a real offset, or the next page down
-                    // would stay pinned at the top.
-                    let max_scroll = transcript_overlay.draw(f, area, &overlay_segments);
-                    transcript_overlay.scroll = transcript_overlay.scroll.min(max_scroll);
-                }
-                if let Some(panel) = &settings {
-                    config_max_scroll = view::draw_config(f, area, panel);
-                }
+                        composer_area: chunks[4],
+                        content_width,
+                        vim_mode,
+                        live: &live,
+                        cmds_slice,
+                        transcript: &mut transcript,
+                        trust_prompt: trust_prompt.as_ref(),
+                        cwd_mismatch: cwd_mismatch.as_ref(),
+                        approval_modal: &approval_modal,
+                        plan_prompt: plan_prompt.as_ref(),
+                        login_picker: login_picker.as_ref(),
+                        backtrack: backtrack.as_ref(),
+                        sessions_picker: sessions_picker.as_ref(),
+                        settings: settings.as_ref(),
+                        config_max_scroll: &mut config_max_scroll,
+                        help_open,
+                        help_text: &mut help_text,
+                        help_scroll: &mut help_scroll,
+                        diff_view: diff_view.as_mut(),
+                        transcript_find: transcript_find.as_ref(),
+                        shortcuts_open,
+                        shortcuts_scroll: &mut shortcuts_scroll,
+                        search: search.as_ref(),
+                        transcript_overlay: &mut transcript_overlay,
+                        picker: picker.as_ref(),
+                    },
+                );
             })?;
             if !post_frame1_done {
                 post_frame1_done = true;
@@ -10228,56 +10715,34 @@ fn event_loop(
                 }
                 Event::Paste(text) => {
                     redraw.mark_dirty();
-                    if let Some(sp) = sessions_picker.as_mut() {
-                        sp.handle_paste(&text, &db);
-                    } else if let Some(state) = diff_view.as_mut() {
-                        state.handle_paste(&text);
-                    } else if let Some((query, selected)) = transcript_find.as_mut() {
-                        let clean = sanitize_single_line_paste(&text);
-                        if !clean.is_empty() {
-                            query.push_str(&clean);
-                            *selected = 0;
-                            let next_hits = transcript.find_display_hits(query, last_frame_width);
-                            let total = transcript.display_segments("", last_frame_width)[0].len();
-                            if let Some((line_idx, _)) = next_hits.first() {
-                                let bottom_dist = total.saturating_sub(*line_idx + 1);
-                                let centered = bottom_dist.saturating_sub(last_pane_height / 2);
-                                scroll = centered.min(u16::MAX as usize) as u16;
-                            }
-                        }
-                    } else if let Some(s) = search.as_mut() {
-                        s.push_str(&text, &history);
-                    } else if transcript_overlay.open {
-                        let live_snapshot = live_text.lock().unwrap().clone();
-                        let overlay_width = last_frame_width.saturating_sub(2).max(1);
-                        let segments = transcript.display_segments(&live_snapshot, overlay_width);
-                        transcript_overlay.handle_paste(&text, &segments);
-                    } else if let Some(active) = picker.as_mut() {
-                        let clean = sanitize_single_line_paste(&text);
-                        if !clean.is_empty() {
-                            active.filter.insert_str(&clean);
-                            active.selected = 0;
-                            active.follow(variant.as_deref());
-                        }
-                    } else if let Some(panel) = settings.as_mut() {
-                        let clean = sanitize_single_line_paste(&text);
-                        if !clean.is_empty() {
-                            if panel.editing.is_some() {
-                                panel.edit_insert_str(&clean);
-                            } else if panel.searching {
-                                panel.query.push_str(&clean);
-                                panel.selected = 0;
-                            }
-                        }
-                    } else if !approval_modal.is_open()
-                        && plan_prompt.is_none()
-                        && trust_prompt.is_none()
-                        && cwd_mismatch.is_none()
-                        && login_picker.is_none()
-                        && backtrack.is_none()
-                        && !shortcuts_open
-                        && !help_open
-                    {
+                    if !route_overlay_paste(
+                        OverlayPasteTarget {
+                            trust_prompt: trust_prompt.is_some(),
+                            cwd_mismatch: cwd_mismatch.is_some(),
+                            approval_modal: &mut approval_modal,
+                            plan_prompt: plan_prompt.is_some(),
+                            login_picker: login_picker.as_mut(),
+                            backtrack: backtrack.is_some(),
+                            sessions_picker: sessions_picker.as_mut(),
+                            settings: settings.as_mut(),
+                            help_open,
+                            diff_view: diff_view.as_mut(),
+                            transcript_find: transcript_find.as_mut(),
+                            shortcuts_open,
+                            search: search.as_mut(),
+                            transcript_overlay: &mut transcript_overlay,
+                            picker: picker.as_mut(),
+                            db: &db,
+                            history: &history,
+                            transcript: &mut transcript,
+                            live_text: &live_text,
+                            last_frame_width,
+                            last_pane_height,
+                            scroll: &mut scroll,
+                            variant: variant.as_deref(),
+                        },
+                        &text,
+                    ) {
                         paste_burst.reset();
                         apply_pasted_text(
                             &text,
@@ -10290,82 +10755,38 @@ fn event_loop(
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
-                    MouseEventKind::ScrollUp
-                        if !approval_modal.is_open()
-                            && plan_prompt.is_none()
-                            && trust_prompt.is_none()
-                            && cwd_mismatch.is_none()
-                            && login_picker.is_none()
-                            && sessions_picker.is_none()
-                            && backtrack.is_none()
-                            && transcript_find.is_none()
-                            && search.is_none() =>
-                    {
-                        if let Some(panel) = settings.as_mut() {
-                            panel.move_by(-3);
-                        } else if shortcuts_open {
-                            shortcuts_scroll = shortcuts_scroll.saturating_sub(3);
-                        } else if help_open {
-                            help_scroll = help_scroll.saturating_sub(3);
-                        } else if let Some(active) = picker.as_mut() {
-                            active.selected = active.selected.saturating_sub(1);
-                            active.follow(variant.as_deref());
-                        } else if let Some(state) = diff_view.as_mut() {
-                            state.scroll = state.scroll.saturating_sub(3);
-                        } else if transcript_overlay.open {
-                            transcript_overlay.scroll = transcript_overlay.scroll.saturating_add(3);
-                        } else {
-                            scroll = scroll.saturating_add(3);
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let scroll_up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+                        let _ = config_max_scroll;
+                        if route_mouse_scroll(
+                            OverlayScrollTarget {
+                                trust_prompt: trust_prompt.is_some(),
+                                cwd_mismatch: cwd_mismatch.is_some(),
+                                approval_modal: approval_modal.is_open(),
+                                plan_prompt: plan_prompt.is_some(),
+                                login_picker: login_picker.is_some(),
+                                backtrack: backtrack.is_some(),
+                                sessions_picker: sessions_picker.is_some(),
+                                settings: settings.as_mut(),
+                                help_open,
+                                help_scroll: &mut help_scroll,
+                                diff_view: diff_view.as_mut(),
+                                transcript_find: transcript_find.is_some(),
+                                shortcuts_open,
+                                shortcuts_scroll: &mut shortcuts_scroll,
+                                search: search.is_some(),
+                                transcript_overlay: &mut transcript_overlay,
+                                picker: picker.as_mut(),
+                                variant: variant.as_deref(),
+                                transcript_scroll: &mut scroll,
+                            },
+                            scroll_up,
+                        ) {
+                            redraw.mark_dirty();
                         }
-                        redraw.mark_dirty();
-                    }
-                    MouseEventKind::ScrollDown
-                        if !approval_modal.is_open()
-                            && plan_prompt.is_none()
-                            && trust_prompt.is_none()
-                            && cwd_mismatch.is_none()
-                            && login_picker.is_none()
-                            && sessions_picker.is_none()
-                            && backtrack.is_none()
-                            && transcript_find.is_none()
-                            && search.is_none() =>
-                    {
-                        if let Some(panel) = settings.as_mut() {
-                            let _ = config_max_scroll;
-                            panel.move_by(3);
-                        } else if shortcuts_open {
-                            shortcuts_scroll = shortcuts_scroll.saturating_add(3);
-                        } else if help_open {
-                            help_scroll = help_scroll.saturating_add(3);
-                        } else if let Some(active) = picker.as_mut() {
-                            active.selected =
-                                (active.selected + 1).min(active.picks().len().saturating_sub(1));
-                            active.follow(variant.as_deref());
-                        } else if let Some(state) = diff_view.as_mut() {
-                            state.scroll = state.scroll.saturating_add(3);
-                        } else if transcript_overlay.open {
-                            transcript_overlay.scroll = transcript_overlay.scroll.saturating_sub(3);
-                        } else {
-                            scroll = scroll.saturating_sub(3);
-                        }
-                        redraw.mark_dirty();
                     }
                     MouseEventKind::Down(MouseButton::Left)
-                        if !approval_modal.is_open()
-                            && plan_prompt.is_none()
-                            && trust_prompt.is_none()
-                            && cwd_mismatch.is_none()
-                            && login_picker.is_none()
-                            && sessions_picker.is_none()
-                            && backtrack.is_none()
-                            && transcript_find.is_none()
-                            && search.is_none()
-                            && settings.is_none()
-                            && !shortcuts_open
-                            && !help_open
-                            && picker.is_none()
-                            && diff_view.is_none()
-                            && !transcript_overlay.open =>
+                        if top_active_overlay(current_overlay_presence!()).is_none() =>
                     {
                         handle_transcript_mouse(
                             &mut transcript_selection,
@@ -10432,21 +10853,7 @@ fn event_loop(
                     // Ctrl+D exits only when composer is empty and no modal owns it;
                     // otherwise it deletes forward when in composer.
                     if ctrl && key.code == KeyCode::Char('d') {
-                        let any_modal = approval_modal.is_open()
-                            || plan_prompt.is_some()
-                            || trust_prompt.is_some()
-                            || cwd_mismatch.is_some()
-                            || login_picker.is_some()
-                            || sessions_picker.is_some()
-                            || backtrack.is_some()
-                            || settings.is_some()
-                            || help_open
-                            || shortcuts_open
-                            || diff_view.is_some()
-                            || transcript_find.is_some()
-                            || search.is_some()
-                            || transcript_overlay.open
-                            || picker.is_some();
+                        let any_modal = top_active_overlay(current_overlay_presence!()).is_some();
                         if !any_modal {
                             if let Some(flushed) = paste_burst.flush() {
                                 apply_pasted_text(
@@ -10470,317 +10877,326 @@ fn event_loop(
                         }
                     }
 
-                    if let Some(tp) = trust_prompt.as_mut() {
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            trust_prompt = None;
-                            pending_initial_submit = false;
-                            deferred_startup_extra = None;
-                            pending_login_onboarding = false;
-                            continue;
-                        }
-                        if let Some(outcome) = tp.handle_key(key, &paths) {
-                            let target = tp.trust_target.clone();
-                            trust_prompt = None;
-                            match outcome {
-                                onboarding::TrustOutcome::Trusted => {
-                                    if let Ok((next_cfg, next_layers)) =
-                                        freedas_core::config::load_detailed(&paths, &load_opts)
-                                    {
-                                        reload_into_with_quota(
-                                            &mut cfg,
-                                            &mut layers,
-                                            &mut runner,
-                                            &paths,
-                                            &db,
-                                            &auth_snapshot,
-                                            &mut quota_status_summary,
-                                            next_cfg,
-                                            next_layers,
-                                        );
-                                        auth_status = auth_snapshot.active_status(Some(&cfg));
-                                        signed_in = auth_status.signed_in;
-                                        startup_auth_status = Some(auth_status.clone());
+                    if let Some(top) = top_active_overlay(current_overlay_presence!()) {
+                        match top {
+                            ActiveOverlay::TrustPrompt => {
+                                if let Some(tp) = trust_prompt.as_mut() {
+                                    if ctrl && key.code == KeyCode::Char('c') {
+                                        trust_prompt = None;
+                                        pending_initial_submit = false;
+                                        deferred_startup_extra = None;
+                                        pending_login_onboarding = false;
+                                        continue;
                                     }
-                                    freedas_skill::invalidate_discovery_cache();
-                                    commands = None;
-                                    slash_items = None;
-                                    skill_items = None;
-                                    slash_arg_cache.invalidate();
-                                    help_text = None;
-                                    transcript
-                                        .push(format!("trusted directory: {}", target.display()));
-                                }
-                                onboarding::TrustOutcome::Untrusted => {
-                                    transcript.push(format!(
-                                        "read-only (untrusted) mode saved for {}",
-                                        target.display()
-                                    ));
-                                }
-                                onboarding::TrustOutcome::UntrustedSessionOnly => {
-                                    transcript
-                                        .push("read-only (untrusted) mode for this session".into());
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    if let Some((mut cm, pending_res)) = cwd_mismatch.take() {
-                        if let Some(action) = cm.handle_key(key) {
-                            let target_session = match &pending_res {
-                                PendingCwdResolution::Resume(s) | PendingCwdResolution::Fork(s) => {
-                                    s.clone()
-                                }
-                            };
-                            let is_fork = matches!(pending_res, PendingCwdResolution::Fork(_));
-                            match action {
-                                onboarding::CwdMismatchAction::Cancel => {
-                                    pending_initial_submit = false;
-                                    deferred_startup_extra = None;
-                                    if handle_cwd_mismatch_cancel(&mut cwd_mismatch_exit_on_cancel)
-                                    {
-                                        break;
-                                    }
-                                }
-                                onboarding::CwdMismatchAction::UseSessionCwd => {
-                                    cwd_mismatch_exit_on_cancel = false;
-                                    let sess_dir = std::path::PathBuf::from(&target_session.cwd);
-                                    if sess_dir.is_dir() {
-                                        if let Ok(pid) = db.ensure_project(&sess_dir) {
-                                            project_root = sess_dir;
-                                            paths = Paths::resolve(project_root.clone());
-                                            project_id = pid;
-                                            if let Ok((next_cfg, next_layers)) =
-                                                freedas_core::config::load_detailed(
-                                                    &paths, &load_opts,
-                                                )
-                                            {
-                                                reload_into_with_quota(
-                                                    &mut cfg,
-                                                    &mut layers,
-                                                    &mut runner,
-                                                    &paths,
-                                                    &db,
-                                                    &auth_snapshot,
-                                                    &mut quota_status_summary,
-                                                    next_cfg,
-                                                    next_layers,
+                                    if let Some(outcome) = tp.handle_key(key, &paths) {
+                                        let target = tp.trust_target.clone();
+                                        trust_prompt = None;
+                                        match outcome {
+                                            onboarding::TrustOutcome::Trusted => {
+                                                if let Ok((next_cfg, next_layers)) =
+                                                    freedas_core::config::load_detailed(
+                                                        &paths, &load_opts,
+                                                    )
+                                                {
+                                                    reload_into_with_quota(
+                                                        &mut cfg,
+                                                        &mut layers,
+                                                        &mut runner,
+                                                        &paths,
+                                                        &db,
+                                                        &auth_snapshot,
+                                                        &mut quota_status_summary,
+                                                        next_cfg,
+                                                        next_layers,
+                                                    );
+                                                    auth_status =
+                                                        auth_snapshot.active_status(Some(&cfg));
+                                                    signed_in = auth_status.signed_in;
+                                                    startup_auth_status = Some(auth_status.clone());
+                                                }
+                                                freedas_skill::invalidate_discovery_cache();
+                                                commands = None;
+                                                slash_items = None;
+                                                skill_items = None;
+                                                slash_arg_cache.invalidate();
+                                                help_text = None;
+                                                transcript.push(format!(
+                                                    "trusted directory: {}",
+                                                    target.display()
+                                                ));
+                                            }
+                                            onboarding::TrustOutcome::Untrusted => {
+                                                transcript.push(format!(
+                                                    "read-only (untrusted) mode saved for {}",
+                                                    target.display()
+                                                ));
+                                            }
+                                            onboarding::TrustOutcome::UntrustedSessionOnly => {
+                                                transcript.push(
+                                                    "read-only (untrusted) mode for this session"
+                                                        .into(),
                                                 );
                                             }
-                                            branch = branch_of(&project_root)
-                                                .unwrap_or_else(|| "no git".into());
-                                            usage = usage_of(&db, current_session.as_deref());
-                                            quota_status_summary =
-                                                refresh_quota_status_summary(&db, &cfg);
-                                            freedas_skill::invalidate_discovery_cache();
-                                            commands = None;
-                                            slash_items = None;
-                                            skill_items = None;
-                                            slash_arg_cache.invalidate();
-                                            hyperlinks::invalidate_file_cache();
-                                            help_text = None;
-                                            file_items.clear();
-                                            file_index_rx = None;
-                                            file_index_started = false;
                                         }
-                                    } else {
-                                        transcript.push_error(format!(
-                                            "session directory no longer exists: {}",
-                                            sess_dir.display()
-                                        ));
                                     }
-                                    let next_id = if is_fork {
-                                        match db.fork_session(&project_id, &target_session.id, None)
-                                        {
-                                            Ok(fid) => Some(fid),
-                                            Err(e) => {
-                                                last_error = Some(format!("fork failed: {e}"));
-                                                transcript.push_error(format!("fork failed: {e}"));
-                                                None
+                                }
+                                continue;
+                            }
+                            ActiveOverlay::CwdMismatch => {
+                                if let Some((mut cm, pending_res)) = cwd_mismatch.take() {
+                                    if let Some(action) = cm.handle_key(key) {
+                                        let target_session = match &pending_res {
+                                            PendingCwdResolution::Resume(s)
+                                            | PendingCwdResolution::Fork(s) => s.clone(),
+                                        };
+                                        let is_fork =
+                                            matches!(pending_res, PendingCwdResolution::Fork(_));
+                                        match action {
+                                            onboarding::CwdMismatchAction::Cancel => {
+                                                pending_initial_submit = false;
+                                                deferred_startup_extra = None;
+                                                if handle_cwd_mismatch_cancel(
+                                                    &mut cwd_mismatch_exit_on_cancel,
+                                                ) {
+                                                    break;
+                                                }
+                                            }
+                                            onboarding::CwdMismatchAction::UseSessionCwd => {
+                                                cwd_mismatch_exit_on_cancel = false;
+                                                let sess_dir =
+                                                    std::path::PathBuf::from(&target_session.cwd);
+                                                if sess_dir.is_dir() {
+                                                    if let Ok(pid) = db.ensure_project(&sess_dir) {
+                                                        project_root = sess_dir;
+                                                        paths =
+                                                            Paths::resolve(project_root.clone());
+                                                        project_id = pid;
+                                                        if let Ok((next_cfg, next_layers)) =
+                                                            freedas_core::config::load_detailed(
+                                                                &paths, &load_opts,
+                                                            )
+                                                        {
+                                                            reload_into_with_quota(
+                                                                &mut cfg,
+                                                                &mut layers,
+                                                                &mut runner,
+                                                                &paths,
+                                                                &db,
+                                                                &auth_snapshot,
+                                                                &mut quota_status_summary,
+                                                                next_cfg,
+                                                                next_layers,
+                                                            );
+                                                        }
+                                                        branch = branch_of(&project_root)
+                                                            .unwrap_or_else(|| "no git".into());
+                                                        usage = usage_of(
+                                                            &db,
+                                                            current_session.as_deref(),
+                                                        );
+                                                        quota_status_summary =
+                                                            refresh_quota_status_summary(&db, &cfg);
+                                                        freedas_skill::invalidate_discovery_cache();
+                                                        commands = None;
+                                                        slash_items = None;
+                                                        skill_items = None;
+                                                        slash_arg_cache.invalidate();
+                                                        hyperlinks::invalidate_file_cache();
+                                                        help_text = None;
+                                                        file_items.clear();
+                                                        file_index_rx = None;
+                                                        file_index_started = false;
+                                                    }
+                                                } else {
+                                                    transcript.push_error(format!(
+                                                        "session directory no longer exists: {}",
+                                                        sess_dir.display()
+                                                    ));
+                                                }
+                                                let next_id = if is_fork {
+                                                    match db.fork_session(
+                                                        &project_id,
+                                                        &target_session.id,
+                                                        None,
+                                                    ) {
+                                                        Ok(fid) => Some(fid),
+                                                        Err(e) => {
+                                                            last_error =
+                                                                Some(format!("fork failed: {e}"));
+                                                            transcript.push_error(format!(
+                                                                "fork failed: {e}"
+                                                            ));
+                                                            None
+                                                        }
+                                                    }
+                                                } else {
+                                                    Some(target_session.id.clone())
+                                                };
+                                                if let Some(id) = next_id {
+                                                    let label = activate_session_state(
+                                                        session_ctx!(),
+                                                        &id,
+                                                        SessionRestore::INTERACTIVE,
+                                                    );
+                                                    transcript.push(if is_fork {
+                                                        format!("forked -> {label}")
+                                                    } else {
+                                                        format!("session -> {label}")
+                                                    });
+                                                }
+                                            }
+                                            onboarding::CwdMismatchAction::UpdateToCurrentCwd => {
+                                                cwd_mismatch_exit_on_cancel = false;
+                                                let cur_str =
+                                                    project_root.to_string_lossy().to_string();
+                                                let next_id = if is_fork {
+                                                    match db.fork_session(
+                                                        &project_id,
+                                                        &target_session.id,
+                                                        None,
+                                                    ) {
+                                                        Ok(fid) => {
+                                                            let _ =
+                                                                db.set_session_cwd(&fid, &cur_str);
+                                                            Some(fid)
+                                                        }
+                                                        Err(e) => {
+                                                            last_error =
+                                                                Some(format!("fork failed: {e}"));
+                                                            transcript.push_error(format!(
+                                                                "fork failed: {e}"
+                                                            ));
+                                                            None
+                                                        }
+                                                    }
+                                                } else {
+                                                    let _ = db.set_session_cwd(
+                                                        &target_session.id,
+                                                        &cur_str,
+                                                    );
+                                                    Some(target_session.id.clone())
+                                                };
+                                                if let Some(id) = next_id {
+                                                    let label = activate_session_state(
+                                                        session_ctx!(),
+                                                        &id,
+                                                        SessionRestore::INTERACTIVE,
+                                                    );
+                                                    transcript.push(if is_fork {
+                                                        format!("forked -> {label} (cwd updated)")
+                                                    } else {
+                                                        format!("session -> {label} (cwd updated)")
+                                                    });
+                                                }
                                             }
                                         }
                                     } else {
-                                        Some(target_session.id.clone())
-                                    };
-                                    if let Some(id) = next_id {
-                                        let label = activate_session_state(
-                                            session_ctx!(),
-                                            &id,
-                                            SessionRestore::INTERACTIVE,
-                                        );
-                                        transcript.push(if is_fork {
-                                            format!("forked -> {label}")
-                                        } else {
-                                            format!("session -> {label}")
-                                        });
+                                        cwd_mismatch = Some((cm, pending_res));
                                     }
                                 }
-                                onboarding::CwdMismatchAction::UpdateToCurrentCwd => {
-                                    cwd_mismatch_exit_on_cancel = false;
-                                    let cur_str = project_root.to_string_lossy().to_string();
-                                    let next_id = if is_fork {
-                                        match db.fork_session(&project_id, &target_session.id, None)
-                                        {
-                                            Ok(fid) => {
-                                                let _ = db.set_session_cwd(&fid, &cur_str);
-                                                Some(fid)
-                                            }
-                                            Err(e) => {
-                                                last_error = Some(format!("fork failed: {e}"));
-                                                transcript.push_error(format!("fork failed: {e}"));
-                                                None
-                                            }
+                                continue;
+                            }
+                            ActiveOverlay::ApprovalModal => {
+                                if approval_modal.is_open() {
+                                    handle_approval_modal_key(
+                                        &mut approval_modal,
+                                        key,
+                                        &paths,
+                                        cancel.as_ref(),
+                                        &mut activity,
+                                        &mut transcript,
+                                    );
+                                }
+                                continue;
+                            }
+                            ActiveOverlay::PlanPrompt => {
+                                if let Some(pp) = plan_prompt.as_mut() {
+                                    let action = pp.handle_key(key);
+                                    match action {
+                                        view::PlanPromptAction::Pending => {}
+                                        view::PlanPromptAction::StayInPlan => {
+                                            plan_prompt = None;
+                                            transcript.push("staying in Plan mode".into());
                                         }
-                                    } else {
-                                        let _ = db.set_session_cwd(&target_session.id, &cur_str);
-                                        Some(target_session.id.clone())
-                                    };
-                                    if let Some(id) = next_id {
-                                        let label = activate_session_state(
-                                            session_ctx!(),
-                                            &id,
-                                            SessionRestore::INTERACTIVE,
-                                        );
-                                        transcript.push(if is_fork {
-                                            format!("forked -> {label} (cwd updated)")
-                                        } else {
-                                            format!("session -> {label} (cwd updated)")
-                                        });
-                                    }
-                                }
-                            }
-                        } else {
-                            cwd_mismatch = Some((cm, pending_res));
-                        }
-                        continue;
-                    }
-
-                    if approval_modal.is_open() {
-                        let res = approval_modal.handle_key(key);
-                        if let Some(outcome) = res.outcome {
-                            if let Some((action, resource)) = outcome.remember {
-                                let _ = append_remembered_rule(&paths, &action, &resource);
-                            }
-                            if outcome.cancel_run {
-                                if let Some(token) = &cancel {
-                                    token.cancel();
-                                }
-                                activity = "interrupting".to_string();
-                            }
-                            transcript.push(outcome.summary);
-                        }
-                        continue;
-                    }
-
-                    if let Some(pp) = plan_prompt.as_mut() {
-                        let action = pp.handle_key(key);
-                        match action {
-                            view::PlanPromptAction::Pending => {}
-                            view::PlanPromptAction::StayInPlan => {
-                                plan_prompt = None;
-                                transcript.push("staying in Plan mode".into());
-                            }
-                            view::PlanPromptAction::Implement => {
-                                plan_prompt = None;
-                                apply_collab_mode_change(
+                                        view::PlanPromptAction::Implement => {
+                                            plan_prompt = None;
+                                            apply_collab_mode_change(
                                     freedas_session::interactive::CollaborationMode::Default,
                                     &mut collab_mode,
                                     &mut agent,
                                     &mut last_non_plan_agent,
                                 );
-                                let impl_prompt =
+                                            let impl_prompt =
                                     "Implement the plan above step by step and verify your changes."
                                         .to_string();
-                                last_prompt = Some(impl_prompt.clone());
-                                transcript.push(format!(
-                                    "mode -> {} (agent: {agent})",
-                                    collab_mode.label()
-                                ));
-                                transcript.push_user(impl_prompt.clone());
-                                run_prompt!(impl_prompt, auto);
-                            }
-                            view::PlanPromptAction::ClearAndImplement => {
-                                let plan_text = pp.plan_text.clone();
-                                plan_prompt = None;
-                                current_session = None;
-                                last_message = None;
-                                context_pct = None;
-                                transcript.clear();
-                                prev_pane_layout = None;
-                                scroll = 0;
-                                tail_mark = 0;
-                                history_pos = None;
-                                history_draft = None;
-                                session_rules.lock().unwrap().clear();
-                                session_goal = None;
-                                disabled_mcps.clear();
-                                show_thinking = false;
-                                thinking_flag.store(false, Ordering::Relaxed);
-                                queue.clear();
-                                steer_queue.lock().unwrap().clear();
-                                large_pastes.clear();
-                                attached_images.clear();
-                                last_error = None;
-                                apply_collab_mode_change(
+                                            last_prompt = Some(impl_prompt.clone());
+                                            transcript.push(format!(
+                                                "mode -> {} (agent: {agent})",
+                                                collab_mode.label()
+                                            ));
+                                            transcript.push_user(impl_prompt.clone());
+                                            run_prompt!(impl_prompt, auto);
+                                        }
+                                        view::PlanPromptAction::ClearAndImplement => {
+                                            let plan_text = pp.plan_text.clone();
+                                            plan_prompt = None;
+                                            current_session = None;
+                                            last_message = None;
+                                            context_pct = None;
+                                            transcript.clear();
+                                            prev_pane_layout = None;
+                                            scroll = 0;
+                                            tail_mark = 0;
+                                            history_pos = None;
+                                            history_draft = None;
+                                            session_rules.lock().unwrap().clear();
+                                            session_goal = None;
+                                            disabled_mcps.clear();
+                                            show_thinking = false;
+                                            thinking_flag.store(false, Ordering::Relaxed);
+                                            queue.clear();
+                                            steer_queue.lock().unwrap().clear();
+                                            large_pastes.clear();
+                                            attached_images.clear();
+                                            last_error = None;
+                                            apply_collab_mode_change(
                                     freedas_session::interactive::CollaborationMode::Default,
                                     &mut collab_mode,
                                     &mut agent,
                                     &mut last_non_plan_agent,
                                 );
-                                let impl_prompt = format!("Implement this plan:\n\n{plan_text}");
-                                last_prompt = Some("Implement this plan".into());
-                                transcript.push(format!(
-                                    "new session; mode -> {} (agent: {agent})",
-                                    collab_mode.label()
-                                ));
-                                transcript.push_user("Implement this plan".into());
-                                run_prompt!(impl_prompt, auto);
-                            }
-                        }
-                        continue;
-                    }
-
-                    if let Some(lp) = login_picker.as_mut() {
-                        let was_onboarding = lp.onboarding;
-                        if let Some(action) = lp.handle_key(key) {
-                            login_picker = None;
-                            match action {
-                                onboarding::LoginPickerAction::Cancel => {
-                                    if was_onboarding {
-                                        transcript.push(
-                                            "skipped sign-in for now (run /login anytime)".into(),
-                                        );
+                                            let impl_prompt =
+                                                format!("Implement this plan:\n\n{plan_text}");
+                                            last_prompt = Some("Implement this plan".into());
+                                            transcript.push(format!(
+                                                "new session; mode -> {} (agent: {agent})",
+                                                collab_mode.label()
+                                            ));
+                                            transcript.push_user("Implement this plan".into());
+                                            run_prompt!(impl_prompt, auto);
+                                        }
                                     }
                                 }
-                                onboarding::LoginPickerAction::Selected { provider, method } => {
-                                    match plan_login_method_dispatch(&method) {
-                                        LoginMethodDispatch::LocalNoAuth => {
-                                            signed_in = refresh_auth_state(
-                                                &paths,
-                                                &cfg,
-                                                &db,
-                                                &mut auth_snapshot,
-                                                &mut auth_status,
-                                                &mut runner,
-                                                &mut slash_arg_cache,
-                                            );
-                                            startup_auth_status = None;
-                                            transcript.push(format!(
-                                                "{provider} uses local endpoint ({}) - no API key needed",
-                                                method.label
-                                            ));
-                                        }
-                                        LoginMethodDispatch::StoreEnv {
-                                            stored_id,
-                                            env_var,
-                                            value,
-                                        } => {
-                                            match freedas_provider::credentials::store(
-                                                &paths.data_dir,
-                                                &stored_id,
-                                                &value,
-                                            ) {
-                                                Ok(()) => {
+                                continue;
+                            }
+                            ActiveOverlay::LoginPicker => {
+                                if let Some(lp) = login_picker.as_mut() {
+                                    let was_onboarding = lp.onboarding;
+                                    if let Some(action) = lp.handle_key(key) {
+                                        login_picker = None;
+                                        match action {
+                                            onboarding::LoginPickerAction::Cancel => {
+                                                if was_onboarding {
+                                                    transcript.push(
+                                            "skipped sign-in for now (run /login anytime)".into(),
+                                        );
+                                                }
+                                            }
+                                            onboarding::LoginPickerAction::Selected {
+                                                provider,
+                                                method,
+                                            } => match plan_login_method_dispatch(&method) {
+                                                LoginMethodDispatch::LocalNoAuth => {
                                                     signed_in = refresh_auth_state(
                                                         &paths,
                                                         &cfg,
@@ -10792,457 +11208,568 @@ fn event_loop(
                                                     );
                                                     startup_auth_status = None;
                                                     transcript.push(format!(
+                                                "{provider} uses local endpoint ({}) - no API key needed",
+                                                method.label
+                                            ));
+                                                }
+                                                LoginMethodDispatch::StoreEnv {
+                                                    stored_id,
+                                                    env_var,
+                                                    value,
+                                                } => {
+                                                    match freedas_provider::credentials::store(
+                                                        &paths.data_dir,
+                                                        &stored_id,
+                                                        &value,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            signed_in = refresh_auth_state(
+                                                                &paths,
+                                                                &cfg,
+                                                                &db,
+                                                                &mut auth_snapshot,
+                                                                &mut auth_status,
+                                                                &mut runner,
+                                                                &mut slash_arg_cache,
+                                                            );
+                                                            startup_auth_status = None;
+                                                            transcript.push(format!(
                                                         "stored credential for {provider} from {env_var}"
                                                     ));
+                                                        }
+                                                        Err(e) => {
+                                                            last_error =
+                                                                Some(format!("login failed: {e}"));
+                                                            transcript.push_error(format!(
+                                                                "login failed: {e}"
+                                                            ));
+                                                        }
+                                                    }
                                                 }
-                                                Err(e) => {
-                                                    last_error = Some(format!("login failed: {e}"));
-                                                    transcript
-                                                        .push_error(format!("login failed: {e}"));
-                                                }
-                                            }
-                                        }
-                                        LoginMethodDispatch::PromptApiKey { stored_id } => {
-                                            composer.clear();
-                                            paste_burst.reset();
-                                            large_pastes.clear();
-                                            attached_images.clear();
-                                            shell_mode = false;
-                                            history_pos = None;
-                                            pending_login = Some(stored_id);
-                                            transcript.push(format!(
+                                                LoginMethodDispatch::PromptApiKey { stored_id } => {
+                                                    composer.clear();
+                                                    paste_burst.reset();
+                                                    large_pastes.clear();
+                                                    attached_images.clear();
+                                                    shell_mode = false;
+                                                    history_pos = None;
+                                                    pending_login = Some(stored_id);
+                                                    transcript.push(format!(
                                                 "paste the {provider} API key and press Enter (Esc cancels)"
                                             ));
-                                        }
-                                        LoginMethodDispatch::StartOAuth { login_id } => {
-                                            composer.clear();
-                                            paste_burst.reset();
-                                            large_pastes.clear();
-                                            attached_images.clear();
-                                            shell_mode = false;
-                                            history_pos = None;
-                                            start_login!(login_id);
+                                                }
+                                                LoginMethodDispatch::StartOAuth { login_id } => {
+                                                    composer.clear();
+                                                    paste_burst.reset();
+                                                    large_pastes.clear();
+                                                    attached_images.clear();
+                                                    shell_mode = false;
+                                                    history_pos = None;
+                                                    start_login!(login_id);
+                                                }
+                                            },
                                         }
                                     }
                                 }
+                                continue;
                             }
-                        }
-                        continue;
-                    }
-
-                    if let Some(bt) = backtrack.as_mut() {
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            backtrack = None;
-                            quit_armed = None;
-                            continue;
-                        }
-                        let choice = bt.handle_key(key);
-                        match choice {
-                            BtChoice::None => {}
-                            BtChoice::Cancel => backtrack = None,
-                            BtChoice::Recall | BtChoice::UndoAndRecall => {
-                                let entry = bt.current().clone();
-                                backtrack = None;
-                                history_pos = None;
-                                composer.set(entry.prompt.clone());
-                                shell_mode = composer.text().starts_with('!');
-                                if entry.images > 0 {
-                                    transcript.push(format!(
+                            ActiveOverlay::Backtrack => {
+                                if let Some(bt) = backtrack.as_mut() {
+                                    if ctrl && key.code == KeyCode::Char('c') {
+                                        backtrack = None;
+                                        quit_armed = None;
+                                        continue;
+                                    }
+                                    let choice = bt.handle_key(key);
+                                    match choice {
+                                        BtChoice::None => {}
+                                        BtChoice::Cancel => backtrack = None,
+                                        BtChoice::Recall | BtChoice::UndoAndRecall => {
+                                            let entry = bt.current().clone();
+                                            backtrack = None;
+                                            history_pos = None;
+                                            composer.set(entry.prompt.clone());
+                                            shell_mode = composer.text().starts_with('!');
+                                            if entry.images > 0 {
+                                                transcript.push(format!(
                                         "note: {} image attachment(s) from that turn are not re-attached",
                                         entry.images
                                     ));
-                                }
-                                if matches!(choice, BtChoice::UndoAndRecall)
-                                    && let (Some(sid), Some(mid)) = (
-                                        &current_session,
-                                        entry.message_id.as_ref().or(last_message.as_ref()),
-                                    )
-                                {
-                                    let sid2 = sid.clone();
-                                    let mid2 = mid.clone();
-                                    let root2 = project_root.clone();
-                                    let runner2 = ensure_runner(
-                                        &mut runner,
-                                        &db,
-                                        &paths,
-                                        &cfg,
-                                        &auth_snapshot,
-                                    );
-                                    let (tx, rx) = mpsc::channel();
-                                    let handle = std::thread::spawn(move || {
-                                        let rt2 = match shared_runtime() {
-                                            Ok(rt2) => rt2,
-                                            Err(e) => {
-                                                let _ = tx.send(BgDone::Undo(Err(format!(
-                                                    "cannot start runtime: {e}"
-                                                ))));
-                                                return;
                                             }
-                                        };
-                                        let result = rt2
-                                            .block_on(runner2.undo(&root2, &sid2, &mid2))
-                                            .map_err(|e| e.to_string());
-                                        let _ = tx.send(BgDone::Undo(result));
-                                    });
-                                    spawn_bg!("undo", rx, handle);
-                                    transcript.push("undoing to selected turn...".into());
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    if let Some(sp) = sessions_picker.as_mut() {
-                        match sp.handle_key(key, &db) {
-                            sessions_picker::SessionsPickerOutcome::Pending => {}
-                            sessions_picker::SessionsPickerOutcome::Close => {
-                                sessions_picker = None;
-                                pending_initial_submit = false;
-                                deferred_startup_extra = None;
-                                quit_armed = None;
-                            }
-                            sessions_picker::SessionsPickerOutcome::Deleted(id) => {
-                                if current_session.as_deref() == Some(id.as_str()) {
-                                    clear_session_state(session_ctx!());
-                                } else {
-                                    slash_arg_cache.invalidate();
-                                }
-                                transcript.push(format!("deleted {id}"));
-                            }
-                            sessions_picker::SessionsPickerOutcome::Renamed { id, title } => {
-                                slash_arg_cache.invalidate();
-                                transcript.push(format!("renamed {id} -> {title}"));
-                            }
-                            sessions_picker::SessionsPickerOutcome::Archived { id, archived } => {
-                                if archived && current_session.as_deref() == Some(id.as_str()) {
-                                    clear_session_state(session_ctx!());
-                                } else {
-                                    slash_arg_cache.invalidate();
-                                }
-                                transcript.push(format!(
-                                    "{} {id}",
-                                    if archived { "archived" } else { "unarchived" }
-                                ));
-                            }
-                            sessions_picker::SessionsPickerOutcome::Resume(sess) => {
-                                sessions_picker = None;
-                                let sess_cwd = std::path::PathBuf::from(&sess.cwd);
-                                if onboarding::cwds_differ(&sess_cwd, &project_root) {
-                                    cwd_mismatch_exit_on_cancel = false;
-                                    cwd_mismatch = Some((
-                                        onboarding::CwdMismatchState::new(
-                                            &sess.id,
-                                            &sess.title,
-                                            sess_cwd,
-                                            project_root.clone(),
-                                            false,
-                                        ),
-                                        PendingCwdResolution::Resume(sess),
-                                    ));
-                                } else {
-                                    let label = activate_session_state(
-                                        session_ctx!(),
-                                        &sess.id,
-                                        SessionRestore::INTERACTIVE,
-                                    );
-                                    transcript.push(format!("session -> {label}"));
-                                }
-                            }
-                            sessions_picker::SessionsPickerOutcome::Fork(sess) => {
-                                sessions_picker = None;
-                                let sess_cwd = std::path::PathBuf::from(&sess.cwd);
-                                if onboarding::cwds_differ(&sess_cwd, &project_root) {
-                                    cwd_mismatch_exit_on_cancel = false;
-                                    cwd_mismatch = Some((
-                                        onboarding::CwdMismatchState::new(
-                                            &sess.id,
-                                            &sess.title,
-                                            sess_cwd,
-                                            project_root.clone(),
-                                            true,
-                                        ),
-                                        PendingCwdResolution::Fork(sess),
-                                    ));
-                                } else {
-                                    match db.fork_session(&project_id, &sess.id, None) {
-                                        Ok(new_id) => {
-                                            let label = activate_session_state(
-                                                session_ctx!(),
-                                                &new_id,
-                                                SessionRestore::INTERACTIVE,
-                                            );
-                                            transcript.push(format!("forked -> {label}"));
-                                        }
-                                        Err(e) => {
-                                            last_error = Some(format!("fork failed: {e}"));
-                                            transcript.push_error(format!("fork failed: {e}"));
+                                            if matches!(choice, BtChoice::UndoAndRecall)
+                                                && let (Some(sid), Some(mid)) = (
+                                                    &current_session,
+                                                    entry
+                                                        .message_id
+                                                        .as_ref()
+                                                        .or(last_message.as_ref()),
+                                                )
+                                            {
+                                                let sid2 = sid.clone();
+                                                let mid2 = mid.clone();
+                                                let root2 = project_root.clone();
+                                                let runner2 = ensure_runner(
+                                                    &mut runner,
+                                                    &db,
+                                                    &paths,
+                                                    &cfg,
+                                                    &auth_snapshot,
+                                                );
+                                                let (tx, rx) = mpsc::channel();
+                                                let handle = std::thread::spawn(move || {
+                                                    let rt2 = match shared_runtime() {
+                                                        Ok(rt2) => rt2,
+                                                        Err(e) => {
+                                                            let _ = tx.send(BgDone::Undo(Err(
+                                                                format!(
+                                                                    "cannot start runtime: {e}"
+                                                                ),
+                                                            )));
+                                                            return;
+                                                        }
+                                                    };
+                                                    let result = rt2
+                                                        .block_on(
+                                                            runner2.undo(&root2, &sid2, &mid2),
+                                                        )
+                                                        .map_err(|e| e.to_string());
+                                                    let _ = tx.send(BgDone::Undo(result));
+                                                });
+                                                spawn_bg!("undo", rx, handle);
+                                                transcript
+                                                    .push("undoing to selected turn...".into());
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        }
-                        continue;
-                    }
-
-                    if settings.is_some() {
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            settings = None;
-                            quit_armed = None;
-                            continue;
-                        }
-                        macro_rules! apply_and_refresh {
-                            ($panel:expr, $path:expr, $value:expr) => {{
-                                if apply_setting(
-                                    &mut cfg,
-                                    &mut layers,
-                                    &mut runner,
-                                    &auth_snapshot,
-                                    $panel,
-                                    &paths,
-                                    &load_opts,
-                                    &db,
-                                    &mut quota_status_summary,
-                                    $path,
-                                    $value,
-                                ) {
-                                    auth_status = auth_snapshot.active_status(Some(&cfg));
-                                    signed_in = auth_status.signed_in;
-                                    if let Some(theme) = cfg.theme.as_deref() {
-                                        let _ = style::set_theme(theme);
-                                    }
-                                    vim_mode = cfg.vim_mode;
-                                    if !vim_mode {
-                                        vim_normal = false;
-                                        vim_pending_d = false;
-                                    }
-                                    freedas_skill::invalidate_discovery_cache();
-                                    commands = None;
-                                    slash_items = None;
-                                    skill_items = None;
-                                    slash_arg_cache.invalidate();
-                                    help_text = None;
-                                }
-                            }};
-                        }
-
-                        // Esc leaves search/edit first; from the list it closes.
-                        let back = settings
-                            .as_ref()
-                            .is_some_and(|panel| panel.editing.is_some() || panel.searching);
-                        if key.code == KeyCode::Esc && !back {
-                            settings = None;
-                            continue;
-                        }
-                        let panel = settings.as_mut().expect("checked above");
-                        if let Some((path, buffer)) = panel.editing.clone() {
-                            let has_allowed = config_panel::allowed_values(&path).is_some();
-                            match key.code {
-                                KeyCode::Esc => panel.cancel_edit(),
-                                KeyCode::Tab | KeyCode::Char(' ')
-                                    if has_allowed && !ctrl && !alt =>
-                                {
-                                    if let Some(next) =
-                                        config_panel::cycle_allowed_value(&path, &buffer, false)
-                                    {
-                                        panel.set_edit_text(next);
-                                    }
-                                }
-                                KeyCode::BackTab if has_allowed => {
-                                    if let Some(prev) =
-                                        config_panel::cycle_allowed_value(&path, &buffer, true)
-                                    {
-                                        panel.set_edit_text(prev);
-                                    }
-                                }
-                                KeyCode::Left if alt || ctrl => panel.edit_word_left(),
-                                KeyCode::Right if alt || ctrl => panel.edit_word_right(),
-                                KeyCode::Char('b') if alt => panel.edit_word_left(),
-                                KeyCode::Char('f') if alt => panel.edit_word_right(),
-                                KeyCode::Left => panel.edit_left(),
-                                KeyCode::Char('b') if ctrl && !alt => panel.edit_left(),
-                                KeyCode::Right => panel.edit_right(),
-                                KeyCode::Char('f') if ctrl && !alt => panel.edit_right(),
-                                KeyCode::Home => panel.edit_home(),
-                                KeyCode::Char('a') if ctrl => panel.edit_home(),
-                                KeyCode::End => panel.edit_end(),
-                                KeyCode::Char('e') if ctrl => panel.edit_end(),
-                                KeyCode::Backspace if alt => panel.edit_delete_word(),
-                                KeyCode::Char('w') if ctrl => panel.edit_delete_word(),
-                                KeyCode::Char('u') if ctrl => panel.edit_clear_to_start(),
-                                KeyCode::Char('k') if ctrl => panel.edit_kill_to_end(),
-                                KeyCode::Char('h') if ctrl && !alt => panel.edit_backspace(),
-                                KeyCode::Char('d') if ctrl && !alt => panel.edit_delete(),
-                                KeyCode::Backspace => panel.edit_backspace(),
-                                KeyCode::Delete => panel.edit_delete(),
-                                KeyCode::Enter => {
-                                    let row = panel.rows.iter().find(|r| r.path == path).cloned();
-                                    let Some(row) = row else {
-                                        panel.cancel_edit();
-                                        continue;
-                                    };
-                                    let value = match config_panel::parse_edit_value(&row, &buffer)
-                                    {
-                                        Ok(v) => v,
-                                        Err(msg) => {
-                                            panel.notice = Some((msg, Instant::now()));
-                                            continue;
-                                        }
-                                    };
-                                    apply_and_refresh!(panel, &path, value);
-                                }
-                                KeyCode::Char(c) if !ctrl && !alt => panel.edit_insert(c),
-                                _ => {}
-                            }
-                            continue;
-                        }
-                        let mut dispatch_after_search = false;
-                        if panel.searching {
-                            match (key.code, ctrl) {
-                                (KeyCode::Esc, _) => {
-                                    panel.searching = false;
-                                    panel.query.clear();
-                                    panel.selected = 0;
-                                }
-                                (KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab, false) => {
-                                    panel.searching = false;
-                                    dispatch_after_search = true;
-                                }
-                                (KeyCode::Up, false) | (KeyCode::Char('p'), true) if !alt => {
-                                    panel.move_by(-1)
-                                }
-                                (KeyCode::Down, false) | (KeyCode::Char('n'), true) if !alt => {
-                                    panel.move_by(1)
-                                }
-                                _ if view::edit_overlay_search_query(&mut panel.query, key) => {
-                                    panel.selected = 0;
-                                }
-                                _ => {}
-                            }
-                            if !dispatch_after_search {
                                 continue;
                             }
-                        }
-                        match (key.code, ctrl) {
-                            (KeyCode::Char('/'), false) => {
-                                panel.query.clear();
-                                panel.selected = 0;
-                                panel.searching = true;
+                            ActiveOverlay::SessionsPicker => {
+                                if let Some(sp) = sessions_picker.as_mut() {
+                                    match sp.handle_key(key, &db) {
+                                        sessions_picker::SessionsPickerOutcome::Pending => {}
+                                        sessions_picker::SessionsPickerOutcome::Close => {
+                                            sessions_picker = None;
+                                            pending_initial_submit = false;
+                                            deferred_startup_extra = None;
+                                            quit_armed = None;
+                                        }
+                                        sessions_picker::SessionsPickerOutcome::Deleted(id) => {
+                                            if current_session.as_deref() == Some(id.as_str()) {
+                                                clear_session_state(session_ctx!());
+                                            } else {
+                                                slash_arg_cache.invalidate();
+                                            }
+                                            transcript.push(format!("deleted {id}"));
+                                        }
+                                        sessions_picker::SessionsPickerOutcome::Renamed {
+                                            id,
+                                            title,
+                                        } => {
+                                            slash_arg_cache.invalidate();
+                                            transcript.push(format!("renamed {id} -> {title}"));
+                                        }
+                                        sessions_picker::SessionsPickerOutcome::Archived {
+                                            id,
+                                            archived,
+                                        } => {
+                                            if archived
+                                                && current_session.as_deref() == Some(id.as_str())
+                                            {
+                                                clear_session_state(session_ctx!());
+                                            } else {
+                                                slash_arg_cache.invalidate();
+                                            }
+                                            transcript.push(format!(
+                                                "{} {id}",
+                                                if archived { "archived" } else { "unarchived" }
+                                            ));
+                                        }
+                                        sessions_picker::SessionsPickerOutcome::Resume(sess) => {
+                                            sessions_picker = None;
+                                            let sess_cwd = std::path::PathBuf::from(&sess.cwd);
+                                            if onboarding::cwds_differ(&sess_cwd, &project_root) {
+                                                cwd_mismatch_exit_on_cancel = false;
+                                                cwd_mismatch = Some((
+                                                    onboarding::CwdMismatchState::new(
+                                                        &sess.id,
+                                                        &sess.title,
+                                                        sess_cwd,
+                                                        project_root.clone(),
+                                                        false,
+                                                    ),
+                                                    PendingCwdResolution::Resume(sess),
+                                                ));
+                                            } else {
+                                                let label = activate_session_state(
+                                                    session_ctx!(),
+                                                    &sess.id,
+                                                    SessionRestore::INTERACTIVE,
+                                                );
+                                                transcript.push(format!("session -> {label}"));
+                                            }
+                                        }
+                                        sessions_picker::SessionsPickerOutcome::Fork(sess) => {
+                                            sessions_picker = None;
+                                            let sess_cwd = std::path::PathBuf::from(&sess.cwd);
+                                            if onboarding::cwds_differ(&sess_cwd, &project_root) {
+                                                cwd_mismatch_exit_on_cancel = false;
+                                                cwd_mismatch = Some((
+                                                    onboarding::CwdMismatchState::new(
+                                                        &sess.id,
+                                                        &sess.title,
+                                                        sess_cwd,
+                                                        project_root.clone(),
+                                                        true,
+                                                    ),
+                                                    PendingCwdResolution::Fork(sess),
+                                                ));
+                                            } else {
+                                                match db.fork_session(&project_id, &sess.id, None) {
+                                                    Ok(new_id) => {
+                                                        let label = activate_session_state(
+                                                            session_ctx!(),
+                                                            &new_id,
+                                                            SessionRestore::INTERACTIVE,
+                                                        );
+                                                        transcript
+                                                            .push(format!("forked -> {label}"));
+                                                    }
+                                                    Err(e) => {
+                                                        last_error =
+                                                            Some(format!("fork failed: {e}"));
+                                                        transcript.push_error(format!(
+                                                            "fork failed: {e}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
                             }
-                            (KeyCode::Up, false) | (KeyCode::Char('p'), true) if !alt => {
-                                panel.move_by(-1)
+                            ActiveOverlay::Settings => {
+                                if settings.is_some() {
+                                    if ctrl && key.code == KeyCode::Char('c') {
+                                        settings = None;
+                                        quit_armed = None;
+                                        continue;
+                                    }
+                                    macro_rules! apply_and_refresh {
+                                        ($panel:expr, $path:expr, $value:expr) => {{
+                                            if apply_setting(
+                                                &mut cfg,
+                                                &mut layers,
+                                                &mut runner,
+                                                &auth_snapshot,
+                                                $panel,
+                                                &paths,
+                                                &load_opts,
+                                                &db,
+                                                &mut quota_status_summary,
+                                                $path,
+                                                $value,
+                                            ) {
+                                                auth_status =
+                                                    auth_snapshot.active_status(Some(&cfg));
+                                                signed_in = auth_status.signed_in;
+                                                if let Some(theme) = cfg.theme.as_deref() {
+                                                    let _ = style::set_theme(theme);
+                                                }
+                                                vim_mode = cfg.vim_mode;
+                                                if !vim_mode {
+                                                    vim_normal = false;
+                                                    vim_pending_d = false;
+                                                }
+                                                freedas_skill::invalidate_discovery_cache();
+                                                commands = None;
+                                                slash_items = None;
+                                                skill_items = None;
+                                                slash_arg_cache.invalidate();
+                                                help_text = None;
+                                            }
+                                        }};
+                                    }
+
+                                    // Esc leaves search/edit first; from the list it closes.
+                                    let back = settings.as_ref().is_some_and(|panel| {
+                                        panel.editing.is_some() || panel.searching
+                                    });
+                                    if key.code == KeyCode::Esc && !back {
+                                        settings = None;
+                                        continue;
+                                    }
+                                    let panel = settings.as_mut().expect("checked above");
+                                    if let Some((path, buffer)) = panel.editing.clone() {
+                                        let has_allowed =
+                                            config_panel::allowed_values(&path).is_some();
+                                        match key.code {
+                                            KeyCode::Esc => panel.cancel_edit(),
+                                            KeyCode::Tab | KeyCode::Char(' ')
+                                                if has_allowed && !ctrl && !alt =>
+                                            {
+                                                if let Some(next) =
+                                                    config_panel::cycle_allowed_value(
+                                                        &path, &buffer, false,
+                                                    )
+                                                {
+                                                    panel.set_edit_text(next);
+                                                }
+                                            }
+                                            KeyCode::BackTab if has_allowed => {
+                                                if let Some(prev) =
+                                                    config_panel::cycle_allowed_value(
+                                                        &path, &buffer, true,
+                                                    )
+                                                {
+                                                    panel.set_edit_text(prev);
+                                                }
+                                            }
+                                            KeyCode::Left if alt || ctrl => panel.edit_word_left(),
+                                            KeyCode::Right if alt || ctrl => {
+                                                panel.edit_word_right()
+                                            }
+                                            KeyCode::Char('b') if alt => panel.edit_word_left(),
+                                            KeyCode::Char('f') if alt => panel.edit_word_right(),
+                                            KeyCode::Left => panel.edit_left(),
+                                            KeyCode::Char('b') if ctrl && !alt => panel.edit_left(),
+                                            KeyCode::Right => panel.edit_right(),
+                                            KeyCode::Char('f') if ctrl && !alt => {
+                                                panel.edit_right()
+                                            }
+                                            KeyCode::Home => panel.edit_home(),
+                                            KeyCode::Char('a') if ctrl => panel.edit_home(),
+                                            KeyCode::End => panel.edit_end(),
+                                            KeyCode::Char('e') if ctrl => panel.edit_end(),
+                                            KeyCode::Backspace if alt => panel.edit_delete_word(),
+                                            KeyCode::Char('w') if ctrl => panel.edit_delete_word(),
+                                            KeyCode::Char('u') if ctrl => {
+                                                panel.edit_clear_to_start()
+                                            }
+                                            KeyCode::Char('k') if ctrl => panel.edit_kill_to_end(),
+                                            KeyCode::Char('h') if ctrl && !alt => {
+                                                panel.edit_backspace()
+                                            }
+                                            KeyCode::Char('d') if ctrl && !alt => {
+                                                panel.edit_delete()
+                                            }
+                                            KeyCode::Backspace => panel.edit_backspace(),
+                                            KeyCode::Delete => panel.edit_delete(),
+                                            KeyCode::Enter => {
+                                                let row = panel
+                                                    .rows
+                                                    .iter()
+                                                    .find(|r| r.path == path)
+                                                    .cloned();
+                                                let Some(row) = row else {
+                                                    panel.cancel_edit();
+                                                    continue;
+                                                };
+                                                let value = match config_panel::parse_edit_value(
+                                                    &row, &buffer,
+                                                ) {
+                                                    Ok(v) => v,
+                                                    Err(msg) => {
+                                                        panel.notice = Some((msg, Instant::now()));
+                                                        continue;
+                                                    }
+                                                };
+                                                apply_and_refresh!(panel, &path, value);
+                                            }
+                                            KeyCode::Char(c) if !ctrl && !alt => {
+                                                panel.edit_insert(c)
+                                            }
+                                            _ => {}
+                                        }
+                                        continue;
+                                    }
+                                    let mut dispatch_after_search = false;
+                                    if panel.searching {
+                                        match (key.code, ctrl) {
+                                            (KeyCode::Esc, _) => {
+                                                panel.searching = false;
+                                                panel.query.clear();
+                                                panel.selected = 0;
+                                            }
+                                            (
+                                                KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab,
+                                                false,
+                                            ) => {
+                                                panel.searching = false;
+                                                dispatch_after_search = true;
+                                            }
+                                            (KeyCode::Up, false) | (KeyCode::Char('p'), true)
+                                                if !alt =>
+                                            {
+                                                panel.move_by(-1)
+                                            }
+                                            (KeyCode::Down, false) | (KeyCode::Char('n'), true)
+                                                if !alt =>
+                                            {
+                                                panel.move_by(1)
+                                            }
+                                            _ if view::edit_overlay_search_query(
+                                                &mut panel.query,
+                                                key,
+                                            ) =>
+                                            {
+                                                panel.selected = 0;
+                                            }
+                                            _ => {}
+                                        }
+                                        if !dispatch_after_search {
+                                            continue;
+                                        }
+                                    }
+                                    match (key.code, ctrl) {
+                                        (KeyCode::Char('/'), false) => {
+                                            panel.query.clear();
+                                            panel.selected = 0;
+                                            panel.searching = true;
+                                        }
+                                        (KeyCode::Up, false) | (KeyCode::Char('p'), true)
+                                            if !alt =>
+                                        {
+                                            panel.move_by(-1)
+                                        }
+                                        (KeyCode::Down, false) | (KeyCode::Char('n'), true)
+                                            if !alt =>
+                                        {
+                                            panel.move_by(1)
+                                        }
+                                        (KeyCode::PageUp, false) => panel.move_by(-8),
+                                        (KeyCode::PageDown, false) => panel.move_by(8),
+                                        (KeyCode::Home, _) => panel.select(0),
+                                        (KeyCode::End, _) => panel.select(usize::MAX),
+                                        (KeyCode::Left | KeyCode::BackTab, _) => {
+                                            if let Some(row) = panel.selected_row()
+                                                && let Some(prev) =
+                                                    config_panel::cycle_allowed_value(
+                                                        &row.path,
+                                                        &config_panel::edit_text(&row),
+                                                        true,
+                                                    )
+                                            {
+                                                apply_and_refresh!(
+                                                    panel,
+                                                    &row.path,
+                                                    serde_json::json!(prev)
+                                                );
+                                            }
+                                        }
+                                        (KeyCode::Right | KeyCode::Tab | KeyCode::Char(' '), _) => {
+                                            if let Some(row) = panel.selected_row() {
+                                                if key.code == KeyCode::Char(' ')
+                                                    && row.kind == config_panel::Kind::Bool
+                                                {
+                                                    let value = serde_json::Value::Bool(
+                                                        !row.value.as_bool().unwrap_or(false),
+                                                    );
+                                                    apply_and_refresh!(panel, &row.path, value);
+                                                } else if let Some(next) =
+                                                    config_panel::cycle_allowed_value(
+                                                        &row.path,
+                                                        &config_panel::edit_text(&row),
+                                                        false,
+                                                    )
+                                                {
+                                                    apply_and_refresh!(
+                                                        panel,
+                                                        &row.path,
+                                                        serde_json::json!(next)
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        (KeyCode::Enter, _) => {
+                                            let Some(row) = panel.selected_row() else {
+                                                continue;
+                                            };
+                                            match row.kind {
+                                                config_panel::Kind::ReadOnly => {
+                                                    panel.notice = Some((
+                                                        "edit rules in freedas.jsonc".to_string(),
+                                                        Instant::now(),
+                                                    ));
+                                                }
+                                                config_panel::Kind::Bool => {
+                                                    let value = serde_json::Value::Bool(
+                                                        !row.value.as_bool().unwrap_or(false),
+                                                    );
+                                                    apply_and_refresh!(panel, &row.path, value);
+                                                }
+                                                _ => {
+                                                    panel.begin_edit();
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                continue;
                             }
-                            (KeyCode::Down, false) | (KeyCode::Char('n'), true) if !alt => {
-                                panel.move_by(1)
-                            }
-                            (KeyCode::PageUp, false) => panel.move_by(-8),
-                            (KeyCode::PageDown, false) => panel.move_by(8),
-                            (KeyCode::Home, _) => panel.select(0),
-                            (KeyCode::End, _) => panel.select(usize::MAX),
-                            (KeyCode::Left | KeyCode::BackTab, _) => {
-                                if let Some(row) = panel.selected_row()
-                                    && let Some(prev) = config_panel::cycle_allowed_value(
-                                        &row.path,
-                                        &config_panel::edit_text(&row),
-                                        true,
+                            ActiveOverlay::Help => {
+                                if help_open
+                                    && handle_pager_overlay_key(
+                                        &mut help_open,
+                                        &mut help_scroll,
+                                        key,
+                                        5,
                                     )
                                 {
-                                    apply_and_refresh!(panel, &row.path, serde_json::json!(prev));
+                                    quit_armed = None;
                                 }
+                                continue;
                             }
-                            (KeyCode::Right | KeyCode::Tab | KeyCode::Char(' '), _) => {
-                                if let Some(row) = panel.selected_row() {
-                                    if key.code == KeyCode::Char(' ')
-                                        && row.kind == config_panel::Kind::Bool
-                                    {
-                                        let value = serde_json::Value::Bool(
-                                            !row.value.as_bool().unwrap_or(false),
-                                        );
-                                        apply_and_refresh!(panel, &row.path, value);
-                                    } else if let Some(next) = config_panel::cycle_allowed_value(
-                                        &row.path,
-                                        &config_panel::edit_text(&row),
-                                        false,
-                                    ) {
-                                        apply_and_refresh!(
-                                            panel,
-                                            &row.path,
-                                            serde_json::json!(next)
-                                        );
-                                    }
-                                }
-                            }
-                            (KeyCode::Enter, _) => {
-                                let Some(row) = panel.selected_row() else {
-                                    continue;
-                                };
-                                match row.kind {
-                                    config_panel::Kind::ReadOnly => {
-                                        panel.notice = Some((
-                                            "edit rules in freedas.jsonc".to_string(),
-                                            Instant::now(),
-                                        ));
-                                    }
-                                    config_panel::Kind::Bool => {
-                                        let value = serde_json::Value::Bool(
-                                            !row.value.as_bool().unwrap_or(false),
-                                        );
-                                        apply_and_refresh!(panel, &row.path, value);
-                                    }
-                                    _ => {
-                                        panel.begin_edit();
+                            ActiveOverlay::DiffView => {
+                                if let Some(state) = diff_view.as_mut() {
+                                    match state.handle_key_action(key) {
+                                        view::DiffKeyAction::Keep => {}
+                                        view::DiffKeyAction::Close => {
+                                            diff_view = None;
+                                            quit_armed = None;
+                                        }
+                                        view::DiffKeyAction::Copy(text) => {
+                                            let sanitized = freedas_core::redact::redact(&text);
+                                            state.notice =
+                                                Some(match copy_to_clipboard(&sanitized) {
+                                                    Ok(()) => format!(
+                                                        "copied {} diff line(s)",
+                                                        state.lines.len()
+                                                    ),
+                                                    Err(e) => format!("copy failed: {e}"),
+                                                });
+                                        }
                                     }
                                 }
+                                continue;
                             }
-                            _ => {}
-                        }
-                        continue;
-                    }
-
-                    if help_open {
-                        if handle_pager_overlay_key(&mut help_open, &mut help_scroll, key, 5) {
-                            quit_armed = None;
-                        }
-                        continue;
-                    }
-
-                    if let Some(state) = diff_view.as_mut() {
-                        match state.handle_key_action(key) {
-                            view::DiffKeyAction::Keep => {}
-                            view::DiffKeyAction::Close => {
-                                diff_view = None;
-                                quit_armed = None;
-                            }
-                            view::DiffKeyAction::Copy(text) => {
-                                let sanitized = freedas_core::redact::redact(&text);
-                                state.notice = Some(match copy_to_clipboard(&sanitized) {
-                                    Ok(()) => format!("copied {} diff line(s)", state.lines.len()),
-                                    Err(e) => format!("copy failed: {e}"),
-                                });
-                            }
-                        }
-                        continue;
-                    }
-
-                    if let Some((query, selected)) = transcript_find.clone() {
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            transcript_find = None;
-                            quit_armed = None;
-                            continue;
-                        }
-                        let mut query = query;
-                        let mut selected = selected;
-                        let mut keep = true;
-                        let hits = transcript.find_display_hits(&query, last_frame_width);
-                        let jump_scroll = |total_lines: usize,
-                                           sel: usize,
-                                           h: &[(usize, String)]|
-                         -> Option<u16> {
-                            let (line_idx, _) = h.get(sel)?;
-                            let bottom_dist = total_lines.saturating_sub(*line_idx + 1);
-                            let centered = bottom_dist.saturating_sub(last_pane_height / 2);
-                            Some(centered.min(u16::MAX as usize) as u16)
-                        };
-                        let sync_find_scroll =
+                            ActiveOverlay::TranscriptFind => {
+                                if let Some((query, selected)) = transcript_find.clone() {
+                                    if ctrl && key.code == KeyCode::Char('c') {
+                                        transcript_find = None;
+                                        quit_armed = None;
+                                        continue;
+                                    }
+                                    let mut query = query;
+                                    let mut selected = selected;
+                                    let mut keep = true;
+                                    let hits =
+                                        transcript.find_display_hits(&query, last_frame_width);
+                                    let jump_scroll =
+                                        |total_lines: usize,
+                                         sel: usize,
+                                         h: &[(usize, String)]|
+                                         -> Option<u16> {
+                                            let (line_idx, _) = h.get(sel)?;
+                                            let bottom_dist =
+                                                total_lines.saturating_sub(*line_idx + 1);
+                                            let centered =
+                                                bottom_dist.saturating_sub(last_pane_height / 2);
+                                            Some(centered.min(u16::MAX as usize) as u16)
+                                        };
+                                    let sync_find_scroll =
                             |tr: &mut Transcript,
                              target_sel: usize,
                              h: &[(usize, String)],
@@ -11252,234 +11779,280 @@ fn event_loop(
                                     *cur_scroll = s;
                                 }
                             };
-                        match key.code {
-                            KeyCode::Esc => keep = false,
-                            KeyCode::Enter => {
-                                sync_find_scroll(&mut transcript, selected, &hits, &mut scroll);
-                                keep = false;
-                            }
-                            KeyCode::Up | KeyCode::Char('p')
-                                if key.code == KeyCode::Up || ctrl || alt =>
-                            {
-                                selected = selected.saturating_sub(1);
-                                sync_find_scroll(&mut transcript, selected, &hits, &mut scroll);
-                            }
-                            KeyCode::Down | KeyCode::Char('n')
-                                if key.code == KeyCode::Down || ctrl || alt =>
-                            {
-                                selected = (selected + 1).min(hits.len().saturating_sub(1));
-                                sync_find_scroll(&mut transcript, selected, &hits, &mut scroll);
-                            }
-                            _ if view::edit_overlay_search_query(&mut query, key) => {
-                                selected = 0;
-                                let next_hits =
-                                    transcript.find_display_hits(&query, last_frame_width);
-                                sync_find_scroll(&mut transcript, 0, &next_hits, &mut scroll);
-                            }
-                            _ => {}
-                        }
-                        if keep {
-                            transcript_find = Some((query, selected));
-                        } else {
-                            transcript_find = None;
-                        }
-                        continue;
-                    }
-
-                    if shortcuts_open {
-                        if handle_pager_overlay_key(
-                            &mut shortcuts_open,
-                            &mut shortcuts_scroll,
-                            key,
-                            3,
-                        ) {
-                            quit_armed = None;
-                        }
-                        continue;
-                    }
-
-                    if let Some(s) = search.as_mut() {
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            search = None;
-                            quit_armed = None;
-                            continue;
-                        }
-                        let mut close = false;
-                        match key.code {
-                            KeyCode::Esc => close = true,
-                            KeyCode::Enter => {
-                                if let Some(m) = s.matches.get(s.selected) {
-                                    composer.set(m.clone());
-                                    prune_composer_draft(
-                                        &composer,
-                                        &mut large_pastes,
-                                        &mut attached_images,
-                                        &mut shell_mode,
-                                    );
-                                }
-                                close = true;
-                            }
-                            KeyCode::Up | KeyCode::Char('p')
-                                if (key.code == KeyCode::Up || ctrl) && !alt =>
-                            {
-                                s.selected = s.selected.saturating_sub(1);
-                            }
-                            KeyCode::Down | KeyCode::Char('n')
-                                if (key.code == KeyCode::Down || ctrl) && !alt =>
-                            {
-                                s.selected =
-                                    (s.selected + 1).min(s.matches.len().saturating_sub(1));
-                            }
-                            KeyCode::Char('r') if ctrl && !alt => {
-                                s.selected =
-                                    (s.selected + 1).min(s.matches.len().saturating_sub(1));
-                            }
-                            KeyCode::Char('s') if ctrl && !alt => {
-                                s.selected = s.selected.saturating_sub(1);
-                            }
-                            KeyCode::Char('u') if ctrl && !alt => {
-                                s.clear_query(&history);
-                            }
-                            KeyCode::Char('w') if ctrl && !alt => {
-                                s.pop_word(&history);
-                            }
-                            KeyCode::Backspace if alt => {
-                                s.pop_word(&history);
-                            }
-                            KeyCode::Backspace | KeyCode::Char('h')
-                                if (key.code == KeyCode::Backspace || ctrl) && !alt =>
-                            {
-                                s.pop_char(&history);
-                            }
-                            KeyCode::Char(c) if !ctrl && !alt => {
-                                let mut buf = [0u8; 4];
-                                s.push_str(c.encode_utf8(&mut buf), &history);
-                            }
-                            _ => {}
-                        }
-                        if close {
-                            search = None;
-                        }
-                        continue;
-                    }
-
-                    if transcript_overlay.open {
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            transcript_overlay.close();
-                            quit_armed = None;
-                            continue;
-                        }
-                        let live_snapshot = live_text.lock().unwrap().clone();
-                        let overlay_width = last_frame_width.saturating_sub(2).max(1);
-                        let segments = transcript.display_segments(&live_snapshot, overlay_width);
-                        transcript_overlay.handle_key(key, &segments);
-                        continue;
-                    }
-
-                    // Ctrl+L/O/M pickers: type to filter, Enter selects.
-                    if let Some(active) = picker.as_mut() {
-                        if ctrl && key.code == KeyCode::Char('c') {
-                            picker = None;
-                            quit_armed = None;
-                            continue;
-                        }
-                        let mut close = false;
-                        match key.code {
-                            KeyCode::Esc => {
-                                if matches!(
-                                    active.kind,
-                                    popup::Kind::ReviewBranch
-                                        | popup::Kind::ReviewCommit
-                                        | popup::Kind::ReviewCustom
-                                ) {
-                                    *active =
-                                        open_review_picker(popup::Kind::Review, &project_root);
-                                } else {
-                                    close = true;
-                                }
-                            }
-                            KeyCode::Tab | KeyCode::BackTab => {
-                                // Only the Models picker uses Tab: it cycles
-                                // the selected model's reasoning level.
-                                models_picker_tab(active, key);
-                            }
-                            KeyCode::Enter => {
-                                if matches!(
-                                    active.kind,
-                                    popup::Kind::Review
-                                        | popup::Kind::ReviewBranch
-                                        | popup::Kind::ReviewCommit
-                                        | popup::Kind::ReviewCustom
-                                ) {
-                                    match review_picker_enter_outcome(active) {
-                                        ReviewPickerEnter::OpenSubmenu(next_kind) => {
-                                            *active = open_review_picker(next_kind, &project_root);
+                                    match key.code {
+                                        KeyCode::Esc => keep = false,
+                                        KeyCode::Enter => {
+                                            sync_find_scroll(
+                                                &mut transcript,
+                                                selected,
+                                                &hits,
+                                                &mut scroll,
+                                            );
+                                            keep = false;
                                         }
-                                        ReviewPickerEnter::StartReview {
-                                            target,
-                                            custom_instructions,
-                                            label,
-                                        } => {
-                                            start_review!(target, custom_instructions, label);
+                                        KeyCode::Up | KeyCode::Char('p')
+                                            if key.code == KeyCode::Up || ctrl || alt =>
+                                        {
+                                            selected = selected.saturating_sub(1);
+                                            sync_find_scroll(
+                                                &mut transcript,
+                                                selected,
+                                                &hits,
+                                                &mut scroll,
+                                            );
+                                        }
+                                        KeyCode::Down | KeyCode::Char('n')
+                                            if key.code == KeyCode::Down || ctrl || alt =>
+                                        {
+                                            selected =
+                                                (selected + 1).min(hits.len().saturating_sub(1));
+                                            sync_find_scroll(
+                                                &mut transcript,
+                                                selected,
+                                                &hits,
+                                                &mut scroll,
+                                            );
+                                        }
+                                        _ if view::edit_overlay_search_query(&mut query, key) => {
+                                            selected = 0;
+                                            let next_hits = transcript
+                                                .find_display_hits(&query, last_frame_width);
+                                            sync_find_scroll(
+                                                &mut transcript,
+                                                0,
+                                                &next_hits,
+                                                &mut scroll,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                    if keep {
+                                        transcript_find = Some((query, selected));
+                                    } else {
+                                        transcript_find = None;
+                                    }
+                                }
+                                continue;
+                            }
+                            ActiveOverlay::Shortcuts => {
+                                if shortcuts_open
+                                    && handle_pager_overlay_key(
+                                        &mut shortcuts_open,
+                                        &mut shortcuts_scroll,
+                                        key,
+                                        3,
+                                    )
+                                {
+                                    quit_armed = None;
+                                }
+                                continue;
+                            }
+                            ActiveOverlay::Search => {
+                                if let Some(s) = search.as_mut() {
+                                    if ctrl && key.code == KeyCode::Char('c') {
+                                        search = None;
+                                        quit_armed = None;
+                                        continue;
+                                    }
+                                    let mut close = false;
+                                    match key.code {
+                                        KeyCode::Esc => close = true,
+                                        KeyCode::Enter => {
+                                            if let Some(m) = s.matches.get(s.selected) {
+                                                composer.set(m.clone());
+                                                prune_composer_draft(
+                                                    &composer,
+                                                    &mut large_pastes,
+                                                    &mut attached_images,
+                                                    &mut shell_mode,
+                                                );
+                                            }
                                             close = true;
                                         }
-                                        ReviewPickerEnter::StayOpen => {}
+                                        KeyCode::Up | KeyCode::Char('p')
+                                            if (key.code == KeyCode::Up || ctrl) && !alt =>
+                                        {
+                                            s.selected = s.selected.saturating_sub(1);
+                                        }
+                                        KeyCode::Down | KeyCode::Char('n')
+                                            if (key.code == KeyCode::Down || ctrl) && !alt =>
+                                        {
+                                            s.selected = (s.selected + 1)
+                                                .min(s.matches.len().saturating_sub(1));
+                                        }
+                                        KeyCode::Char('r') if ctrl && !alt => {
+                                            s.selected = (s.selected + 1)
+                                                .min(s.matches.len().saturating_sub(1));
+                                        }
+                                        KeyCode::Char('s') if ctrl && !alt => {
+                                            s.selected = s.selected.saturating_sub(1);
+                                        }
+                                        KeyCode::Char('u') if ctrl && !alt => {
+                                            s.clear_query(&history);
+                                        }
+                                        KeyCode::Char('w') if ctrl && !alt => {
+                                            s.pop_word(&history);
+                                        }
+                                        KeyCode::Backspace if alt => {
+                                            s.pop_word(&history);
+                                        }
+                                        KeyCode::Backspace | KeyCode::Char('h')
+                                            if (key.code == KeyCode::Backspace || ctrl) && !alt =>
+                                        {
+                                            s.pop_char(&history);
+                                        }
+                                        KeyCode::Char(c) if !ctrl && !alt => {
+                                            let mut buf = [0u8; 4];
+                                            s.push_str(c.encode_utf8(&mut buf), &history);
+                                        }
+                                        _ => {}
                                     }
-                                } else {
-                                    let chosen = active.chosen().map(|row| {
-                                        (
-                                            active.kind,
-                                            row.value.clone(),
-                                            active.variant_label().map(|s| s.to_string()),
-                                        )
-                                    });
-                                    match chosen {
-                                        Some((popup::Kind::Models, id, picked_variant)) => {
-                                            if let Some(prev) = model.as_deref()
-                                                && !seen_custom_models.iter().any(|m| m == prev)
-                                            {
-                                                seen_custom_models.push(prev.to_string());
-                                            }
-                                            if !seen_custom_models.contains(&id) {
-                                                seen_custom_models.push(id.clone());
-                                            }
-                                            let mut failed = false;
-                                            match save_setting_with(
-                                                &paths,
-                                                &load_opts,
-                                                "model",
-                                                serde_json::json!(id),
+                                    if close {
+                                        search = None;
+                                    }
+                                }
+                                continue;
+                            }
+                            ActiveOverlay::TranscriptOverlay => {
+                                if transcript_overlay.open {
+                                    if ctrl && key.code == KeyCode::Char('c') {
+                                        transcript_overlay.close();
+                                        quit_armed = None;
+                                        continue;
+                                    }
+                                    let live_snapshot = live_text.lock().unwrap().clone();
+                                    let overlay_width = last_frame_width.saturating_sub(2).max(1);
+                                    let segments =
+                                        transcript.display_segments(&live_snapshot, overlay_width);
+                                    transcript_overlay.handle_key(key, &segments);
+                                }
+                                continue;
+                            }
+                            ActiveOverlay::Picker => {
+                                // Ctrl+L/O/M pickers: type to filter, Enter selects.
+                                if let Some(active) = picker.as_mut() {
+                                    if ctrl && key.code == KeyCode::Char('c') {
+                                        picker = None;
+                                        quit_armed = None;
+                                        continue;
+                                    }
+                                    let mut close = false;
+                                    match key.code {
+                                        KeyCode::Esc => {
+                                            if matches!(
+                                                active.kind,
+                                                popup::Kind::ReviewBranch
+                                                    | popup::Kind::ReviewCommit
+                                                    | popup::Kind::ReviewCustom
                                             ) {
-                                                Ok((next, next_layers)) => {
-                                                    reload_into_with_quota(
-                                                        &mut cfg,
-                                                        &mut layers,
-                                                        &mut runner,
-                                                        &paths,
-                                                        &db,
-                                                        &auth_snapshot,
-                                                        &mut quota_status_summary,
-                                                        next,
-                                                        next_layers,
-                                                    );
-                                                    model = Some(id.clone());
-                                                }
-                                                Err(e) => {
-                                                    transcript
-                                                        .push(format!("model not saved: {e}"));
-                                                    failed = true;
-                                                }
+                                                *active = open_review_picker(
+                                                    popup::Kind::Review,
+                                                    &project_root,
+                                                );
+                                            } else {
+                                                close = true;
                                             }
-                                            if !failed {
-                                                if let Some(v) = picked_variant.clone() {
-                                                    match save_setting_with(
-                                                        &paths,
-                                                        &load_opts,
-                                                        "variant",
-                                                        serde_json::json!(v),
-                                                    ) {
-                                                        Ok((next, next_layers)) => {
-                                                            reload_into_with_quota(
+                                        }
+                                        KeyCode::Tab | KeyCode::BackTab => {
+                                            // Only the Models picker uses Tab: it cycles
+                                            // the selected model's reasoning level.
+                                            models_picker_tab(active, key);
+                                        }
+                                        KeyCode::Enter => {
+                                            if matches!(
+                                                active.kind,
+                                                popup::Kind::Review
+                                                    | popup::Kind::ReviewBranch
+                                                    | popup::Kind::ReviewCommit
+                                                    | popup::Kind::ReviewCustom
+                                            ) {
+                                                match review_picker_enter_outcome(active) {
+                                                    ReviewPickerEnter::OpenSubmenu(next_kind) => {
+                                                        *active = open_review_picker(
+                                                            next_kind,
+                                                            &project_root,
+                                                        );
+                                                    }
+                                                    ReviewPickerEnter::StartReview {
+                                                        target,
+                                                        custom_instructions,
+                                                        label,
+                                                    } => {
+                                                        start_review!(
+                                                            target,
+                                                            custom_instructions,
+                                                            label
+                                                        );
+                                                        close = true;
+                                                    }
+                                                    ReviewPickerEnter::StayOpen => {}
+                                                }
+                                            } else {
+                                                let chosen = active.chosen().map(|row| {
+                                                    (
+                                                        active.kind,
+                                                        row.value.clone(),
+                                                        active
+                                                            .variant_label()
+                                                            .map(|s| s.to_string()),
+                                                    )
+                                                });
+                                                match chosen {
+                                                    Some((
+                                                        popup::Kind::Models,
+                                                        id,
+                                                        picked_variant,
+                                                    )) => {
+                                                        if let Some(prev) = model.as_deref()
+                                                            && !seen_custom_models
+                                                                .iter()
+                                                                .any(|m| m == prev)
+                                                        {
+                                                            seen_custom_models
+                                                                .push(prev.to_string());
+                                                        }
+                                                        if !seen_custom_models.contains(&id) {
+                                                            seen_custom_models.push(id.clone());
+                                                        }
+                                                        let mut failed = false;
+                                                        match save_setting_with(
+                                                            &paths,
+                                                            &load_opts,
+                                                            "model",
+                                                            serde_json::json!(id),
+                                                        ) {
+                                                            Ok((next, next_layers)) => {
+                                                                reload_into_with_quota(
+                                                                    &mut cfg,
+                                                                    &mut layers,
+                                                                    &mut runner,
+                                                                    &paths,
+                                                                    &db,
+                                                                    &auth_snapshot,
+                                                                    &mut quota_status_summary,
+                                                                    next,
+                                                                    next_layers,
+                                                                );
+                                                                model = Some(id.clone());
+                                                            }
+                                                            Err(e) => {
+                                                                transcript.push(format!(
+                                                                    "model not saved: {e}"
+                                                                ));
+                                                                failed = true;
+                                                            }
+                                                        }
+                                                        if !failed {
+                                                            if let Some(v) = picked_variant.clone()
+                                                            {
+                                                                match save_setting_with(
+                                                                    &paths,
+                                                                    &load_opts,
+                                                                    "variant",
+                                                                    serde_json::json!(v),
+                                                                ) {
+                                                                    Ok((next, next_layers)) => {
+                                                                        reload_into_with_quota(
                                                                 &mut cfg,
                                                                 &mut layers,
                                                                 &mut runner,
@@ -11490,17 +12063,17 @@ fn event_loop(
                                                                 next,
                                                                 next_layers,
                                                             );
-                                                            variant = Some(v);
-                                                        }
-                                                        Err(e) => {
-                                                            transcript.push(format!(
-                                                                "variant not saved: {e}"
-                                                            ));
-                                                            failed = true;
-                                                        }
-                                                    }
-                                                } else {
-                                                    match save_setting_with(
+                                                                        variant = Some(v);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        transcript.push(format!(
+                                                                            "variant not saved: {e}"
+                                                                        ));
+                                                                        failed = true;
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                match save_setting_with(
                                                         &paths,
                                                         &load_opts,
                                                         "variant",
@@ -11524,91 +12097,105 @@ fn event_loop(
                                                             "variant not cleared: {e}"
                                                         )),
                                                     }
+                                                            }
+                                                        }
+                                                        if !failed {
+                                                            sync_active_session_model(
+                                                                &db,
+                                                                current_session.as_deref(),
+                                                                model.as_deref(),
+                                                                variant.as_deref(),
+                                                            );
+                                                            slash_arg_cache.invalidate();
+                                                            let suffix = picked_variant
+                                                                .map(|v| format!(" ({v})"))
+                                                                .unwrap_or_default();
+                                                            transcript.push(format!(
+                                                                "model -> {id}{suffix}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    Some((popup::Kind::Agents, id, _)) => {
+                                                        apply_agent_change(
+                                                            id.clone(),
+                                                            &mut collab_mode,
+                                                            &mut agent,
+                                                            &mut last_non_plan_agent,
+                                                        );
+                                                        let detail = primary_agents(
+                                                            &project_root,
+                                                            cfg.trust_project_code,
+                                                        )
+                                                        .into_iter()
+                                                        .find(|a| a.id == agent)
+                                                        .map(|a| {
+                                                            format_agent_summary(
+                                                                &a,
+                                                                model
+                                                                    .as_deref()
+                                                                    .or(cfg.model.as_deref()),
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            format!("mode={}", collab_mode.label())
+                                                        });
+                                                        transcript.push(format!(
+                                                            "agent -> {agent} (mode={} | {detail})",
+                                                            collab_mode.label()
+                                                        ));
+                                                    }
+                                                    Some((popup::Kind::Mcp, name, _)) => {
+                                                        toggle_mcp(&mut disabled_mcps, &name);
+                                                        let on_off = if disabled_mcps
+                                                            .iter()
+                                                            .any(|d| d == &name)
+                                                        {
+                                                            "off"
+                                                        } else {
+                                                            "on"
+                                                        };
+                                                        transcript
+                                                            .push(format!("mcp {name}: {on_off}"));
+                                                    }
+                                                    Some((popup::Kind::Permissions, mode, _)) => {
+                                                        if let Some(next_mode) =
+                                                            PermissionMode::parse(&mode)
+                                                        {
+                                                            apply_permission_mode_change(
+                                                                next_mode,
+                                                                &paths,
+                                                                &load_opts,
+                                                                &db,
+                                                                &auth_snapshot,
+                                                                &mut cfg,
+                                                                &mut layers,
+                                                                &mut runner,
+                                                                &mut auto,
+                                                                &mut manual,
+                                                                &mut transcript,
+                                                            );
+                                                            quota_status_summary =
+                                                                refresh_quota_status_summary(
+                                                                    &db, &cfg,
+                                                                );
+                                                        }
+                                                    }
+                                                    Some((_, _, _)) | None => {}
                                                 }
-                                            }
-                                            if !failed {
-                                                sync_active_session_model(
-                                                    &db,
-                                                    current_session.as_deref(),
-                                                    model.as_deref(),
-                                                    variant.as_deref(),
-                                                );
-                                                slash_arg_cache.invalidate();
-                                                let suffix = picked_variant
-                                                    .map(|v| format!(" ({v})"))
-                                                    .unwrap_or_default();
-                                                transcript.push(format!("model -> {id}{suffix}"));
+                                                close = true;
                                             }
                                         }
-                                        Some((popup::Kind::Agents, id, _)) => {
-                                            apply_agent_change(
-                                                id.clone(),
-                                                &mut collab_mode,
-                                                &mut agent,
-                                                &mut last_non_plan_agent,
-                                            );
-                                            let detail = primary_agents(
-                                                &project_root,
-                                                cfg.trust_project_code,
-                                            )
-                                            .into_iter()
-                                            .find(|a| a.id == agent)
-                                            .map(|a| {
-                                                format_agent_summary(
-                                                    &a,
-                                                    model.as_deref().or(cfg.model.as_deref()),
-                                                )
-                                            })
-                                            .unwrap_or_else(|| {
-                                                format!("mode={}", collab_mode.label())
-                                            });
-                                            transcript.push(format!(
-                                                "agent -> {agent} (mode={} | {detail})",
-                                                collab_mode.label()
-                                            ));
-                                        }
-                                        Some((popup::Kind::Mcp, name, _)) => {
-                                            toggle_mcp(&mut disabled_mcps, &name);
-                                            let on_off = if disabled_mcps.iter().any(|d| d == &name)
-                                            {
-                                                "off"
-                                            } else {
-                                                "on"
-                                            };
-                                            transcript.push(format!("mcp {name}: {on_off}"));
-                                        }
-                                        Some((popup::Kind::Permissions, mode, _)) => {
-                                            if let Some(next_mode) = PermissionMode::parse(&mode) {
-                                                apply_permission_mode_change(
-                                                    next_mode,
-                                                    &paths,
-                                                    &load_opts,
-                                                    &db,
-                                                    &auth_snapshot,
-                                                    &mut cfg,
-                                                    &mut layers,
-                                                    &mut runner,
-                                                    &mut auto,
-                                                    &mut manual,
-                                                    &mut transcript,
-                                                );
-                                                quota_status_summary =
-                                                    refresh_quota_status_summary(&db, &cfg);
-                                            }
-                                        }
-                                        Some((_, _, _)) | None => {}
+                                        _ if active.handle_key(key, variant.as_deref()) => {}
+                                        _ => {}
                                     }
-                                    close = true;
+                                    if close {
+                                        picker = None;
+                                        slash_arg_cache.invalidate();
+                                    }
                                 }
+                                continue;
                             }
-                            _ if active.handle_key(key, variant.as_deref()) => {}
-                            _ => {}
                         }
-                        if close {
-                            picker = None;
-                            slash_arg_cache.invalidate();
-                        }
-                        continue;
                     }
 
                     if ctrl && key.code == KeyCode::Char('c') {
@@ -21872,5 +22459,795 @@ mod keymap_tests {
         ));
 
         std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn modal_stack_precedence_top_to_bottom_and_approval_above_viewers() {
+        let expected = [
+            ActiveOverlay::TrustPrompt,
+            ActiveOverlay::CwdMismatch,
+            ActiveOverlay::ApprovalModal,
+            ActiveOverlay::PlanPrompt,
+            ActiveOverlay::LoginPicker,
+            ActiveOverlay::Backtrack,
+            ActiveOverlay::SessionsPicker,
+            ActiveOverlay::Settings,
+            ActiveOverlay::Help,
+            ActiveOverlay::DiffView,
+            ActiveOverlay::TranscriptFind,
+            ActiveOverlay::Shortcuts,
+            ActiveOverlay::Search,
+            ActiveOverlay::TranscriptOverlay,
+            ActiveOverlay::Picker,
+        ];
+        assert_eq!(OVERLAY_STACK_TOP_TO_BOTTOM, expected);
+
+        let mut presence = OverlayPresence {
+            trust_prompt: true,
+            cwd_mismatch: true,
+            approval_modal: true,
+            plan_prompt: true,
+            login_picker: true,
+            backtrack: true,
+            sessions_picker: true,
+            settings: true,
+            help: true,
+            diff_view: true,
+            transcript_find: true,
+            shortcuts: true,
+            search: true,
+            transcript_overlay: true,
+            picker: true,
+        };
+
+        for layer in expected {
+            assert_eq!(top_active_overlay(presence), Some(layer));
+            match layer {
+                ActiveOverlay::TrustPrompt => presence.trust_prompt = false,
+                ActiveOverlay::CwdMismatch => presence.cwd_mismatch = false,
+                ActiveOverlay::ApprovalModal => presence.approval_modal = false,
+                ActiveOverlay::PlanPrompt => presence.plan_prompt = false,
+                ActiveOverlay::LoginPicker => presence.login_picker = false,
+                ActiveOverlay::Backtrack => presence.backtrack = false,
+                ActiveOverlay::SessionsPicker => presence.sessions_picker = false,
+                ActiveOverlay::Settings => presence.settings = false,
+                ActiveOverlay::Help => presence.help = false,
+                ActiveOverlay::DiffView => presence.diff_view = false,
+                ActiveOverlay::TranscriptFind => presence.transcript_find = false,
+                ActiveOverlay::Shortcuts => presence.shortcuts = false,
+                ActiveOverlay::Search => presence.search = false,
+                ActiveOverlay::TranscriptOverlay => presence.transcript_overlay = false,
+                ActiveOverlay::Picker => presence.picker = false,
+            }
+        }
+        assert_eq!(top_active_overlay(presence), None);
+
+        // Specifically verify approval_modal outranks all viewer/panel overlays.
+        let over_viewers = OverlayPresence {
+            approval_modal: true,
+            settings: true,
+            help: true,
+            diff_view: true,
+            transcript_find: true,
+            shortcuts: true,
+            search: true,
+            transcript_overlay: true,
+            picker: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            top_active_overlay(over_viewers),
+            Some(ActiveOverlay::ApprovalModal)
+        );
+    }
+
+    #[test]
+    fn approval_modal_draws_above_settings_diff_transcript_and_captures_key() {
+        use freedas_session::interactive::{
+            ApprovalDecision, InteractiveApprover, PermissionRequest, channel_approver,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let paths = temp_paths("zorder-draw-key");
+        let cfg = Config::default();
+        let (approver, rx) = channel_approver();
+        let handle = std::thread::spawn(move || {
+            let req = PermissionRequest::new("bash", "echo approval-modal-on-top", None);
+            approver.ask_permission(&req)
+        });
+        let mut approval_modal = approval::ApprovalModal::new();
+        // Enqueue 1s in the past so the 300ms keypress guard has elapsed cleanly.
+        approval_modal.enqueue_at(rx.recv().unwrap(), Instant::now() - Duration::from_secs(1));
+
+        let settings = config_panel::Panel::new(&cfg);
+        let mut diff_view = view::DiffOverlayState::new(vec![
+            "+diff-background-line-1".to_string(),
+            "+diff-background-line-2".to_string(),
+        ]);
+        let mut transcript_overlay = view::TranscriptOverlayState::default();
+        transcript_overlay.open();
+        let mut transcript = Transcript::new();
+        transcript.push_assistant("transcript overlay background line".to_string());
+        let search = HistorySearchState::new(&["history-search-background".to_string()]);
+        let picker = popup::Picker::new(
+            popup::Kind::Models,
+            "Models",
+            vec![popup::row("m1", "Model 1", "d1")],
+        );
+        let transcript_find = ("background".to_string(), 0usize);
+        let mut config_max_scroll = 0u16;
+        let mut help_text = None;
+        let mut help_scroll = 0u16;
+        let mut shortcuts_scroll = 0u16;
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            draw_overlay_stack(
+                f,
+                OverlayStackDraw {
+                    area,
+                    composer_area: Rect::new(0, 25, 100, 3),
+                    content_width: 100,
+                    vim_mode: false,
+                    live: "",
+                    cmds_slice: &[],
+                    transcript: &mut transcript,
+                    trust_prompt: None,
+                    cwd_mismatch: None,
+                    approval_modal: &approval_modal,
+                    plan_prompt: None,
+                    login_picker: None,
+                    backtrack: None,
+                    sessions_picker: None,
+                    settings: Some(&settings),
+                    config_max_scroll: &mut config_max_scroll,
+                    help_open: true,
+                    help_text: &mut help_text,
+                    help_scroll: &mut help_scroll,
+                    diff_view: Some(&mut diff_view),
+                    transcript_find: Some(&transcript_find),
+                    shortcuts_open: true,
+                    shortcuts_scroll: &mut shortcuts_scroll,
+                    search: Some(&search),
+                    transcript_overlay: &mut transcript_overlay,
+                    picker: Some(&picker),
+                },
+            );
+        })
+        .unwrap();
+
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..30)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let rendered = rows.join("\n");
+        assert!(rendered.contains("Permission"), "{rendered}");
+        assert!(
+            rendered.contains("echo approval-modal-on-top"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[a] Allow once"), "{rendered}");
+        let cmd_row = rows
+            .iter()
+            .find(|r| r.contains("echo approval-modal-on-top"))
+            .unwrap();
+        assert!(!cmd_row.contains("diff-background"), "{cmd_row}");
+        assert!(!cmd_row.contains("Config"), "{cmd_row}");
+
+        // Verify TrustPrompt still draws above ApprovalModal when both are open.
+        let tp = onboarding::TrustPromptState::new(&paths, &cfg);
+        term.draw(|f| {
+            let area = f.area();
+            draw_overlay_stack(
+                f,
+                OverlayStackDraw {
+                    area,
+                    composer_area: Rect::new(0, 25, 100, 3),
+                    content_width: 100,
+                    vim_mode: false,
+                    live: "",
+                    cmds_slice: &[],
+                    transcript: &mut transcript,
+                    trust_prompt: Some(&tp),
+                    cwd_mismatch: None,
+                    approval_modal: &approval_modal,
+                    plan_prompt: None,
+                    login_picker: None,
+                    backtrack: None,
+                    sessions_picker: None,
+                    settings: Some(&settings),
+                    config_max_scroll: &mut config_max_scroll,
+                    help_open: false,
+                    help_text: &mut help_text,
+                    help_scroll: &mut help_scroll,
+                    diff_view: Some(&mut diff_view),
+                    transcript_find: None,
+                    shortcuts_open: false,
+                    shortcuts_scroll: &mut shortcuts_scroll,
+                    search: None,
+                    transcript_overlay: &mut transcript_overlay,
+                    picker: None,
+                },
+            );
+        })
+        .unwrap();
+        let tp_buf: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(tp_buf.contains("Trust"), "{tp_buf}");
+        assert!(!tp_buf.contains("echo approval-modal-on-top"), "{tp_buf}");
+
+        // When approval_modal is top overlay above diff_view/settings/transcript_overlay,
+        // 'y' does NOT copy diff_view and 'a' resolves approval_modal.
+        let presence = OverlayPresence {
+            approval_modal: approval_modal.is_open(),
+            settings: true,
+            diff_view: true,
+            transcript_overlay: transcript_overlay.open,
+            picker: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            top_active_overlay(presence),
+            Some(ActiveOverlay::ApprovalModal)
+        );
+        let mut activity = "Working".to_string();
+        let mut key_transcript = Transcript::new();
+        handle_approval_modal_key(
+            &mut approval_modal,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &paths,
+            None,
+            &mut activity,
+            &mut key_transcript,
+        );
+        assert!(approval_modal.is_open());
+        assert!(diff_view.notice.is_none());
+
+        handle_approval_modal_key(
+            &mut approval_modal,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &paths,
+            None,
+            &mut activity,
+            &mut key_transcript,
+        );
+        assert!(!approval_modal.is_open());
+        assert_eq!(handle.join().unwrap(), ApprovalDecision::Once);
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn paste_routes_into_approval_modal_and_blocks_background_leak() {
+        use freedas_mcp::{ElicitationRequest, ElicitationResponse};
+        use freedas_session::interactive::{
+            ApprovalDecision, InteractiveApprover, PermissionRequest, channel_approver,
+        };
+        use freedas_tools::{QuestionOption, QuestionPrompt, QuestionReply, QuestionResponse};
+
+        let paths = temp_paths("zorder-paste");
+        let cfg = Config::default();
+        let db = Db::memory().unwrap();
+        let live_text = Mutex::new(String::new());
+        let mut transcript = Transcript::new();
+        let mut scroll = 0u16;
+        let history = vec!["prior prompt".to_string()];
+
+        let make_bg = || {
+            let mut settings = config_panel::Panel::new(&cfg);
+            settings.searching = true;
+            let picker = popup::Picker::new(
+                popup::Kind::Models,
+                "Models",
+                vec![popup::row("m1", "Model 1", "d1")],
+            );
+            let search = HistorySearchState::new(&history);
+            let mut diff_view = view::DiffOverlayState::new(vec!["+diff".to_string()]);
+            diff_view.search_active = true;
+            let mut transcript_overlay = view::TranscriptOverlayState::default();
+            transcript_overlay.open();
+            transcript_overlay.search_active = true;
+            (settings, picker, search, diff_view, transcript_overlay)
+        };
+
+        // 1. Permission feedback mode: paste goes into feedback and does not leak.
+        let (approver_p, rx_p) = channel_approver();
+        let handle_p = std::thread::spawn(move || {
+            let req = PermissionRequest::new("bash", "echo hi", None);
+            approver_p.ask_permission(&req)
+        });
+        let mut modal_p = approval::ApprovalModal::new();
+        modal_p.enqueue_at(
+            rx_p.recv().unwrap(),
+            Instant::now() - Duration::from_secs(1),
+        );
+        let (mut settings, mut picker, mut search, mut diff_view, mut transcript_overlay) =
+            make_bg();
+
+        // Even before pressing 'f', paste is owned by ApprovalModal and never leaks.
+        assert!(route_overlay_paste(
+            OverlayPasteTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: &mut modal_p,
+                plan_prompt: false,
+                login_picker: None,
+                backtrack: false,
+                sessions_picker: None,
+                settings: Some(&mut settings),
+                help_open: false,
+                diff_view: Some(&mut diff_view),
+                transcript_find: None,
+                shortcuts_open: false,
+                search: Some(&mut search),
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                db: &db,
+                history: &history,
+                transcript: &mut transcript,
+                live_text: &live_text,
+                last_frame_width: 80,
+                last_pane_height: 20,
+                scroll: &mut scroll,
+                variant: None,
+            },
+            "must-not-leak",
+        ));
+        assert!(picker.filter.text.is_empty());
+        assert!(settings.query.is_empty());
+        assert!(search.query.is_empty());
+        assert!(diff_view.search_query.is_empty());
+        assert!(transcript_overlay.search_query.is_empty());
+
+        modal_p.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(route_overlay_paste(
+            OverlayPasteTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: &mut modal_p,
+                plan_prompt: false,
+                login_picker: None,
+                backtrack: false,
+                sessions_picker: None,
+                settings: Some(&mut settings),
+                help_open: false,
+                diff_view: Some(&mut diff_view),
+                transcript_find: None,
+                shortcuts_open: false,
+                search: Some(&mut search),
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                db: &db,
+                history: &history,
+                transcript: &mut transcript,
+                live_text: &live_text,
+                last_frame_width: 80,
+                last_pane_height: 20,
+                scroll: &mut scroll,
+                variant: None,
+            },
+            "pasted-feedback\n",
+        ));
+        assert!(picker.filter.text.is_empty());
+        assert!(settings.query.is_empty());
+        assert!(search.query.is_empty());
+        modal_p.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            handle_p.join().unwrap(),
+            ApprovalDecision::RejectWithFeedback("pasted-feedback".into())
+        );
+
+        // 2. QuestionState freeform mode.
+        let (approver_q, rx_q) = channel_approver();
+        let prompt = QuestionPrompt {
+            question: "Pick one".into(),
+            options: vec![QuestionOption {
+                label: "opt".into(),
+                description: "".into(),
+            }],
+            allow_freeform: true,
+        };
+        let handle_q = std::thread::spawn(move || approver_q.ask_question(&prompt));
+        let mut modal_q = approval::ApprovalModal::new();
+        modal_q.enqueue(rx_q.recv().unwrap());
+        modal_q.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(route_overlay_paste(
+            OverlayPasteTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: &mut modal_q,
+                plan_prompt: false,
+                login_picker: None,
+                backtrack: false,
+                sessions_picker: None,
+                settings: Some(&mut settings),
+                help_open: false,
+                diff_view: None,
+                transcript_find: None,
+                shortcuts_open: false,
+                search: Some(&mut search),
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                db: &db,
+                history: &history,
+                transcript: &mut transcript,
+                live_text: &live_text,
+                last_frame_width: 80,
+                last_pane_height: 20,
+                scroll: &mut scroll,
+                variant: None,
+            },
+            "question-paste",
+        ));
+        assert!(picker.filter.text.is_empty());
+        assert!(settings.query.is_empty());
+        modal_q.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            handle_q.join().unwrap(),
+            QuestionReply::Answered(QuestionResponse {
+                selected: Vec::new(),
+                text: Some("question-paste".into()),
+                declined: false,
+            })
+        );
+
+        // 3. ElicitationState active field.
+        let (approver_e, rx_e) = channel_approver();
+        let req_e = ElicitationRequest::Form {
+            server: "srv".into(),
+            message: "Fill".into(),
+            requested_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }),
+        };
+        let handle_e = std::thread::spawn(move || approver_e.elicit(&req_e));
+        let mut modal_e = approval::ApprovalModal::new();
+        modal_e.enqueue(rx_e.recv().unwrap());
+        modal_e.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(route_overlay_paste(
+            OverlayPasteTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: &mut modal_e,
+                plan_prompt: false,
+                login_picker: None,
+                backtrack: false,
+                sessions_picker: None,
+                settings: Some(&mut settings),
+                help_open: false,
+                diff_view: None,
+                transcript_find: None,
+                shortcuts_open: false,
+                search: Some(&mut search),
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                db: &db,
+                history: &history,
+                transcript: &mut transcript,
+                live_text: &live_text,
+                last_frame_width: 80,
+                last_pane_height: 20,
+                scroll: &mut scroll,
+                variant: None,
+            },
+            "elicit-paste",
+        ));
+        assert!(picker.filter.text.is_empty());
+        assert!(settings.query.is_empty());
+        modal_e.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        modal_e.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(
+            handle_e.join().unwrap(),
+            ElicitationResponse::accept(Some(serde_json::json!({ "name": "elicit-paste" })))
+        );
+
+        // 4. TrustPrompt and LoginPicker also block leaks into picker/settings underneath.
+        let mut closed_modal = approval::ApprovalModal::new();
+        assert!(route_overlay_paste(
+            OverlayPasteTarget {
+                trust_prompt: true,
+                cwd_mismatch: false,
+                approval_modal: &mut closed_modal,
+                plan_prompt: false,
+                login_picker: None,
+                backtrack: false,
+                sessions_picker: None,
+                settings: Some(&mut settings),
+                help_open: false,
+                diff_view: None,
+                transcript_find: None,
+                shortcuts_open: false,
+                search: Some(&mut search),
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                db: &db,
+                history: &history,
+                transcript: &mut transcript,
+                live_text: &live_text,
+                last_frame_width: 80,
+                last_pane_height: 20,
+                scroll: &mut scroll,
+                variant: None,
+            },
+            "trust-leak-check",
+        ));
+        assert!(picker.filter.text.is_empty());
+        assert!(settings.query.is_empty());
+
+        let mut lp = onboarding::LoginPickerState::load(&paths.data_dir, Some(&cfg));
+        assert!(route_overlay_paste(
+            OverlayPasteTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: &mut closed_modal,
+                plan_prompt: false,
+                login_picker: Some(&mut lp),
+                backtrack: false,
+                sessions_picker: None,
+                settings: Some(&mut settings),
+                help_open: false,
+                diff_view: None,
+                transcript_find: None,
+                shortcuts_open: false,
+                search: Some(&mut search),
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                db: &db,
+                history: &history,
+                transcript: &mut transcript,
+                live_text: &live_text,
+                last_frame_width: 80,
+                last_pane_height: 20,
+                scroll: &mut scroll,
+                variant: None,
+            },
+            "openai",
+        ));
+        assert_eq!(lp.filter.text, "openai");
+        assert!(picker.filter.text.is_empty());
+        assert!(settings.query.is_empty());
+
+        // 5. No overlay open -> returns false so Event::Paste routes to composer.
+        let mut closed_overlay = view::TranscriptOverlayState::default();
+        assert!(!route_overlay_paste(
+            OverlayPasteTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: &mut closed_modal,
+                plan_prompt: false,
+                login_picker: None,
+                backtrack: false,
+                sessions_picker: None,
+                settings: None,
+                help_open: false,
+                diff_view: None,
+                transcript_find: None,
+                shortcuts_open: false,
+                search: None,
+                transcript_overlay: &mut closed_overlay,
+                picker: None,
+                db: &db,
+                history: &history,
+                transcript: &mut transcript,
+                live_text: &live_text,
+                last_frame_width: 80,
+                last_pane_height: 20,
+                scroll: &mut scroll,
+                variant: None,
+            },
+            "composer-paste",
+        ));
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
+    }
+
+    #[test]
+    fn mouse_scroll_routes_to_top_overlay_instead_of_background_picker() {
+        let cfg = Config::default();
+        let make_picker = || {
+            popup::Picker::new(
+                popup::Kind::Models,
+                "Models",
+                vec![
+                    popup::row("m1", "Model 1", "d1"),
+                    popup::row("m2", "Model 2", "d2"),
+                    popup::row("m3", "Model 3", "d3"),
+                ],
+            )
+        };
+
+        // 1. DiffView above Picker: wheel events scroll DiffView, never Picker underneath.
+        let mut picker = make_picker();
+        let mut diff_view = view::DiffOverlayState::new(vec![
+            "+l1".to_string(),
+            "+l2".to_string(),
+            "+l3".to_string(),
+            "+l4".to_string(),
+        ]);
+        let mut transcript_overlay = view::TranscriptOverlayState::default();
+        let mut help_scroll = 0u16;
+        let mut shortcuts_scroll = 0u16;
+        let mut transcript_scroll = 0u16;
+
+        assert!(route_mouse_scroll(
+            OverlayScrollTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: false,
+                plan_prompt: false,
+                login_picker: false,
+                backtrack: false,
+                sessions_picker: false,
+                settings: None,
+                help_open: false,
+                help_scroll: &mut help_scroll,
+                diff_view: Some(&mut diff_view),
+                transcript_find: false,
+                shortcuts_open: false,
+                shortcuts_scroll: &mut shortcuts_scroll,
+                search: false,
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                variant: None,
+                transcript_scroll: &mut transcript_scroll,
+            },
+            false,
+        ));
+        assert_eq!(diff_view.scroll, 3);
+        assert_eq!(picker.selected, 0);
+        assert_eq!(transcript_scroll, 0);
+
+        // 2. TranscriptOverlay above Picker: wheel events scroll TranscriptOverlay, never Picker.
+        let mut transcript_overlay = view::TranscriptOverlayState::default();
+        transcript_overlay.open();
+        assert!(route_mouse_scroll(
+            OverlayScrollTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: false,
+                plan_prompt: false,
+                login_picker: false,
+                backtrack: false,
+                sessions_picker: false,
+                settings: None,
+                help_open: false,
+                help_scroll: &mut help_scroll,
+                diff_view: None,
+                transcript_find: false,
+                shortcuts_open: false,
+                shortcuts_scroll: &mut shortcuts_scroll,
+                search: false,
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                variant: None,
+                transcript_scroll: &mut transcript_scroll,
+            },
+            true,
+        ));
+        assert_eq!(transcript_overlay.scroll, 3);
+        assert_eq!(picker.selected, 0);
+
+        // 3. Settings above DiffView and Picker: wheel events move Settings only.
+        let mut settings = config_panel::Panel::new(&cfg);
+        assert!(route_mouse_scroll(
+            OverlayScrollTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: false,
+                plan_prompt: false,
+                login_picker: false,
+                backtrack: false,
+                sessions_picker: false,
+                settings: Some(&mut settings),
+                help_open: false,
+                help_scroll: &mut help_scroll,
+                diff_view: Some(&mut diff_view),
+                transcript_find: false,
+                shortcuts_open: false,
+                shortcuts_scroll: &mut shortcuts_scroll,
+                search: false,
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                variant: None,
+                transcript_scroll: &mut transcript_scroll,
+            },
+            false,
+        ));
+        assert_eq!(settings.selected, 3);
+        assert_eq!(diff_view.scroll, 3);
+        assert_eq!(picker.selected, 0);
+
+        // 4. ApprovalModal above DiffView/TranscriptOverlay/Picker blocks wheel leaks.
+        assert!(!route_mouse_scroll(
+            OverlayScrollTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: true,
+                plan_prompt: false,
+                login_picker: false,
+                backtrack: false,
+                sessions_picker: false,
+                settings: Some(&mut settings),
+                help_open: false,
+                help_scroll: &mut help_scroll,
+                diff_view: Some(&mut diff_view),
+                transcript_find: false,
+                shortcuts_open: false,
+                shortcuts_scroll: &mut shortcuts_scroll,
+                search: false,
+                transcript_overlay: &mut transcript_overlay,
+                picker: Some(&mut picker),
+                variant: None,
+                transcript_scroll: &mut transcript_scroll,
+            },
+            false,
+        ));
+        assert_eq!(settings.selected, 3);
+        assert_eq!(diff_view.scroll, 3);
+        assert_eq!(transcript_overlay.scroll, 3);
+        assert_eq!(picker.selected, 0);
+        assert_eq!(transcript_scroll, 0);
+
+        // 5. Picker alone scrolls Picker, and no overlay scrolls transcript.
+        let mut closed_overlay = view::TranscriptOverlayState::default();
+        assert!(route_mouse_scroll(
+            OverlayScrollTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: false,
+                plan_prompt: false,
+                login_picker: false,
+                backtrack: false,
+                sessions_picker: false,
+                settings: None,
+                help_open: false,
+                help_scroll: &mut help_scroll,
+                diff_view: None,
+                transcript_find: false,
+                shortcuts_open: false,
+                shortcuts_scroll: &mut shortcuts_scroll,
+                search: false,
+                transcript_overlay: &mut closed_overlay,
+                picker: Some(&mut picker),
+                variant: None,
+                transcript_scroll: &mut transcript_scroll,
+            },
+            false,
+        ));
+        assert_eq!(picker.selected, 1);
+
+        assert!(route_mouse_scroll(
+            OverlayScrollTarget {
+                trust_prompt: false,
+                cwd_mismatch: false,
+                approval_modal: false,
+                plan_prompt: false,
+                login_picker: false,
+                backtrack: false,
+                sessions_picker: false,
+                settings: None,
+                help_open: false,
+                help_scroll: &mut help_scroll,
+                diff_view: None,
+                transcript_find: false,
+                shortcuts_open: false,
+                shortcuts_scroll: &mut shortcuts_scroll,
+                search: false,
+                transcript_overlay: &mut closed_overlay,
+                picker: None,
+                variant: None,
+                transcript_scroll: &mut transcript_scroll,
+            },
+            true,
+        ));
+        assert_eq!(transcript_scroll, 3);
     }
 }
