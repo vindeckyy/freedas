@@ -73,7 +73,7 @@ pub fn parse_task_yaml(text: &str) -> Result<Task, String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let indent = raw.len() - raw.trim_start().len();
+        let indent = leading_whitespace_chars(raw);
         if indent > 0 {
             // Nested mapping outside a block scalar; task.yaml is flat.
             continue;
@@ -86,18 +86,18 @@ pub fn parse_task_yaml(text: &str) -> Result<Task, String> {
         if rest.starts_with('|') || rest.starts_with('>') {
             let folded = rest.starts_with('>');
             let strip = rest.contains('-');
-            let mut body: Vec<String> = Vec::new();
+            let mut body: Vec<&str> = Vec::new();
             let mut body_indent: Option<usize> = None;
             while i < lines.len() {
                 let line = lines[i];
                 if !line.trim().is_empty() {
-                    let line_indent = line.len() - line.trim_start().len();
+                    let line_indent = leading_whitespace_chars(line);
                     if line_indent <= indent {
                         break;
                     }
                     body_indent.get_or_insert(line_indent);
                 }
-                body.push(line.to_string());
+                body.push(line);
                 i += 1;
             }
             while body.last().is_some_and(|line| line.trim().is_empty()) {
@@ -106,13 +106,7 @@ pub fn parse_task_yaml(text: &str) -> Result<Task, String> {
             let body_indent = body_indent.unwrap_or(0);
             let dedented: Vec<&str> = body
                 .iter()
-                .map(|line| {
-                    if line.len() >= body_indent {
-                        &line[body_indent..]
-                    } else {
-                        ""
-                    }
-                })
+                .map(|line| strip_leading_whitespace_chars(line, body_indent))
                 .collect();
             let mut value = if folded {
                 dedented.join(" ")
@@ -126,11 +120,14 @@ pub fn parse_task_yaml(text: &str) -> Result<Task, String> {
             continue;
         }
 
-        let mut value = if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'')
+        let mut value = if let Some((quote, after_open)) = rest
+            .strip_prefix('"')
+            .map(|s| ('"', s))
+            .or_else(|| rest.strip_prefix('\'').map(|s| ('\'', s)))
         {
-            match rest[1..].find(quote) {
-                Some(end) => rest[1..1 + end].to_string(),
-                None => rest[1..].to_string(),
+            match after_open.split_once(quote) {
+                Some((quoted, _)) => quoted.to_string(),
+                None => after_open.to_string(),
             }
         } else {
             strip_comment(rest).to_string()
@@ -138,7 +135,7 @@ pub fn parse_task_yaml(text: &str) -> Result<Task, String> {
         // Plain scalars fold continuation lines indented under the key.
         while i < lines.len() {
             let next = lines[i];
-            let next_indent = next.len() - next.trim_start().len();
+            let next_indent = leading_whitespace_chars(next);
             if next.trim().is_empty() || next_indent <= indent {
                 break;
             }
@@ -180,9 +177,27 @@ pub fn parse_task_yaml(text: &str) -> Result<Task, String> {
     })
 }
 
+fn leading_whitespace_chars(line: &str) -> usize {
+    line.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+fn strip_leading_whitespace_chars(line: &str, max_chars: usize) -> &str {
+    for (stripped, (idx, ch)) in line.char_indices().enumerate() {
+        if stripped == max_chars || !ch.is_whitespace() {
+            return &line[idx..];
+        }
+    }
+    ""
+}
+
 fn strip_comment(value: &str) -> &str {
     for (i, ch) in value.char_indices() {
-        if ch == '#' && (i == 0 || value.as_bytes()[i - 1].is_ascii_whitespace()) {
+        if ch == '#'
+            && value[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_ascii_whitespace())
+        {
             return value[..i].trim_end();
         }
     }
@@ -568,5 +583,78 @@ timeout_minutes: 5
         let out = run_task_tests_verified(repo.path(), task.path()).await;
         assert!(!out.passed);
         assert!(!out.verified);
+    }
+
+    #[test]
+    fn parses_block_scalars_with_under_indented_multibyte_utf8_lines() {
+        let text = concat!(
+            "id: utf8_under\n",
+            "prompt: |\n",
+            "    first line\n",
+            "  \u{1F980} crab\n",
+            " \u{00E9}lan\n",
+            "   \u{03B1}\u{03B2}\u{03B3}\n",
+            "\n",
+            "      extra\n",
+            "    \n",
+            "repo: o/r\n",
+            "base_branch: main\n",
+        );
+        let t = parse_task_yaml(text).unwrap();
+        assert_eq!(
+            t.prompt,
+            "first line\n\u{1F980} crab\n\u{00E9}lan\n\u{03B1}\u{03B2}\u{03B3}\n\n  extra\n"
+        );
+
+        let folded = concat!(
+            "id: utf8_fold\n",
+            "prompt: >-\n",
+            "    one\n",
+            "  \u{1F980} two\n",
+            " \u{00E9}three\n",
+            "repo: o/r\n",
+            "base_branch: main\n",
+        );
+        let tf = parse_task_yaml(folded).unwrap();
+        assert_eq!(tf.prompt, "one \u{1F980} two \u{00E9}three");
+    }
+
+    #[test]
+    fn parses_block_scalars_with_unicode_leading_whitespace() {
+        // First block line uses two ideographic spaces (U+3000, 6 bytes total);
+        // subsequent lines mix single U+3000, ASCII spaces, NBSP (U+00A0), and multi-byte text.
+        let text = concat!(
+            "id: unicode_ws\n",
+            "prompt: |\n",
+            "\u{3000}\u{3000}first\n",
+            "\u{3000}\u{1F980} second\n",
+            "  two ascii\n",
+            "\u{00A0}\u{00E9}lan\n",
+            "\u{3000}\u{3000}  extra\n",
+            "repo: caf\u{00E9}#1 # trailing comment\n",
+            "base_branch: \"main # quoted\"\n",
+        );
+        let t = parse_task_yaml(text).unwrap();
+        assert_eq!(
+            t.prompt,
+            "first\n\u{1F980} second\ntwo ascii\n\u{00E9}lan\n  extra\n"
+        );
+        assert_eq!(t.repo, "caf\u{00E9}#1");
+        assert_eq!(t.base_branch, "main # quoted");
+
+        // First block line uses 2 ASCII spaces while subsequent lines use multi-byte whitespace.
+        let mixed = concat!(
+            "id: unicode_ws_mixed\n",
+            "prompt: |-\n",
+            "  first\n",
+            "\u{3000}\u{3000}ideographic\n",
+            "\u{00A0}\u{00E9}lan\n",
+            "repo: o/r\n",
+            "base_branch: main\n",
+            "\u{3000}continued # comment\n",
+        );
+        let tm = parse_task_yaml(mixed).unwrap();
+        assert_eq!(tm.prompt, "first\nideographic\n\u{00E9}lan");
+        assert_eq!(tm.base_branch, "main continued");
     }
 }

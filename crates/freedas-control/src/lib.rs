@@ -577,12 +577,15 @@ async fn role_in(
     .map_err(internal)
 }
 
-async fn balance_of(pool: &PgPool, workspace_id: &str) -> Result<f64, ApiError> {
+async fn balance_of<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    workspace_id: &str,
+) -> Result<f64, ApiError> {
     let total = sqlx::query_scalar::<_, f64>(
         "SELECT COALESCE(SUM(delta_usd), 0)::float8 FROM wallet_ledger WHERE workspace_id = $1",
     )
     .bind(workspace_id)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
     .map_err(internal)?;
     Ok(balance_from_rows(&[total]))
@@ -1287,8 +1290,8 @@ fn filters_skip(filters: &Value, payload: &Value) -> bool {
 
 /// Review policy for a workspace; schema defaults when no row exists or the
 /// installation is not linked to a workspace.
-async fn webhook_policy(
-    pool: &PgPool,
+async fn webhook_policy<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     workspace_id: Option<&str>,
 ) -> Result<(String, bool, Value), ApiError> {
     let Some(workspace_id) = workspace_id else {
@@ -1299,7 +1302,7 @@ async fn webhook_policy(
          WHERE workspace_id = $1",
     )
     .bind(workspace_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(internal)?;
     Ok(match row {
@@ -1380,7 +1383,7 @@ async fn github_webhook(
             "SELECT workspace_id FROM github_installations WHERE id = $1",
         )
         .bind(installation_id)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(internal)?
         .flatten();
@@ -1392,7 +1395,7 @@ async fn github_webhook(
         };
 
         let (automatic, include_drafts, filters) =
-            webhook_policy(&state.pool, Some(&workspace_id)).await?;
+            webhook_policy(&mut *tx, Some(&workspace_id)).await?;
         if !policy_triggers(&automatic, payload["action"].as_str().unwrap_or_default()) {
             tx.commit().await.map_err(internal)?;
             return Ok(Json(json!({ "ok": true, "status": "ignored" })));
@@ -1438,6 +1441,8 @@ async fn github_webhook(
             .await
             .map_err(internal)?;
         }
+    } else {
+        tx.commit().await.map_err(internal)?;
     }
 
     Ok(Json(json!({ "ok": true })))
@@ -1691,6 +1696,35 @@ mod tests {
         assert_eq!(oidc_status, StatusCode::BAD_GATEWAY);
 
         assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn period_start_ms_and_budget_row_handle_scopes_and_rounding() {
+        assert_eq!(period_start_ms("monthly"), month_start_ms(0));
+        assert!(period_start_ms("monthly") > 0);
+        assert_eq!(period_start_ms("total"), 0);
+        assert_eq!(period_start_ms("unexpected"), 0);
+
+        let row = budget_row("bud_1", "workspace", None, 10.0, "monthly", 1.2345678, 42);
+        assert_eq!(row["id"], "bud_1");
+        assert_eq!(row["scope"], "workspace");
+        assert!(row["subjectId"].is_null());
+        assert_eq!(row["limitUsd"], 10.0);
+        assert_eq!(row["period"], "monthly");
+        assert_eq!(row["spentUsd"], 1.234568);
+        assert_eq!(row["remainingUsd"], 8.765432);
+        assert_eq!(row["createdAt"], 42);
+    }
+
+    #[tokio::test]
+    async fn webhook_policy_returns_defaults_without_workspace_id() {
+        let pool =
+            PgPool::connect_lazy("postgres://postgres@127.0.0.1:1/postgres").expect("lazy pool");
+        let (automatic, include_drafts, filters) =
+            webhook_policy(&pool, None).await.expect("defaults");
+        assert_eq!(automatic, "opened");
+        assert!(!include_drafts);
+        assert_eq!(filters, json!([]));
     }
 
     #[tokio::test]
@@ -2355,14 +2389,9 @@ async fn create_sandbox(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-    let balance = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(SUM(delta_usd), 0)::float8 FROM wallet_ledger WHERE workspace_id = $1",
-    )
-    .bind(&workspace_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
+    let balance = balance_of(&mut *tx, &workspace_id).await?;
     if !balance.is_finite() || balance + 1e-9 < minimum {
+        tx.rollback().await.map_err(internal)?;
         return Err(fail(
             StatusCode::PAYMENT_REQUIRED,
             "wallet does not cover the sandbox minimum",
@@ -2379,8 +2408,9 @@ async fn create_sandbox(
     .await
     .map_err(internal)?;
     for (period, limit) in budgets {
-        let spent = budget_spend(&state.pool, &workspace_id, "workspace", None, &period).await?;
+        let spent = budget_spend(&mut *tx, &workspace_id, "workspace", None, &period).await?;
         if spent + minimum > limit + 1e-9 {
+            tx.rollback().await.map_err(internal)?;
             return Err(fail(
                 StatusCode::PAYMENT_REQUIRED,
                 "workspace budget would be exceeded by this sandbox",
@@ -3354,45 +3384,42 @@ fn previous_month_range() -> (i64, i64) {
     (month_start_ms(-1), month_start_ms(0))
 }
 
-async fn budget_spend(
-    pool: &PgPool,
+async fn budget_spend<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     workspace_id: &str,
     scope: &str,
     subject_id: Option<&str>,
     period: &str,
 ) -> Result<f64, ApiError> {
     let since = period_start_ms(period);
-    let usage = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(SUM(cost_usd), 0)::float8 FROM usage_events
-         WHERE workspace_id = $1 AND created_at >= $2
-           AND ($3::text = 'workspace'
-                OR ($3::text = 'user' AND user_id = $4)
-                OR ($3::text = 'team'
-                    AND user_id IN (SELECT user_id FROM team_members WHERE team_id = $4)))",
+    // Compute is billed through the wallet, not usage_events, and cannot be
+    // attributed to a person or team; only the workspace budget sees it.
+    let (usage, compute) = sqlx::query_as::<_, (f64, f64)>(
+        "SELECT
+            COALESCE((
+                SELECT SUM(cost_usd) FROM usage_events
+                WHERE workspace_id = $1 AND created_at >= $2
+                  AND ($3::text = 'workspace'
+                       OR ($3::text = 'user' AND user_id = $4)
+                       OR ($3::text = 'team'
+                           AND user_id IN (SELECT user_id FROM team_members WHERE team_id = $4)))
+            ), 0)::float8,
+            CASE WHEN $3::text = 'workspace' THEN
+                COALESCE((
+                    SELECT SUM(-delta_usd) FROM wallet_ledger
+                    WHERE workspace_id = $1 AND created_at >= $2 AND delta_usd < 0
+                      AND (reason LIKE 'compute%' OR reason LIKE 'sandbox_compute%')
+                ), 0)::float8
+            ELSE 0::float8
+            END",
     )
     .bind(workspace_id)
     .bind(since)
     .bind(scope)
     .bind(subject_id)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
     .map_err(internal)?;
-    // Compute is billed through the wallet, not usage_events, and cannot be
-    // attributed to a person or team; only the workspace budget sees it.
-    let compute = if scope == "workspace" {
-        sqlx::query_scalar::<_, f64>(
-            "SELECT COALESCE(SUM(-delta_usd), 0)::float8 FROM wallet_ledger
-             WHERE workspace_id = $1 AND created_at >= $2 AND delta_usd < 0
-               AND (reason LIKE 'compute%' OR reason LIKE 'sandbox_compute%')",
-        )
-        .bind(workspace_id)
-        .bind(since)
-        .fetch_one(pool)
-        .await
-        .map_err(internal)?
-    } else {
-        0.0
-    };
     Ok(balance_from_rows(&[usage, compute]))
 }
 
@@ -5185,12 +5212,66 @@ mod api_tests {
     /// `FREEDAS_RUNNER_TOKEN` gates sandbox token minting.
     static RUNNER_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// `FREEDAS_GITHUB_WEBHOOK_SECRET` gates webhook verification.
+    static WEBHOOK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct WebhookSecretGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl WebhookSecretGuard {
+        fn set(secret: Option<&str>) -> Self {
+            let prev = std::env::var_os("FREEDAS_GITHUB_WEBHOOK_SECRET");
+            // SAFETY: callers hold WEBHOOK_ENV_LOCK across tests touching this env var.
+            unsafe {
+                match secret {
+                    Some(value) => std::env::set_var("FREEDAS_GITHUB_WEBHOOK_SECRET", value),
+                    None => std::env::remove_var("FREEDAS_GITHUB_WEBHOOK_SECRET"),
+                }
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for WebhookSecretGuard {
+        fn drop(&mut self) {
+            // SAFETY: callers hold WEBHOOK_ENV_LOCK across tests touching this env var.
+            unsafe {
+                match &self.prev {
+                    Some(value) => std::env::set_var("FREEDAS_GITHUB_WEBHOOK_SECRET", value),
+                    None => std::env::remove_var("FREEDAS_GITHUB_WEBHOOK_SECRET"),
+                }
+            }
+        }
+    }
+
+    fn sign_github_body(body: &[u8], secret: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac");
+        mac.update(body);
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
     /// Pool for the tests that run without `--ignored`; without Postgres they
     /// must skip quickly instead of waiting out the default 30s acquire timeout.
     async fn pg() -> Option<PgPool> {
         let url = std::env::var("FREEDAS_PG_URL")
             .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:55432/postgres".into());
         sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect(&url)
+            .await
+            .ok()
+    }
+
+    /// Single-connection pool for deadlock regression tests. Any handler that
+    /// tries to acquire a second pool connection while holding an open
+    /// transaction fails fast after the 2s acquire timeout instead of hanging.
+    async fn pg_single_connection() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .or_else(|_| std::env::var("FREEDAS_PG_URL"))
+            .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:55432/postgres".into());
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(2))
             .connect(&url)
             .await
@@ -6144,6 +6225,54 @@ mod api_tests {
         assert_eq!(status("/auth/oidc/callback?code=x&state=y").await, 501);
         assert_eq!(status("/scim/v2/Users").await, 404);
         assert_eq!(status("/scim/v2/Groups").await, 404);
+    }
+
+    #[tokio::test]
+    async fn github_webhook_fails_closed_before_acquiring_db_connection() {
+        let _env = WEBHOOK_ENV_LOCK.lock().await;
+        let pool =
+            PgPool::connect_lazy("postgres://postgres@127.0.0.1:1/postgres").expect("lazy pool");
+        let app = app(pool, "http://localhost".into());
+
+        {
+            let _guard = WebhookSecretGuard::set(None);
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/github/webhook")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 500);
+            let body: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["error"], "webhook secret is not configured");
+        }
+
+        {
+            let _guard = WebhookSecretGuard::set(Some("whsec-test"));
+            let resp = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/github/webhook")
+                        .header("x-hub-signature-256", "sha256=deadbeef")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 400);
+            let body: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["error"], "invalid signature");
+        }
     }
 
     #[test]
@@ -7805,5 +7934,266 @@ VYzfNgnqS52tKDQJ3zToKgMz
         // The owner may still update their own row.
         let (status, _) = call(&app, "POST", "/sessions", &token, Some(body(2.0))).await;
         assert_eq!(status, 200);
+    }
+
+    /// Needs Postgres via DATABASE_URL or FREEDAS_PG_URL. With a single-connection
+    /// pool, `create_sandbox` must evaluate active workspace budgets on the open
+    /// transaction without checking out a second pool connection.
+    #[tokio::test]
+    #[ignore = "needs Postgres via DATABASE_URL or FREEDAS_PG_URL"]
+    async fn create_sandbox_with_active_budget_single_connection_pool() {
+        let Some(pool) = pg_single_connection().await else {
+            return;
+        };
+        let _guard = SCHEMA_LOCK.lock().await;
+        let _ = migrate(&pool, SCHEMA).await;
+        let (_owner, ws, token) = seed(&pool).await;
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, created_at)
+             VALUES ($1, $2, 10.0, 'credit', $3)",
+        )
+        .bind(format!("led_{}", ulid::Ulid::new()))
+        .bind(&ws)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Prior usage plus compute ensures budget_spend exercises both tables.
+        sqlx::query(
+            "INSERT INTO usage_events
+               (id, workspace_id, kind, provider, model, input_tokens, output_tokens, cost_usd, created_at)
+             VALUES ($1, $2, 'primary', 'test', 'm', 100, 50, 1.0::numeric, $3)",
+        )
+        .bind(format!("use_{}", ulid::Ulid::new()))
+        .bind(&ws)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, created_at)
+             VALUES ($1, $2, -0.5::numeric, 'compute', $3)",
+        )
+        .bind(format!("led_{}", ulid::Ulid::new()))
+        .bind(&ws)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = app(pool.clone(), "http://localhost".into());
+        let (status, body) = call(
+            &app,
+            "PATCH",
+            "/workspace/settings",
+            &token,
+            Some(json!({"sandboxes": {"enabled": true, "computeRateUsd": 0.001}})),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+
+        // Multiple active workspace budgets force budget_spend to run repeatedly
+        // inside the same create_sandbox transaction.
+        for period in ["monthly", "total"] {
+            let (status, body) = call(
+                &app,
+                "POST",
+                &format!("/workspaces/{ws}/budgets"),
+                &token,
+                Some(json!({"scope": "workspace", "limitUsd": 5.0, "period": period})),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+        }
+
+        // Minimum reserve is 60 * 0.001 = 0.06; spent is 1.50 <= 5.00.
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(
+                &app,
+                "POST",
+                "/sandboxes",
+                &token,
+                Some(json!({"repo": "acme/api", "base_branch": "main", "task": "single conn"})),
+            ),
+        )
+        .await
+        .expect("create_sandbox must not deadlock on single-connection pool");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "queued");
+        let sandbox_id = body["id"].as_str().expect("sandbox id").to_string();
+
+        // A tight budget rejects cleanly and releases the single connection back
+        // to the pool for subsequent requests.
+        let (status, body) = call(
+            &app,
+            "POST",
+            &format!("/workspaces/{ws}/budgets"),
+            &token,
+            Some(json!({"scope": "workspace", "limitUsd": 1.52, "period": "monthly"})),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(
+                &app,
+                "POST",
+                "/sandboxes",
+                &token,
+                Some(json!({"repo": "acme/api", "base_branch": "main", "task": "over budget"})),
+            ),
+        )
+        .await
+        .expect("over-budget create_sandbox must not deadlock");
+        assert_eq!(status, 402, "{body}");
+
+        let (status, body) = call(&app, "GET", "/sandboxes", &token, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["id"], sandbox_id.as_str());
+    }
+
+    /// Needs Postgres via DATABASE_URL or FREEDAS_PG_URL. With a single-connection
+    /// pool, `github_webhook` must look up the installation and review policy on
+    /// the open transaction without checking out a second pool connection.
+    #[tokio::test]
+    #[ignore = "needs Postgres via DATABASE_URL or FREEDAS_PG_URL"]
+    async fn github_webhook_single_connection_pool() {
+        let Some(pool) = pg_single_connection().await else {
+            return;
+        };
+        let _env = WEBHOOK_ENV_LOCK.lock().await;
+        let _env_guard = WebhookSecretGuard::set(Some("whsec-single-conn"));
+
+        let _schema = SCHEMA_LOCK.lock().await;
+        let _ = migrate(&pool, SCHEMA).await;
+        let (_owner, ws, _token) = seed(&pool).await;
+        let installation = ((ulid::Ulid::new().0 % ((1 << 62) - 1)) + 1) as i64;
+        let unlinked_installation = -installation;
+        let repo = format!("acme/hook-{ws}");
+        let head_sha = format!("sha-{}", ulid::Ulid::new());
+        let now = now_ms();
+
+        sqlx::query(
+            "INSERT INTO github_installations
+               (id, workspace_id, account_login, account_type, repository_selection, created_at)
+             VALUES ($1, $2, 'acme', 'Organization', 'selected', $3)",
+        )
+        .bind(installation)
+        .bind(&ws)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO review_policies (workspace_id, automatic, include_drafts, updated_at)
+             VALUES ($1, 'opened', FALSE, $2)
+             ON CONFLICT (workspace_id) DO UPDATE SET automatic = 'opened', include_drafts = FALSE",
+        )
+        .bind(&ws)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = app(pool.clone(), "http://localhost".into());
+        let post_webhook = |delivery: &str, payload: Value| {
+            let app = app.clone();
+            let delivery = delivery.to_string();
+            async move {
+                let raw = payload.to_string();
+                let sig = sign_github_body(raw.as_bytes(), "whsec-single-conn");
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/github/webhook")
+                    .header("content-type", "application/json")
+                    .header("x-github-delivery", delivery)
+                    .header("x-hub-signature-256", sig)
+                    .body(Body::from(raw))
+                    .unwrap();
+                let resp = tokio::time::timeout(Duration::from_secs(5), app.oneshot(req))
+                    .await
+                    .expect("github_webhook must not deadlock on single-connection pool")
+                    .unwrap();
+                let status = resp.status().as_u16();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+
+        // 1. Linked installation + opened PR inserts a queued review inside tx.
+        let delivery_queued = format!("del_{}", ulid::Ulid::new());
+        let payload_opened = json!({
+            "action": "opened",
+            "installation": { "id": installation },
+            "repository": { "full_name": repo },
+            "pull_request": {
+                "number": 42,
+                "draft": false,
+                "user": { "login": "alice" },
+                "head": { "sha": head_sha },
+            },
+        });
+        let (status, body) = post_webhook(&delivery_queued, payload_opened.clone()).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        let review_status: String = sqlx::query_scalar(
+            "SELECT status FROM reviews
+             WHERE workspace_id = $1 AND repo = $2 AND pr_number = 42 AND head_sha = $3",
+        )
+        .bind(&ws)
+        .bind(&repo)
+        .bind(&head_sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(review_status, "queued");
+
+        // 2. Replayed delivery is recognized as duplicate.
+        let (status, body) = post_webhook(&delivery_queued, payload_opened).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "duplicate");
+
+        // 3. Unlinked installation is ignored cleanly without deadlocking.
+        let (status, body) = post_webhook(
+            &format!("del_{}", ulid::Ulid::new()),
+            json!({
+                "action": "opened",
+                "installation": { "id": unlinked_installation },
+                "repository": { "full_name": repo },
+                "pull_request": { "number": 43, "head": { "sha": "sha-unlinked" } },
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "ignored");
+
+        // 4. Non-triggering action under the workspace policy is ignored cleanly.
+        let (status, body) = post_webhook(
+            &format!("del_{}", ulid::Ulid::new()),
+            json!({
+                "action": "synchronize",
+                "installation": { "id": installation },
+                "repository": { "full_name": repo },
+                "pull_request": { "number": 44, "head": { "sha": "sha-sync" } },
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "ignored");
+
+        // 5. Non-PR event commits delivery dedupe cleanly.
+        let ping_delivery = format!("del_{}", ulid::Ulid::new());
+        let (status, body) = post_webhook(&ping_delivery, json!({"zen": "keep it simple"})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        let (status, body) = post_webhook(&ping_delivery, json!({"zen": "keep it simple"})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "duplicate");
     }
 }

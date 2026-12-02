@@ -106,6 +106,159 @@ pub fn status() -> String {
     }
 }
 
+const PROCESS_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+const BWRAP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn killpg(pgrp: i32, sig: i32) -> i32;
+}
+
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        // Direct killpg syscall: no /bin/kill dependency; ESRCH is harmless.
+        unsafe {
+            killpg(pgid, 9);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Poll `try_wait()` up to `timeout` so killed processes do not linger as zombies.
+fn reap_child_bounded(child: &mut std::process::Child, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(None) => return,
+        }
+    }
+}
+
+/// RAII cleanup guard for spawned child processes and their Unix process group.
+/// Kills the process group and boundedly reaps the immediate child on timeout,
+/// early error, or drop.
+struct ProcessGroupGuard {
+    child: Option<std::process::Child>,
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: std::process::Child) -> Self {
+        let pgid = Some(child.id());
+        Self {
+            child: Some(child),
+            pgid,
+        }
+    }
+
+    fn child_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.child.as_mut()
+    }
+
+    /// Clear the `Child` handle once `try_wait()` has already reaped it,
+    /// keeping `pgid` armed until pipe readers reach EOF.
+    fn disarm_child_only(&mut self) {
+        self.child = None;
+    }
+
+    fn disarm_all(&mut self) {
+        self.pgid = None;
+        self.child = None;
+    }
+
+    fn kill_and_reap_now(&mut self) {
+        let pid = self
+            .pgid
+            .take()
+            .or_else(|| self.child.as_ref().map(std::process::Child::id));
+        if let Some(pid) = pid {
+            kill_process_group(pid);
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            reap_child_bounded(&mut child, PROCESS_REAP_TIMEOUT);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap_now();
+    }
+}
+
+fn bwrap_probe_command(bwrap: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bwrap);
+    cmd.args([
+        "--die-with-parent",
+        "--unshare-all",
+        "--ro-bind",
+        "/",
+        "/",
+        "--",
+        "/bin/true",
+    ]);
+    cmd
+}
+
+fn probe_bwrap_command(mut cmd: std::process::Command, timeout: std::time::Duration) -> bool {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let mut guard = ProcessGroupGuard::new(child);
+    // A wedged namespace setup must not hang session start.
+    let deadline = std::time::Instant::now().checked_add(timeout);
+    let mut poll_ms = 2u64;
+    loop {
+        let Some(child) = guard.child_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                guard.disarm_all();
+                return s.success();
+            }
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if let Some(d) = deadline
+                    && now >= d
+                {
+                    guard.kill_and_reap_now();
+                    return false;
+                }
+                let step = std::time::Duration::from_millis(poll_ms);
+                let sleep_dur = match deadline {
+                    Some(d) => step.min(d - now),
+                    None => step,
+                };
+                std::thread::sleep(sleep_dur);
+                poll_ms = (poll_ms * 2).min(10);
+            }
+            Err(_) => {
+                guard.kill_and_reap_now();
+                return false;
+            }
+        }
+    }
+}
+
 /// bwrap can be installed yet unable to sandbox: kernels with unprivileged
 /// user namespaces disabled, AppArmor restrictions, or containers without
 /// CAP_NET_ADMIN reject the namespace setup at run time. Probe once per
@@ -117,39 +270,7 @@ fn bwrap_works() -> bool {
         let Some(bwrap) = which("bwrap") else {
             return false;
         };
-        let mut child = match std::process::Command::new(bwrap)
-            .args([
-                "--die-with-parent",
-                "--unshare-all",
-                "--ro-bind",
-                "/",
-                "/",
-                "--",
-                "/bin/true",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        // A wedged namespace setup must not hang session start.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            match child.try_wait() {
-                Ok(Some(s)) => return s.success(),
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    return false;
-                }
-                Err(_) => return false,
-            }
-        }
+        probe_bwrap_command(bwrap_probe_command(&bwrap), BWRAP_PROBE_TIMEOUT)
     })
 }
 
@@ -1209,6 +1330,179 @@ pub fn parse_seatbelt_denials(log_output: &str, pid: Option<u32>) -> Vec<Sandbox
     out
 }
 
+const MACOS_LOG_SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_DENIAL_OUTPUT_BYTES: usize = 1024 * 1024;
+
+fn push_capped(out: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    if out.len() < cap {
+        let room = cap - out.len();
+        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+}
+
+fn read_sync_pipe_capped<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => push_capped(&mut out, &chunk[..n], cap),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn wait_thread_bounded<T>(
+    handle: std::thread::JoinHandle<T>,
+    timeout: std::time::Duration,
+) -> Option<T> {
+    let deadline = std::time::Instant::now() + timeout;
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if handle.is_finished() {
+        handle.join().ok()
+    } else {
+        None
+    }
+}
+
+fn run_command_with_limits(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    output_cap: usize,
+) -> std::io::Result<(u32, std::process::Output)> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let child = cmd.spawn()?;
+    let pid = child.id();
+    let mut guard = ProcessGroupGuard::new(child);
+    let stdout_pipe = guard
+        .child_mut()
+        .and_then(|c| c.stdout.take())
+        .ok_or_else(|| std::io::Error::other("stdout unavailable"))?;
+    let stderr_pipe = guard
+        .child_mut()
+        .and_then(|c| c.stderr.take())
+        .ok_or_else(|| std::io::Error::other("stderr unavailable"))?;
+
+    let out_thread = std::thread::Builder::new()
+        .name("sandbox-stdout".into())
+        .spawn(move || read_sync_pipe_capped(stdout_pipe, output_cap))?;
+    let err_thread = match std::thread::Builder::new()
+        .name("sandbox-stderr".into())
+        .spawn(move || read_sync_pipe_capped(stderr_pipe, output_cap))
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            guard.kill_and_reap_now();
+            let _ = wait_thread_bounded(out_thread, PROCESS_REAP_TIMEOUT);
+            return Err(err);
+        }
+    };
+
+    let cleanup = |guard: &mut ProcessGroupGuard,
+                   out_t: std::thread::JoinHandle<Vec<u8>>,
+                   err_t: std::thread::JoinHandle<Vec<u8>>| {
+        guard.kill_and_reap_now();
+        let _ = wait_thread_bounded(out_t, PROCESS_REAP_TIMEOUT);
+        let _ = wait_thread_bounded(err_t, PROCESS_REAP_TIMEOUT);
+    };
+
+    let deadline = std::time::Instant::now().checked_add(timeout);
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut poll_ms = 1u64;
+
+    loop {
+        if status.is_none() {
+            match guard
+                .child_mut()
+                .ok_or_else(|| std::io::Error::other("child unavailable"))?
+                .try_wait()
+            {
+                Ok(Some(st)) => {
+                    status = Some(st);
+                    // Keep pgid armed until stdout/stderr reach EOF so a surviving
+                    // grandchild holding a pipe is still killed on timeout.
+                    guard.disarm_child_only();
+                    if !(out_thread.is_finished() && err_thread.is_finished()) {
+                        std::thread::yield_now();
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    cleanup(&mut guard, out_thread, err_thread);
+                    return Err(err);
+                }
+            }
+        }
+
+        if let Some(st) = status
+            && out_thread.is_finished()
+            && err_thread.is_finished()
+        {
+            guard.disarm_all();
+            let stdout = out_thread.join().unwrap_or_default();
+            let stderr = err_thread.join().unwrap_or_default();
+            return Ok((
+                pid,
+                std::process::Output {
+                    status: st,
+                    stdout,
+                    stderr,
+                },
+            ));
+        }
+
+        let now = std::time::Instant::now();
+        if let Some(d) = deadline
+            && now >= d
+        {
+            cleanup(&mut guard, out_thread, err_thread);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("command timed out after {}ms", timeout.as_millis()),
+            ));
+        }
+
+        let step = std::time::Duration::from_millis(poll_ms);
+        let sleep_dur = match deadline {
+            Some(d) => step.min(d - now),
+            None => step,
+        };
+        std::thread::sleep(sleep_dur);
+        poll_ms = (poll_ms * 2).min(10);
+    }
+}
+
+fn collect_macos_denials_with(
+    log_program: &Path,
+    last_seconds: u64,
+    pid: u32,
+    timeout: std::time::Duration,
+    output_cap: usize,
+) -> Vec<SandboxDenial> {
+    let log_args = macos_denial_log_command(last_seconds);
+    let mut cmd = std::process::Command::new(log_program);
+    cmd.args(&log_args[1..]);
+    if let Ok((_, log_out)) = run_command_with_limits(cmd, timeout, output_cap)
+        && log_out.status.success()
+    {
+        let text = String::from_utf8_lossy(&log_out.stdout);
+        return parse_seatbelt_denials(&text, Some(pid));
+    }
+    Vec::new()
+}
+
 /// Execute a command under the platform sandbox and collect any OS-level
 /// denial diagnostics (`Sandbox:` logs on macOS or stderr diagnostics on Linux).
 pub fn run_with_denial_logging(
@@ -1217,7 +1511,27 @@ pub fn run_with_denial_logging(
     args: &[&str],
     cwd: Option<&Path>,
 ) -> std::io::Result<(std::process::Output, Vec<SandboxDenial>)> {
-    let (wrapped, mut _mount_guard) =
+    run_with_denial_logging_with(
+        policy,
+        program,
+        args,
+        cwd,
+        Path::new("/usr/bin/log"),
+        MACOS_LOG_SHOW_TIMEOUT,
+        MAX_DENIAL_OUTPUT_BYTES,
+    )
+}
+
+fn run_with_denial_logging_with(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    log_program: &Path,
+    log_timeout: std::time::Duration,
+    output_cap: usize,
+) -> std::io::Result<(std::process::Output, Vec<SandboxDenial>)> {
+    let (wrapped, mut mount_guard) =
         wrap_command_with_cleanup(policy, program, args).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -1231,29 +1545,20 @@ pub fn run_with_denial_logging(
         cmd.current_dir(dir);
     }
     let started = std::time::Instant::now();
-    let child = cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    let pid = child.id();
-    let output = child.wait_with_output()?;
-    _mount_guard.cleanup();
+    let timeout = std::time::Duration::from_millis(policy.timeout_ms);
+    let (pid, output) = run_command_with_limits(cmd, timeout, output_cap)?;
+    mount_guard.cleanup();
 
     let mut denials = Vec::new();
-    if !output.status.success()
-        && cfg!(target_os = "macos")
-        && is_executable_file(Path::new("/usr/bin/log"))
-    {
+    if !output.status.success() && cfg!(target_os = "macos") && is_executable_file(log_program) {
         let secs = started.elapsed().as_secs().saturating_add(3);
-        let log_cmd = macos_denial_log_command(secs);
-        if let Ok(log_out) = std::process::Command::new(&log_cmd[0])
-            .args(&log_cmd[1..])
-            .output()
-            && log_out.status.success()
-        {
-            let text = String::from_utf8_lossy(&log_out.stdout);
-            denials.extend(parse_seatbelt_denials(&text, Some(pid)));
-        }
+        denials.extend(collect_macos_denials_with(
+            log_program,
+            secs,
+            pid,
+            log_timeout,
+            output_cap,
+        ));
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2200,5 +2505,388 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    struct TestDir(PathBuf);
+
+    #[cfg(unix)]
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("freedas-sbx-{prefix}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            let canon = path.canonicalize().unwrap_or(path);
+            Self(canon)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    #[cfg(unix)]
+    fn pid_exists(pid: u32) -> bool {
+        let Ok(raw) = i32::try_from(pid) else {
+            return false;
+        };
+        unsafe { kill(raw, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    struct TestPidGuard(Vec<u32>);
+
+    #[cfg(unix)]
+    impl Drop for TestPidGuard {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                if let Ok(raw) = i32::try_from(pid)
+                    && raw > 0
+                {
+                    unsafe {
+                        kill(raw, 9);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pids(marker: &Path, expected: usize) -> Vec<u32> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(marker) {
+                let pids: Vec<u32> = text
+                    .lines()
+                    .filter_map(|line| line.trim().parse::<u32>().ok())
+                    .collect();
+                if pids.len() >= expected {
+                    return pids;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("marker {} never reached {expected} pids", marker.display());
+    }
+
+    #[cfg(unix)]
+    fn wait_until_pid_gone(pid: u32) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if !pid_exists(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        !pid_exists(pid)
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn sh_quote(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_limits_timeout_drop_and_output_cap() {
+        let dir = TestDir::new("cmd-limits");
+
+        // 1. Timeout kills both child and forked grandchild (both with and without shell `wait`)
+        // and reaps the direct child before returning so no zombie remains.
+        for (idx, wait_in_shell) in [(1, true), (2, false)] {
+            let marker = dir.path().join(format!("timeout_{idx}.pids"));
+            let wait_line = if wait_in_shell { "wait\n" } else { "" };
+            let script_body = format!(
+                "sleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > {0}.tmp\nmv {0}.tmp {0}\n{wait_line}",
+                sh_quote(&marker)
+            );
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", &script_body]);
+            let started = std::time::Instant::now();
+            let err = run_command_with_limits(cmd, std::time::Duration::from_millis(150), 4096)
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "timeout wedged: {:?}",
+                started.elapsed()
+            );
+            let pids = wait_for_pids(&marker, 2);
+            let _guard = TestPidGuard(pids.clone());
+            assert!(
+                !pid_exists(pids[0]),
+                "timed-out child pid {} was not reaped (zombie leaked)",
+                pids[0]
+            );
+            assert!(
+                wait_until_pid_gone(pids[1]),
+                "grandchild pid {} survived timeout (wait_in_shell={wait_in_shell})",
+                pids[1]
+            );
+        }
+
+        // 2. Dropping ProcessGroupGuard kills the whole process group and reaps the child.
+        {
+            use std::os::unix::process::CommandExt;
+            let marker = dir.path().join("drop.pids");
+            let script_body = format!(
+                "sleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > {0}.tmp\nmv {0}.tmp {0}\nwait",
+                sh_quote(&marker)
+            );
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", &script_body])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .process_group(0);
+            let guard = ProcessGroupGuard::new(cmd.spawn().unwrap());
+            let pids = wait_for_pids(&marker, 2);
+            let _pid_guard = TestPidGuard(pids.clone());
+            assert!(pid_exists(pids[0]), "child pid {} not alive", pids[0]);
+            assert!(pid_exists(pids[1]), "grandchild pid {} not alive", pids[1]);
+            drop(guard);
+            assert!(
+                !pid_exists(pids[0]),
+                "dropped child pid {} was not reaped (zombie leaked)",
+                pids[0]
+            );
+            assert!(
+                wait_until_pid_gone(pids[1]),
+                "grandchild pid {} survived ProcessGroupGuard drop",
+                pids[1]
+            );
+        }
+
+        // 3. Stdout and stderr are capped cleanly without deadlocking on large output.
+        let mut cap_cmd = std::process::Command::new("/bin/sh");
+        cap_cmd.args([
+            "-c",
+            "head -c 65536 /dev/zero | tr '\\0' 'A'; head -c 65536 /dev/zero | tr '\\0' 'B' >&2",
+        ]);
+        let (_, out) =
+            run_command_with_limits(cap_cmd, std::time::Duration::from_secs(5), 512).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 512);
+        assert_eq!(out.stderr.len(), 512);
+        assert!(out.stdout.iter().all(|&b| b == b'A'));
+        assert!(out.stderr.iter().all(|&b| b == b'B'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_probe_timeout_kills_group_and_reaps_zombie() {
+        let dir = TestDir::new("bwrap-probe");
+
+        let pass_probe = dir.path().join("bwrap-pass");
+        write_exec_script(&pass_probe, "#!/bin/sh\nexit 0\n");
+        let cmd_pass = bwrap_probe_command(&pass_probe);
+        let probe_args: Vec<String> = cmd_pass
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(probe_args.contains(&"--die-with-parent".to_string()));
+        assert_eq!(probe_args.last().map(String::as_str), Some("/bin/true"));
+        assert!(probe_bwrap_command(
+            cmd_pass,
+            std::time::Duration::from_secs(2)
+        ));
+
+        let fail_probe = dir.path().join("bwrap-fail");
+        write_exec_script(&fail_probe, "#!/bin/sh\nexit 1\n");
+        assert!(!probe_bwrap_command(
+            bwrap_probe_command(&fail_probe),
+            std::time::Duration::from_secs(2)
+        ));
+
+        let marker = dir.path().join("probe.pids");
+        let hang_probe = dir.path().join("bwrap-hang");
+        write_exec_script(
+            &hang_probe,
+            "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"$FREEDAS_TEST_MARKER.tmp\"\nmv \"$FREEDAS_TEST_MARKER.tmp\" \"$FREEDAS_TEST_MARKER\"\nwait\n",
+        );
+        let mut hang_cmd = bwrap_probe_command(&hang_probe);
+        hang_cmd.env("FREEDAS_TEST_MARKER", &marker);
+        let started = std::time::Instant::now();
+        assert!(!probe_bwrap_command(
+            hang_cmd,
+            std::time::Duration::from_millis(120)
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "bwrap probe timeout wedged: {:?}",
+            started.elapsed()
+        );
+        let pids = wait_for_pids(&marker, 2);
+        let _guard = TestPidGuard(pids.clone());
+        assert!(
+            !pid_exists(pids[0]),
+            "timed-out bwrap probe pid {} became a zombie",
+            pids[0]
+        );
+        assert!(
+            wait_until_pid_gone(pids[1]),
+            "bwrap probe grandchild pid {} survived timeout",
+            pids[1]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_denial_logging_enforces_timeout_caps_output_and_bounds_log_show() {
+        let dir = TestDir::new("denial-log");
+
+        // 1. `/usr/bin/log show` helper enforces timeout, kills its process group, and reaps.
+        let log_marker = dir.path().join("log.pids");
+        let hang_log = dir.path().join("fake-log-hang");
+        write_exec_script(
+            &hang_log,
+            "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"$FREEDAS_TEST_MARKER.tmp\"\nmv \"$FREEDAS_TEST_MARKER.tmp\" \"$FREEDAS_TEST_MARKER\"\nwait\n",
+        );
+        // Pass marker via log_program env by testing run_command_with_limits + collect_macos_denials_with.
+        let mut log_cmd = std::process::Command::new(&hang_log);
+        log_cmd.env("FREEDAS_TEST_MARKER", &log_marker);
+        let err = run_command_with_limits(
+            log_cmd,
+            std::time::Duration::from_millis(120),
+            MAX_DENIAL_OUTPUT_BYTES,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let pids = wait_for_pids(&log_marker, 2);
+        let _guard = TestPidGuard(pids.clone());
+        assert!(
+            !pid_exists(pids[0]),
+            "log child pid {} leaked zombie",
+            pids[0]
+        );
+        assert!(
+            wait_until_pid_gone(pids[1]),
+            "log grandchild pid {} survived timeout",
+            pids[1]
+        );
+
+        let hang_log_no_env = dir.path().join("fake-log-sleep");
+        write_exec_script(&hang_log_no_env, "#!/bin/sh\nsleep 30\n");
+        let started = std::time::Instant::now();
+        let denials = collect_macos_denials_with(
+            &hang_log_no_env,
+            3,
+            4242,
+            std::time::Duration::from_millis(120),
+            512,
+        );
+        assert!(denials.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        // 2. `/usr/bin/log show` helper caps stdout cleanly and parses lines within the cap.
+        let cap_log = dir.path().join("fake-log-cap");
+        write_exec_script(
+            &cap_log,
+            "#!/bin/sh\nprintf '2026-11-29 17:00:00.123 Df kernel[0:1] (Sandbox) System Policy: sh(4242) deny(1) file-write-create /etc/hosts\\n'\nhead -c 65536 /dev/zero | tr '\\0' 'X'\n",
+        );
+        let parsed =
+            collect_macos_denials_with(&cap_log, 3, 4242, std::time::Duration::from_secs(5), 512);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].operation, "file-write-create");
+
+        let late_log = dir.path().join("fake-log-late");
+        write_exec_script(
+            &late_log,
+            "#!/bin/sh\nhead -c 2048 /dev/zero | tr '\\0' 'X'\nprintf '\\n2026-11-29 17:00:00.123 Df kernel[0:1] (Sandbox) System Policy: sh(4242) deny(1) file-write-create /etc/hosts\\n'\n",
+        );
+        let dropped =
+            collect_macos_denials_with(&late_log, 3, 4242, std::time::Duration::from_secs(5), 512);
+        assert!(
+            dropped.is_empty(),
+            "output beyond cap must not be parsed: {dropped:?}"
+        );
+
+        // 3. End-to-end `run_with_denial_logging` / `run_with_denial_logging_with` when a sandbox backend exists.
+        #[cfg(target_os = "macos")]
+        let sandbox_usable = can_run_seatbelt();
+        #[cfg(not(target_os = "macos"))]
+        let sandbox_usable = available();
+        if sandbox_usable {
+            let ws = dir.path().join("ws");
+            std::fs::create_dir_all(&ws).unwrap();
+            let fast_timeout =
+                SandboxPolicy::for_mode("workspace-write", &ws, &[], "deny", 500).unwrap();
+            let marker = ws.join("sbx.pids");
+            let cmd_str = format!(
+                "sleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > {0}.tmp\nmv {0}.tmp {0}\nwait",
+                sh_quote(&marker)
+            );
+            let err =
+                run_with_denial_logging(&fast_timeout, "/bin/sh", &["-c", &cmd_str], Some(&ws))
+                    .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+            assert!(!ws.join(".git").exists());
+            assert!(!ws.join(".freedas").exists());
+            let sbx_pids = wait_for_pids(&marker, 2);
+            let _sbx_guard = TestPidGuard(sbx_pids.clone());
+            assert!(
+                wait_until_pid_gone(sbx_pids[0]) && wait_until_pid_gone(sbx_pids[1]),
+                "sandboxed timeout left live pids: {sbx_pids:?}"
+            );
+
+            let normal =
+                SandboxPolicy::for_mode("workspace-write", &ws, &[], "deny", 5000).unwrap();
+            let (cap_out, _) = run_with_denial_logging_with(
+                &normal,
+                "/bin/sh",
+                &[
+                    "-c",
+                    "head -c 16384 /dev/zero | tr '\\0' 'A'; head -c 16384 /dev/zero | tr '\\0' 'B' >&2",
+                ],
+                Some(&ws),
+                &hang_log_no_env,
+                std::time::Duration::from_millis(100),
+                256,
+            )
+            .unwrap();
+            assert!(cap_out.status.success());
+            assert_eq!(cap_out.stdout.len(), 256);
+            assert_eq!(cap_out.stderr.len(), 256);
+
+            // Failing sandboxed command must not hang even if log_program wedges.
+            let started = std::time::Instant::now();
+            let (fail_out, _) = run_with_denial_logging_with(
+                &normal,
+                "/bin/sh",
+                &["-c", "exit 1"],
+                Some(&ws),
+                &hang_log_no_env,
+                std::time::Duration::from_millis(120),
+                512,
+            )
+            .unwrap();
+            assert!(!fail_out.status.success());
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        }
     }
 }

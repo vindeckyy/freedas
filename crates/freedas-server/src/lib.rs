@@ -3928,6 +3928,7 @@ mod tests {
             ("GET", format!("/session/{foreign}/message"), None),
             ("GET", format!("/session/{foreign}/usage"), None),
             ("GET", format!("/session/{foreign}/children"), None),
+            ("GET", format!("/session/{foreign}/todo"), None),
             ("GET", format!("/session/{foreign}/diff"), None),
             ("GET", format!("/session/{foreign}/status"), None),
             ("POST", format!("/session/{foreign}/message"), Some("{}")),
@@ -3957,6 +3958,67 @@ mod tests {
             let (status, _) = send(&server, method, &uri, body, json).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn list_todos_scopes_sessions_to_project_and_rejects_unknown() {
+        let (_dir, db, paths) = setup();
+        let local_pid = db.ensure_project(&paths.project_root).expect("local pid");
+        let local_sid = db
+            .create_session(&local_pid, "build", "local", None)
+            .expect("local session");
+        db.put_todo(&local_sid, "t1", "local task", "pending", "high")
+            .expect("put local todo");
+
+        let foreign_pid = db
+            .ensure_project(std::path::Path::new("/some/other/project"))
+            .expect("foreign pid");
+        let foreign_sid = db
+            .create_session(&foreign_pid, "build", "foreign", None)
+            .expect("foreign session");
+        db.put_todo(&foreign_sid, "t2", "foreign secret task", "pending", "high")
+            .expect("put foreign todo");
+
+        let server = app_with_auth(db, paths, Auth::default());
+
+        let (status, body) = send(
+            &server,
+            "GET",
+            &format!("/session/{local_sid}/todo"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!([{
+                "id": "t1",
+                "content": "local task",
+                "status": "pending",
+                "priority": "high",
+            }])
+        );
+
+        let (foreign_status, foreign_body) = send(
+            &server,
+            "GET",
+            &format!("/session/{foreign_sid}/todo"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(foreign_status, StatusCode::NOT_FOUND, "{foreign_body}");
+
+        let (unknown_status, unknown_body) = send(
+            &server,
+            "GET",
+            "/session/ses_does_not_exist/todo",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(unknown_status, StatusCode::NOT_FOUND, "{unknown_body}");
     }
 
     #[tokio::test]
@@ -7297,6 +7359,9 @@ async fn list_children(State(s): State<AppState>, AxumPath(id): AxumPath<String>
 }
 
 async fn list_todos(State(s): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult {
+    if session_for(&s, &id)?.is_none() {
+        return Err(missing(format!("session {id} not found")));
+    }
     Ok(Json(json!(
         s.db.list_todo_rows(&id)
             .map_err(internal)?

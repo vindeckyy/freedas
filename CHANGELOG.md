@@ -159,7 +159,10 @@
   `sandbox.writable_roots`, `.git` write protection with bounded non-symlink
   `gitdir`/`commondir` resolution (`64 KiB`), canonicalized `--chdir` root
   matching, cleared env allowlist,
-  process-group kill on cancel/timeout, and fail-closed headless enforcement
+  process-group kill on cancel/timeout, `ProcessGroupGuard` kill/reap bounds
+  (`policy.timeout_ms`, `1 MiB` pipe caps, and bounded `5s` `/usr/bin/log show`
+  collection) in `run_with_denial_logging`, zombie-free timeout reaping in
+  `bwrap_works`, and fail-closed headless enforcement
   when no working backend is installed.
 - Replaced `html2md` with a pure-Rust `html_md` converter, hardened `webfetch`
   trailing-dot/IPv4-mapped IPv6/redirect SSRF checks, unified
@@ -231,13 +234,16 @@
   non-blocking parked permissions and questions with deduplicated SSE replay,
   `server.lagged`/`server.gap` notifications, `409` on transcript mutations
   during live runs, run cancellation on session deletion, project scoping across
-  session endpoints, `32 MiB` body limits on prompt/steer routes, symlink-safe
-  `4 MiB` config reads and atomic `0600` config updates (`freedas-core` and
-  `read_jsonc_object`), symlink-safe bounded `AGENTS.md` initialization (`2 MiB`
-  read with `create_new` staging), deduplicated symlink-safe `1 MiB` custom
-  command discovery, strict no-userinfo and IPv6-mapped/bracketed SSRF checks
-  for remote MCP URLs, regular-file bounded reads on `/find` and `/file/content`,
-  and added
+  session endpoints including `GET /session/{id}/todo`, `32 MiB` body limits on
+  prompt/steer routes, symlink-safe `4 MiB` config reads and atomic `0600`
+  config updates (`freedas-core` and `read_jsonc_object`), symlink-safe bounded
+  `AGENTS.md` initialization (`2 MiB` read with `create_new` staging),
+  deduplicated symlink-safe `1 MiB` custom command discovery, strict no-userinfo
+  and IPv6-mapped/bracketed SSRF checks for remote MCP URLs, regular-file
+  bounded reads on `/find` and `/file/content`, byte-buffered SSE client framing
+  (`MAX_SSE_BUFFER_BYTES` pre-append cap, CRLF/LF delimiter detection, strict
+  `std::str::from_utf8` across split multi-byte chunks, and `45s`
+  `SSE_CHUNK_IDLE_TIMEOUT`), and added
   `/session/usage`, `/stats/quota` (rolling 5h/7d quota windows and caps),
   `DELETE /mcp/{name}`, `/skill`, `/plugin`, `/memory`, `/memory/{id}`,
   `/session/{id}/archive|unarchive|steer`, and `/session/{id}/questions/{qid}`,
@@ -271,7 +277,10 @@
 ### Self-hosted services, LSP, standards gate, and benchmarks
 
 - `freedas-control`: Postgres schema lock on migrations, nullable sandbox branch
-  handling, `argon2 0.6`, transactional webhook delivery dedupe, atomic
+  handling, `argon2 0.6`, transactional webhook delivery dedupe, `sqlx::Executor`
+  transaction reuse across `balance_of`, `budget_spend`, `webhook_policy`, and
+  `github_webhook` lookups (eliminating `PgPool` self-deadlocks under open
+  transactions), atomic
   single-use device-flow `device/approve` (`409`) and `device/token` (`410`)
   state transitions, bounded throttle and OIDC state maps (`10,000` entries),
   `1 MiB` OIDC HTTP & `128 KiB` non-symlink key PEM caps, shared client timeouts
@@ -300,7 +309,8 @@
   and framed (`8 MiB`) reads, and kills process groups on cancel/drop;
   `freedas-standards` bounds `package.json` reads (`256 KiB`) and cleans up
   process groups via `ChildGroupGuard`; `freedas-bench` rejects symlinked
-  `task.yaml` (`128 KiB`) and escaping/dangling test scripts, sandboxes task
+  `task.yaml` (`128 KiB`) and escaping/dangling test scripts, dedents UTF-8
+  block scalars cleanly by character count, sandboxes task
   tests (`FREEDAS_BENCH_ALLOW_UNSANDBOXED=1` opts in unverified runs), and
   kills process groups on timeout/drop.
 
