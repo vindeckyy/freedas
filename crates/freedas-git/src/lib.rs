@@ -29,11 +29,460 @@ fn strip_inherited_git_env(cmd: &mut std::process::Command) {
     }
 }
 
-pub async fn git(args: &[&str], cwd: &Path) -> Result<std::process::Output, std::io::Error> {
+const PROCESS_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+const SYNC_BRANCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_GIT_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn killpg(pgrp: i32, sig: i32) -> i32;
+}
+
+/// Immediately send `SIGKILL` to process group `pid` on Unix so external git
+/// helpers and filters cannot linger after a timeout, cancellation, or drop.
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        // Direct killpg syscall: no /bin/kill dependency; ESRCH is harmless.
+        unsafe {
+            killpg(pgid, 9);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+enum GuardedChild {
+    Sync(std::process::Child),
+    Async(tokio::process::Child),
+}
+
+impl GuardedChild {
+    fn id(&self) -> Option<u32> {
+        match self {
+            Self::Sync(child) => Some(child.id()),
+            Self::Async(child) => child.id(),
+        }
+    }
+
+    fn start_kill(&mut self) {
+        match self {
+            Self::Sync(child) => {
+                let _ = child.kill();
+            }
+            Self::Async(child) => {
+                let _ = child.start_kill();
+            }
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Sync(child) => child.try_wait(),
+            Self::Async(child) => child.try_wait(),
+        }
+    }
+}
+
+/// Poll `try_wait()` up to `timeout` so killed git processes do not leave zombies.
+fn reap_child_bounded(child: &mut GuardedChild, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(None) => return,
+        }
+    }
+}
+
+/// RAII cleanup guard shared across sync and async git subprocesses. When
+/// dropped or triggered before completion, it aborts registered tasks, sends
+/// `SIGKILL` to the whole process group, boundedly reaps the child, and removes
+/// an optional lock file once the group is gone.
+struct ProcessGroupGuard {
+    child: Option<GuardedChild>,
+    pgid: Option<u32>,
+    tasks: Vec<tokio::task::AbortHandle>,
+    lock_file: Option<PathBuf>,
+}
+
+impl ProcessGroupGuard {
+    fn new_sync(child: std::process::Child) -> Self {
+        let pgid = Some(child.id());
+        Self {
+            child: Some(GuardedChild::Sync(child)),
+            pgid,
+            tasks: Vec::new(),
+            lock_file: None,
+        }
+    }
+
+    fn new_async(child: tokio::process::Child, lock_file: Option<PathBuf>) -> Self {
+        let pgid = child.id();
+        Self {
+            child: Some(GuardedChild::Async(child)),
+            pgid,
+            tasks: Vec::new(),
+            lock_file,
+        }
+    }
+
+    fn sync_child_mut(&mut self) -> Option<&mut std::process::Child> {
+        match self.child.as_mut() {
+            Some(GuardedChild::Sync(child)) => Some(child),
+            _ => None,
+        }
+    }
+
+    fn async_child_mut(&mut self) -> Option<&mut tokio::process::Child> {
+        match self.child.as_mut() {
+            Some(GuardedChild::Async(child)) => Some(child),
+            _ => None,
+        }
+    }
+
+    fn push_task(&mut self, handle: tokio::task::AbortHandle) {
+        self.tasks.push(handle);
+    }
+
+    /// Clear the `Child` handle once `wait()`/`try_wait()` already reaped it,
+    /// keeping `pgid`, pipe tasks, and `lock_file` armed until pipes reach EOF.
+    fn disarm_child_only(&mut self) {
+        self.child = None;
+    }
+
+    fn disarm_all(&mut self) {
+        self.tasks.clear();
+        self.pgid = None;
+        self.child = None;
+        self.lock_file = None;
+    }
+
+    fn kill_and_reap_now(&mut self) {
+        for handle in self.tasks.drain(..) {
+            handle.abort();
+        }
+        let pid = self
+            .pgid
+            .take()
+            .or_else(|| self.child.as_ref().and_then(GuardedChild::id));
+        if let Some(pid) = pid {
+            kill_process_group(pid);
+        }
+        if let Some(mut child) = self.child.take() {
+            child.start_kill();
+            reap_child_bounded(&mut child, PROCESS_REAP_TIMEOUT);
+        }
+        if let Some(lock_path) = self.lock_file.take() {
+            let _ = std::fs::remove_file(lock_path);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap_now();
+    }
+}
+
+fn cmd_label(cmd: &std::process::Command) -> String {
+    let mut skip_next = false;
+    let mut first = None;
+    for arg in cmd.get_args() {
+        let Some(s) = arg.to_str() else {
+            continue;
+        };
+        if first.is_none() {
+            first = Some(s);
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(s, "-c" | "-C" | "--git-dir" | "--work-tree") {
+            skip_next = true;
+            continue;
+        }
+        if !s.starts_with('-') {
+            return s.to_owned();
+        }
+    }
+    first.unwrap_or("").to_owned()
+}
+
+fn timeout_error_message(label: &str) -> String {
+    if label.is_empty() {
+        "git timed out".to_string()
+    } else {
+        format!("git {label} timed out")
+    }
+}
+
+fn push_capped(out: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    if out.len() < cap {
+        let room = cap - out.len();
+        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+}
+
+async fn read_async_pipe_capped<R>(reader: &mut R, cap: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        push_capped(&mut out, &chunk[..n], cap);
+    }
+    out
+}
+
+fn read_sync_pipe_capped<R>(mut reader: R, cap: usize) -> Vec<u8>
+where
+    R: std::io::Read,
+{
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => push_capped(&mut out, &chunk[..n], cap),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn wait_thread_bounded<T>(
+    handle: std::thread::JoinHandle<T>,
+    timeout: std::time::Duration,
+) -> Option<T> {
+    let deadline = std::time::Instant::now() + timeout;
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if handle.is_finished() {
+        handle.join().ok()
+    } else {
+        None
+    }
+}
+
+/// Run an async command inside its own Unix process group with capped stdout/stderr,
+/// bounded wall-clock timeout, optional cancellation, and RAII group cleanup.
+async fn run_async_cmd_with_timeout(
+    mut cmd: tokio::process::Command,
+    timeout: std::time::Duration,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    lock_file: Option<PathBuf>,
+    output_cap: usize,
+) -> Result<std::process::Output, std::io::Error> {
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "cancelled",
+        ));
+    }
+    let label = cmd_label(cmd.as_std());
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let child = cmd.spawn()?;
+    let mut guard = ProcessGroupGuard::new_async(child, lock_file);
+    let mut stdout_pipe = guard
+        .async_child_mut()
+        .and_then(|c| c.stdout.take())
+        .ok_or_else(|| std::io::Error::other("git stdout unavailable"))?;
+    let mut stderr_pipe = guard
+        .async_child_mut()
+        .and_then(|c| c.stderr.take())
+        .ok_or_else(|| std::io::Error::other("git stderr unavailable"))?;
+
+    let out_task =
+        tokio::spawn(async move { read_async_pipe_capped(&mut stdout_pipe, output_cap).await });
+    guard.push_task(out_task.abort_handle());
+    let err_task =
+        tokio::spawn(async move { read_async_pipe_capped(&mut stderr_pipe, output_cap).await });
+    guard.push_task(err_task.abort_handle());
+
+    let res = {
+        let wait_and_drain = async {
+            let status = {
+                let child = guard
+                    .async_child_mut()
+                    .ok_or_else(|| std::io::Error::other("git child unavailable"))?;
+                child.wait().await?
+            };
+            guard.disarm_child_only();
+            let (out_res, err_res) = tokio::join!(out_task, err_task);
+            guard.disarm_all();
+            Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                status,
+                stdout: out_res.unwrap_or_default(),
+                stderr: err_res.unwrap_or_default(),
+            })
+        };
+        tokio::pin!(wait_and_drain);
+        let sleep = tokio::time::sleep(timeout);
+        tokio::pin!(sleep);
+        let cancel_fut = async {
+            match cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(cancel_fut);
+
+        tokio::select! {
+            biased;
+            _ = &mut cancel_fut => {
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"))
+            }
+            _ = &mut sleep => {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    timeout_error_message(&label),
+                ))
+            }
+            res = &mut wait_and_drain => res,
+        }
+    };
+
+    if res.is_err() {
+        guard.kill_and_reap_now();
+    }
+    res
+}
+
+async fn git_with_timeout(
+    args: &[&str],
+    cwd: &Path,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, std::io::Error> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(args).current_dir(cwd).kill_on_drop(true);
+    cmd.args(args).current_dir(cwd);
     strip_inherited_git_env(cmd.as_std_mut());
-    cmd.output().await
+    run_async_cmd_with_timeout(cmd, timeout, None, None, MAX_GIT_OUTPUT_BYTES).await
+}
+
+pub async fn git(args: &[&str], cwd: &Path) -> Result<std::process::Output, std::io::Error> {
+    git_with_timeout(args, cwd, SNAPSHOT_CMD_TIMEOUT).await
+}
+
+/// Run a synchronous git command inside its own Unix process group with a
+/// bounded wall-clock timeout and capped output. Kills the whole group and
+/// reaps boundedly on timeout or guard drop.
+fn run_sync_git_with_timeout(
+    cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, std::io::Error> {
+    run_sync_git_with_limits(cmd, timeout, MAX_GIT_OUTPUT_BYTES)
+}
+
+fn run_sync_git_with_limits(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    output_cap: usize,
+) -> Result<std::process::Output, std::io::Error> {
+    let label = cmd_label(&cmd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let child = cmd.spawn()?;
+    let mut guard = ProcessGroupGuard::new_sync(child);
+    let stdout_pipe = guard
+        .sync_child_mut()
+        .and_then(|c| c.stdout.take())
+        .ok_or_else(|| std::io::Error::other("git stdout unavailable"))?;
+    let stderr_pipe = guard
+        .sync_child_mut()
+        .and_then(|c| c.stderr.take())
+        .ok_or_else(|| std::io::Error::other("git stderr unavailable"))?;
+
+    let out_thread = std::thread::spawn(move || read_sync_pipe_capped(stdout_pipe, output_cap));
+    let err_thread = std::thread::spawn(move || read_sync_pipe_capped(stderr_pipe, output_cap));
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut poll_ms = 1u64;
+
+    let cleanup_sync = |guard: &mut ProcessGroupGuard,
+                        out_t: std::thread::JoinHandle<Vec<u8>>,
+                        err_t: std::thread::JoinHandle<Vec<u8>>| {
+        guard.kill_and_reap_now();
+        let _ = wait_thread_bounded(out_t, PROCESS_REAP_TIMEOUT);
+        let _ = wait_thread_bounded(err_t, PROCESS_REAP_TIMEOUT);
+    };
+
+    loop {
+        if status.is_none() {
+            match guard
+                .sync_child_mut()
+                .ok_or_else(|| std::io::Error::other("git child unavailable"))?
+                .try_wait()
+            {
+                Ok(Some(st)) => {
+                    status = Some(st);
+                    // Keep pgid armed until stdout/stderr reach EOF so a surviving
+                    // grandchild holding a pipe is still killed on timeout.
+                    guard.disarm_child_only();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    cleanup_sync(&mut guard, out_thread, err_thread);
+                    return Err(err);
+                }
+            }
+        }
+
+        if let Some(st) = status
+            && out_thread.is_finished()
+            && err_thread.is_finished()
+        {
+            guard.disarm_all();
+            let stdout = out_thread.join().unwrap_or_default();
+            let stderr = err_thread.join().unwrap_or_default();
+            return Ok(std::process::Output {
+                status: st,
+                stdout,
+                stderr,
+            });
+        }
+
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            cleanup_sync(&mut guard, out_thread, err_thread);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                timeout_error_message(&label),
+            ));
+        }
+
+        let remaining = deadline - now;
+        let sleep_dur = std::time::Duration::from_millis(poll_ms).min(remaining);
+        std::thread::sleep(sleep_dur);
+        poll_ms = (poll_ms * 2).min(10);
+    }
 }
 
 /// Directories excluded from snapshots. Written to `core.excludesFile` and
@@ -221,7 +670,21 @@ impl SnapshotStore {
             let mut cmd = tokio::process::Command::new("git");
             cmd.args(["init", "--bare", &repo.to_string_lossy()]);
             strip_inherited_git_env(cmd.as_std_mut());
-            cmd.output().await.map_err(|e| e.to_string())?;
+            let out = run_async_cmd_with_timeout(
+                cmd,
+                SNAPSHOT_CMD_TIMEOUT,
+                None,
+                None,
+                MAX_GIT_OUTPUT_BYTES,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git init: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
         }
         // Build artifacts are never worth restoring, and a checkout without a
         // .gitignore can hold gigabytes of them. The project's own .gitignore
@@ -263,17 +726,28 @@ impl SnapshotStore {
 
     /// `run_ok`, but bounded by [`SNAPSHOT_CMD_TIMEOUT`] and `cancel`.
     ///
-    /// `kill_on_drop` matters: tokio does not kill a spawned child when the
-    /// `output()` future is dropped, so without it a timed-out or cancelled
-    /// `git add` would keep hashing in the background. The kill leaves
-    /// `index.lock` behind — remove it here (the session's per-project lock
-    /// serializes our writers, so the lock can only be ours) or every later
-    /// snapshot fails with "index.lock exists".
+    /// Killing the whole process group on timeout, cancellation, or dropped
+    /// future prevents external git filters or helpers from continuing to run or
+    /// hold `index.lock`. The guard removes `index.lock` after reaping the group
+    /// (the session's per-project lock serializes our writers, so the lock can
+    /// only be ours), preventing later snapshots from failing with
+    /// "index.lock exists".
     async fn run_bounded(
         &self,
         project: &Path,
         args: &[&str],
         cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<std::process::Output, String> {
+        self.run_bounded_with_timeout(project, args, cancel, SNAPSHOT_CMD_TIMEOUT)
+            .await
+    }
+
+    async fn run_bounded_with_timeout(
+        &self,
+        project: &Path,
+        args: &[&str],
+        cancel: &tokio_util::sync::CancellationToken,
+        timeout: std::time::Duration,
     ) -> Result<std::process::Output, String> {
         let mut cmd = tokio::process::Command::new("git");
         cmd.args([
@@ -282,25 +756,19 @@ impl SnapshotStore {
         ]);
         cmd.args(args);
         self.env(project, &mut cmd);
-        cmd.kill_on_drop(true);
-        let out = tokio::select! {
-            out = cmd.output() => out.map_err(|e| e.to_string()),
-            _ = tokio::time::sleep(SNAPSHOT_CMD_TIMEOUT) => {
-                Err(format!("git {} timed out", args.first().copied().unwrap_or("")))
-            }
-            _ = cancel.cancelled() => Err("cancelled".to_string()),
-        };
-        let out = match out {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = std::fs::remove_file(self.index_lock());
-                return Err(e);
-            }
-        };
+        let label = cmd_label(cmd.as_std());
+        let out = run_async_cmd_with_timeout(
+            cmd,
+            timeout,
+            Some(cancel),
+            Some(self.index_lock()),
+            MAX_GIT_OUTPUT_BYTES,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(format!(
-                "git {}: {}",
-                args.first().copied().unwrap_or(""),
+                "git {label}: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
@@ -319,7 +787,10 @@ impl SnapshotStore {
         let mut cmd = tokio::process::Command::new("git");
         cmd.args(["rev-parse", "--verify", "--quiet", "refs/freedas/last"]);
         self.env(project, &mut cmd);
-        let out = cmd.output().await.ok()?;
+        let out =
+            run_async_cmd_with_timeout(cmd, SNAPSHOT_CMD_TIMEOUT, None, None, MAX_GIT_OUTPUT_BYTES)
+                .await
+                .ok()?;
         if !out.status.success() {
             return None;
         }
@@ -471,7 +942,9 @@ pub fn branch(cwd: &Path) -> String {
     cmd.args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(cwd);
     strip_inherited_git_env(&mut cmd);
-    cmd.output()
+    run_sync_git_with_timeout(cmd, SYNC_BRANCH_TIMEOUT)
+        .ok()
+        .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
 }
@@ -549,9 +1022,8 @@ pub fn shadow_diff_against_worktree(
         strip_inherited_git_env(&mut cmd);
         cmd.env("GIT_DIR", repo_git)
             .env("GIT_WORK_TREE", work_tree)
-            .env("GIT_INDEX_FILE", &idx)
-            .output()
-            .map_err(|e| e.to_string())
+            .env("GIT_INDEX_FILE", &idx);
+        run_sync_git_with_timeout(cmd, SNAPSHOT_CMD_TIMEOUT).map_err(|e| e.to_string())
     };
 
     if !run_shadow(&["read-tree", "--", commit])?.status.success() {
@@ -1237,5 +1709,351 @@ mod restore_tests {
                 "{key} must be explicitly removed"
             );
         }
+    }
+
+    #[test]
+    fn branch_returns_current_branch_or_empty_for_non_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let non_repo = dir.path().join("plain");
+        std::fs::create_dir_all(&non_repo).unwrap();
+        assert_eq!(branch(&non_repo), "");
+
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        // Unborn HEAD has no commits yet, so branch() treats exit failure as empty.
+        assert_eq!(branch(&repo), "");
+
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "a.txt"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(branch(&repo), "main");
+    }
+
+    #[cfg(unix)]
+    struct TestPidGuard(Vec<i32>);
+
+    #[cfg(unix)]
+    impl Drop for TestPidGuard {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            for &pid in &self.0 {
+                if pid > 0 {
+                    unsafe {
+                        kill(pid, 9);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe { kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn wait_until_pid_dead_sync(pid: i32) -> bool {
+        for _ in 0..100 {
+            if !process_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_pid_dead_async(pid: i32) -> bool {
+        for _ in 0..100 {
+            if !process_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    fn read_pids(path: &Path, expected: usize) -> Option<Vec<i32>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let pids: Vec<i32> = text
+            .lines()
+            .filter_map(|line| line.trim().parse::<i32>().ok())
+            .collect();
+        (pids.len() >= expected).then_some(pids)
+    }
+
+    #[cfg(unix)]
+    fn wait_for_marker_sync(path: &Path, expected: usize) -> Vec<i32> {
+        for _ in 0..150 {
+            if let Some(pids) = read_pids(path, expected) {
+                return pids;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("marker {} never reached {expected} pids", path.display());
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_marker_async(path: &Path, expected: usize) -> Vec<i32> {
+        for _ in 0..150 {
+            if let Some(pids) = read_pids(path, expected) {
+                return pids;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("marker {} never reached {expected} pids", path.display());
+    }
+
+    #[cfg(unix)]
+    fn sh_quote(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    fn write_stall_script(path: &Path, marker: &Path, touch_index_lock: bool, wait_in_shell: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let lock_line = if touch_index_lock {
+            ": > \"$GIT_INDEX_FILE.lock\"\n"
+        } else {
+            ""
+        };
+        let wait_line = if wait_in_shell { "wait\n" } else { "" };
+        let body = format!(
+            "#!/bin/sh\n{lock_line}sleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > {0}.tmp\nmv {0}.tmp {0}\n{wait_line}",
+            sh_quote(marker),
+        );
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_timeout_kills_grandchild_and_clears_index_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let store = SnapshotStore::open(&dir.path().join("data"), "prj_timeout")
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        for (idx, wait_in_shell) in [(1, true), (2, false)] {
+            let marker = dir.path().join(format!("marker_{idx}.pids"));
+            let script = dir.path().join(format!("stall_{idx}.sh"));
+            write_stall_script(&script, &marker, true, wait_in_shell);
+            let alias = format!("alias.stall=!{}", sh_quote(&script));
+
+            let started = std::time::Instant::now();
+            let err = store
+                .run_bounded_with_timeout(
+                    &project,
+                    &["-c", &alias, "stall"],
+                    &cancel,
+                    std::time::Duration::from_millis(800),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "run_bounded_with_timeout wedged: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                !store.index_lock().exists(),
+                "index.lock survived timeout cleanup"
+            );
+
+            let pids = wait_for_marker_async(&marker, 2).await;
+            let _guard = TestPidGuard(pids.clone());
+            for pid in pids {
+                assert!(
+                    wait_until_pid_dead_async(pid).await,
+                    "pid {pid} survived run_bounded timeout (wait_in_shell={wait_in_shell})"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_drop_kills_grandchild_and_clears_index_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let store = SnapshotStore::open(&dir.path().join("data"), "prj_drop")
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let marker = dir.path().join("drop.pids");
+        let script = dir.path().join("drop_stall.sh");
+        write_stall_script(&script, &marker, true, true);
+        let alias = format!("alias.stall=!{}", sh_quote(&script));
+
+        let args = ["-c", alias.as_str(), "stall"];
+        let pids = {
+            let mut fut = Box::pin(store.run_bounded(&project, &args, &cancel));
+            tokio::select! {
+                biased;
+                res = &mut fut => panic!("expected run_bounded to wait until dropped, got {res:?}"),
+                pids = wait_for_marker_async(&marker, 2) => pids,
+            }
+        };
+        let _guard = TestPidGuard(pids.clone());
+        assert!(
+            !store.index_lock().exists(),
+            "index.lock survived dropped run_bounded future"
+        );
+        for pid in pids {
+            assert!(
+                wait_until_pid_dead_async(pid).await,
+                "pid {pid} survived dropped run_bounded future"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_with_timeout_kills_grandchild_holding_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let marker = dir.path().join("git_timeout.pids");
+        let script = dir.path().join("git_stall.sh");
+        write_stall_script(&script, &marker, false, false);
+        let alias = format!("alias.stall=!{}", sh_quote(&script));
+
+        let started = std::time::Instant::now();
+        let err = git_with_timeout(
+            &["-c", &alias, "stall"],
+            &project,
+            std::time::Duration::from_millis(800),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "git_with_timeout wedged: {:?}",
+            started.elapsed()
+        );
+
+        let pids = wait_for_marker_async(&marker, 2).await;
+        let _guard = TestPidGuard(pids.clone());
+        for pid in pids {
+            assert!(
+                wait_until_pid_dead_async(pid).await,
+                "pid {pid} survived git_with_timeout"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_sync_git_with_timeout_kills_stalled_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        for (idx, wait_in_shell) in [(1, true), (2, false)] {
+            let marker = dir.path().join(format!("sync_{idx}.pids"));
+            let script = dir.path().join(format!("sync_stall_{idx}.sh"));
+            write_stall_script(&script, &marker, false, wait_in_shell);
+
+            let mut cmd = std::process::Command::new(&script);
+            cmd.current_dir(dir.path());
+            let started = std::time::Instant::now();
+            let err =
+                run_sync_git_with_timeout(cmd, std::time::Duration::from_millis(800)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "run_sync_git_with_timeout wedged: {:?}",
+                started.elapsed()
+            );
+
+            let pids = wait_for_marker_sync(&marker, 2);
+            let _guard = TestPidGuard(pids.clone());
+            for pid in pids {
+                assert!(
+                    wait_until_pid_dead_sync(pid),
+                    "pid {pid} survived run_sync_git_with_timeout (wait_in_shell={wait_in_shell})"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sync_and_async_git_cap_runaway_output() {
+        let cmd_str =
+            "head -c 65536 /dev/zero | tr '\\0' 'A'; head -c 65536 /dev/zero | tr '\\0' 'B' >&2";
+
+        let mut sync_cmd = std::process::Command::new("/bin/sh");
+        sync_cmd.args(["-c", cmd_str]);
+        let sync_out =
+            run_sync_git_with_limits(sync_cmd, std::time::Duration::from_secs(5), 512).unwrap();
+        assert!(sync_out.status.success());
+        assert_eq!(sync_out.stdout.len(), 512);
+        assert_eq!(sync_out.stderr.len(), 512);
+        assert!(sync_out.stdout.iter().all(|&b| b == b'A'));
+        assert!(sync_out.stderr.iter().all(|&b| b == b'B'));
+
+        let mut async_cmd = tokio::process::Command::new("/bin/sh");
+        async_cmd.args(["-c", cmd_str]);
+        let async_out = run_async_cmd_with_timeout(
+            async_cmd,
+            std::time::Duration::from_secs(5),
+            None,
+            None,
+            512,
+        )
+        .await
+        .unwrap();
+        assert!(async_out.status.success());
+        assert_eq!(async_out.stdout.len(), 512);
+        assert_eq!(async_out.stderr.len(), 512);
+        assert!(async_out.stdout.iter().all(|&b| b == b'A'));
+        assert!(async_out.stderr.iter().all(|&b| b == b'B'));
     }
 }

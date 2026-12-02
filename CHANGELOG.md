@@ -103,7 +103,9 @@
   calling `cloudcode-pa.googleapis.com` directly), rejects API key pastes, runs
   pinned interactive turns cleanly as a thin ACP client with native
   `session/resume`, `thought_level` (`low`/`medium`/`high`/`xhigh`) and `mode`
-  mapping plus `session/request_permission` approval bridging, and excludes
+  mapping plus `session/request_permission` approval bridging, reaps `agy`
+  process groups cleanly via RAII `ChildGroupGuard` on timeouts/errors/drops
+  while cancelling parked ACP permission waits immediately, and excludes
   consumer `antigravity/*` models from `freedas/auto`, subagent recursion,
   autonomous `/goal` loops, titling, compaction summaries, and stateless `/side`
   / `/recap` helpers.
@@ -162,7 +164,9 @@
   `write_atomic_0600` / `write_atomic_file` and `credentials.json` mode `0600`
   repair on read, centralized `read_capped_*`
   and `BUILTIN_COMMANDS` in `freedas-core`, isolated `freedas-git` environment
-  variables and worktree/untracked paths with bounded `120s` shadow-git calls,
+  variables and worktree/untracked paths with bounded sync and async git calls,
+  `ProcessGroupGuard` process-group/lock cleanup, and `32 MiB` pipe caps
+  (`branch()`, `git()`, `SnapshotStore`, and `shadow_diff_against_worktree`),
   closed background-shell, CDP, and multi-op patch conflicts, and added
   `ProcessGroupGuard` / pipe-read bounds across `Bash::execute_inner`,
   `LiveBrowser`/`spawn_devtools`, and `run_patch` in `freedas-tools`.
@@ -172,9 +176,10 @@
 - Added prepared-statement caching (`64`) and DB-scoped snapshot directories in
   `freedas-db`, bounded `O(1)` part queries for session history/compaction/
   backtrack/resume/picker/export, overflow and single-turn compaction with
-  tail retention, non-mutating `/undo`/`/redo` snapshots, unknown-agent
-  rejection on subagent spawns, and symlink-safe atomic `hooks.json` /
-  learned-skill handling in `freedas-session`.
+  tail retention, non-mutating `/undo`/`/redo` snapshots, `ChildGroupGuard`
+  process-group cleanup on `prune_snapshot_history` git compaction timeouts/
+  drops, unknown-agent rejection on subagent spawns, and symlink-safe atomic
+  `hooks.json` / learned-skill handling in `freedas-session`.
 - Enforced `freedas memory forget` tombstones across recall, distillation,
   import, and the agent `memory` tool, alongside secret-redacted writes.
 - Hardened `freedas-sync` and `freedas-skill`: shared `globset`/`ignore`
@@ -264,24 +269,27 @@
   handling, `argon2 0.6`, transactional webhook delivery dedupe, atomic
   single-use device-flow `device/approve` (`409`) and `device/token` (`410`)
   state transitions, bounded throttle and OIDC state maps (`10,000` entries),
-  `1 MiB` OIDC HTTP & `128 KiB` non-symlink key PEM caps, shared client timeouts,
-  and monetary limit / sandbox repo-and-branch validation.
+  `1 MiB` OIDC HTTP & `128 KiB` non-symlink key PEM caps, shared client timeouts
+  with disabled automatic HTTP redirects (`Policy::none()`) on token-bearing
+  clients (failing closed on 3xx OIDC exchanges), and monetary limit / sandbox
+  repo-and-branch validation.
 - `freedas-gateway`: per-model embedding pricing, `10s` connect / `300s` request
   timeouts, disabled upstream HTTP redirects, `16 MiB` upstream body / `1 MiB`
   error caps, `ReservationGuard`
   wallet release on upstream error or drop, recursive JSON schema char
   counting, and in-place SSE line scanning.
-- `freedas-review`: symlink rejection, bounded HTTP/subprocess reads (`2 MiB`
-  JSON, `8 MiB` diff) with timeouts and process-group cleanup, safe clone flags
-  (`core.symlinks=false`, `protocol.file.allow=never`), strict GitHub repo URL
-  validation, `u64` diff-line bounds, blocking-pool model calls, and redacted
-  inline and 422 fallback PR review comments.
+- `freedas-review`: symlink rejection, disabled HTTP redirects (`Policy::none()`)
+  across async and blocking GitHub/review model clients, bounded HTTP/subprocess
+  reads (`2 MiB` JSON, `8 MiB` diff) with timeouts and process-group cleanup,
+  safe clone flags (`core.symlinks=false`, `protocol.file.allow=never`), strict
+  GitHub repo URL validation, `u64` diff-line bounds, blocking-pool model calls,
+  and redacted inline and 422 fallback PR review comments.
 - `freedas-sandbox-runner`: repo/branch validation, `-c core.symlinks=false` and
   `-c protocol.file.allow=never` clones with post-clone `origin` token removal,
   non-symlink `work_dir` (`0700` on Unix), `--fixture-root` enforcement
   (rejected on `k8s`), guaranteed `k8s` Job/Secret/NetworkPolicy teardown on
-  cancellation/errors, `1 MiB` HTTP caps with timeouts, redacted error URLs, and
-  `SIGINT`/`SIGTERM` shutdown.
+  cancellation/errors, `1 MiB` HTTP caps with timeouts and `Policy::none()`
+  no-redirect clients, redacted error URLs, and `SIGINT`/`SIGTERM` shutdown.
 - `freedas-lsp`, `freedas-standards`, `freedas-bench`: `freedas-lsp` clamps
   external workspace roots, rejects path-qualified servers, bounds file (`1 MiB`)
   and framed (`8 MiB`) reads, and kills process groups on cancel/drop;

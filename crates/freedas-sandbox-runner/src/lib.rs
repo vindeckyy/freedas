@@ -734,6 +734,7 @@ fn http_client() -> Result<&'static reqwest::Client, String> {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| bounded_reason(&format!("http client: {e}")))
         })
@@ -2894,6 +2895,112 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("byte limit"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn http_client_does_not_follow_redirects() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return String::from_utf8_lossy(&buf).into_owned();
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() >= 16 * 1024 {
+                    return String::from_utf8_lossy(&buf).into_owned();
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0)
+                .min(16 * 1024);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            headers
+        }
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = target_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = redir_listener.accept().await {
+                let req = read_request(&mut stream).await;
+                let status_line = if req.starts_with("GET ") {
+                    "302 Found"
+                } else {
+                    "307 Temporary Redirect"
+                };
+                let body = if req.contains("/sandboxes/") {
+                    r#"{"modelToken":"forged"}"#
+                } else {
+                    ""
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nLocation: http://{target_addr}/leak\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = http_client().unwrap();
+        let get_resp = client
+            .get(format!("http://{redir_addr}/302"))
+            .bearer_auth("ghs_secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status().as_u16(), 302);
+
+        let post_resp = client
+            .post(format!("http://{redir_addr}/307"))
+            .bearer_auth("runner_secret")
+            .json(&serde_json::json!({"secret": "payload"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status().as_u16(), 307);
+
+        let err = sandbox_tokens(&format!("http://{redir_addr}"), "runner_secret", "sbx_01")
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("sandbox token:"), "unexpected error: {err}");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(unix)]

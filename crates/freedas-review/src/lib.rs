@@ -403,8 +403,9 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(HTTP_REQUEST_TIMEOUT)
             .user_agent("freedas")
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("review http client")
     })
 }
 
@@ -1879,13 +1880,13 @@ mod worker_impl {
 
     const REVIEW_SYSTEM: &str = "You review code changes and return JSON findings.";
 
-    struct ReviewModel {
+    pub(super) struct ReviewModel {
         // Blocking reqwest is fine: callers reach `message` via `spawn_blocking`.
         client: reqwest::blocking::Client,
         url: String,
         token: Option<String>,
         model: String,
-        error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        pub(super) error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     }
 
     impl ReviewModel {
@@ -1894,6 +1895,10 @@ mod worker_impl {
                 .or_else(|_| std::env::var("FREEDAS_TOKEN"))
                 .ok()
                 .filter(|token| !token.trim().is_empty());
+            Self::with_token(gateway, token)
+        }
+
+        pub(super) fn with_token(gateway: String, token: Option<String>) -> Self {
             let model =
                 std::env::var("FREEDAS_REVIEW_MODEL").unwrap_or_else(|_| "freedas/auto".to_owned());
             Self {
@@ -1901,8 +1906,9 @@ mod worker_impl {
                     .connect_timeout(HTTP_CONNECT_TIMEOUT)
                     .timeout(Duration::from_secs(180))
                     .user_agent("freedas")
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
-                    .unwrap_or_else(|_| reqwest::blocking::Client::new()),
+                    .expect("review blocking http client"),
                 url: chat_url(&gateway),
                 token,
                 model,
@@ -1910,7 +1916,7 @@ mod worker_impl {
             }
         }
 
-        fn message(&self, prompt: &str) -> String {
+        pub(super) fn message(&self, prompt: &str) -> String {
             use std::io::Read;
 
             let body = serde_json::json!({
@@ -2039,6 +2045,45 @@ mod worker_tests {
         assert!(!is_config_error(
             "review model reply was not valid findings JSON"
         ));
+    }
+
+    #[tokio::test]
+    async fn review_model_does_not_follow_redirects() {
+        use super::worker_impl::ReviewModel;
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let target = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&target)
+            .await;
+
+        let gateway = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/leak", target.uri())),
+            )
+            .mount(&gateway)
+            .await;
+
+        let uri = gateway.uri();
+        let (reply, err) = tokio::task::spawn_blocking(move || {
+            let model = ReviewModel::with_token(uri, Some("gw-secret".to_owned()));
+            let reply = model.message("secret diff body");
+            let err = model.error.lock().expect("review error lock").take();
+            (reply, err)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(reply, "");
+        let err = err.expect("redirect must record a gateway error");
+        assert!(err.contains("307"), "unexpected error: {err}");
+        assert!(target.received_requests().await.unwrap().is_empty());
     }
 }
 
@@ -2606,5 +2651,56 @@ mod tests {
         let ranges = diff_ranges("--- a/a.rs\n+++ b/a.rs\n@@ -1 +4294967290,10 @@\n");
         assert!(in_diff(&ranges, "a.rs", u32::MAX));
         assert!(!in_diff(&ranges, "a.rs", 1));
+    }
+
+    #[tokio::test]
+    async fn http_client_does_not_follow_redirects() {
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let target = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&target)
+            .await;
+
+        let redirect_src = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/302"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/leak-get", target.uri())),
+            )
+            .mount(&redirect_src)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/307"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/leak-post", target.uri())),
+            )
+            .mount(&redirect_src)
+            .await;
+
+        let client = http_client();
+        let get_resp = client
+            .get(format!("{}/302", redirect_src.uri()))
+            .bearer_auth("ghs_secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status().as_u16(), 302);
+
+        let post_resp = client
+            .post(format!("{}/307", redirect_src.uri()))
+            .bearer_auth("ghs_secret")
+            .json(&serde_json::json!({"body": "secret-review"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status().as_u16(), 307);
+
+        assert!(target.received_requests().await.unwrap().is_empty());
     }
 }

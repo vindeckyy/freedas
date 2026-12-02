@@ -33,6 +33,139 @@ const MAX_ACP_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACP_AUTH_TIMEOUT: Duration = Duration::from_secs(180);
+const PROCESS_REAP_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn killpg(pgrp: i32, sig: i32) -> i32;
+}
+
+fn kill_process_group_now(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        // Direct killpg syscall: no /bin/kill dependency; ESRCH is harmless.
+        unsafe { killpg(pgid, 9) };
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn configure_process_group(cmd: &mut Command) {
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+}
+
+fn reap_child_bounded(child: &mut Child, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(None) => return,
+        }
+    }
+}
+
+/// RAII guard for an `agy` subprocess, its Unix process group, and stderr task.
+///
+/// On drop (early `?` return, timeout, error, or cancelled future), aborts any
+/// registered `stderr_task`, sends `SIGKILL` to the process group on Unix,
+/// calls `start_kill()`, and boundedly reaps the immediate child.
+struct ChildGroupGuard {
+    child: Option<Child>,
+    pgid: Option<u32>,
+    stderr_task: Option<tokio::task::AbortHandle>,
+}
+
+impl ChildGroupGuard {
+    fn new(child: Child) -> Self {
+        let pgid = child.id();
+        Self {
+            child: Some(child),
+            pgid,
+            stderr_task: None,
+        }
+    }
+
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+
+    fn set_stderr_task(&mut self, handle: tokio::task::AbortHandle) {
+        self.stderr_task = Some(handle);
+    }
+
+    fn abort_stderr_task(&mut self) {
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
+    }
+
+    fn disarm_child_only(&mut self) {
+        self.child = None;
+    }
+
+    fn disarm(&mut self) {
+        self.stderr_task = None;
+        self.pgid = None;
+        self.child = None;
+    }
+
+    fn kill_group_now(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            kill_process_group_now(pgid);
+        }
+    }
+
+    async fn shutdown_process(&mut self, grace: Duration) {
+        if let Some(child) = self.child.as_mut() {
+            let reaped = if grace.is_zero() {
+                false
+            } else {
+                matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_)))
+            };
+            if let Some(pgid) = self.pgid.take() {
+                kill_process_group_now(pgid);
+            }
+            if !reaped {
+                let _ = child.kill().await;
+            }
+            self.child = None;
+        } else {
+            self.kill_group_now();
+        }
+    }
+
+    fn kill_and_reap_now(&mut self) {
+        self.abort_stderr_task();
+        self.kill_group_now();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            reap_child_bounded(&mut child, PROCESS_REAP_TIMEOUT);
+        }
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap_now();
+    }
+}
+
+async fn drain_stderr_bounded(task: Option<tokio::task::JoinHandle<String>>) -> Option<String> {
+    match task {
+        Some(t) => tokio::time::timeout(Duration::from_millis(500), t)
+            .await
+            .ok()
+            .and_then(Result::ok),
+        None => Some(String::new()),
+    }
+}
 
 /// True when `value` is the non-secret Antigravity ACP link sentinel.
 pub fn is_linked_sentinel(value: &str) -> bool {
@@ -198,10 +331,10 @@ fn spawn_capped_drain<R: AsyncRead + Unpin + Send + 'static>(
 }
 
 struct AcpProbeConn {
-    child: Child,
-    stdin: ChildStdin,
+    guard: ChildGroupGuard,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
-    stderr_task: tokio::task::JoinHandle<String>,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
 }
 
 impl AcpProbeConn {
@@ -210,31 +343,33 @@ impl AcpProbeConn {
         cmd.args(["acp", "--stdio"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd
+            .stderr(Stdio::piped());
+        configure_process_group(&mut cmd);
+        let child = cmd
             .spawn()
             .map_err(|e| format!("failed to launch `{}` acp --stdio: {e}", bin.display()))?;
-        let stdin = child
-            .stdin
-            .take()
+        let mut guard = ChildGroupGuard::new(child);
+        let stdin = guard
+            .child_mut()
+            .and_then(|c| c.stdin.take())
             .ok_or_else(|| "agy acp missing stdin".to_string())?;
         let stdout = BufReader::new(
-            child
-                .stdout
-                .take()
+            guard
+                .child_mut()
+                .and_then(|c| c.stdout.take())
                 .ok_or_else(|| "agy acp missing stdout".to_string())?,
         );
-        let stderr_task = child
-            .stderr
-            .take()
+        let stderr_task = guard
+            .child_mut()
+            .and_then(|c| c.stderr.take())
             .map(spawn_capped_drain)
             .unwrap_or_else(|| tokio::spawn(async { String::new() }));
+        guard.set_stderr_task(stderr_task.abort_handle());
         Ok(Self {
-            child,
-            stdin,
+            guard,
+            stdin: Some(stdin),
             stdout,
-            stderr_task,
+            stderr_task: Some(stderr_task),
         })
     }
 
@@ -253,11 +388,15 @@ impl AcpProbeConn {
         });
         let mut encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         encoded.push('\n');
-        self.stdin
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "agy acp stdin closed".to_string())?;
+        stdin
             .write_all(encoded.as_bytes())
             .await
             .map_err(|e| format!("failed writing {method} to agy acp: {e}"))?;
-        self.stdin
+        stdin
             .flush()
             .await
             .map_err(|e| format!("failed flushing {method} to agy acp: {e}"))?;
@@ -327,10 +466,14 @@ impl AcpProbeConn {
     }
 
     async fn finish(mut self) -> String {
-        drop(self.stdin);
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        let _ = self.child.kill().await;
-        self.stderr_task.await.unwrap_or_default()
+        drop(self.stdin.take());
+        self.guard.shutdown_process(Duration::from_secs(2)).await;
+        let stderr = drain_stderr_bounded(self.stderr_task.take())
+            .await
+            .unwrap_or_default();
+        self.guard.abort_stderr_task();
+        self.guard.disarm();
+        stderr
     }
 }
 
@@ -370,7 +513,10 @@ async fn probe_session_list(bin: &Path) -> Result<(), (i64, String)> {
 
 async fn authenticate_browser_rpc(bin: &Path) -> Result<(), String> {
     let mut conn = AcpProbeConn::spawn(bin).await?;
-    conn.initialize().await?;
+    if let Err(err) = conn.initialize().await {
+        let _ = conn.finish().await;
+        return Err(err);
+    }
     let resp = conn
         .rpc(
             2,
@@ -401,57 +547,93 @@ fn extract_https_url(text: &str) -> Option<String> {
     None
 }
 
+async fn finish_login_status(
+    guard: &mut ChildGroupGuard,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    status: std::process::ExitStatus,
+    captured: &str,
+) -> Result<(), String> {
+    guard.disarm_child_only();
+    let stderr_opt = drain_stderr_bounded(stderr_task).await;
+    if status.success() {
+        if stderr_opt.is_some() {
+            guard.disarm();
+        } else {
+            // Reap any leaked grandchild still holding stderr past EOF.
+            guard.kill_and_reap_now();
+        }
+        return Ok(());
+    }
+    guard.kill_and_reap_now();
+    let stderr = stderr_opt.unwrap_or_default();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else {
+        captured.trim().to_string()
+    };
+    Err(if detail.is_empty() {
+        format!("agy acp --login exited with status {status}")
+    } else {
+        format!("agy acp --login failed: {detail}")
+    })
+}
+
 async fn login_via_terminal_subprocess(bin: &Path, host: &mut LoginHost<'_>) -> Result<(), String> {
+    login_via_terminal_subprocess_with_timeout(bin, host, ACP_AUTH_TIMEOUT, Duration::from_secs(5))
+        .await
+}
+
+async fn login_via_terminal_subprocess_with_timeout(
+    bin: &Path,
+    host: &mut LoginHost<'_>,
+    auth_timeout: Duration,
+    eof_wait_timeout: Duration,
+) -> Result<(), String> {
     let mut cmd = Command::new(bin);
     cmd.args(["acp", "--login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd
+        .stderr(Stdio::piped());
+    configure_process_group(&mut cmd);
+    let child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch `{}` acp --login: {e}", bin.display()))?;
-    let mut stdin = child
-        .stdin
-        .take()
+    let mut guard = ChildGroupGuard::new(child);
+    let mut stdin = guard
+        .child_mut()
+        .and_then(|c| c.stdin.take())
         .ok_or_else(|| "agy acp --login missing stdin".to_string())?;
-    let mut stdout = child
-        .stdout
-        .take()
+    let mut stdout = guard
+        .child_mut()
+        .and_then(|c| c.stdout.take())
         .ok_or_else(|| "agy acp --login missing stdout".to_string())?;
-    let stderr_task = child
-        .stderr
-        .take()
+    let stderr_task = guard
+        .child_mut()
+        .and_then(|c| c.stderr.take())
         .map(spawn_capped_drain)
         .unwrap_or_else(|| tokio::spawn(async { String::new() }));
+    guard.set_stderr_task(stderr_task.abort_handle());
+    let mut stderr_task = Some(stderr_task);
 
     let mut captured = String::new();
     let mut sent_url = false;
     let mut prompted_code = false;
     let mut chunk = [0u8; 1024];
 
-    let deadline = tokio::time::Instant::now() + ACP_AUTH_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + auth_timeout;
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            let stderr = stderr_task.await.unwrap_or_default();
-            if status.success() {
-                return Ok(());
-            }
-            let detail = if !stderr.is_empty() {
-                stderr
-            } else {
-                captured.trim().to_string()
-            };
-            return Err(if detail.is_empty() {
-                format!("agy acp --login exited with status {status}")
-            } else {
-                format!("agy acp --login failed: {detail}")
-            });
+        let exited = guard
+            .child_mut()
+            .ok_or_else(|| "agy acp --login child missing".to_string())?
+            .try_wait()
+            .map_err(|e| e.to_string())?;
+        if let Some(status) = exited {
+            return finish_login_status(&mut guard, stderr_task.take(), status, &captured).await;
         }
 
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            let _ = child.kill().await;
+            guard.kill_and_reap_now();
             return Err("timed out waiting for `agy acp --login` to complete".into());
         }
 
@@ -463,20 +645,15 @@ async fn login_via_terminal_subprocess(bin: &Path, host: &mut LoginHost<'_>) -> 
         {
             Ok(Ok(0)) => {
                 // stdout closed; wait briefly for exit status
-                let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-                    .await
+                let wait_res = match guard.child_mut() {
+                    Some(child) => tokio::time::timeout(eof_wait_timeout, child.wait()).await,
+                    None => return Err("agy acp --login child missing".to_string()),
+                };
+                let status = wait_res
                     .map_err(|_| "timed out waiting for agy acp --login exit".to_string())?
                     .map_err(|e| e.to_string())?;
-                let stderr = stderr_task.await.unwrap_or_default();
-                if status.success() {
-                    return Ok(());
-                }
-                let detail = if !stderr.is_empty() {
-                    stderr
-                } else {
-                    captured.trim().to_string()
-                };
-                return Err(format!("agy acp --login failed: {detail}"));
+                return finish_login_status(&mut guard, stderr_task.take(), status, &captured)
+                    .await;
             }
             Ok(Ok(n)) => {
                 let s = String::from_utf8_lossy(&chunk[..n]);
@@ -502,7 +679,7 @@ async fn login_via_terminal_subprocess(bin: &Path, host: &mut LoginHost<'_>) -> 
                     let answer = host.manual_code()?;
                     let trimmed = answer.trim();
                     if trimmed.is_empty() {
-                        let _ = child.kill().await;
+                        guard.kill_and_reap_now();
                         return Err("login cancelled".into());
                     }
                     stdin
@@ -516,7 +693,7 @@ async fn login_via_terminal_subprocess(bin: &Path, host: &mut LoginHost<'_>) -> 
                 }
             }
             Ok(Err(e)) => {
-                let _ = child.kill().await;
+                guard.kill_and_reap_now();
                 return Err(format!("failed reading `agy acp --login` output: {e}"));
             }
             Err(_) => {
@@ -1008,6 +1185,221 @@ if sys.argv[1:] == ["acp", "--stdio"]:
             Some(v) => unsafe { std::env::set_var("FREEDAS_AGY_BIN", v) },
             None => unsafe { std::env::remove_var("FREEDAS_AGY_BIN") },
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(pid_file: &Path) -> i32 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+            {
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("timed out waiting for pid file {}", pid_file.display());
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_dead(pid: i32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let probe_alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        while std::time::Instant::now() < deadline {
+            if !probe_alive() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!probe_alive(), "grandchild pid {pid} leaked");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_probe_and_terminal_login_kill_process_group_on_timeout_error_and_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "freedas-agy-pg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let mode_file = dir.join("mode");
+        let mock_bin = dir.join("agy");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+pid_file = {pid_file:?}
+mode_file = {mode_file:?}
+def spawn_grandchild():
+    # Inherit stderr intentionally so a leaked grandchild would also stall stderr_task.
+    p = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    tmp = pid_file + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(str(p.pid))
+    os.replace(tmp, pid_file)
+    return p
+
+mode = open(mode_file).read().strip() if os.path.exists(mode_file) else "probe_hang"
+if sys.argv[1:] == ["acp", "--stdio"]:
+    spawn_grandchild()
+    if mode == "init_hang":
+        time.sleep(30)
+    for line in sys.stdin:
+        msg = json.loads(line)
+        m = msg.get("method")
+        i = msg.get("id")
+        if m == "initialize":
+            print(json.dumps({{"jsonrpc":"2.0","id":i,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Antigravity ACP Server","version":"1.5.21"}}}}}}), flush=True)
+        else:
+            time.sleep(30)
+elif sys.argv[1:] == ["acp", "--login"]:
+    spawn_grandchild()
+    if mode == "login_prompt":
+        print("Open https://accounts.google.com/o/oauth2/auth?client_id=test", flush=True)
+        print("Then paste the authorization code, and press Enter:", flush=True)
+    elif mode == "login_eof_hang":
+        print("closing stdout before exit", flush=True)
+        sys.stdout.close()
+    time.sleep(30)
+"#,
+            pid_file = pid_file.to_string_lossy(),
+            mode_file = mode_file.to_string_lossy(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. AcpProbeConn::rpc timeout + finish() kills forked grandchild holding stderr.
+        std::fs::write(&mode_file, "probe_hang").unwrap();
+        let mut conn = AcpProbeConn::spawn(&mock_bin).await.unwrap();
+        let _ = wait_for_pid_file(&pid_file);
+        conn.initialize().await.unwrap();
+        let rpc_err = conn
+            .rpc(2, "session/list", json!({}), Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(rpc_err.contains("timed out"), "{rpc_err}");
+        let pid1: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = conn.finish().await;
+        assert_pid_dead(pid1);
+
+        // 2. Dropping authenticate_browser_rpc mid-initialize kills forked grandchild synchronously.
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&mode_file, "init_hang").unwrap();
+        let mut auth_fut = Box::pin(authenticate_browser_rpc(&mock_bin));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !pid_file.exists() && std::time::Instant::now() < deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(20), auth_fut.as_mut()).await;
+        }
+        let pid2 = wait_for_pid_file(&pid_file);
+        drop(auth_fut);
+        assert_pid_dead(pid2);
+
+        // 3. login_via_terminal_subprocess deadline timeout kills grandchild.
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&mode_file, "login_hang").unwrap();
+        let mut host = LoginHost {
+            on_auth: None,
+            on_progress: None,
+            on_prompt: None,
+            on_manual_code: None,
+            open_browser: false,
+            data_dir: &data_dir,
+        };
+        let err = login_via_terminal_subprocess_with_timeout(
+            &mock_bin,
+            &mut host,
+            Duration::from_millis(150),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let pid3 = wait_for_pid_file(&pid_file);
+        assert_pid_dead(pid3);
+
+        // 4. login_via_terminal_subprocess post-EOF wait timeout kills grandchild.
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&mode_file, "login_eof_hang").unwrap();
+        let err = login_via_terminal_subprocess_with_timeout(
+            &mock_bin,
+            &mut host,
+            Duration::from_secs(5),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let pid4 = wait_for_pid_file(&pid_file);
+        assert_pid_dead(pid4);
+
+        // 5. login_via_terminal_subprocess manual_code()? error kills grandchild.
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&mode_file, "login_prompt").unwrap();
+        let mut cancel_cb = || Err("cancelled by user".to_string());
+        let mut host_err = LoginHost {
+            on_auth: None,
+            on_progress: None,
+            on_prompt: None,
+            on_manual_code: Some(&mut cancel_cb),
+            open_browser: false,
+            data_dir: &data_dir,
+        };
+        let err = login_via_terminal_subprocess_with_timeout(
+            &mock_bin,
+            &mut host_err,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cancelled by user"), "{err}");
+        let pid5 = wait_for_pid_file(&pid_file);
+        assert_pid_dead(pid5);
+
+        // 6. Dropping login_via_terminal_subprocess future mid-flight kills grandchild.
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&mode_file, "login_hang").unwrap();
+        let mut host_drop = LoginHost {
+            on_auth: None,
+            on_progress: None,
+            on_prompt: None,
+            on_manual_code: None,
+            open_browser: false,
+            data_dir: &data_dir,
+        };
+        let mut login_fut = Box::pin(login_via_terminal_subprocess_with_timeout(
+            &mock_bin,
+            &mut host_drop,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !pid_file.exists() && std::time::Instant::now() < deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(20), login_fut.as_mut()).await;
+        }
+        let pid6 = wait_for_pid_file(&pid_file);
+        drop(login_fut);
+        assert_pid_dead(pid6);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

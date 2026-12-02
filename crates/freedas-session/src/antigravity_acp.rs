@@ -19,7 +19,7 @@ use freedas_core::{FreedasError, Result};
 use freedas_provider::{ImageInput, ProviderError};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::hooks::{self, HookRegistry};
@@ -27,8 +27,9 @@ use crate::interactive::{
     self, ApprovalDecision, InteractiveApprover, PermissionRequest, RunEventSink,
 };
 use crate::{
-    ProgressSink, QuotaWarnState, RunResult, Runner, StepBuffer, UsageTotals,
-    actionable_provider_error, build_tool_event, report_tool_started, tool_event_chunk,
+    ChildGroupGuard as AcpChildGuard, ProgressSink, QuotaWarnState, RunResult, Runner, StepBuffer,
+    UsageTotals, actionable_provider_error, build_tool_event, configure_process_group,
+    report_tool_started, tool_event_chunk,
 };
 
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -105,6 +106,42 @@ async fn send_rpc(stdin: &mut ChildStdin, payload: &Value) -> Result<()> {
         .await
         .map_err(|e| FreedasError::Provider(format!("failed flushing agy acp: {e}")))?;
     Ok(())
+}
+
+async fn send_rpc_bounded(stdin: &mut ChildStdin, payload: &Value, timeout: Duration) {
+    let _ = tokio::time::timeout(timeout, send_rpc(stdin, payload)).await;
+}
+
+async fn cancel_acp_turn(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    next_id: &mut u64,
+    agy_sid: &str,
+    prompt_req_id: u64,
+) {
+    let cancel_id = *next_id;
+    *next_id += 1;
+    send_rpc_bounded(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": cancel_id,
+            "method": "session/cancel",
+            "params": { "sessionId": agy_sid }
+        }),
+        Duration::from_millis(500),
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_millis(800), async {
+        while let Ok(Some(line)) = freedas_provider::antigravity::read_acp_line(stdout).await {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim())
+                && v.get("id").and_then(Value::as_u64) == Some(prompt_req_id)
+            {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 async fn wait_rpc_response(
@@ -470,29 +507,35 @@ impl Runner {
             .current_dir(project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child: Child = cmd.spawn().map_err(|e| {
+            .stderr(Stdio::piped());
+        configure_process_group(&mut cmd);
+        let child = cmd.spawn().map_err(|e| {
             FreedasError::Provider(format!(
                 "failed to spawn `{}` acp --stdio: {e}",
                 bin.display()
             ))
         })?;
-        let mut stdin = child
-            .stdin
-            .take()
+        let mut guard = AcpChildGuard::new(child);
+        let mut stdin = guard
+            .child_mut()
+            .and_then(|c| c.stdin.take())
             .ok_or_else(|| FreedasError::Provider("agy acp missing stdin".into()))?;
         let mut stdout = BufReader::new(
-            child
-                .stdout
-                .take()
+            guard
+                .child_mut()
+                .and_then(|c| c.stdout.take())
                 .ok_or_else(|| FreedasError::Provider("agy acp missing stdout".into()))?,
         );
-        let stderr_task = child
-            .stderr
-            .take()
-            .map(spawn_stderr_drain)
-            .unwrap_or_else(|| tokio::spawn(async { String::new() }));
+        let mut stderr_task = Some(
+            guard
+                .child_mut()
+                .and_then(|c| c.stderr.take())
+                .map(spawn_stderr_drain)
+                .unwrap_or_else(|| tokio::spawn(async { String::new() })),
+        );
+        if let Some(task) = stderr_task.as_ref() {
+            guard.set_stderr_task(task.abort_handle());
+        }
 
         let mut next_id: u64 = 1;
         let init_id = next_id;
@@ -778,29 +821,16 @@ impl Runner {
 
         loop {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
-                    let cancel_id = next_id;
-                    let _ = send_rpc(
+                    cancel_acp_turn(
                         &mut stdin,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": cancel_id,
-                            "method": "session/cancel",
-                            "params": { "sessionId": agy_sid }
-                        }),
-                    ).await;
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(800),
-                        async {
-                            while let Ok(Some(line)) = freedas_provider::antigravity::read_acp_line(&mut stdout).await {
-                                if let Ok(v) = serde_json::from_str::<Value>(line.trim())
-                                    && v.get("id").and_then(Value::as_u64) == Some(prompt_req_id)
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    ).await;
+                        &mut stdout,
+                        &mut next_id,
+                        &agy_sid,
+                        prompt_req_id,
+                    )
+                    .await;
                     run_error = Some(FreedasError::Cancelled);
                     break;
                 }
@@ -808,7 +838,19 @@ impl Runner {
                     let line = match line_res {
                         Ok(Some(l)) => l,
                         Ok(None) => {
-                            let stderr = stderr_task.await.unwrap_or_default();
+                            let _ = guard.shutdown_process(Duration::from_millis(200)).await;
+                            let stderr = match stderr_task.take() {
+                                Some(task) => tokio::time::timeout(
+                                    Duration::from_millis(300),
+                                    task,
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .unwrap_or_default(),
+                                None => String::new(),
+                            };
+                            guard.abort_stderr_task();
                             let detail = if stderr.is_empty() {
                                 "agy acp terminated before finishing turn".to_string()
                             } else {
@@ -867,15 +909,40 @@ impl Runner {
 
                     if let Some(req_id) = msg.get("id").cloned().filter(|v| !v.is_null()) {
                         if method == "session/request_permission" {
-                            let outcome = resolve_acp_permission(
-                                &params,
-                                auto,
-                                manual,
-                                interactive.clone(),
-                                approver.clone(),
-                                &mut blocked,
-                            )
-                            .await;
+                            let outcome = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => None,
+                                res = resolve_acp_permission(
+                                    &params,
+                                    auto,
+                                    manual,
+                                    interactive.clone(),
+                                    approver.clone(),
+                                    &mut blocked,
+                                ) => Some(res),
+                            };
+                            let Some(outcome) = outcome else {
+                                send_rpc_bounded(
+                                    &mut stdin,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": { "outcome": { "outcome": "cancelled" } },
+                                    }),
+                                    Duration::from_millis(500),
+                                )
+                                .await;
+                                cancel_acp_turn(
+                                    &mut stdin,
+                                    &mut stdout,
+                                    &mut next_id,
+                                    &agy_sid,
+                                    prompt_req_id,
+                                )
+                                .await;
+                                run_error = Some(FreedasError::Cancelled);
+                                break;
+                            };
                             let _ = send_rpc(
                                 &mut stdin,
                                 &json!({
@@ -1056,8 +1123,12 @@ impl Runner {
             .await;
         }
         drop(stdin);
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        let _ = child.kill().await;
+        let shutdown_grace = if run_error.is_none() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(200)
+        };
+        let _ = guard.shutdown(shutdown_grace).await;
 
         self.persist_part(
             session_id,

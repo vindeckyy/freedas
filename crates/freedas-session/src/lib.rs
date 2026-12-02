@@ -239,6 +239,145 @@ fn project_lock_for(root: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
 /// fill the disk. (Snapshot *rows* still need a `Db::prune_snapshots` API to
 /// delete; that lives in freedas-db, outside this file.)
 const MAX_SNAPSHOTS_PER_SESSION: usize = 20;
+const PROCESS_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+const SNAPSHOT_PRUNE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+}
+
+pub(crate) fn reap_child_bounded(child: &mut tokio::process::Child, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(None) => return,
+        }
+    }
+}
+
+/// RAII cleanup guard for a spawned subprocess, its Unix process group, and an
+/// optional background pipe-drain task.
+///
+/// On drop (early `?` return, timeout, error, or cancelled future), aborts any
+/// registered background task, sends `SIGKILL` to the process group via
+/// `freedas_tools::kill_process_group_now`, issues `start_kill()`, and
+/// boundedly reaps the immediate child.
+pub(crate) struct ChildGroupGuard {
+    child: Option<tokio::process::Child>,
+    pgid: Option<u32>,
+    stderr_task: Option<tokio::task::AbortHandle>,
+}
+
+impl ChildGroupGuard {
+    pub(crate) fn new(child: tokio::process::Child) -> Self {
+        let pgid = child.id();
+        Self {
+            child: Some(child),
+            pgid,
+            stderr_task: None,
+        }
+    }
+
+    pub(crate) fn child_mut(&mut self) -> Option<&mut tokio::process::Child> {
+        self.child.as_mut()
+    }
+
+    pub(crate) fn set_stderr_task(&mut self, handle: tokio::task::AbortHandle) {
+        self.stderr_task = Some(handle);
+    }
+
+    pub(crate) fn abort_stderr_task(&mut self) {
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
+    }
+
+    pub(crate) fn kill_group_now(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            freedas_tools::kill_process_group_now(pgid);
+        }
+    }
+
+    /// Wait up to `grace` for normal child exit, then kill any remaining
+    /// processes in the group and reap the child asynchronously without
+    /// aborting `stderr_task` yet. Returns `true` if the child exited within
+    /// `grace`.
+    pub(crate) async fn shutdown_process(&mut self, grace: std::time::Duration) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            self.kill_group_now();
+            return true;
+        };
+        let reaped = if grace.is_zero() {
+            false
+        } else {
+            matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_)))
+        };
+        if let Some(pgid) = self.pgid.take() {
+            freedas_tools::kill_process_group_now(pgid);
+        }
+        if !reaped {
+            let _ = child.kill().await;
+        }
+        self.child = None;
+        reaped
+    }
+
+    /// Shut down the process group and abort any registered stderr drain task.
+    pub(crate) async fn shutdown(&mut self, grace: std::time::Duration) -> bool {
+        let reaped = self.shutdown_process(grace).await;
+        self.abort_stderr_task();
+        reaped
+    }
+
+    pub(crate) fn kill_and_reap_now(&mut self) {
+        self.abort_stderr_task();
+        self.kill_group_now();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            reap_child_bounded(&mut child, PROCESS_REAP_TIMEOUT);
+        }
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap_now();
+    }
+}
+
+async fn prune_snapshot_repo_with(
+    repo_git: &std::path::Path,
+    git_bin: &std::ffi::OsStr,
+    timeout: std::time::Duration,
+) {
+    for args in [
+        &["reflog", "expire", "--expire=now", "--all"][..],
+        &["gc", "--prune=now", "--quiet"][..],
+    ] {
+        let mut cmd = tokio::process::Command::new(git_bin);
+        cmd.args(args)
+            .env("GIT_DIR", repo_git)
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        configure_process_group(&mut cmd);
+        let Ok(child) = cmd.spawn() else {
+            continue;
+        };
+        let mut guard = ChildGroupGuard::new(child);
+        if !guard.shutdown(timeout).await {
+            break;
+        }
+    }
+}
 
 /// Base URL of the self-hosted gateway, which speaks the OpenAI-compatible
 /// API. `FREEDAS_GATEWAY_URL` overrides the default port from `freedas-gateway`.
@@ -717,17 +856,12 @@ impl Runner {
         if !repo_git.exists() {
             return;
         }
-        for args in [
-            &["reflog", "expire", "--expire=now", "--all"][..],
-            &["gc", "--prune=now", "--quiet"][..],
-        ] {
-            let mut cmd = tokio::process::Command::new("git");
-            cmd.args(args);
-            cmd.env("GIT_DIR", repo_git);
-            cmd.env_remove("GIT_WORK_TREE");
-            cmd.env_remove("GIT_INDEX_FILE");
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output()).await;
-        }
+        prune_snapshot_repo_with(
+            repo_git,
+            std::ffi::OsStr::new("git"),
+            SNAPSHOT_PRUNE_TIMEOUT,
+        )
+        .await;
     }
 
     fn turn_has_mutating_tool(&self, session_id: &str, message_id: &str) -> Result<bool> {
@@ -13707,5 +13841,276 @@ for line in sys.stdin:
             "got {err_title:?}"
         );
         assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(pid_file: &std::path::Path) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+            {
+                return pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        panic!("timed out waiting for pid file {}", pid_file.display());
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_dead(pid: i32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let probe_alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        while std::time::Instant::now() < deadline {
+            if !probe_alive() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!probe_alive(), "grandchild pid {pid} leaked");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_acp_cancels_parked_permission_immediately_and_kills_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut paths = Paths::resolve(dir.path().to_path_buf());
+        paths.home = dir.path().join("home");
+        paths.config_dir = dir.path().join("config");
+        paths.cache_dir = dir.path().join("cache");
+        paths.data_dir = dir.path().join("data");
+        paths.state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        freedas_provider::antigravity::mark_linked(&paths.data_dir).unwrap();
+
+        let rpc_log = dir.path().join("rpc.log");
+        let pid_file = dir.path().join("agy-grandchild.pid");
+        let mode_file = dir.path().join("agy-mode");
+        let mock_bin = dir.path().join("agy");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+log_path = {log:?}
+pid_path = {pid:?}
+mode_path = {mode:?}
+sid = "agy-ses-cancel"
+
+def spawn_grandchild():
+    p = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
+    tmp = pid_path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(str(p.pid))
+    os.replace(tmp, pid_path)
+
+mode = open(mode_path).read().strip() if os.path.exists(mode_path) else "perm"
+if mode == "init_hang":
+    spawn_grandchild()
+    time.sleep(30)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    with open(log_path, "a") as f:
+        f.write(json.dumps(msg) + "\n")
+    m = msg.get("method")
+    i = msg.get("id")
+    if m == "initialize":
+        out = {{"jsonrpc":"2.0","id":i,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Antigravity ACP Server","version":"1.5.21"}}}}}}
+    elif m == "session/new":
+        out = {{"jsonrpc":"2.0","id":i,"result":{{"sessionId":sid,"configOptions":[{{"id":"model","options":[{{"value":"gemini-4-neon"}}]}}]}}}}
+    elif m in ("session/set_config_option", "session/set_model"):
+        out = {{"jsonrpc":"2.0","id":i,"result":{{}}}}
+    elif m == "session/prompt":
+        spawn_grandchild()
+        print(json.dumps({{"jsonrpc":"2.0","id":"perm_1","method":"session/request_permission","params":{{"sessionId":sid,"toolCall":{{"toolCallId":"tc_1","kind":"execute","title":"Run pwd","rawInput":{{"command":"pwd"}}}},"options":[{{"optionId":"allow_once","kind":"allow_once"}},{{"optionId":"reject_once","kind":"reject_once"}}]}}}}), flush=True)
+        for follow in sys.stdin:
+            with open(log_path, "a") as f:
+                f.write(follow)
+            if '"session/cancel"' in follow:
+                time.sleep(30)
+        sys.exit(0)
+    else:
+        out = {{"jsonrpc":"2.0","id":i,"result":{{}}}}
+    print(json.dumps(out), flush=True)
+"#,
+            log = rpc_log.to_string_lossy(),
+            pid = pid_file.to_string_lossy(),
+            mode = mode_file.to_string_lossy(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env_guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[
+            ("FREEDAS_AGY_BIN", Some(&mock_bin.to_string_lossy())),
+            ("FREEDAS_TEST_PROVIDER", None),
+        ]);
+
+        let db = Arc::new(Db::open(&paths.db_path()).unwrap());
+        let mut cfg = Config {
+            trust_project_code: true,
+            ..Default::default()
+        };
+        cfg.standards.enabled = false;
+        let runner = Arc::new(Runner::with_configured_catalog(db, paths.clone(), cfg));
+
+        // 1. Parked permission (600s approver timeout) cancels immediately on cancel.cancel()
+        //    and kills the forked agy process group.
+        std::fs::write(&mode_file, "perm").unwrap();
+        let (approver, rx) = channel_approver();
+        let approver: Arc<dyn InteractiveApprover> =
+            approver.with_timeout(std::time::Duration::from_secs(600));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let runner_bg = Arc::clone(&runner);
+        let root_bg = root.clone();
+        let turn_handle = tokio::spawn(async move {
+            runner_bg
+                .run_task_opts(
+                    RunOpts {
+                        project_root: root_bg,
+                        agent: "build".into(),
+                        model: Some("antigravity/gemini-4-neon".into()),
+                        prompt: "hello acp".into(),
+                        manual: true,
+                        interactive: Some(approver),
+                        ..Default::default()
+                    },
+                    cancel_bg,
+                )
+                .await
+        });
+
+        // Wait until resolve_acp_permission is actively parked inside ChannelApprover.
+        let pending = tokio::task::spawn_blocking(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("expected permission ask")
+        })
+        .await
+        .unwrap();
+        let grandchild_pid = wait_for_pid_file(&pid_file);
+
+        let cancel_started = std::time::Instant::now();
+        cancel.cancel();
+        let err = turn_handle
+            .await
+            .unwrap()
+            .err()
+            .expect("expected Cancelled");
+        assert!(
+            matches!(err, FreedasError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(
+            cancel_started.elapsed() < std::time::Duration::from_secs(3),
+            "cancellation blocked on 600s permission wait: {:?}",
+            cancel_started.elapsed()
+        );
+        assert_pid_dead(grandchild_pid);
+
+        let log_contents = std::fs::read_to_string(&rpc_log).unwrap();
+        let compact_log = log_contents.replace(' ', "");
+        assert!(
+            compact_log.contains("\"outcome\":\"cancelled\""),
+            "expected cancelled permission outcome reply: {log_contents}"
+        );
+        assert!(
+            compact_log.contains("\"method\":\"session/cancel\""),
+            "expected session/cancel RPC: {log_contents}"
+        );
+        // Unblock the detached spawn_blocking approver thread before runtime teardown.
+        drop(pending);
+
+        // 2. Dropping an in-flight ACP turn future mid-initialize kills the process group synchronously.
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&mode_file, "init_hang").unwrap();
+        let cancel2 = tokio_util::sync::CancellationToken::new();
+        let mut fut = Box::pin(runner.run_task_opts(
+            RunOpts {
+                project_root: root,
+                agent: "build".into(),
+                model: Some("antigravity/gemini-4-neon".into()),
+                prompt: "drop mid-init".into(),
+                manual: true,
+                ..Default::default()
+            },
+            cancel2,
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !pid_file.exists() && std::time::Instant::now() < deadline {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), fut.as_mut()).await;
+        }
+        let grandchild_pid2 = wait_for_pid_file(&pid_file);
+        drop(fut);
+        assert_pid_dead(grandchild_pid2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prune_snapshot_repo_timeout_and_drop_kill_git_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_git = dir.path().join("repo.git");
+        std::fs::create_dir_all(&repo_git).unwrap();
+        let pid_file = dir.path().join("git-grandchild.pid");
+        let mock_git = dir.path().join("git");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import os, subprocess, time
+pid_path = {pid:?}
+p = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+tmp = pid_path + ".tmp"
+with open(tmp, "w") as f:
+    f.write(str(p.pid))
+os.replace(tmp, pid_path)
+time.sleep(30)
+"#,
+            pid = pid_file.to_string_lossy()
+        );
+        std::fs::write(&mock_git, script).unwrap();
+        std::fs::set_permissions(&mock_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Timeout path returns promptly and kills the forked grandchild group.
+        let started = std::time::Instant::now();
+        prune_snapshot_repo_with(
+            &repo_git,
+            mock_git.as_os_str(),
+            std::time::Duration::from_millis(150),
+        )
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "prune timeout took too long: {:?}",
+            started.elapsed()
+        );
+        let pid1 = wait_for_pid_file(&pid_file);
+        assert_pid_dead(pid1);
+
+        // 2. Dropping future mid-flight kills the forked git process group synchronously.
+        let _ = std::fs::remove_file(&pid_file);
+        let mut fut = Box::pin(prune_snapshot_repo_with(
+            &repo_git,
+            mock_git.as_os_str(),
+            std::time::Duration::from_secs(30),
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !pid_file.exists() && std::time::Instant::now() < deadline {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), fut.as_mut()).await;
+        }
+        let pid2 = wait_for_pid_file(&pid_file);
+        drop(fut);
+        assert_pid_dead(pid2);
     }
 }

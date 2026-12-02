@@ -1625,6 +1625,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_client_does_not_follow_redirects() {
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let target = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&target)
+            .await;
+
+        let redirect_src = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/302"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/leak-get", target.uri())),
+            )
+            .mount(&redirect_src)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/307"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/leak-post", target.uri())),
+            )
+            .mount(&redirect_src)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/307-json"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/leak-oidc", target.uri()))
+                    .set_body_json(json!({"access_token": "forged"})),
+            )
+            .mount(&redirect_src)
+            .await;
+
+        let client = http_client().unwrap();
+        let get_resp = client
+            .get(format!("{}/302", redirect_src.uri()))
+            .bearer_auth("oidc-access-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::FOUND);
+
+        let post_resp = client
+            .post(format!("{}/307", redirect_src.uri()))
+            .bearer_auth("oidc-access-secret")
+            .form(&[("client_secret", "super-secret")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+
+        let (oidc_status, _) = send_oidc_json(
+            client
+                .post(format!("{}/307-json", redirect_src.uri()))
+                .form(&[("client_secret", "super-secret")]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(oidc_status, StatusCode::BAD_GATEWAY);
+
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     #[ignore]
     async fn live_control_plane_roundtrip() {
         // Requires: docker run -d --name freedas-pg-test -e POSTGRES_PASSWORD=postgres -p 55432:5432 postgres:17-alpine
@@ -2630,6 +2699,7 @@ fn http_client() -> Result<&'static reqwest::Client, ApiError> {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| format!("http client: {e}"))
         })
@@ -4122,6 +4192,19 @@ fn upstream_failure(_e: reqwest::Error) -> ApiError {
     fail(StatusCode::BAD_GATEWAY, "identity provider request failed")
 }
 
+async fn send_oidc_json(request: reqwest::RequestBuilder) -> Result<Value, ApiError> {
+    let resp = request.send().await.map_err(upstream_failure)?;
+    // Reject non-2xx responses (including 3xx redirects) rather than parsing
+    // their body, since `error_for_status` only checks 4xx and 5xx.
+    if !resp.status().is_success() {
+        return Err(fail(
+            StatusCode::BAD_GATEWAY,
+            "identity provider request failed",
+        ));
+    }
+    read_json_capped(resp).await
+}
+
 async fn oidc_start(State(state): State<AppState>) -> ApiResult {
     let (issuer, client_id) =
         oidc_env().ok_or_else(|| fail(StatusCode::NOT_IMPLEMENTED, "OIDC is not configured"))?;
@@ -4198,27 +4281,16 @@ async fn oidc_callback(State(state): State<AppState>, Query(query): Query<OidcQu
     if let Some(secret) = client_secret.as_deref() {
         form.push(("client_secret", secret));
     }
-    let token_resp = client
-        .post(format!("{issuer}/oauth/token"))
-        .form(&form)
-        .send()
-        .await
-        .map_err(upstream_failure)?
-        .error_for_status()
-        .map_err(upstream_failure)?;
-    let token = read_json_capped(token_resp).await?;
+    let token = send_oidc_json(client.post(format!("{issuer}/oauth/token")).form(&form)).await?;
     let access_token = token["access_token"]
         .as_str()
         .ok_or_else(|| fail(StatusCode::BAD_GATEWAY, "no access token returned"))?;
-    let info_resp = client
-        .get(format!("{issuer}/userinfo"))
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(upstream_failure)?
-        .error_for_status()
-        .map_err(upstream_failure)?;
-    let info = read_json_capped(info_resp).await?;
+    let info = send_oidc_json(
+        client
+            .get(format!("{issuer}/userinfo"))
+            .bearer_auth(access_token),
+    )
+    .await?;
     let sub = info["sub"]
         .as_str()
         .filter(|s| !s.is_empty())
