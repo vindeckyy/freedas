@@ -42,6 +42,7 @@ struct Session {
     cwd: PathBuf,
     agent: String,
     model: Option<String>,
+    variant: Option<String>,
     /// Creation order; the oldest idle session is the one that gets evicted
     /// when the session map is full.
     seq: u64,
@@ -57,6 +58,7 @@ impl Session {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             agent: "build".into(),
             model: None,
+            variant: None,
             seq: 0,
             rules: Arc::new(Mutex::new(Vec::new())),
             once: Arc::new(Mutex::new(Vec::new())),
@@ -259,8 +261,13 @@ impl AcpServer {
 
     /// Handle one JSON-RPC line, returning the lines to write back.
     ///
-    /// Malformed input is logged to stderr and yields no output.
+    /// Oversized frames return `-32600` without parsing; malformed input is
+    /// logged to stderr and returns `-32700`.
     pub async fn handle_line(&mut self, line: &str) -> Vec<String> {
+        if line.len() > MAX_FRAME_BYTES {
+            eprintln!("acp: frame exceeds {MAX_FRAME_BYTES} bytes");
+            return vec![oversize_frame_error()];
+        }
         let line = line.trim();
         if line.is_empty() {
             return Vec::new();
@@ -304,6 +311,7 @@ impl AcpServer {
             "session/prompt" => self.prompt(id, &params).await,
             "session/set_mode" => self.set_mode(id, &params),
             "session/set_model" => self.set_model(id, &params),
+            "session/set_config_option" => self.set_config_option(id, &params),
             "session/cancel" => {
                 let session_id = params
                     .get("sessionId")
@@ -322,6 +330,16 @@ impl AcpServer {
             "terminal/kill" => self.terminal_kill(id, &params),
             "terminal/release" => self.terminal_release(id, &params),
             _ => vec![rpc_error(id, -32601, format!("method not found: {method}"))],
+        }
+    }
+
+    async fn handle_frame(&mut self, frame: StdinFrame) -> Vec<String> {
+        match frame {
+            StdinFrame::Line(text) => self.handle_line(&text).await,
+            StdinFrame::Oversize => {
+                eprintln!("acp: frame exceeds {MAX_FRAME_BYTES} bytes");
+                vec![oversize_frame_error()]
+            }
         }
     }
 
@@ -358,17 +376,24 @@ impl AcpServer {
             .to_string();
         // Same check session/set_mode performs: an arbitrary agent string
         // silently falls back to the default agent and widens tool access.
-        let trust = project_trust(&cwd);
-        if !freedas_agent::merged_agents(&cwd, trust)
-            .iter()
-            .any(|a| a.id == agent)
-        {
+        let Some(agents) = checked_agents(&cwd, &agent) else {
             return vec![rpc_error(id, -32602, format!("unknown agent: {agent}"))];
-        }
+        };
         let model = params
             .get("model")
             .and_then(Value::as_str)
-            .map(str::to_string);
+            .and_then(parse_model_id);
+        let variant = match params
+            .get("variant")
+            .or_else(|| params.get("thoughtLevel"))
+            .and_then(Value::as_str)
+        {
+            Some(raw) => match parse_variant(raw) {
+                Ok(variant) => variant,
+                Err(message) => return vec![rpc_error(id, -32602, message)],
+            },
+            None => None,
+        };
         let project_id = match self.db.ensure_project(&cwd) {
             Ok(project_id) => project_id,
             Err(error) => return vec![rpc_error(id, -32603, error.to_string())],
@@ -384,17 +409,20 @@ impl AcpServer {
             Err(error) => return vec![rpc_error(id, -32603, error.to_string())],
         };
         self.next_session += 1;
-        self.sessions.insert(
-            session_id.clone(),
-            Session {
-                cwd,
-                agent,
-                model,
-                seq: self.next_session,
-                ..Session::fallback()
-            },
-        );
-        vec![response(id, json!({ "sessionId": session_id }))]
+        let session = Session {
+            cwd,
+            agent,
+            model,
+            variant,
+            seq: self.next_session,
+            ..Session::fallback()
+        };
+        let config_options = session_config_options(&session, Some(&agents));
+        self.sessions.insert(session_id.clone(), session);
+        vec![response(
+            id,
+            json!({ "sessionId": session_id, "configOptions": config_options }),
+        )]
     }
 
     /// Make room for one more session. The oldest idle session is forgotten
@@ -433,6 +461,7 @@ impl AcpServer {
         let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
             return vec![rpc_error(id, -32602, "missing sessionId".into())];
         };
+        let mut cached_agents = None;
         if !self.sessions.contains_key(session_id) {
             match self.db.session_context(session_id) {
                 Ok(Some((root, agent))) => {
@@ -457,22 +486,44 @@ impl AcpServer {
                     }
                     // The stored agent may predate this process's trust state
                     // or a custom-agent removal; re-check like session/new.
-                    let trust = project_trust(&cwd);
-                    if !freedas_agent::merged_agents(&cwd, trust)
-                        .iter()
-                        .any(|a| a.id == agent)
-                    {
+                    let Some(agents) = checked_agents(&cwd, &agent) else {
                         return vec![rpc_error(id, -32602, format!("unknown agent: {agent}"))];
-                    }
+                    };
+                    cached_agents = Some(agents);
                     if !self.reserve_session_slot() {
                         return vec![rpc_error(id, -32000, "too many sessions".into())];
                     }
+                    let (model, variant) = self
+                        .db
+                        .session_full(session_id)
+                        .ok()
+                        .flatten()
+                        .map(|row| {
+                            let model =
+                                match (row.model_provider.as_deref(), row.model_id.as_deref()) {
+                                    (Some("freedas"), Some("auto" | "auto-cheap"))
+                                    | (None, _)
+                                    | (_, None) => None,
+                                    (Some(p), Some(m)) if !p.is_empty() && !m.is_empty() => {
+                                        Some(format!("{p}/{m}"))
+                                    }
+                                    _ => None,
+                                };
+                            let variant = row
+                                .model_variant
+                                .as_deref()
+                                .and_then(|v| parse_variant(v).ok().flatten());
+                            (model, variant)
+                        })
+                        .unwrap_or((None, None));
                     self.next_session += 1;
                     self.sessions.insert(
                         session_id.to_string(),
                         Session {
                             cwd,
                             agent,
+                            model,
+                            variant,
                             seq: self.next_session,
                             ..Session::fallback()
                         },
@@ -482,7 +533,61 @@ impl AcpServer {
                 Err(error) => return vec![rpc_error(id, -32603, error.to_string())],
             }
         }
-        vec![response(id, json!({ "sessionId": session_id }))]
+        let Some(session) = self.sessions.get(session_id) else {
+            return vec![rpc_error(id, -32602, "unknown session".into())];
+        };
+        let config_options = session_config_options(session, cached_agents.as_deref());
+        vec![response(
+            id,
+            json!({ "sessionId": session_id, "configOptions": config_options }),
+        )]
+    }
+
+    fn apply_mode(
+        &mut self,
+        id: &Value,
+        session_id: &str,
+        agent: &str,
+    ) -> Result<Vec<freedas_agent::AgentDef>, Vec<String>> {
+        let Some(cwd) = self.sessions.get(session_id).map(|s| s.cwd.clone()) else {
+            return Err(vec![rpc_error(
+                id.clone(),
+                -32602,
+                "unknown session".into(),
+            )]);
+        };
+        // Only advertised agents may be selected; an arbitrary string here
+        // would widen tool access for later prompts.
+        let Some(agents) = checked_agents(&cwd, agent) else {
+            return Err(vec![rpc_error(
+                id.clone(),
+                -32602,
+                format!("unknown mode: {agent}"),
+            )]);
+        };
+        let session = self
+            .sessions
+            .get_mut(session_id)
+            .expect("session verified above");
+        session.agent = agent.to_owned();
+        Ok(agents)
+    }
+
+    fn apply_model(
+        &mut self,
+        id: &Value,
+        session_id: &str,
+        model_id: &str,
+    ) -> Result<(), Vec<String>> {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return Err(vec![rpc_error(
+                id.clone(),
+                -32602,
+                "unknown session".into(),
+            )]);
+        };
+        session.model = parse_model_id(model_id);
+        Ok(())
     }
 
     /// `session/set_mode`: switch the agent a session runs with.
@@ -496,24 +601,9 @@ impl AcpServer {
         let Some(agent) = agent else {
             return vec![rpc_error(id, -32602, "missing modeId".into())];
         };
-        let Some(cwd) = self.sessions.get(session_id).map(|s| s.cwd.clone()) else {
-            return vec![rpc_error(id, -32602, "unknown session".into())];
-        };
-        // Only advertised agents may be selected; an arbitrary string here
-        // would widen tool access for later prompts.
-        let trust = project_trust(&cwd);
-        let known = freedas_agent::merged_agents(&cwd, trust)
-            .iter()
-            .any(|a| a.id == agent);
-        if !known {
-            return vec![rpc_error(id, -32602, format!("unknown mode: {agent}"))];
-        }
-        match self.sessions.get_mut(session_id) {
-            Some(session) => {
-                session.agent = agent.to_owned();
-                vec![response(id, json!({ "modeId": agent }))]
-            }
-            None => vec![rpc_error(id, -32602, "unknown session".into())],
+        match self.apply_mode(&id, session_id, agent) {
+            Ok(_) => vec![response(id, json!({ "modeId": agent }))],
+            Err(err) => err,
         }
     }
 
@@ -525,14 +615,59 @@ impl AcpServer {
         let Some(model_id) = params.get("modelId").and_then(Value::as_str) else {
             return vec![rpc_error(id, -32602, "missing modelId".into())];
         };
-        let model = (!model_id.is_empty() && model_id != "auto").then(|| model_id.to_owned());
-        match self.sessions.get_mut(session_id) {
-            Some(session) => {
-                session.model = model;
-                vec![response(id, json!({ "modelId": model_id }))]
-            }
-            None => vec![rpc_error(id, -32602, "unknown session".into())],
+        match self.apply_model(&id, session_id, model_id) {
+            Ok(()) => vec![response(id, json!({ "modelId": model_id }))],
+            Err(err) => err,
         }
+    }
+
+    /// `session/set_config_option`: update a session selector (`mode`, `model`,
+    /// or `thought_level` / `variant`) and return updated `configOptions`.
+    fn set_config_option(&mut self, id: Value, params: &Value) -> Vec<String> {
+        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+            return vec![rpc_error(id, -32602, "missing sessionId".into())];
+        };
+        let Some(config_id) = params.get("configId").and_then(Value::as_str) else {
+            return vec![rpc_error(id, -32602, "missing configId".into())];
+        };
+        let Some(raw_value) = params.get("value").and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("value").and_then(Value::as_str))
+        }) else {
+            return vec![rpc_error(id, -32602, "missing value".into())];
+        };
+        if !self.sessions.contains_key(session_id) {
+            return vec![rpc_error(id, -32602, "unknown session".into())];
+        }
+        let cached_agents = match config_id {
+            "mode" => match self.apply_mode(&id, session_id, raw_value) {
+                Ok(agents) => Some(agents),
+                Err(err) => return err,
+            },
+            "model" => match self.apply_model(&id, session_id, raw_value) {
+                Ok(()) => None,
+                Err(err) => return err,
+            },
+            "thought_level" | "variant" => match parse_variant(raw_value) {
+                Ok(variant) => {
+                    if let Some(session) = self.sessions.get_mut(session_id) {
+                        session.variant = variant;
+                    }
+                    None
+                }
+                Err(message) => return vec![rpc_error(id, -32602, message)],
+            },
+            _ => {
+                return vec![rpc_error(
+                    id,
+                    -32602,
+                    format!("unknown configId: {config_id}"),
+                )];
+            }
+        };
+        let session = &self.sessions[session_id];
+        let config_options = session_config_options(session, cached_agents.as_deref());
+        vec![response(id, json!({ "configOptions": config_options }))]
     }
 
     async fn prompt(&mut self, id: Value, params: &Value) -> Vec<String> {
@@ -626,6 +761,23 @@ impl AcpServer {
                 pending: pending.clone(),
                 pending_notify: pending_notify.clone(),
             });
+            let event_pending = pending.clone();
+            let event_notify = pending_notify.clone();
+            let event_session_id = session_id.clone();
+            let events: freedas_session::RunEventSink = Arc::new(move |event| {
+                if let freedas_session::RunEvent::Warning { message, source } = event {
+                    push_pending(
+                        &event_pending,
+                        &event_notify,
+                        update_with_source(
+                            &event_session_id,
+                            "warning",
+                            message,
+                            source.as_deref(),
+                        ),
+                    );
+                }
+            });
             let opts = RunOpts {
                 project_root: session.cwd.clone(),
                 agent: session.agent.clone(),
@@ -636,7 +788,7 @@ impl AcpServer {
                 workspace: None,
                 session_id: Some(session_id.clone()),
                 title: None,
-                variant: None,
+                variant: session.variant.clone(),
                 depth: 0,
                 parent_id: None,
                 review_mode: false,
@@ -645,6 +797,7 @@ impl AcpServer {
                 mcp_disabled: Vec::new(),
                 approver: Some(approver),
                 session_rules: rules,
+                events: Some(events),
                 ..Default::default()
             };
             let result = runtime.block_on(runner.run_task_opts(opts, token));
@@ -683,7 +836,7 @@ impl AcpServer {
                     )]
                 }
                 Err(error) => {
-                    vec![rpc_error(response_id.clone(), -32000, error.to_string())]
+                    vec![freedas_error_rpc(response_id.clone(), &error)]
                 }
             };
             extend_pending(&pending, &pending_notify, lines);
@@ -820,7 +973,7 @@ impl AcpServer {
                     permission_request(&perm_id, session_id, &action, &resource),
                 ]
             }
-            other => vec![rpc_error(id, -32000, other.to_string())],
+            other => vec![freedas_error_rpc(id, &other)],
         }
     }
 
@@ -1368,6 +1521,45 @@ fn permission_request(perm_id: &str, session_id: &str, action: &str, resource: &
     .to_string()
 }
 
+enum StdinFrame {
+    Line(String),
+    Oversize,
+}
+
+fn read_stdio_frame(lines: &mut impl std::io::BufRead) -> Option<StdinFrame> {
+    let mut over = false;
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let buf = match lines.fill_buf() {
+            Ok(b) if !b.is_empty() => b,
+            _ => break, // EOF
+        };
+        let take = buf
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|p| p + 1)
+            .unwrap_or(buf.len());
+        if bytes.len() + take > MAX_FRAME_BYTES {
+            over = true;
+        } else if !over {
+            bytes.extend_from_slice(&buf[..take]);
+        }
+        let nl = buf[..take].contains(&b'\n');
+        lines.consume(take);
+        if nl {
+            break;
+        }
+    }
+    if bytes.is_empty() && !over {
+        return None;
+    }
+    Some(if over {
+        StdinFrame::Oversize
+    } else {
+        StdinFrame::Line(String::from_utf8_lossy(&bytes).into_owned())
+    })
+}
+
 /// Serve ACP over stdin/stdout until stdin closes.
 pub async fn run_stdio() -> io::Result<()> {
     let paths = Paths::resolve(std::env::current_dir()?);
@@ -1377,46 +1569,14 @@ pub async fn run_stdio() -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     // Read stdin on a blocking thread so a prompt that is still running can
     // stream `session/update` notifications while the client waits.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<StdinFrame>(64);
     tokio::task::spawn_blocking(move || {
-        use std::io::BufRead;
         let stdin = io::stdin();
         let mut lines = stdin.lock();
         // Byte-counted line read: a peer that never stops writing one "line"
         // is drained and dropped instead of OOMing the process.
-        loop {
-            let mut over = false;
-            let mut bytes: Vec<u8> = Vec::new();
-            loop {
-                let buf = match lines.fill_buf() {
-                    Ok(b) if !b.is_empty() => b,
-                    _ => break, // EOF
-                };
-                let take = buf
-                    .iter()
-                    .position(|b| *b == b'\n')
-                    .map(|p| p + 1)
-                    .unwrap_or(buf.len());
-                if bytes.len() + take > MAX_FRAME_BYTES {
-                    over = true;
-                } else if !over {
-                    bytes.extend_from_slice(&buf[..take]);
-                }
-                let nl = buf[..take].contains(&b'\n');
-                lines.consume(take);
-                if nl {
-                    break;
-                }
-            }
-            if bytes.is_empty() && !over {
-                break;
-            }
-            let line = if over {
-                "{\"jsonrpc\":\"2.0\",\"method\":\"__oversize\"}\n".to_string()
-            } else {
-                String::from_utf8_lossy(&bytes).into_owned()
-            };
-            if tx.blocking_send(line).is_err() {
+        while let Some(frame) = read_stdio_frame(&mut lines) {
+            if tx.blocking_send(frame).is_err() {
                 break;
             }
         }
@@ -1424,8 +1584,8 @@ pub async fn run_stdio() -> io::Result<()> {
     loop {
         tokio::select! {
             incoming = rx.recv() => match incoming {
-                Some(text) => {
-                    for message in server.handle_line(&text).await {
+                Some(frame) => {
+                    for message in server.handle_frame(frame).await {
                         writeln!(stdout, "{message}")?;
                         stdout.flush()?;
                     }
@@ -1456,19 +1616,182 @@ pub fn run() -> io::Result<()> {
     .unwrap_or_else(|_| Err(io::Error::other("acp thread panicked")))
 }
 
+fn available_agents(cwd: &Path) -> Vec<freedas_agent::AgentDef> {
+    let trust = project_trust(cwd);
+    freedas_agent::merged_agents(cwd, trust)
+}
+
+fn checked_agents(cwd: &Path, agent: &str) -> Option<Vec<freedas_agent::AgentDef>> {
+    let agents = available_agents(cwd);
+    agents.iter().any(|a| a.id == agent).then_some(agents)
+}
+
+fn parse_model_id(model_id: &str) -> Option<String> {
+    let trimmed = model_id.trim();
+    (!trimmed.is_empty() && trimmed != "auto").then(|| trimmed.to_owned())
+}
+
+fn parse_variant(raw: &str) -> Result<Option<String>, String> {
+    let v = raw.trim();
+    if v.is_empty()
+        || v.eq_ignore_ascii_case("auto")
+        || v.eq_ignore_ascii_case("default")
+        || v.eq_ignore_ascii_case("clear")
+        || v.eq_ignore_ascii_case("reset")
+    {
+        return Ok(None);
+    }
+    let lower = v.to_ascii_lowercase();
+    match lower.as_str() {
+        "none" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => Ok(Some(lower)),
+        "med" => Ok(Some("medium".into())),
+        _ => Err(format!("unknown thought_level: {raw}")),
+    }
+}
+
+fn session_config_options(session: &Session, agents: Option<&[freedas_agent::AgentDef]>) -> Value {
+    let owned_agents;
+    let agents = match agents {
+        Some(list) => list,
+        None => {
+            owned_agents = available_agents(&session.cwd);
+            &owned_agents
+        }
+    };
+    let mode_options: Vec<Value> = agents
+        .iter()
+        .map(|a| {
+            let mut obj = json!({
+                "value": a.id,
+                "name": a.label.as_deref().unwrap_or(&a.id),
+            });
+            if !a.description.is_empty()
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("description".into(), json!(a.description));
+            }
+            obj
+        })
+        .collect();
+
+    let mut model_options = vec![json!({ "value": "auto", "name": "Auto" })];
+    let catalog = freedas_catalog::builtin();
+    if let Some(pinned) = session.model.as_deref()
+        && !catalog.iter().any(|m| m.matches_full_id(pinned))
+    {
+        model_options.push(json!({ "value": pinned, "name": pinned }));
+    }
+    for m in catalog {
+        model_options.push(json!({
+            "value": m.full_id(),
+            "name": format!("{} ({})", m.name, m.provider),
+        }));
+    }
+
+    let mut thought_options = vec![
+        json!({ "value": "auto", "name": "Auto" }),
+        json!({ "value": "minimal", "name": "Minimal" }),
+        json!({ "value": "low", "name": "Low" }),
+        json!({ "value": "medium", "name": "Medium" }),
+        json!({ "value": "high", "name": "High" }),
+        json!({ "value": "xhigh", "name": "XHigh" }),
+        json!({ "value": "max", "name": "Max" }),
+    ];
+    if let Some(variant) = session.variant.as_deref()
+        && !matches!(
+            variant,
+            "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        )
+    {
+        thought_options.push(json!({ "value": variant, "name": variant }));
+    }
+
+    json!([
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": session.agent,
+            "options": mode_options,
+        },
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": session.model.as_deref().unwrap_or("auto"),
+            "options": model_options,
+        },
+        {
+            "id": "thought_level",
+            "name": "Thought level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": session.variant.as_deref().unwrap_or("auto"),
+            "options": thought_options,
+        },
+    ])
+}
+
 fn response(id: Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
 
 fn rpc_error(id: Value, code: i64, message: String) -> String {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }).to_string()
+    rpc_error_with_data(id, code, message, None)
+}
+
+fn rpc_error_with_data(id: Value, code: i64, message: String, data: Option<Value>) -> String {
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(data) = data
+        && let Some(obj) = error.as_object_mut()
+    {
+        obj.insert("data".into(), data);
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": error }).to_string()
+}
+
+fn freedas_error_rpc(id: Value, error: &freedas_core::FreedasError) -> String {
+    let (code, data) = match error {
+        freedas_core::FreedasError::QuotaExceeded(_) => {
+            (-32029, Some(json!({ "code": "quota_exceeded" })))
+        }
+        freedas_core::FreedasError::BudgetExceeded => {
+            (-32002, Some(json!({ "code": "budget_exceeded" })))
+        }
+        freedas_core::FreedasError::PermissionDenied { .. } => {
+            (-32003, Some(json!({ "code": "permission_denied" })))
+        }
+        freedas_core::FreedasError::Cancelled => (-32800, None),
+        _ => (-32000, None),
+    };
+    rpc_error_with_data(id, code, error.to_string(), data)
+}
+
+fn oversize_frame_error() -> String {
+    rpc_error(
+        Value::Null,
+        -32600,
+        format!("invalid request: frame exceeds {MAX_FRAME_BYTES} bytes"),
+    )
 }
 
 fn update(session_id: &str, kind: &str, text: &str) -> String {
+    update_with_source(session_id, kind, text, None)
+}
+
+fn update_with_source(session_id: &str, kind: &str, text: &str, source: Option<&str>) -> String {
+    let mut params = json!({ "sessionId": session_id, "kind": kind, "text": text });
+    if let Some(source) = source
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("source".into(), json!(source));
+    }
     json!({
         "jsonrpc": "2.0",
         "method": "session/update",
-        "params": { "sessionId": session_id, "kind": kind, "text": text },
+        "params": params,
     })
     .to_string()
 }
@@ -2517,5 +2840,472 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "ACP_SAFE_VAR" && v == "ok")
         );
+    }
+
+    fn setup_prompt_test_dirs(
+        prefix: &str,
+        config_json: Value,
+    ) -> (TestDir, PathBuf, PathBuf, PathBuf) {
+        let dir = TestDir::new(prefix);
+        let data_dir = dir.path().join("data");
+        let cfg_dir = dir.path().join("no-global-config");
+        let proj_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(
+            proj_dir.join("freedas.json"),
+            serde_json::to_vec(&config_json).unwrap(),
+        )
+        .unwrap();
+        (dir, data_dir, cfg_dir, proj_dir)
+    }
+
+    #[tokio::test]
+    async fn freedas_error_rpc_maps_quota_budget_permission_and_cancelled() {
+        let q: Value = serde_json::from_str(&freedas_error_rpc(
+            json!(1),
+            &freedas_core::FreedasError::QuotaExceeded("5h rolling turns 5/5".into()),
+        ))
+        .unwrap();
+        assert_eq!(q["error"]["code"], -32029);
+        assert_eq!(q["error"]["data"]["code"], "quota_exceeded");
+        assert!(
+            q["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("quota exceeded")
+        );
+
+        let b: Value = serde_json::from_str(&freedas_error_rpc(
+            json!(2),
+            &freedas_core::FreedasError::BudgetExceeded,
+        ))
+        .unwrap();
+        assert_eq!(b["error"]["code"], -32002);
+        assert_eq!(b["error"]["data"]["code"], "budget_exceeded");
+
+        let p: Value = serde_json::from_str(&freedas_error_rpc(
+            json!(3),
+            &freedas_core::FreedasError::PermissionDenied {
+                action: "bash".into(),
+                resource: "rm -rf /".into(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(p["error"]["code"], -32003);
+        assert_eq!(p["error"]["data"]["code"], "permission_denied");
+
+        let c: Value = serde_json::from_str(&freedas_error_rpc(
+            json!(4),
+            &freedas_core::FreedasError::Cancelled,
+        ))
+        .unwrap();
+        assert_eq!(c["error"]["code"], -32800);
+        assert!(c["error"].get("data").is_none());
+
+        let f: Value = serde_json::from_str(&freedas_error_rpc(
+            json!(5),
+            &freedas_core::FreedasError::Other("boom".into()),
+        ))
+        .unwrap();
+        assert_eq!(f["error"]["code"], -32000);
+        assert!(f["error"].get("data").is_none());
+
+        let mut server = server();
+        let dir = TestDir::new("freedas-acp-perm-err");
+        let canon = dir.path().canonicalize().unwrap();
+        let sid = session_in(&mut server, &canon).await;
+        let out = server.perm_error(
+            json!(6),
+            &sid,
+            freedas_core::FreedasError::PermissionDenied {
+                action: "bash".into(),
+                resource: "rm -rf /".into(),
+            },
+        );
+        let perm_resp: Value = serde_json::from_str(&out[0]).unwrap();
+        assert_eq!(perm_resp["error"]["code"], -32003);
+        assert_eq!(perm_resp["error"]["data"]["code"], "permission_denied");
+    }
+
+    #[tokio::test]
+    async fn prompt_maps_quota_and_budget_exceeded_errors() {
+        let _env_lock = ACP_ENV_LOCK.lock().await;
+        let _env_clear = EnvReset::clear(&[
+            "FREEDAS_CONFIG",
+            "FREEDAS_DISABLE_PROJECT_CONFIG",
+            "FREEDAS_TEST_PROVIDER",
+        ]);
+
+        // 1. QuotaExceeded (-32029, data.code == "quota_exceeded")
+        let (_dir_q, data_q, cfg_q, proj_q) = setup_prompt_test_dirs(
+            "freedas-acp-quota-err",
+            json!({ "router": { "window_5h_turns": 0 } }),
+        );
+        {
+            let _env_set =
+                EnvReset::set(&[("FREEDAS_DATA", &data_q), ("FREEDAS_CONFIG_DIR", &cfg_q)]);
+            let mut server = server();
+            let out = call(
+                &mut server,
+                "session/new",
+                json!({ "cwd": proj_q, "agent": "build", "model": "fake/fake-1" }),
+            )
+            .await;
+            let session_id = out[0]["result"]["sessionId"].as_str().unwrap().to_string();
+            let prompt_out = call(
+                &mut server,
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": "hello" }),
+            )
+            .await;
+            assert!(prompt_out.is_empty());
+            let pending = wait_for_response(&mut server, 1).await;
+            let err = pending
+                .iter()
+                .find(|v| v["id"] == 1)
+                .expect("quota error response");
+            assert_eq!(err["error"]["code"], -32029, "{err:?}");
+            assert_eq!(err["error"]["data"]["code"], "quota_exceeded", "{err:?}");
+            assert!(
+                err["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("quota exceeded"),
+                "{err:?}"
+            );
+        }
+
+        // 2. BudgetExceeded (-32002, data.code == "budget_exceeded")
+        let (_dir_b, data_b, cfg_b, proj_b) = setup_prompt_test_dirs(
+            "freedas-acp-budget-err",
+            json!({ "router": { "budget_usd": 1.0 } }),
+        );
+        {
+            let _env_set =
+                EnvReset::set(&[("FREEDAS_DATA", &data_b), ("FREEDAS_CONFIG_DIR", &cfg_b)]);
+            let mut server = server();
+            let out = call(
+                &mut server,
+                "session/new",
+                json!({ "cwd": proj_b, "agent": "build", "model": "fake/fake-1" }),
+            )
+            .await;
+            let session_id = out[0]["result"]["sessionId"].as_str().unwrap().to_string();
+            server
+                .db
+                .record_usage(
+                    Some(&session_id),
+                    "fake",
+                    "fake-1",
+                    100,
+                    50,
+                    0,
+                    0,
+                    1.25,
+                    "primary",
+                )
+                .unwrap();
+            let prompt_out = call(
+                &mut server,
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": "hello" }),
+            )
+            .await;
+            assert!(prompt_out.is_empty());
+            let pending = wait_for_response(&mut server, 1).await;
+            let err = pending
+                .iter()
+                .find(|v| v["id"] == 1)
+                .expect("budget error response");
+            assert_eq!(err["error"]["code"], -32002, "{err:?}");
+            assert_eq!(err["error"]["data"]["code"], "budget_exceeded", "{err:?}");
+            assert_eq!(err["error"]["message"], "budget exceeded");
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_forwards_quota_soft_warning_as_session_update() {
+        let _env_lock = ACP_ENV_LOCK.lock().await;
+        let _env_clear = EnvReset::clear(&[
+            "FREEDAS_CONFIG",
+            "FREEDAS_DISABLE_PROJECT_CONFIG",
+            "FREEDAS_TEST_PROVIDER",
+        ]);
+        let (_dir, data_dir, cfg_dir, proj_dir) = setup_prompt_test_dirs(
+            "freedas-acp-soft-warn",
+            json!({ "router": { "window_5h_turns": 5 } }),
+        );
+        let _env_set = EnvReset::set(&[
+            ("FREEDAS_DATA", &data_dir),
+            ("FREEDAS_CONFIG_DIR", &cfg_dir),
+        ]);
+
+        let mut server = server();
+        let out = call(
+            &mut server,
+            "session/new",
+            json!({ "cwd": proj_dir, "agent": "build", "model": "fake/fake-1" }),
+        )
+        .await;
+        let session_id = out[0]["result"]["sessionId"].as_str().unwrap().to_string();
+        for _ in 0..4 {
+            server
+                .db
+                .record_usage(
+                    Some(&session_id),
+                    "fake",
+                    "fake-1",
+                    20,
+                    10,
+                    0,
+                    0,
+                    0.0,
+                    "primary",
+                )
+                .unwrap();
+        }
+
+        let prompt_out = call(
+            &mut server,
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": "hello" }),
+        )
+        .await;
+        assert!(prompt_out.is_empty());
+        let pending = wait_for_response(&mut server, 1).await;
+        let resp = pending.iter().find(|v| v["id"] == 1).expect("prompt resp");
+        assert_eq!(resp["result"]["finishReason"], "complete", "{pending:?}");
+
+        let warnings: Vec<&Value> = pending
+            .iter()
+            .filter(|v| v["method"] == "session/update" && v["params"]["kind"] == "warning")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{pending:?}");
+        assert_eq!(warnings[0]["params"]["sessionId"], session_id.as_str());
+        assert_eq!(warnings[0]["params"]["source"], "quota");
+        let text = warnings[0]["params"]["text"].as_str().unwrap();
+        assert!(
+            text.contains("5h rolling") && text.contains("80%"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{1}'));
+
+        let messages: Vec<&Value> = pending
+            .iter()
+            .filter(|v| v["method"] == "session/update" && v["params"]["kind"] == "message")
+            .collect();
+        assert_eq!(messages.len(), 1, "{pending:?}");
+        assert!(
+            !messages[0]["params"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("\u{1}warning:")
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_returns_invalid_request_in_handle_line_and_stdio() {
+        let mut server = server();
+        let prefix = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"pad":""#;
+        let pad_len = MAX_FRAME_BYTES - prefix.len() + 1;
+        let mut huge = String::with_capacity(MAX_FRAME_BYTES + 16);
+        huge.push_str(prefix);
+        huge.extend(std::iter::repeat_n('a', pad_len));
+        huge.push_str(r#""}}"#);
+        assert!(huge.len() > MAX_FRAME_BYTES);
+
+        let out = server.handle_line(&huge).await;
+        assert_eq!(out.len(), 1);
+        let resp: Value = serde_json::from_str(&out[0]).unwrap();
+        assert_eq!(resp["error"]["code"], -32600, "{resp:?}");
+        assert_eq!(resp["id"], Value::Null);
+
+        let mut wire = Vec::with_capacity(MAX_FRAME_BYTES + 128);
+        wire.extend(std::iter::repeat_n(b'x', MAX_FRAME_BYTES + 16));
+        wire.push(b'\n');
+        wire.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#);
+        wire.push(b'\n');
+        let mut cursor = std::io::Cursor::new(wire);
+
+        let frame1 = read_stdio_frame(&mut cursor).expect("oversize frame");
+        assert!(matches!(frame1, StdinFrame::Oversize));
+        let out1 = server.handle_frame(frame1).await;
+        let resp1: Value = serde_json::from_str(&out1[0]).unwrap();
+        assert_eq!(resp1["error"]["code"], -32600, "{resp1:?}");
+
+        let frame2 = read_stdio_frame(&mut cursor).expect("follow-up frame");
+        let out2 = server.handle_frame(frame2).await;
+        let resp2: Value = serde_json::from_str(&out2[0]).unwrap();
+        assert_eq!(resp2["id"], 2);
+        assert!(resp2.get("result").is_some(), "{resp2:?}");
+        assert!(read_stdio_frame(&mut cursor).is_none());
+    }
+
+    #[tokio::test]
+    async fn set_config_option_advertises_validates_and_passes_variant_to_prompt() {
+        let _env_lock = ACP_ENV_LOCK.lock().await;
+        let _env_clear = EnvReset::clear(&[
+            "FREEDAS_CONFIG",
+            "FREEDAS_DISABLE_PROJECT_CONFIG",
+            "FREEDAS_TEST_PROVIDER",
+        ]);
+        let (_dir, data_dir, cfg_dir, proj_dir) =
+            setup_prompt_test_dirs("freedas-acp-cfg-opt", json!({}));
+        let _env_set = EnvReset::set(&[
+            ("FREEDAS_DATA", &data_dir),
+            ("FREEDAS_CONFIG_DIR", &cfg_dir),
+        ]);
+
+        let mut server = server();
+        let new_out = call(
+            &mut server,
+            "session/new",
+            json!({ "cwd": proj_dir, "agent": "build", "model": "fake/fake-1" }),
+        )
+        .await;
+        let session_id = new_out[0]["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let new_opts = new_out[0]["result"]["configOptions"]
+            .as_array()
+            .expect("configOptions on session/new");
+        for key in ["mode", "model", "thought_level"] {
+            assert!(
+                new_opts.iter().any(|o| o["id"] == key),
+                "missing {key} in {new_opts:?}"
+            );
+        }
+
+        let load_out = call(
+            &mut server,
+            "session/load",
+            json!({ "sessionId": session_id }),
+        )
+        .await;
+        let load_opts = load_out[0]["result"]["configOptions"]
+            .as_array()
+            .expect("configOptions on session/load");
+        assert!(load_opts.iter().any(|o| o["id"] == "thought_level"));
+
+        let bad_id = call(
+            &mut server,
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "unknown_key", "value": "x" }),
+        )
+        .await;
+        assert_eq!(bad_id[0]["error"]["code"], -32602);
+
+        let bad_thought = call(
+            &mut server,
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "thought_level", "value": "turbo" }),
+        )
+        .await;
+        assert_eq!(bad_thought[0]["error"]["code"], -32602);
+
+        let bad_mode = call(
+            &mut server,
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "mode", "value": "nonexistent_agent" }),
+        )
+        .await;
+        assert_eq!(bad_mode[0]["error"]["code"], -32602);
+
+        let set_alias = call(
+            &mut server,
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "variant", "value": "xhigh" }),
+        )
+        .await;
+        let alias_opts = set_alias[0]["result"]["configOptions"].as_array().unwrap();
+        let thought_opt = alias_opts
+            .iter()
+            .find(|o| o["id"] == "thought_level")
+            .unwrap();
+        assert_eq!(thought_opt["currentValue"], "xhigh");
+        assert_eq!(
+            server.sessions[&session_id].variant.as_deref(),
+            Some("xhigh")
+        );
+
+        let clear_thought = call(
+            &mut server,
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "thought_level", "value": "auto" }),
+        )
+        .await;
+        let cleared_opts = clear_thought[0]["result"]["configOptions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            cleared_opts
+                .iter()
+                .find(|o| o["id"] == "thought_level")
+                .unwrap()["currentValue"],
+            "auto"
+        );
+        assert!(server.sessions[&session_id].variant.is_none());
+
+        let set_mode = call(
+            &mut server,
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "mode", "value": "plan" }),
+        )
+        .await;
+        assert_eq!(
+            set_mode[0]["result"]["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["id"] == "mode")
+                .unwrap()["currentValue"],
+            "plan"
+        );
+        call(
+            &mut server,
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "mode", "value": "build" }),
+        )
+        .await;
+        call(
+            &mut server,
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "model", "value": "fake/fake-1" }),
+        )
+        .await;
+        call(
+            &mut server,
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "thought_level", "value": "high" }),
+        )
+        .await;
+        assert_eq!(
+            server.sessions[&session_id].variant.as_deref(),
+            Some("high")
+        );
+
+        let prompt_out = call(
+            &mut server,
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": "check variant" }),
+        )
+        .await;
+        assert!(prompt_out.is_empty());
+        let pending = wait_for_response(&mut server, 1).await;
+        let resp = pending.iter().find(|v| v["id"] == 1).unwrap();
+        assert_eq!(resp["result"]["finishReason"], "complete", "{pending:?}");
+
+        let msgs = server.db.list_messages(&session_id).unwrap();
+        let assistant = msgs
+            .iter()
+            .rfind(|m| m.role == "assistant")
+            .expect("assistant message persisted");
+        let recorded: Value =
+            serde_json::from_str(assistant.model.as_deref().expect("model json")).unwrap();
+        assert_eq!(recorded["provider"], "fake");
+        assert_eq!(recorded["id"], "fake-1");
+        assert_eq!(recorded["variant"], "high");
     }
 }

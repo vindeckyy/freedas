@@ -3001,6 +3001,7 @@ struct SessionSwitchCtx<'a> {
     last_message: &'a mut Option<String>,
     usage: &'a mut (i64, i64, f64),
     context_pct: &'a mut Option<u8>,
+    quota_status_summary: &'a mut Option<String>,
     scroll: &'a mut u16,
     tail_mark: &'a mut usize,
     history_pos: &'a mut Option<usize>,
@@ -3098,6 +3099,7 @@ fn activate_session_state(ctx: SessionSwitchCtx<'_>, sid: &str, restore: Session
         ctx.catalog,
         Some(ctx.cfg),
     );
+    *ctx.quota_status_summary = refresh_quota_status_summary(ctx.db, ctx.cfg);
     *ctx.scroll = 0;
     *ctx.tail_mark = ctx.transcript.len();
     *ctx.history_pos = None;
@@ -3124,6 +3126,7 @@ fn clear_session_state(ctx: SessionSwitchCtx<'_>) {
     *ctx.last_message = None;
     *ctx.context_pct = None;
     *ctx.usage = (0, 0, 0.0);
+    *ctx.quota_status_summary = refresh_quota_status_summary(ctx.db, ctx.cfg);
     *ctx.scroll = 0;
     *ctx.tail_mark = 0;
     *ctx.history_pos = None;
@@ -4259,6 +4262,86 @@ fn statusline_shows_relay(statusline: Option<&[String]>) -> bool {
     }
 }
 
+fn statusline_shows_quota(statusline: Option<&[String]>) -> bool {
+    statusline.is_some_and(|items| {
+        items
+            .iter()
+            .any(|raw| view::canonical_statusline_item(raw) == Some("quota"))
+    })
+}
+
+fn short_quota_tokens(n: u64) -> String {
+    view::short_tokens(n.min(i64::MAX as u64) as i64)
+}
+
+fn format_quota_window_compact(
+    label: &str,
+    summary: &UsageWindowSummary,
+    turns_cap: Option<u64>,
+    tokens_cap: Option<u64>,
+) -> Option<String> {
+    let tokens = summary.tokens();
+    let body = match (turns_cap, tokens_cap) {
+        (Some(tc), Some(kc)) => format!(
+            "{}/{tc} {}/{}tok",
+            summary.turns,
+            short_quota_tokens(tokens),
+            short_quota_tokens(kc)
+        ),
+        (Some(tc), None) => format!("{}/{tc}", summary.turns),
+        (None, Some(kc)) => format!(
+            "{}/{}tok",
+            short_quota_tokens(tokens),
+            short_quota_tokens(kc)
+        ),
+        (None, None) if summary.turns > 0 || tokens > 0 => {
+            format!("{}t/{}tok", summary.turns, short_quota_tokens(tokens))
+        }
+        (None, None) => return None,
+    };
+    Some(format!("{label} {body}"))
+}
+
+fn format_quota_status_summary(
+    w5: &UsageWindowSummary,
+    w7: &UsageWindowSummary,
+    router: &RouterConfig,
+) -> String {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(p5) =
+        format_quota_window_compact("5h", w5, router.window_5h_turns, router.window_5h_tokens)
+    {
+        parts.push(p5);
+    }
+    if let Some(p7) =
+        format_quota_window_compact("7d", w7, router.weekly_turns, router.weekly_tokens)
+    {
+        parts.push(p7);
+    }
+    if parts.is_empty() {
+        format!(
+            "5h {}t/{}tok 7d {}t/{}tok",
+            w5.turns,
+            short_quota_tokens(w5.tokens()),
+            w7.turns,
+            short_quota_tokens(w7.tokens())
+        )
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn refresh_quota_status_summary(db: &Db, cfg: &Config) -> Option<String> {
+    if !statusline_shows_quota(cfg.tui.statusline.as_deref()) {
+        return None;
+    }
+    let now_ms = freedas_core::paths::now_ms();
+    let w5 = db.usage_window_at(now_ms, WINDOW_5H_MS, None, None).ok()?;
+    let w7 = db.usage_window_at(now_ms, WINDOW_7D_MS, None, None).ok()?;
+    Some(format_quota_status_summary(&w5, &w7, &cfg.router))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn visible_usage_or_relay_changed(
     statusline: Option<&[String]>,
@@ -4272,6 +4355,47 @@ fn visible_usage_or_relay_changed(
     manual: bool,
     sandbox: bool,
     context_pct: Option<u8>,
+    width: u16,
+    prev_usage: (i64, i64, f64),
+    next_usage: (i64, i64, f64),
+    prev_relay: bool,
+    next_relay: bool,
+) -> bool {
+    visible_usage_or_relay_changed_with_quota(
+        statusline,
+        project,
+        branch,
+        agent,
+        model_shown,
+        session,
+        collab_plan,
+        auto,
+        manual,
+        sandbox,
+        context_pct,
+        None,
+        width,
+        prev_usage,
+        next_usage,
+        prev_relay,
+        next_relay,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visible_usage_or_relay_changed_with_quota(
+    statusline: Option<&[String]>,
+    project: &str,
+    branch: &str,
+    agent: &str,
+    model_shown: &str,
+    session: Option<&str>,
+    collab_plan: bool,
+    auto: bool,
+    manual: bool,
+    sandbox: bool,
+    context_pct: Option<u8>,
+    quota: Option<&str>,
     width: u16,
     prev_usage: (i64, i64, f64),
     next_usage: (i64, i64, f64),
@@ -4306,6 +4430,7 @@ fn visible_usage_or_relay_changed(
         sandbox,
         relay: prev_relay,
         context_pct,
+        quota,
     };
     let next_data = view::StatuslineData {
         project,
@@ -4320,6 +4445,7 @@ fn visible_usage_or_relay_changed(
         sandbox,
         relay: next_relay,
         context_pct,
+        quota,
     };
     view::status_right_with_config(statusline, &prev_data, width)
         != view::status_right_with_config(statusline, &next_data, width)
@@ -4436,6 +4562,31 @@ fn reload_into(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reload_into_with_quota(
+    cfg: &mut Config,
+    layers: &mut Vec<freedas_core::config::ConfigLayerInfo>,
+    runner: &mut Option<Arc<freedas_session::Runner>>,
+    paths: &Paths,
+    db: &Arc<Db>,
+    auth_snapshot: &freedas_provider::AuthSnapshot,
+    quota_status_summary: &mut Option<String>,
+    next: Config,
+    next_layers: Vec<freedas_core::config::ConfigLayerInfo>,
+) {
+    reload_into(
+        cfg,
+        layers,
+        runner,
+        paths,
+        db,
+        auth_snapshot,
+        next,
+        next_layers,
+    );
+    *quota_status_summary = refresh_quota_status_summary(db, cfg);
+}
+
 struct ProjectSwitchCtx<'a> {
     db: &'a Arc<Db>,
     load_opts: &'a freedas_core::config::LoadOptions,
@@ -4467,6 +4618,7 @@ struct ProjectSwitchCtx<'a> {
     history_pos: &'a mut Option<usize>,
     history_draft: &'a mut Option<String>,
     usage: &'a mut (i64, i64, f64),
+    quota_status_summary: &'a mut Option<String>,
     transcript: &'a mut Transcript,
     tail_mark: &'a mut usize,
     scroll: &'a mut u16,
@@ -4487,13 +4639,14 @@ fn switch_project_context(
     if let Ok((next_cfg, next_layers)) =
         freedas_core::config::load_detailed(ctx.paths, ctx.load_opts)
     {
-        reload_into(
+        reload_into_with_quota(
             ctx.cfg,
             ctx.layers,
             ctx.runner,
             ctx.paths,
             ctx.db,
             ctx.auth_snapshot,
+            ctx.quota_status_summary,
             next_cfg,
             next_layers,
         );
@@ -4503,6 +4656,7 @@ fn switch_project_context(
         *ctx.vim_mode = ctx.cfg.vim_mode;
     } else {
         *ctx.runner = None;
+        *ctx.quota_status_summary = refresh_quota_status_summary(ctx.db, ctx.cfg);
     }
     freedas_skill::invalidate_discovery_cache();
     *ctx.commands = None;
@@ -4691,18 +4845,20 @@ fn apply_setting(
     paths: &Paths,
     load_opts: &freedas_core::config::LoadOptions,
     db: &Arc<Db>,
+    quota_status_summary: &mut Option<String>,
     path: &str,
     value: serde_json::Value,
 ) -> bool {
     match save_setting_with(paths, load_opts, path, value) {
         Ok((next, next_layers)) => {
-            reload_into(
+            reload_into_with_quota(
                 cfg,
                 layers,
                 runner,
                 paths,
                 db,
                 auth_snapshot,
+                quota_status_summary,
                 next,
                 next_layers,
             );
@@ -7963,6 +8119,7 @@ fn event_loop(
     }
     let mut usage = (0_i64, 0_i64, 0.0_f64);
     let mut context_pct: Option<u8> = None;
+    let mut quota_status_summary: Option<String> = None;
     let mut history: Vec<String> = Vec::new();
     let mut history_loaded = false;
     let mut history_pos: Option<usize> = None;
@@ -8052,6 +8209,7 @@ fn event_loop(
                 last_message: &mut last_message,
                 usage: &mut usage,
                 context_pct: &mut context_pct,
+                quota_status_summary: &mut quota_status_summary,
                 scroll: &mut scroll,
                 tail_mark: &mut tail_mark,
                 history_pos: &mut history_pos,
@@ -8081,6 +8239,8 @@ fn event_loop(
             &sid,
             SessionRestore::for_startup(opts.model.is_some(), opts.variant.is_some()),
         );
+    } else {
+        quota_status_summary = refresh_quota_status_summary(&db, &cfg);
     }
 
     // One background run at a time. The worker streams text deltas into
@@ -8647,7 +8807,7 @@ fn event_loop(
             if next_relay != relay_on {
                 let model_shown = view::model_label(model.as_deref(), variant.as_deref());
                 let project_shown = project_name(&project_root);
-                if visible_usage_or_relay_changed(
+                if visible_usage_or_relay_changed_with_quota(
                     cfg.tui.statusline.as_deref(),
                     &project_shown,
                     &branch,
@@ -8659,6 +8819,7 @@ fn event_loop(
                     manual,
                     tui_sandbox_enabled(&cfg),
                     context_pct,
+                    quota_status_summary.as_deref(),
                     last_draw_width,
                     usage,
                     usage,
@@ -9150,6 +9311,7 @@ fn event_loop(
                     sandbox: tui_sandbox_enabled(&cfg),
                     relay: relay_on,
                     context_pct,
+                    quota: quota_status_summary.as_deref(),
                 };
                 let footer_text =
                     if selection_copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
@@ -9278,7 +9440,7 @@ fn event_loop(
                 if next_usage != prev_usage || next_relay != prev_relay {
                     let model_shown = view::model_label(model.as_deref(), variant.as_deref());
                     let project_shown = project_name(&project_root);
-                    if visible_usage_or_relay_changed(
+                    if visible_usage_or_relay_changed_with_quota(
                         cfg.tui.statusline.as_deref(),
                         &project_shown,
                         &branch,
@@ -9290,6 +9452,7 @@ fn event_loop(
                         manual,
                         tui_sandbox_enabled(&cfg),
                         context_pct,
+                        quota_status_summary.as_deref(),
                         last_draw_width,
                         prev_usage,
                         next_usage,
@@ -9511,6 +9674,7 @@ fn event_loop(
             &mut slash_arg_cache,
             &mut retained_warnings,
         ) {
+            quota_status_summary = refresh_quota_status_summary(&db, &cfg);
             redraw.mark_dirty();
         }
         let finished = match pending.as_ref().map(|rx| rx.try_recv()) {
@@ -9617,6 +9781,7 @@ fn event_loop(
             let requeued_steers =
                 requeue_unconsumed_steers(&steer_queue, &mut queue, current_session.as_deref());
             usage = usage_of(&db, current_session.as_deref());
+            quota_status_summary = refresh_quota_status_summary(&db, &cfg);
             context_pct = context_used_pct_with_config(
                 &db,
                 current_session.as_deref(),
@@ -9926,6 +10091,7 @@ fn event_loop(
                                         history_pos: &mut history_pos,
                                         history_draft: &mut history_draft,
                                         usage: &mut usage,
+                                        quota_status_summary: &mut quota_status_summary,
                                         transcript: &mut transcript,
                                         tail_mark: &mut tail_mark,
                                         scroll: &mut scroll,
@@ -9976,6 +10142,7 @@ fn event_loop(
                             }
                         }
                         usage = usage_of(&db, current_session.as_deref());
+                        quota_status_summary = refresh_quota_status_summary(&db, &cfg);
                     }
                     Err(mpsc::TryRecvError::Empty) => {
                         idx += 1;
@@ -10319,13 +10486,14 @@ fn event_loop(
                                     if let Ok((next_cfg, next_layers)) =
                                         freedas_core::config::load_detailed(&paths, &load_opts)
                                     {
-                                        reload_into(
+                                        reload_into_with_quota(
                                             &mut cfg,
                                             &mut layers,
                                             &mut runner,
                                             &paths,
                                             &db,
                                             &auth_snapshot,
+                                            &mut quota_status_summary,
                                             next_cfg,
                                             next_layers,
                                         );
@@ -10387,13 +10555,14 @@ fn event_loop(
                                                     &paths, &load_opts,
                                                 )
                                             {
-                                                reload_into(
+                                                reload_into_with_quota(
                                                     &mut cfg,
                                                     &mut layers,
                                                     &mut runner,
                                                     &paths,
                                                     &db,
                                                     &auth_snapshot,
+                                                    &mut quota_status_summary,
                                                     next_cfg,
                                                     next_layers,
                                                 );
@@ -10401,6 +10570,8 @@ fn event_loop(
                                             branch = branch_of(&project_root)
                                                 .unwrap_or_else(|| "no git".into());
                                             usage = usage_of(&db, current_session.as_deref());
+                                            quota_status_summary =
+                                                refresh_quota_status_summary(&db, &cfg);
                                             freedas_skill::invalidate_discovery_cache();
                                             commands = None;
                                             slash_items = None;
@@ -10830,6 +11001,7 @@ fn event_loop(
                                     &paths,
                                     &load_opts,
                                     &db,
+                                    &mut quota_status_summary,
                                     $path,
                                     $value,
                                 ) {
@@ -11279,13 +11451,14 @@ fn event_loop(
                                                 serde_json::json!(id),
                                             ) {
                                                 Ok((next, next_layers)) => {
-                                                    reload_into(
+                                                    reload_into_with_quota(
                                                         &mut cfg,
                                                         &mut layers,
                                                         &mut runner,
                                                         &paths,
                                                         &db,
                                                         &auth_snapshot,
+                                                        &mut quota_status_summary,
                                                         next,
                                                         next_layers,
                                                     );
@@ -11306,13 +11479,14 @@ fn event_loop(
                                                         serde_json::json!(v),
                                                     ) {
                                                         Ok((next, next_layers)) => {
-                                                            reload_into(
+                                                            reload_into_with_quota(
                                                                 &mut cfg,
                                                                 &mut layers,
                                                                 &mut runner,
                                                                 &paths,
                                                                 &db,
                                                                 &auth_snapshot,
+                                                                &mut quota_status_summary,
                                                                 next,
                                                                 next_layers,
                                                             );
@@ -11333,13 +11507,14 @@ fn event_loop(
                                                         serde_json::Value::Null,
                                                     ) {
                                                         Ok((next, next_layers)) => {
-                                                            reload_into(
+                                                            reload_into_with_quota(
                                                                 &mut cfg,
                                                                 &mut layers,
                                                                 &mut runner,
                                                                 &paths,
                                                                 &db,
                                                                 &auth_snapshot,
+                                                                &mut quota_status_summary,
                                                                 next,
                                                                 next_layers,
                                                             );
@@ -11417,6 +11592,8 @@ fn event_loop(
                                                     &mut manual,
                                                     &mut transcript,
                                                 );
+                                                quota_status_summary =
+                                                    refresh_quota_status_summary(&db, &cfg);
                                             }
                                         }
                                         Some((_, _, _)) | None => {}
@@ -12629,6 +12806,11 @@ fn event_loop(
                                                 window_ms: WINDOW_7D_MS,
                                                 ..Default::default()
                                             });
+                                        if statusline_shows_quota(cfg.tui.statusline.as_deref()) {
+                                            quota_status_summary = Some(
+                                                format_quota_status_summary(&w5, &w7, &cfg.router),
+                                            );
+                                        }
                                         for line in format_status_lines(&StatusSummaryInput {
                                             session: status_session.as_deref(),
                                             project_root: &project_root,
@@ -12824,6 +13006,8 @@ fn event_loop(
                                                 &mut variant,
                                                 &mut transcript,
                                             );
+                                            quota_status_summary =
+                                                refresh_quota_status_summary(&db, &cfg);
                                             sync_active_session_model(
                                                 &db,
                                                 current_session.as_deref(),
@@ -12864,13 +13048,14 @@ fn event_loop(
                                                         &paths, &load_opts,
                                                     ) {
                                                         Ok((next, next_layers)) => {
-                                                            reload_into(
+                                                            reload_into_with_quota(
                                                                 &mut cfg,
                                                                 &mut layers,
                                                                 &mut runner,
                                                                 &paths,
                                                                 &db,
                                                                 &auth_snapshot,
+                                                                &mut quota_status_summary,
                                                                 next,
                                                                 next_layers,
                                                             );
@@ -12914,6 +13099,8 @@ fn event_loop(
                                                 &mut manual,
                                                 &mut transcript,
                                             );
+                                            quota_status_summary =
+                                                refresh_quota_status_summary(&db, &cfg);
                                         } else {
                                             transcript.push(
                                                 "usage: /permissions [bypass|auto|ask]".into(),
@@ -12943,6 +13130,8 @@ fn event_loop(
                                             &mut variant,
                                             &mut transcript,
                                         );
+                                        quota_status_summary =
+                                            refresh_quota_status_summary(&db, &cfg);
                                         sync_active_session_model(
                                             &db,
                                             current_session.as_deref(),
@@ -13020,13 +13209,14 @@ fn event_loop(
                                                 serde_json::json!(args),
                                             ) {
                                                 Ok((next, next_layers)) => {
-                                                    reload_into(
+                                                    reload_into_with_quota(
                                                         &mut cfg,
                                                         &mut layers,
                                                         &mut runner,
                                                         &paths,
                                                         &db,
                                                         &auth_snapshot,
+                                                        &mut quota_status_summary,
                                                         next,
                                                         next_layers,
                                                     );
@@ -13470,6 +13660,8 @@ fn event_loop(
                                         ) {
                                             transcript.push(line);
                                         }
+                                        quota_status_summary =
+                                            refresh_quota_status_summary(&db, &cfg);
                                     }
                                     "org" | "orgs" | "switch-org" => {
                                         if !args.is_empty() {
@@ -13480,13 +13672,14 @@ fn event_loop(
                                                 serde_json::json!(args),
                                             ) {
                                                 Ok((next, next_layers)) => {
-                                                    reload_into(
+                                                    reload_into_with_quota(
                                                         &mut cfg,
                                                         &mut layers,
                                                         &mut runner,
                                                         &paths,
                                                         &db,
                                                         &auth_snapshot,
+                                                        &mut quota_status_summary,
                                                         next,
                                                         next_layers,
                                                     );
@@ -13681,18 +13874,23 @@ fn event_loop(
                                                                 &paths, &load_opts,
                                                             )
                                                         {
-                                                            reload_into(
+                                                            reload_into_with_quota(
                                                                 &mut cfg,
                                                                 &mut layers,
                                                                 &mut runner,
                                                                 &paths,
                                                                 &db,
                                                                 &auth_snapshot,
+                                                                &mut quota_status_summary,
                                                                 next_cfg,
                                                                 next_layers,
                                                             );
                                                         } else {
                                                             runner = None;
+                                                            quota_status_summary =
+                                                                refresh_quota_status_summary(
+                                                                    &db, &cfg,
+                                                                );
                                                         }
                                                         freedas_skill::invalidate_discovery_cache();
                                                         branch = branch_of(&project_root)
@@ -14002,13 +14200,14 @@ fn event_loop(
                                             match save_setting_with(&paths, &load_opts, &path, val)
                                             {
                                                 Ok((next, next_layers)) => {
-                                                    reload_into(
+                                                    reload_into_with_quota(
                                                         &mut cfg,
                                                         &mut layers,
                                                         &mut runner,
                                                         &paths,
                                                         &db,
                                                         &auth_snapshot,
+                                                        &mut quota_status_summary,
                                                         next,
                                                         next_layers,
                                                     );
@@ -14039,13 +14238,14 @@ fn event_loop(
                                                     serde_json::Value::Null,
                                                 ) {
                                                     Ok((next, next_layers)) => {
-                                                        reload_into(
+                                                        reload_into_with_quota(
                                                             &mut cfg,
                                                             &mut layers,
                                                             &mut runner,
                                                             &paths,
                                                             &db,
                                                             &auth_snapshot,
+                                                            &mut quota_status_summary,
                                                             next,
                                                             next_layers,
                                                         );
@@ -14114,13 +14314,14 @@ fn event_loop(
                                                         val,
                                                     ) {
                                                         Ok((next, next_layers)) => {
-                                                            reload_into(
+                                                            reload_into_with_quota(
                                                                 &mut cfg,
                                                                 &mut layers,
                                                                 &mut runner,
                                                                 &paths,
                                                                 &db,
                                                                 &auth_snapshot,
+                                                                &mut quota_status_summary,
                                                                 next,
                                                                 next_layers,
                                                             );
@@ -14130,6 +14331,10 @@ fn event_loop(
                                                         }
                                                         Err(e) => {
                                                             cfg.tui.statusline = parsed;
+                                                            quota_status_summary =
+                                                                refresh_quota_status_summary(
+                                                                    &db, &cfg,
+                                                                );
                                                             transcript.push(format!(
                                                                 "statusline -> {label} (session only: {e})"
                                                             ));
@@ -14219,6 +14424,8 @@ fn event_loop(
                                                             history_pos: &mut history_pos,
                                                             history_draft: &mut history_draft,
                                                             usage: &mut usage,
+                                                            quota_status_summary:
+                                                                &mut quota_status_summary,
                                                             transcript: &mut transcript,
                                                             tail_mark: &mut tail_mark,
                                                             scroll: &mut scroll,
@@ -14365,13 +14572,14 @@ fn event_loop(
                                                 serde_json::json!(canonical),
                                             ) {
                                                 Ok((next, next_layers)) => {
-                                                    reload_into(
+                                                    reload_into_with_quota(
                                                         &mut cfg,
                                                         &mut layers,
                                                         &mut runner,
                                                         &paths,
                                                         &db,
                                                         &auth_snapshot,
+                                                        &mut quota_status_summary,
                                                         next,
                                                         next_layers,
                                                     );
@@ -14400,13 +14608,14 @@ fn event_loop(
                                             serde_json::json!(vim_mode),
                                         ) {
                                             Ok((next, next_layers)) => {
-                                                reload_into(
+                                                reload_into_with_quota(
                                                     &mut cfg,
                                                     &mut layers,
                                                     &mut runner,
                                                     &paths,
                                                     &db,
                                                     &auth_snapshot,
+                                                    &mut quota_status_summary,
                                                     next,
                                                     next_layers,
                                                 );
@@ -19835,6 +20044,7 @@ mod keymap_tests {
         let mut history_pos = Some(0);
         let mut history_draft = Some("wip".to_string());
         let mut usage = (500, 120, 0.42);
+        let mut quota_status_summary = Some("stale quota".to_string());
         let mut transcript = Transcript::new();
         transcript.push_user("project A prompt".into());
         transcript.push_assistant("project A answer".into());
@@ -19879,6 +20089,7 @@ mod keymap_tests {
                 history_pos: &mut history_pos,
                 history_draft: &mut history_draft,
                 usage: &mut usage,
+                quota_status_summary: &mut quota_status_summary,
                 transcript: &mut transcript,
                 tail_mark: &mut tail_mark,
                 scroll: &mut scroll,
@@ -19906,6 +20117,7 @@ mod keymap_tests {
         assert_eq!(history_pos, None);
         assert_eq!(history_draft, None);
         assert_eq!(usage, (0, 0, 0.0));
+        assert_eq!(quota_status_summary, None);
         assert_eq!(session_goal, None);
         assert!(disabled_mcps.is_empty());
         std::fs::remove_dir_all(&paths.project_root).ok();
@@ -20627,13 +20839,14 @@ mod keymap_tests {
         db.record_usage(Some(&sid), "openai", "o3", 1200, 340, 0, 0, 0.02, "chat")
             .unwrap();
 
-        let cfg = Config::default();
+        let mut cfg = Config::default();
         let mut current_session = Some("other".to_string());
         let mut transcript = Transcript::new();
         let mut transcript_selection = selection::TranscriptSelection::default();
         let mut last_message = Some("old".to_string());
         let mut usage = (999, 999, 9.0);
         let mut context_pct = Some(80);
+        let mut quota_status_summary = Some("stale".to_string());
         let mut scroll = 12;
         let mut tail_mark = 5;
         let mut history_pos = Some(1);
@@ -20670,6 +20883,7 @@ mod keymap_tests {
                 last_message: &mut last_message,
                 usage: &mut usage,
                 context_pct: &mut context_pct,
+                quota_status_summary: &mut quota_status_summary,
                 scroll: &mut scroll,
                 tail_mark: &mut tail_mark,
                 history_pos: &mut history_pos,
@@ -20692,9 +20906,14 @@ mod keymap_tests {
         assert_eq!(label_pinned, format!("Sprint Roadmap ({sid})"));
         assert_eq!(model.as_deref(), Some("anthropic/claude-sonnet-4-5"));
         assert_eq!(usage, (1200, 340, 0.02));
+        assert_eq!(quota_status_summary, None);
         assert_eq!(session_goal, None);
         assert!(queue.is_empty());
         assert!(steer_queue.lock().unwrap().is_empty());
+
+        // Enabling `quota` in `tui.statusline` refreshes the cached summary on session activation.
+        cfg.tui.statusline = Some(vec!["quota".into()]);
+        cfg.router.window_5h_turns = Some(5);
 
         // Interactive resume restores saved model, variant, and plan collaboration mode.
         let label_interactive = activate_session_state(
@@ -20709,6 +20928,7 @@ mod keymap_tests {
                 last_message: &mut last_message,
                 usage: &mut usage,
                 context_pct: &mut context_pct,
+                quota_status_summary: &mut quota_status_summary,
                 scroll: &mut scroll,
                 tail_mark: &mut tail_mark,
                 history_pos: &mut history_pos,
@@ -20734,6 +20954,10 @@ mod keymap_tests {
         assert_eq!(agent, "plan");
         assert!(collab_mode.is_plan());
         assert!(seen_custom_models.contains(&"openai/o3".to_string()));
+        assert_eq!(
+            quota_status_summary.as_deref(),
+            Some("5h 1/5 7d 1t/1.5ktok")
+        );
 
         clear_session_state(SessionSwitchCtx {
             db: &db,
@@ -20746,6 +20970,7 @@ mod keymap_tests {
             last_message: &mut last_message,
             usage: &mut usage,
             context_pct: &mut context_pct,
+            quota_status_summary: &mut quota_status_summary,
             scroll: &mut scroll,
             tail_mark: &mut tail_mark,
             history_pos: &mut history_pos,
@@ -20762,6 +20987,10 @@ mod keymap_tests {
             collab_mode: &mut collab_mode,
             show_thinking: false,
         });
+        assert_eq!(
+            quota_status_summary.as_deref(),
+            Some("5h 1/5 7d 1t/1.5ktok")
+        );
         assert_eq!(current_session, None);
         assert_eq!(usage, (0, 0, 0.0));
         assert_eq!(session_goal, None);
@@ -20975,6 +21204,14 @@ mod keymap_tests {
                 "ctx".to_string(),
                 "mode".to_string(),
             ]))
+        );
+        assert_eq!(
+            parse_statusline_args("quota"),
+            Ok(Some(vec!["quota".to_string()]))
+        );
+        assert_eq!(
+            parse_statusline_args("5h, window_5h model"),
+            Ok(Some(vec!["quota".to_string(), "model".to_string()]))
         );
         assert!(parse_statusline_args("unknown_seg").is_err());
         assert_eq!(format_statusline_summary(Some(&[])), "off");
@@ -21496,5 +21733,144 @@ mod keymap_tests {
             })
             .collect();
         assert_eq!(notices, vec!["warning: 5h rolling turns at 80% (4/5)"]);
+    }
+
+    #[test]
+    fn quota_statusline_summary_formats_real_windows_and_gates_by_config() {
+        let w5 = UsageWindowSummary {
+            window_ms: WINDOW_5H_MS,
+            provider: None,
+            turns: 4,
+            input: 600,
+            output: 200,
+            cache_read: 50,
+            cost: 0.02,
+            oldest_at_ms: None,
+        };
+        let w7 = UsageWindowSummary {
+            window_ms: WINDOW_7D_MS,
+            provider: None,
+            turns: 6,
+            input: 900,
+            output: 300,
+            cache_read: 0,
+            cost: 0.04,
+            oldest_at_ms: None,
+        };
+
+        let turns_and_tok_caps = RouterConfig {
+            window_5h_turns: Some(5),
+            weekly_tokens: Some(100_000),
+            ..Default::default()
+        };
+        let mixed = format_quota_status_summary(&w5, &w7, &turns_and_tok_caps);
+        assert_eq!(mixed, "5h 4/5 7d 1.2k/100.0ktok");
+        assert!(!mixed.contains('%'));
+        assert!(!mixed.contains('\u{2014}'));
+
+        let both_5h_caps = RouterConfig {
+            window_5h_turns: Some(5),
+            window_5h_tokens: Some(10_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_quota_status_summary(&w5, &w7, &both_5h_caps),
+            "5h 4/5 800/10.0ktok 7d 6t/1.2ktok"
+        );
+
+        let uncapped = RouterConfig::default();
+        assert_eq!(
+            format_quota_status_summary(&w5, &w7, &uncapped),
+            "5h 4t/800tok 7d 6t/1.2ktok"
+        );
+
+        let empty_w5 = UsageWindowSummary {
+            window_ms: WINDOW_5H_MS,
+            ..Default::default()
+        };
+        let empty_w7 = UsageWindowSummary {
+            window_ms: WINDOW_7D_MS,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_quota_status_summary(&empty_w5, &empty_w7, &uncapped),
+            "5h 0t/0tok 7d 0t/0tok"
+        );
+        assert_eq!(
+            format_quota_status_summary(&empty_w5, &w7, &uncapped),
+            "7d 6t/1.2ktok"
+        );
+
+        let paths = temp_paths("quota-statusline-gate");
+        let db = Db::memory().unwrap();
+        let pid = db.ensure_project(&paths.project_root).unwrap();
+        let sid = db.create_session(&pid, "build", "q", None).unwrap();
+        db.record_usage(Some(&sid), "openai", "gpt-4o", 600, 200, 0, 0, 0.01, "chat")
+            .unwrap();
+
+        let mut cfg = Config::default();
+        assert!(!statusline_shows_quota(cfg.tui.statusline.as_deref()));
+        assert_eq!(refresh_quota_status_summary(&db, &cfg), None);
+
+        cfg.tui.statusline = Some(Vec::new());
+        assert!(!statusline_shows_quota(cfg.tui.statusline.as_deref()));
+        assert_eq!(refresh_quota_status_summary(&db, &cfg), None);
+
+        cfg.tui.statusline = Some(vec!["model".into(), "ctx".into()]);
+        assert!(!statusline_shows_quota(cfg.tui.statusline.as_deref()));
+        assert_eq!(refresh_quota_status_summary(&db, &cfg), None);
+
+        cfg.router.window_5h_turns = Some(5);
+        for seg in ["quota", "5h", "window_5h"] {
+            cfg.tui.statusline = Some(vec![seg.into()]);
+            assert!(statusline_shows_quota(cfg.tui.statusline.as_deref()));
+            assert_eq!(
+                refresh_quota_status_summary(&db, &cfg).as_deref(),
+                Some("5h 1/5 7d 1t/800tok")
+            );
+        }
+
+        // Narrow width truncating after `quota` skips relay redraws; wider width catches it.
+        let quota_then_relay = vec!["quota".to_string(), "relay".to_string()];
+        assert!(!visible_usage_or_relay_changed_with_quota(
+            Some(&quota_then_relay),
+            "proj",
+            "main",
+            "build",
+            "freedas/auto",
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            Some("5h 1/5 7d 1t/800tok"),
+            20,
+            (0, 0, 0.0),
+            (0, 0, 0.0),
+            false,
+            true,
+        ));
+        assert!(visible_usage_or_relay_changed_with_quota(
+            Some(&quota_then_relay),
+            "proj",
+            "main",
+            "build",
+            "freedas/auto",
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+            Some("5h 1/5 7d 1t/800tok"),
+            60,
+            (0, 0, 0.0),
+            (0, 0, 0.0),
+            false,
+            true,
+        ));
+
+        std::fs::remove_dir_all(&paths.project_root).ok();
     }
 }

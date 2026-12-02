@@ -37,7 +37,7 @@ frontmatter fields in a project command are validated, not blindly honored.
 - `/timestamps` - Toggle message timestamps.
 - `/thinking` - Collapse or expand reasoning parts.
 - `/theme [dark|light|high-contrast|mono]` - Switch the TUI color theme.
-- `/statusline [items|default|off]` - Inspect or configure footer statusline segments.
+- `/statusline [items|default|off]` - Inspect or configure footer statusline segments (including `quota`, aliased by `5h` and `window_5h`).
 - `/vim` - Toggle Vim modal editing in the composer.
 - `/status` - Session id, project, agent, mode, model, policy, usage, rolling quota summary (when configured or active), and auth status.
 - `/warnings [clear]` - Inspect or clear retained session warnings and errors.

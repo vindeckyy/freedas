@@ -266,6 +266,7 @@ pub(crate) struct StatuslineData<'a> {
     pub sandbox: bool,
     pub relay: bool,
     pub context_pct: Option<u8>,
+    pub(crate) quota: Option<&'a str>,
 }
 
 /// Canonical statusline segment names and their short descriptions.
@@ -282,6 +283,7 @@ pub(crate) const STATUSLINE_ITEMS: &[(&str, &str)] = &[
     ("project", "active project directory name"),
     ("usage", "input/output token counts"),
     ("cost", "session cost total"),
+    ("quota", "rolling 5h and 7d quota usage"),
 ];
 
 /// Map a configured statusline segment or alias to its canonical key without allocating.
@@ -309,6 +311,7 @@ pub(crate) fn canonical_statusline_item(raw: &str) -> Option<&'static str> {
         (&["project", "cwd", "current-dir"], "project"),
         (&["usage", "tokens", "used-tokens"], "usage"),
         (&["cost"], "cost"),
+        (&["quota", "window-5h", "5h"], "quota"),
     ];
     ALIASES
         .iter()
@@ -362,6 +365,7 @@ pub(crate) fn status_right_with_config(
                 short_tokens(data.usage.1)
             )),
             Some("cost") => Some(format!("${:.2}", data.usage.2)),
+            Some("quota") => data.quota.map(str::to_string),
             _ => None,
         };
         if let Some(s) = seg
@@ -2951,9 +2955,11 @@ mod tests {
             sandbox: true,
             relay: true,
             context_pct: Some(42),
+            quota: Some("5h 4/5 7d 1.2k"),
         };
         let default_status = status_right_with_config(None, &data, 120);
         assert!(default_status.contains("plan · bypass · sandbox on · relay on · ctx 42%"));
+        assert!(!default_status.contains("5h 4/5"), "{default_status}");
 
         let empty: Vec<String> = Vec::new();
         assert_eq!(status_right_with_config(Some(&empty), &data, 120), "");
@@ -2963,6 +2969,30 @@ mod tests {
         assert_eq!(
             custom_status,
             "anthropic/claude-sonnet-4 · main · ctx 42% · $0.04"
+        );
+
+        assert!(STATUSLINE_ITEMS.contains(&("quota", "rolling 5h and 7d quota usage")));
+        assert_eq!(canonical_statusline_item("quota"), Some("quota"));
+        assert_eq!(canonical_statusline_item("window_5h"), Some("quota"));
+        assert_eq!(canonical_statusline_item("window-5h"), Some("quota"));
+        assert_eq!(canonical_statusline_item("5h"), Some("quota"));
+        assert_eq!(canonical_statusline_item("5H"), Some("quota"));
+
+        let with_quota = vec!["model".into(), "window_5h".into(), "5h".into()];
+        let quota_status = status_right_with_config(Some(&with_quota), &data, 120);
+        assert_eq!(
+            quota_status,
+            "anthropic/claude-sonnet-4 · 5h 4/5 7d 1.2k · 5h 4/5 7d 1.2k"
+        );
+
+        let unset_quota = StatuslineData {
+            quota: None,
+            ..data
+        };
+        let only_quota = vec!["model".into(), "quota".into()];
+        assert_eq!(
+            status_right_with_config(Some(&only_quota), &unset_quota, 120),
+            "anthropic/claude-sonnet-4"
         );
 
         let previews = vec![

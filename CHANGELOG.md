@@ -56,6 +56,10 @@
   `router.weekly_tokens`, `router.window_5h_turns`, `router.weekly_turns`),
   and fixed live `\u{1}warning: ` events to render as transcript warnings
   instead of stuck running tool cards.
+- Added an opt-in cached `quota` statusline segment (with `5h` and
+  `window_5h` aliases) to `tui.statusline` and `/statusline`, rendering a
+  compact 5h/7d rolling usage summary from SQLite on startup, config
+  reload, session switch, and turn updates with zero idle redraw overhead.
 - Added `/archive`, `/unarchive`, `/delete`, `/recap`, `/btw` (`/side`), `/goal`,
   `/ps`, `/stop` (`/clean`), `/theme`, `/vim`, `/raw`, `/status`,
   `/debug-config`, `/presets` (`/preset` persisted in `tui.presets`),
@@ -226,8 +230,13 @@
   (`FREEDAS_ACP_ALLOW_ANY_CWD=1` overrides) and known agents; broken configs fail
   closed (`-32603`); idle sessions evict at `64`, finished terminals no longer
   consume the `32`-terminal cap, concurrent prompts cap at `8` with per-session
-  serialization, waits are event-driven, and terminals clean up process groups
-  and sandbox mounts on drop/release.
+  serialization, waits are event-driven, terminals clean up process groups
+  and sandbox mounts on drop/release, `session/new`/`session/load` and
+  `session/set_config_option` track `mode`/`model`/`thought_level` (`variant`),
+  oversized stdio frames return `-32600` (`Invalid Request`), `prompt` forwards
+  soft quota/permission warnings via `session/update`, and `QuotaExceeded` /
+  `BudgetExceeded` / `PermissionDenied` map to `-32029` / `-32002` / `-32003`
+  with structured `error.data.code`.
 - Hardened `freedas-relay` and `freedas-relay-server`: strict no-userinfo
   `wss://` vs verified-loopback `ws://` URL validation, `15s` connect/handshake timeout,
   `1 MiB` frame cap, abort-on-drop socket tasks, validated `machine-id`,

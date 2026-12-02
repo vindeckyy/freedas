@@ -85,7 +85,7 @@ Every top-level key, with its type and default:
 | `project_doc_fallback_filenames` | array | `["CLAUDE.md", "CONTEXT.md"]` | Fallback filenames checked after `AGENTS.override.md` and `AGENTS.md` |
 | `project_root_markers` | array | `[".git"]` | Markers locating the top of the project instruction walk |
 | `tui.no_alt_screen` | bool | `false` | Disable alternate screen for inline scrollback |
-| `tui.statusline` | array | built-in defaults | Ordered statusline segments (`session`, `collab`, `mode`, `sandbox`, `relay`, `ctx`, `model`, `agent`, `branch`, `project`, `usage`, `cost`; `status_line` alias; `[]` hides) |
+| `tui.statusline` | array | built-in defaults | Ordered statusline segments (`session`, `collab`, `mode`, `sandbox`, `relay`, `ctx`, `model`, `agent`, `branch`, `project`, `usage`, `cost`, `quota` with `5h`/`window_5h` aliases; `status_line` alias; `[]` hides) |
 | `tui.collaboration_mode` | string | none | Preferred collaboration mode (`default` or `plan`) |
 | `tui.notifications` | bool\|array | `true` | Desktop notification filter: `true`, `false`, or event names (`"agent-turn-complete"`, `"approval-requested"`) |
 | `tui.notification_method` | `auto\|osc9\|bel\|off` | `auto` | Terminal notification transport (`auto` chooses `osc9` when supported, else `bel`; trimmed and lowercased, invalid values fail config load) |
