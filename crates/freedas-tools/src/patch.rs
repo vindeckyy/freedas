@@ -1101,6 +1101,8 @@ fn prepare_patch_invocation<'a>(
     })
 }
 
+const PATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Feed `diff` to the patch binary on stdin while draining its output, with a
 /// hard timeout; blocking writes can otherwise deadlock on a large patch.
 async fn run_patch(
@@ -1108,9 +1110,22 @@ async fn run_patch(
     args: &[String],
     diff: &str,
 ) -> Result<(bool, String, String)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut cmd = tokio::process::Command::new(&args[0]);
-    cmd.args(&args[1..])
+    run_patch_with_limits(ctx, args, diff, PATCH_TIMEOUT, crate::MAX_OUTPUT).await
+}
+
+async fn run_patch_with_limits(
+    ctx: &ToolContext,
+    args: &[String],
+    diff: &str,
+    timeout: std::time::Duration,
+    output_cap: usize,
+) -> Result<(bool, String, String)> {
+    use tokio::io::AsyncWriteExt;
+    let Some((program, rest)) = args.split_first() else {
+        return Err(FreedasError::Tool("patch command required".into()));
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(rest)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1120,51 +1135,57 @@ async fn run_patch(
     for (k, v) in crate::env_allowlist(&ctx.config) {
         cmd.env(k, v);
     }
-    let mut child = cmd
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd
         .spawn()
         .map_err(|e| FreedasError::Tool(format!("patch binary unavailable: {e}")))?;
-    let mut stdin = child
-        .stdin
-        .take()
+    let mut guard = crate::ProcessGroupGuard::new(child);
+    let mut stdin = guard
+        .child_mut()
+        .and_then(|c| c.stdin.take())
         .ok_or_else(|| FreedasError::Tool("patch stdin unavailable".into()))?;
     let data = diff.as_bytes().to_vec();
     let writer = tokio::spawn(async move {
         let _ = stdin.write_all(&data).await;
         let _ = stdin.shutdown().await;
     });
-    let mut out_pipe = child
-        .stdout
-        .take()
+    guard.push_task(writer.abort_handle());
+    let mut out_pipe = guard
+        .child_mut()
+        .and_then(|c| c.stdout.take())
         .ok_or_else(|| FreedasError::Tool("patch stdout unavailable".into()))?;
-    let mut err_pipe = child
-        .stderr
-        .take()
+    let mut err_pipe = guard
+        .child_mut()
+        .and_then(|c| c.stderr.take())
         .ok_or_else(|| FreedasError::Tool("patch stderr unavailable".into()))?;
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf).await;
-        buf
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf).await;
-        buf
-    });
-    let status = match tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await
-    {
+    let out_task =
+        tokio::spawn(async move { crate::read_pipe_capped(&mut out_pipe, output_cap).await });
+    guard.push_task(out_task.abort_handle());
+    let err_task =
+        tokio::spawn(async move { crate::read_pipe_capped(&mut err_pipe, output_cap).await });
+    guard.push_task(err_task.abort_handle());
+    let wait_res = {
+        let child = guard.child_mut().expect("patch child");
+        tokio::time::timeout(timeout, child.wait()).await
+    };
+    let status = match wait_res {
         Ok(status) => status?,
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let _ = writer.await;
-            out_task.abort();
-            err_task.abort();
+            if let Some(child) = guard.child_mut() {
+                crate::kill_group(child).await;
+            }
+            guard.disarm_process();
+            guard.abort_tasks();
             return Err(FreedasError::Tool("patch timed out".into()));
         }
     };
+    guard.disarm_child_only();
     let _ = writer.await;
-    let stdout = String::from_utf8_lossy(&out_task.await.unwrap_or_default()).to_string();
-    let stderr = String::from_utf8_lossy(&err_task.await.unwrap_or_default()).to_string();
+    let (out_res, err_res) = tokio::join!(out_task, err_task);
+    guard.disarm_all();
+    let stdout = String::from_utf8_lossy(&out_res.unwrap_or_default()).to_string();
+    let stderr = String::from_utf8_lossy(&err_res.unwrap_or_default()).to_string();
     Ok((status.success(), stdout, stderr))
 }
 
@@ -2566,5 +2587,149 @@ mod tests {
             seek_sequence(&lines, &["let s = \"hi\"; // a - b"], 0, false),
             Some(0)
         );
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if pid <= 0 {
+            return false;
+        }
+        if unsafe { kill(pid, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_pid_dead(pid: i32) -> bool {
+        for _ in 0..100 {
+            if !pid_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        !pid_alive(pid)
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_marker(path: &std::path::Path, lines_needed: usize) -> Vec<i32> {
+        for _ in 0..300 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let parsed: Vec<i32> = text
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<i32>().ok())
+                    .collect();
+                if parsed.len() >= lines_needed {
+                    return parsed;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for marker file {}", path.display());
+    }
+
+    #[cfg(unix)]
+    struct TestPidGuard(Vec<i32>);
+
+    #[cfg(unix)]
+    impl Drop for TestPidGuard {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                if let Ok(pgid) = u32::try_from(pid) {
+                    crate::kill_process_group_now(pgid);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_patch_timeout_and_drop_kill_process_group_and_cap_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let c = ctx(&root);
+
+        // 1. Timeout kills both the patch wrapper and its forked grandchild.
+        let marker_timeout = root.join("timeout_pids.txt");
+        let timeout_script = format!(
+            "sleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{0}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\nwait",
+            marker_timeout.display()
+        );
+        let args = vec!["/bin/sh".into(), "-c".into(), timeout_script];
+        let err = run_patch_with_limits(
+            &c,
+            &args,
+            "diff",
+            std::time::Duration::from_millis(150),
+            crate::MAX_OUTPUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("patch timed out"), "{err}");
+        let pids = wait_for_marker(&marker_timeout, 2).await;
+        let _guard_timeout = TestPidGuard(pids.clone());
+        assert!(
+            wait_until_pid_dead(pids[0]).await,
+            "shell pid {} survived timeout",
+            pids[0]
+        );
+        assert!(
+            wait_until_pid_dead(pids[1]).await,
+            "grandchild pid {} survived timeout",
+            pids[1]
+        );
+
+        // 2. Dropping an in-flight run_patch future kills its forked process group.
+        let marker_drop = root.join("drop_pids.txt");
+        let drop_script = format!(
+            "sleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{0}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\nwait",
+            marker_drop.display()
+        );
+        let drop_args = vec!["/bin/sh".into(), "-c".into(), drop_script];
+        let drop_pids = {
+            let mut fut = Box::pin(run_patch_with_limits(
+                &c,
+                &drop_args,
+                "diff",
+                std::time::Duration::from_secs(30),
+                crate::MAX_OUTPUT,
+            ));
+            tokio::select! {
+                biased;
+                res = &mut fut => panic!("expected run_patch to wait until dropped, got {res:?}"),
+                pids = wait_for_marker(&marker_drop, 2) => pids,
+            }
+        };
+        let _guard_drop = TestPidGuard(drop_pids.clone());
+        assert!(
+            wait_until_pid_dead(drop_pids[0]).await,
+            "shell pid {} survived future drop",
+            drop_pids[0]
+        );
+        assert!(
+            wait_until_pid_dead(drop_pids[1]).await,
+            "grandchild pid {} survived future drop",
+            drop_pids[1]
+        );
+
+        // 3. Runaway stdout/stderr output is capped without OOM or pipe deadlock.
+        let cap_args = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "head -c 65536 /dev/zero | tr '\\0' 'A'; head -c 65536 /dev/zero | tr '\\0' 'B' >&2"
+                .into(),
+        ];
+        let (ok, stdout, stderr) =
+            run_patch_with_limits(&c, &cap_args, "", std::time::Duration::from_secs(5), 512)
+                .await
+                .unwrap();
+        assert!(ok);
+        assert_eq!(stdout.len(), 512);
+        assert_eq!(stderr.len(), 512);
+        assert!(stdout.bytes().all(|b| b == b'A'));
+        assert!(stderr.bytes().all(|b| b == b'B'));
     }
 }

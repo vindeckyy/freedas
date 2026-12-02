@@ -65,20 +65,37 @@ fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Cached
     &CACHE
 }
 
+fn evict_matching(mut pred: impl FnMut(&str, &CachedServer) -> bool) {
+    let evicted = {
+        let mut guard = cache().lock().expect("mcp cache");
+        let mut evicted = Vec::new();
+        guard.retain(|key, entry| {
+            if pred(key, entry) || entry.server.client.is_closed() {
+                evicted.push(entry.server.clone());
+                false
+            } else {
+                true
+            }
+        });
+        evicted
+    };
+    for server in evicted {
+        server.terminate();
+    }
+}
+
 pub fn evict_cached(paths: &freedas_core::paths::Paths, name: &str) {
     let ckey = cache_key(paths, name);
-    let mut guard = cache().lock().expect("mcp cache");
-    guard.remove(&ckey);
-    guard.retain(|_, entry| !entry.server.client.is_closed());
+    evict_matching(|key, _| key == ckey);
 }
 
 fn evict_cached_server(server: &McpServer) {
-    let mut guard = cache().lock().expect("mcp cache");
-    guard.retain(|_, entry| {
-        !std::ptr::eq(
+    server.terminate();
+    evict_matching(|_, entry| {
+        std::ptr::eq(
             std::sync::Arc::as_ptr(&entry.server),
             server as *const McpServer,
-        ) && !entry.server.client.is_closed()
+        )
     });
 }
 
@@ -374,26 +391,21 @@ pub async fn cached_connect_with_approval_in(
     let key = config_key(cfg);
     let ckey = cache_key(paths, name);
     if let Err(err) = ensure_mcp_trusted_in(&mcp_trust_file(paths), name, cfg, allow_project_code) {
-        cache().lock().expect("mcp cache").remove(&ckey);
+        evict_cached(paths, name);
         record_connect_status(paths, name, cfg, Err(&err));
         return Err(err);
     }
     let hit = {
-        let mut guard = cache().lock().expect("mcp cache");
-        if let Some(entry) = guard.get(&ckey) {
-            if entry.config_key == key && !entry.server.client.is_closed() {
-                Some(entry.server.clone())
-            } else {
-                guard.remove(&ckey);
-                None
-            }
-        } else {
-            None
-        }
+        let guard = cache().lock().expect("mcp cache");
+        guard
+            .get(&ckey)
+            .filter(|entry| entry.config_key == key && !entry.server.client.is_closed())
+            .map(|entry| entry.server.clone())
     };
     if let Some(server) = hit {
         return Ok(server);
     }
+    evict_cached(paths, name);
     let auth = credential_for(paths, name);
     let server = match connect_configured_with_options(
         paths,
@@ -590,12 +602,72 @@ impl ClientHandler for FreedasClientHandler {
     }
 }
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn killpg(pgrp: i32, sig: i32) -> i32;
+}
+
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        // Direct killpg syscall: no /bin/kill dependency; ESRCH is harmless.
+        unsafe {
+            killpg(pgid, 9);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// RAII guard that terminates an entire stdio MCP process group on drop or
+/// explicit termination so forked grandchildren cannot outlive the server.
+struct ProcessGroupGuard {
+    pgid: std::sync::atomic::AtomicU32,
+}
+
+impl ProcessGroupGuard {
+    fn none() -> Self {
+        Self {
+            pgid: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pgid: std::sync::atomic::AtomicU32::new(pid.unwrap_or(0)),
+        }
+    }
+
+    fn terminate(&self) {
+        let pgid = self.pgid.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if pgid != 0 {
+            kill_process_group(pgid);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 pub struct McpServer {
     pub name: String,
     pub client: RunningService<RoleClient, FreedasClientHandler>,
     /// Timeout bound applied to handshakes and calls (`0` = none).
     pub timeout_ms: u64,
     data_dir: Option<std::path::PathBuf>,
+    process_group: ProcessGroupGuard,
+}
+
+impl McpServer {
+    fn terminate(&self) {
+        self.client.cancellation_token().cancel();
+        self.process_group.terminate();
+    }
 }
 
 /// A prompt advertised by an MCP server, exposed as the slash command
@@ -660,6 +732,8 @@ pub async fn connect_stdio_with_handler(
                 // Inherit: a piped handle would fill up and stall servers that log.
                 .stderr(std::process::Stdio::inherit())
                 .kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.process_group(0);
             // Never leak provider keys into local servers; re-add a minimal set.
             cmd.env_clear();
             for key in [
@@ -689,6 +763,7 @@ pub async fn connect_stdio_with_handler(
         },
     ))
     .map_err(|e| format!("{name}: spawn: {e}"))?;
+    let pg_guard = ProcessGroupGuard::new(transport.id());
     let handler = FreedasClientHandler::new(name, elicitation);
     with_timeout(
         timeout_ms,
@@ -701,6 +776,7 @@ pub async fn connect_stdio_with_handler(
         client,
         timeout_ms,
         data_dir: None,
+        process_group: pg_guard,
     })
 }
 
@@ -891,7 +967,7 @@ async fn discover_server_prompts(
         }
         Err(e) => {
             // The cached connection may be dead; the next call reconnects.
-            cache().lock().expect("mcp cache").remove(&ckey);
+            evict_cached(paths, name);
             record_connect_status(paths, name, cfg, Err(&e));
             eprintln!("mcp {name}: prompts: {e}");
             Vec::new()
@@ -955,8 +1031,12 @@ pub async fn connect_http_with(
     connect_http_with_timeout(name, url, headers, auth_header, 30_000).await
 }
 
+const DEFAULT_HTTP_CONNECT_TIMEOUT_MS: u64 = 15_000;
+
 /// HTTP transport with a `timeout_ms` bound on the initialize handshake
-/// (`0` = none); the bound also sizes the transport control timeouts.
+/// (`0` defaults the connect/initialize handshake and control timeouts to
+/// [`DEFAULT_HTTP_CONNECT_TIMEOUT_MS`]); the bound also sizes the transport
+/// control timeouts.
 pub async fn connect_http_with_timeout(
     name: &str,
     url: &str,
@@ -983,21 +1063,29 @@ pub fn check_http_url(name: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn connect_http_with_handler(
-    name: &str,
+fn build_http_transport_config(
     url: &str,
     headers: &std::collections::BTreeMap<String, String>,
     auth_header: Option<&str>,
     timeout_ms: u64,
-    elicitation: Option<ElicitationHandler>,
-) -> Result<McpServer, String> {
-    check_http_url(name, url)?;
-    use rmcp::transport::streamable_http_client::{
-        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
-    };
+    default_connect_timeout_ms: u64,
+) -> Result<
+    (
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig,
+        u64,
+    ),
+    String,
+> {
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
     let mut config = StreamableHttpClientTransportConfig::with_uri(url);
-    if timeout_ms != 0 {
-        let bound = std::time::Duration::from_millis(timeout_ms);
+    let handshake_timeout_ms = if timeout_ms == 0 {
+        default_connect_timeout_ms
+    } else {
+        timeout_ms
+    };
+    if handshake_timeout_ms != 0 {
+        let bound = std::time::Duration::from_millis(handshake_timeout_ms);
         config.control_request_timeout = bound;
         config.session_recovery_timeout = bound;
     }
@@ -1009,10 +1097,32 @@ async fn connect_http_with_handler(
         let value = http::HeaderValue::from_str(v).map_err(|e| e.to_string())?;
         config.custom_headers.insert(name, value);
     }
+    Ok((config, handshake_timeout_ms))
+}
+
+async fn connect_http_with_default_timeout(
+    name: &str,
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    auth_header: Option<&str>,
+    timeout_ms: u64,
+    default_connect_timeout_ms: u64,
+    elicitation: Option<ElicitationHandler>,
+) -> Result<McpServer, String> {
+    check_http_url(name, url)?;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransport;
+
+    let (config, handshake_timeout_ms) = build_http_transport_config(
+        url,
+        headers,
+        auth_header,
+        timeout_ms,
+        default_connect_timeout_ms,
+    )?;
     let transport = StreamableHttpClientTransport::from_config(config);
     let handler = FreedasClientHandler::new(name, elicitation);
     with_timeout(
-        timeout_ms,
+        handshake_timeout_ms,
         name,
         serve_client_with_lifecycle(handler, transport, ClientLifecycleMode::Initialize),
     )
@@ -1022,12 +1132,34 @@ async fn connect_http_with_handler(
         client,
         timeout_ms,
         data_dir: None,
+        process_group: ProcessGroupGuard::none(),
     })
 }
 
+async fn connect_http_with_handler(
+    name: &str,
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    auth_header: Option<&str>,
+    timeout_ms: u64,
+    elicitation: Option<ElicitationHandler>,
+) -> Result<McpServer, String> {
+    connect_http_with_default_timeout(
+        name,
+        url,
+        headers,
+        auth_header,
+        timeout_ms,
+        DEFAULT_HTTP_CONNECT_TIMEOUT_MS,
+        elicitation,
+    )
+    .await
+}
+
 /// Run one MCP call with the server's `timeout_ms` bound (`0` = none). On
-/// timeout or dead transport error the session is cancelled and evicted from
-/// the cache so subsequent calls reconnect cleanly.
+/// timeout or dead transport error the session is cancelled, its stdio process
+/// group is terminated, and the entry is evicted from the cache so subsequent
+/// calls reconnect cleanly.
 async fn guarded_call<T>(
     server: &McpServer,
     op: &str,
@@ -1035,7 +1167,6 @@ async fn guarded_call<T>(
 ) -> Result<T, String> {
     let handle_err = |e: rmcp::service::ServiceError| -> String {
         if is_dead_transport_error(&e) || server.client.is_closed() {
-            server.client.cancellation_token().cancel();
             evict_cached_server(server);
         }
         format!("{}: {op}: {e}", server.name)
@@ -1046,7 +1177,6 @@ async fn guarded_call<T>(
     match tokio::time::timeout(std::time::Duration::from_millis(server.timeout_ms), future).await {
         Ok(result) => result.map_err(handle_err),
         Err(_) => {
-            server.client.cancellation_token().cancel();
             evict_cached_server(server);
             Err(format!(
                 "{}: {op}: timed out after {}ms",
@@ -1105,7 +1235,6 @@ pub async fn get_slash_prompt_with_paths(
     };
     let server =
         cached_connect_with_approval_in(paths, server_name, cfg, allow_project_code, None).await?;
-    let ckey = cache_key(paths, server_name);
     let listed = match guarded_call(
         server.as_ref(),
         "prompts/list",
@@ -1115,7 +1244,7 @@ pub async fn get_slash_prompt_with_paths(
     {
         Ok(res) => res,
         Err(e) => {
-            cache().lock().expect("mcp cache").remove(&ckey);
+            evict_cached(paths, server_name);
             return Err(e);
         }
     };
@@ -1138,7 +1267,7 @@ pub async fn get_slash_prompt_with_paths(
     {
         Ok(res) => res,
         Err(e) => {
-            cache().lock().expect("mcp cache").remove(&ckey);
+            evict_cached(paths, server_name);
             return Err(e);
         }
     };
@@ -2302,5 +2431,334 @@ for line in sys.stdin:
         assert!(err.contains(&store.display().to_string()), "{err}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        let rc = unsafe { kill(pid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(path: &std::path::Path) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+                && pid > 0
+            {
+                return pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        panic!("timed out waiting for pid file {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn wait_until_dead(pid: i32) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if !process_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        !process_alive(pid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_handshake_timeout_kills_grandchild_process_group() {
+        let dir = unique_dir("stdio-hs-pg");
+        let tmp_pid = dir.join("grandchild.pid.tmp");
+        let pid_file = dir.join("grandchild.pid");
+        let cfg = McpServerConfig {
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "sleep 30 & echo $! > \"$1\"; mv \"$1\" \"$2\"; wait".into(),
+                "sh-mock".into(),
+                tmp_pid.to_string_lossy().into_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            ]),
+            timeout_ms: 400,
+            ..McpServerConfig::default()
+        };
+
+        let started = std::time::Instant::now();
+        let err = match connect_configured_with_approval("hs-pg", &cfg, None, true).await {
+            Ok(_) => panic!("handshake must time out"),
+            Err(err) => err,
+        };
+        assert!(err.contains("timed out after 400ms"), "got {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "handshake blocked on grandchild stdout: {:?}",
+            started.elapsed()
+        );
+
+        let grandchild_pid = wait_for_pid_file(&pid_file);
+        assert!(
+            wait_until_dead(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived stdio handshake timeout"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_tool_call_timeout_kills_grandchild_process_group() {
+        let dir = unique_dir("stdio-call-pg");
+        let tmp_pid = dir.join("grandchild.pid.tmp");
+        let pid_file = dir.join("grandchild.pid");
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"sh-mock","version":"1.0"}}}\n' "${id:-0}"
+      ;;
+    *'"method":"tools/call"'*)
+      sleep 30 &
+      echo $! > "$1"
+      mv "$1" "$2"
+      wait
+      ;;
+  esac
+done
+"#;
+        let cfg = McpServerConfig {
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.trim().into(),
+                "sh-mock".into(),
+                tmp_pid.to_string_lossy().into_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            ]),
+            timeout_ms: 400,
+            ..McpServerConfig::default()
+        };
+
+        let srv = connect_configured_with_approval("call-pg", &cfg, None, true)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = call_tool(&srv, "hang", serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out after 400ms"), "got {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "tool call blocked on grandchild stdout: {:?}",
+            started.elapsed()
+        );
+        assert!(srv.client.is_closed());
+
+        let grandchild_pid = wait_for_pid_file(&pid_file);
+        assert!(
+            wait_until_dead(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived tool call timeout"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn init_grandchild_config(dir: &std::path::Path) -> (McpServerConfig, std::path::PathBuf) {
+        let tmp_pid = dir.join("grandchild.pid.tmp");
+        let pid_file = dir.join("grandchild.pid");
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      sleep 30 &
+      echo $! > "$1"
+      mv "$1" "$2"
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"sh-mock","version":"1.0"}}}\n' "${id:-0}"
+      ;;
+  esac
+done
+"#;
+        let cfg = McpServerConfig {
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.trim().into(),
+                "sh-mock".into(),
+                tmp_pid.to_string_lossy().into_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            ]),
+            timeout_ms: 5_000,
+            ..McpServerConfig::default()
+        };
+        (cfg, pid_file)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn evict_cached_kills_stdio_grandchild_process_group() {
+        let dir = unique_dir("stdio-evict-pg");
+        let paths = freedas_core::paths::Paths {
+            home: dir.join("home"),
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            bin_dir: dir.join("bin"),
+            project_root: dir.clone(),
+        };
+        let (cfg, pid_file) = init_grandchild_config(&dir);
+
+        let srv = cached_connect_with_approval_in(&paths, "evict-pg", &cfg, true, None)
+            .await
+            .unwrap();
+        let grandchild_pid = wait_for_pid_file(&pid_file);
+        assert!(
+            process_alive(grandchild_pid),
+            "grandchild pid {grandchild_pid} should be running before evict_cached"
+        );
+
+        // Evict while an Arc<McpServer> handle is still alive on the caller's stack.
+        evict_cached(&paths, "evict-pg");
+        assert!(srv.client.is_closed());
+        assert!(
+            wait_until_dead(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived evict_cached"
+        );
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_server_drop_kills_grandchild_process_group() {
+        let dir = unique_dir("stdio-drop-pg");
+        let (cfg, pid_file) = init_grandchild_config(&dir);
+
+        let srv = connect_configured_with_approval("drop-pg", &cfg, None, true)
+            .await
+            .unwrap();
+        let grandchild_pid = wait_for_pid_file(&pid_file);
+        assert!(
+            process_alive(grandchild_pid),
+            "grandchild pid {grandchild_pid} should be running before McpServer drop"
+        );
+
+        drop(srv);
+        assert!(
+            wait_until_dead(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived McpServer drop"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_transport_config_bounds_zero_timeout_and_preserves_headers() {
+        let headers = BTreeMap::from([("X-Custom".to_string(), "val".to_string())]);
+        let (cfg_zero, handshake_zero) = build_http_transport_config(
+            "https://mcp.example.com/mcp",
+            &headers,
+            Some("tok-123"),
+            0,
+            DEFAULT_HTTP_CONNECT_TIMEOUT_MS,
+        )
+        .unwrap();
+        assert_eq!(handshake_zero, DEFAULT_HTTP_CONNECT_TIMEOUT_MS);
+        assert_eq!(
+            cfg_zero.control_request_timeout,
+            std::time::Duration::from_millis(DEFAULT_HTTP_CONNECT_TIMEOUT_MS)
+        );
+        assert_eq!(
+            cfg_zero.session_recovery_timeout,
+            std::time::Duration::from_millis(DEFAULT_HTTP_CONNECT_TIMEOUT_MS)
+        );
+        assert_eq!(cfg_zero.auth_header.as_deref(), Some("tok-123"));
+        assert_eq!(
+            cfg_zero
+                .custom_headers
+                .get(&http::HeaderName::from_static("x-custom"))
+                .and_then(|v| v.to_str().ok()),
+            Some("val")
+        );
+
+        let (cfg_explicit, handshake_explicit) = build_http_transport_config(
+            "https://mcp.example.com/mcp",
+            &headers,
+            None,
+            2_500,
+            DEFAULT_HTTP_CONNECT_TIMEOUT_MS,
+        )
+        .unwrap();
+        assert_eq!(handshake_explicit, 2_500);
+        assert_eq!(
+            cfg_explicit.control_request_timeout,
+            std::time::Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            cfg_explicit.session_recovery_timeout,
+            std::time::Duration::from_millis(2_500)
+        );
+    }
+
+    #[tokio::test]
+    async fn http_connect_timeout_bounds_stalled_handshake_including_zero_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let started_explicit = std::time::Instant::now();
+        let err_explicit = match connect_http_with_timeout(
+            "http-stalled",
+            &url,
+            &BTreeMap::new(),
+            None,
+            250,
+        )
+        .await
+        {
+            Ok(_) => panic!("stalled HTTP handshake must time out"),
+            Err(err) => err,
+        };
+        assert!(
+            err_explicit.contains("timed out after 250ms"),
+            "{err_explicit}"
+        );
+        assert!(started_explicit.elapsed() < std::time::Duration::from_secs(3));
+
+        // Passing timeout_ms = 0 must still apply the default bounded connect/handshake timeout.
+        let started_zero = std::time::Instant::now();
+        let err_zero = match connect_http_with_default_timeout(
+            "http-stalled-zero",
+            &url,
+            &BTreeMap::new(),
+            None,
+            0,
+            200,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("stalled HTTP handshake with timeout_ms=0 must use default bound"),
+            Err(err) => err,
+        };
+        assert!(err_zero.contains("timed out after 200ms"), "{err_zero}");
+        assert!(started_zero.elapsed() < std::time::Duration::from_secs(3));
+
+        accept_task.abort();
     }
 }

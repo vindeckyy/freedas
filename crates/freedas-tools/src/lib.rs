@@ -500,6 +500,41 @@ fn prefixed(text: &str, prefix: char) -> String {
 /// Cap on the output kept from one command.
 pub const MAX_OUTPUT: usize = 1024 * 1024;
 
+/// Stream bytes from `reader` in bounded chunks, passing at most `cap` bytes to
+/// `on_slice` while draining any remaining output so the child never blocks on a
+/// full pipe buffer.
+async fn drain_pipe_capped_with<R, F>(reader: &mut R, cap: usize, mut on_slice: F)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(&[u8]),
+{
+    use tokio::io::AsyncReadExt;
+    let mut kept_len = 0usize;
+    let mut chunk = [0u8; 16 * 1024];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if kept_len < cap {
+            let room = cap - kept_len;
+            let slice = &chunk[..n.min(room)];
+            kept_len += slice.len();
+            on_slice(slice);
+        }
+    }
+}
+
+/// Read a pipe to EOF, keeping at most `cap` bytes in memory and draining any
+/// excess bytes so the child process cannot deadlock on a full pipe.
+pub(crate) async fn read_pipe_capped<R>(reader: &mut R, cap: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut out = Vec::new();
+    drain_pipe_capped_with(reader, cap, |slice| out.extend_from_slice(slice)).await;
+    out
+}
+
 /// Read a pipe to the end into `shared`, keeping at most `cap` bytes while
 /// streaming decoded UTF-8 chunks to `on_bytes`. Sharing `shared` lets timeout
 /// or cancellation paths recover already-captured bytes even if a grandchild
@@ -514,48 +549,38 @@ where
     R: tokio::io::AsyncRead + Unpin,
     F: FnMut(&str),
 {
-    use tokio::io::AsyncReadExt;
-    let mut kept_len = 0usize;
-    let mut chunk = [0u8; 16 * 1024];
     let mut utf8_tail: Vec<u8> = Vec::new();
-    while let Ok(n) = reader.read(&mut chunk).await {
-        if n == 0 {
-            break;
+    drain_pipe_capped_with(reader, cap, |slice| {
+        if let Ok(mut guard) = shared.lock() {
+            guard.extend_from_slice(slice);
         }
-        if kept_len < cap {
-            let room = cap - kept_len;
-            let slice = &chunk[..n.min(room)];
-            kept_len += slice.len();
-            if let Ok(mut guard) = shared.lock() {
-                guard.extend_from_slice(slice);
+        utf8_tail.extend_from_slice(slice);
+        match std::str::from_utf8(&utf8_tail) {
+            Ok(s) => {
+                if !s.is_empty() {
+                    on_bytes(s);
+                }
+                utf8_tail.clear();
             }
-            utf8_tail.extend_from_slice(slice);
-            match std::str::from_utf8(&utf8_tail) {
-                Ok(s) => {
-                    if !s.is_empty() {
+            Err(e) if e.error_len().is_none() => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    if let Ok(s) = std::str::from_utf8(&utf8_tail[..valid]) {
                         on_bytes(s);
                     }
-                    utf8_tail.clear();
-                }
-                Err(e) if e.error_len().is_none() => {
-                    let valid = e.valid_up_to();
-                    if valid > 0 {
-                        if let Ok(s) = std::str::from_utf8(&utf8_tail[..valid]) {
-                            on_bytes(s);
-                        }
-                        utf8_tail.drain(..valid);
-                    }
-                }
-                Err(_) => {
-                    let text = String::from_utf8_lossy(&utf8_tail).into_owned();
-                    if !text.is_empty() {
-                        on_bytes(&text);
-                    }
-                    utf8_tail.clear();
+                    utf8_tail.drain(..valid);
                 }
             }
+            Err(_) => {
+                let text = String::from_utf8_lossy(&utf8_tail).into_owned();
+                if !text.is_empty() {
+                    on_bytes(&text);
+                }
+                utf8_tail.clear();
+            }
         }
-    }
+    })
+    .await;
     if !utf8_tail.is_empty() {
         let text = String::from_utf8_lossy(&utf8_tail).into_owned();
         if !text.is_empty() {
@@ -2925,12 +2950,11 @@ impl Bash {
             timeout_ms,
         )?;
         let wrapped = parts.argv;
-        let mut _mount_guard = parts.mount_guard;
-        let private_tmp = parts.private_tmp;
         let sandboxed = parts.sandboxed;
+        let mut exec_guard = BashExecutionGuard::new(parts.private_tmp, parts.mount_guard);
         let (program, args) = wrapped.split_first().expect("non-empty");
         let mut cmd = tokio::process::Command::new(program);
-        // Dropping the future on cancellation kills the process group.
+        // Dropping the future on cancellation kills the process group via `exec_guard`.
         cmd.kill_on_drop(true);
         cmd.args(args)
             .current_dir(&final_cwd)
@@ -2943,7 +2967,7 @@ impl Bash {
             cmd.env(k, v);
         }
         cmd.env("TERM", "dumb").env("NO_COLOR", "1").env("CI", "1");
-        if let Some(t) = &private_tmp {
+        if let Some(t) = exec_guard.private_tmp() {
             cmd.env("TMPDIR", t).env("TMP", t).env("TEMP", t);
         }
         #[cfg(unix)]
@@ -2953,12 +2977,13 @@ impl Bash {
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(bg::DEFAULT_YIELD_MS);
+            let (private_tmp, mount_guard) = exec_guard.take_resources();
             let poll = bg::spawn_background(
                 &ctx.session_id,
                 command,
                 cmd,
                 private_tmp,
-                _mount_guard.take(),
+                mount_guard,
                 yield_ms,
             )
             .await?;
@@ -3002,21 +3027,19 @@ impl Bash {
         // Foreground commands must not read from an inherited TTY or piped stdin.
         cmd.stdin(std::process::Stdio::null());
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            if let Some(t) = &private_tmp {
-                let _ = std::fs::remove_dir_all(t);
-            }
             return Err(FreedasError::Cancelled);
         }
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| FreedasError::Tool(format!("spawn: {e}")))?;
-        let mut stdout_pipe = child
-            .stdout
-            .take()
+        exec_guard.attach_child(child);
+        let mut stdout_pipe = exec_guard
+            .child_mut()
+            .and_then(|c| c.stdout.take())
             .ok_or_else(|| FreedasError::Tool("no stdout pipe".into()))?;
-        let mut stderr_pipe = child
-            .stderr
-            .take()
+        let mut stderr_pipe = exec_guard
+            .child_mut()
+            .and_then(|c| c.stderr.take())
             .ok_or_else(|| FreedasError::Tool("no stderr pipe".into()))?;
         // Drain both pipes while the process runs; writing a large patch or
         // log to a full pipe would otherwise deadlock. Only the first
@@ -3034,6 +3057,7 @@ impl Bash {
             })
             .await
         });
+        exec_guard.push_task(stdout_task.abort_handle());
         let stderr_buf = Arc::new(Mutex::new(Vec::with_capacity(4096)));
         let err_shared = stderr_buf.clone();
         let err_sink = on_chunk;
@@ -3045,52 +3069,58 @@ impl Bash {
             })
             .await
         });
-        let wait_fut =
-            tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait());
-        let status = tokio::select! {
-            res = wait_fut => match res {
-                Ok(r) => r?,
-                Err(_) => {
-                    kill_group(&mut child).await;
-                    let (out_bytes, err_bytes) = tokio::join!(
-                        drain_bash_pipe(stdout_task, &stdout_buf),
-                        drain_bash_pipe(stderr_task, &stderr_buf),
-                    );
-                    if let Some(t) = &private_tmp {
-                        let _ = std::fs::remove_dir_all(t);
+        exec_guard.push_task(stderr_task.abort_handle());
+        enum WaitOutcome {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Cancelled,
+        }
+        let outcome = {
+            let child = exec_guard.child_mut().expect("bash child");
+            let wait_fut =
+                tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait());
+            tokio::select! {
+                res = wait_fut => match res {
+                    Ok(r) => WaitOutcome::Exited(r),
+                    Err(_) => WaitOutcome::TimedOut,
+                },
+                _ = async {
+                    match &cancel {
+                        Some(tok) => tok.cancelled().await,
+                        None => std::future::pending::<()>().await,
                     }
-                    let partial = format_timed_out_output(&out_bytes, &err_bytes);
-                    let msg = if partial.is_empty() {
-                        "command timed out".to_string()
-                    } else {
-                        format!("command timed out\n{partial}")
-                    };
-                    return Err(FreedasError::Tool(msg));
+                } => WaitOutcome::Cancelled,
+            }
+        };
+        let status = match outcome {
+            WaitOutcome::Exited(r) => r?,
+            WaitOutcome::TimedOut | WaitOutcome::Cancelled => {
+                if let Some(child) = exec_guard.child_mut() {
+                    kill_group(child).await;
                 }
-            },
-            _ = async {
-                match &cancel {
-                    Some(tok) => tok.cancelled().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                kill_group(&mut child).await;
-                let _ = tokio::join!(
+                exec_guard.disarm_process();
+                let (out_bytes, err_bytes) = tokio::join!(
                     drain_bash_pipe(stdout_task, &stdout_buf),
                     drain_bash_pipe(stderr_task, &stderr_buf),
                 );
-                if let Some(t) = &private_tmp {
-                    let _ = std::fs::remove_dir_all(t);
+                exec_guard.finish();
+                if matches!(outcome, WaitOutcome::Cancelled) {
+                    return Err(FreedasError::Cancelled);
                 }
-                return Err(FreedasError::Cancelled);
+                let partial = format_timed_out_output(&out_bytes, &err_bytes);
+                let msg = if partial.is_empty() {
+                    "command timed out".to_string()
+                } else {
+                    format!("command timed out\n{partial}")
+                };
+                return Err(FreedasError::Tool(msg));
             }
         };
-        let stdout = String::from_utf8_lossy(&stdout_task.await.unwrap_or_default()).to_string();
-        let stderr = String::from_utf8_lossy(&stderr_task.await.unwrap_or_default()).to_string();
-        if let Some(t) = &private_tmp {
-            let _ = std::fs::remove_dir_all(t);
-        }
-        drop(_mount_guard);
+        exec_guard.disarm_child_only();
+        let (out_res, err_res) = tokio::join!(stdout_task, stderr_task);
+        exec_guard.finish();
+        let stdout = String::from_utf8_lossy(&out_res.unwrap_or_default()).to_string();
+        let stderr = String::from_utf8_lossy(&err_res.unwrap_or_default()).to_string();
         let (out, t1) = truncate_text(&stdout, MAX_OUTPUT);
         let (err, t2) = truncate_text(&stderr, MAX_OUTPUT);
         let mut content = String::new();
@@ -3172,18 +3202,191 @@ fn sandbox_failure_hint(
     })
 }
 
+const PROCESS_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Poll `child.try_wait()` up to `timeout` so killed subprocesses do not leave zombies.
+pub(crate) fn reap_child_bounded(child: &mut tokio::process::Child, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(None) => return,
+        }
+    }
+}
+
+/// RAII cleanup guard for a spawned process group and its background tasks.
+/// When dropped while still armed, it aborts registered tasks, sends `SIGKILL`
+/// to the process group on Unix, and boundedly reaps the child.
+#[derive(Debug)]
+pub(crate) struct ProcessGroupGuard {
+    child: Option<tokio::process::Child>,
+    pgid: Option<u32>,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl ProcessGroupGuard {
+    pub(crate) fn new(child: tokio::process::Child) -> Self {
+        let pgid = child.id();
+        Self {
+            child: Some(child),
+            pgid,
+            tasks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn child_mut(&mut self) -> Option<&mut tokio::process::Child> {
+        self.child.as_mut()
+    }
+
+    pub(crate) fn push_task(&mut self, handle: tokio::task::AbortHandle) {
+        self.tasks.push(handle);
+    }
+
+    /// Clear the `Child` handle once `wait()` has already reaped it, keeping
+    /// `pgid` armed until pipe tasks also complete or are disarmed.
+    pub(crate) fn disarm_child_only(&mut self) {
+        self.child = None;
+    }
+
+    pub(crate) fn disarm_process(&mut self) {
+        self.pgid = None;
+        self.child = None;
+    }
+
+    pub(crate) fn disarm_all(&mut self) {
+        self.tasks.clear();
+        self.disarm_process();
+    }
+
+    pub(crate) fn abort_tasks(&mut self) {
+        for handle in self.tasks.drain(..) {
+            handle.abort();
+        }
+    }
+
+    pub(crate) fn kill_and_reap_now(&mut self) {
+        self.abort_tasks();
+        let pid = self
+            .pgid
+            .take()
+            .or_else(|| self.child.as_ref().and_then(tokio::process::Child::id));
+        if let Some(pid) = pid {
+            kill_process_group_now(pid);
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            reap_child_bounded(&mut child, PROCESS_REAP_TIMEOUT);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap_now();
+    }
+}
+
+/// RAII cleanup guard for foreground `Bash::execute_inner` runs, tearing down
+/// pipe tasks, process group, private scratch directory, and synthetic mount
+/// guard in safe order on any early return or dropped future.
+struct BashExecutionGuard {
+    private_tmp: Option<PathBuf>,
+    mount_guard: Option<freedas_sandbox::SyntheticMountGuard>,
+    process: Option<ProcessGroupGuard>,
+}
+
+impl BashExecutionGuard {
+    fn new(
+        private_tmp: Option<PathBuf>,
+        mount_guard: Option<freedas_sandbox::SyntheticMountGuard>,
+    ) -> Self {
+        Self {
+            private_tmp,
+            mount_guard,
+            process: None,
+        }
+    }
+
+    fn private_tmp(&self) -> Option<&PathBuf> {
+        self.private_tmp.as_ref()
+    }
+
+    fn take_resources(
+        &mut self,
+    ) -> (
+        Option<PathBuf>,
+        Option<freedas_sandbox::SyntheticMountGuard>,
+    ) {
+        (self.private_tmp.take(), self.mount_guard.take())
+    }
+
+    fn attach_child(&mut self, child: tokio::process::Child) {
+        self.process = Some(ProcessGroupGuard::new(child));
+    }
+
+    fn child_mut(&mut self) -> Option<&mut tokio::process::Child> {
+        self.process.as_mut().and_then(ProcessGroupGuard::child_mut)
+    }
+
+    fn push_task(&mut self, handle: tokio::task::AbortHandle) {
+        if let Some(proc_guard) = &mut self.process {
+            proc_guard.push_task(handle);
+        }
+    }
+
+    fn disarm_child_only(&mut self) {
+        if let Some(proc_guard) = &mut self.process {
+            proc_guard.disarm_child_only();
+        }
+    }
+
+    fn disarm_process(&mut self) {
+        if let Some(proc_guard) = &mut self.process {
+            proc_guard.disarm_process();
+        }
+    }
+
+    fn cleanup_resources(&mut self) {
+        if let Some(tmp) = self.private_tmp.take() {
+            let _ = std::fs::remove_dir_all(tmp);
+        }
+        self.mount_guard.take();
+    }
+
+    fn finish(&mut self) {
+        if let Some(mut proc_guard) = self.process.take() {
+            proc_guard.disarm_all();
+        }
+        self.cleanup_resources();
+    }
+}
+
+impl Drop for BashExecutionGuard {
+    fn drop(&mut self) {
+        self.process.take();
+        self.cleanup_resources();
+    }
+}
+
 /// Kill the whole process group; killing only the shell leaves its children running.
 #[cfg(unix)]
 pub async fn kill_group(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
+    if let Some(pid) = child.id()
+        && let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
         // Direct killpg syscall: no /bin/kill dependency, no extra process.
         // ESRCH (already reaped) is fine; the group is gone either way.
-        unsafe { killpg(pid as i32, 15) };
+        unsafe { killpg(pgid, 15) };
         if tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
             .await
             .is_err()
         {
-            unsafe { killpg(pid as i32, 9) };
+            unsafe { killpg(pgid, 9) };
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
         }
     }
@@ -3193,7 +3396,11 @@ pub async fn kill_group(child: &mut tokio::process::Child) {
 /// cleanup for `Drop` guards on cancelled futures).
 #[cfg(unix)]
 pub fn kill_process_group_now(pid: u32) {
-    unsafe { killpg(pid as i32, 9) };
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        unsafe { killpg(pgid, 9) };
+    }
 }
 
 #[cfg(unix)]
@@ -4346,34 +4553,78 @@ fn browser_candidates(dirs: &BrowserDirs) -> Vec<PathBuf> {
     out
 }
 
-/// Start one headless browser, returning the child (kill it when done), its
-/// DevTools websocket URL, and the profile dir that must outlive it.
-async fn spawn_devtools(
+/// Owned browser child process, stderr drainer task, and user-data profile dir.
+/// Dropping this guard aborts `stderr_task`, kills the Chromium process group,
+/// boundedly reaps the child, and then removes the temporary profile directory.
+#[derive(Debug)]
+struct BrowserProcess {
+    guard: ProcessGroupGuard,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    _profile: tempfile::TempDir,
+}
+
+impl BrowserProcess {
+    fn new(child: tokio::process::Child, profile: tempfile::TempDir) -> Self {
+        Self {
+            guard: ProcessGroupGuard::new(child),
+            stderr_task: None,
+            _profile: profile,
+        }
+    }
+
+    fn terminate_now(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        self.guard.kill_and_reap_now();
+    }
+}
+
+impl Drop for BrowserProcess {
+    fn drop(&mut self) {
+        self.terminate_now();
+    }
+}
+
+/// Start one headless browser, returning its guarded process handle and
+/// DevTools websocket URL.
+async fn spawn_devtools(exe: &Path) -> std::result::Result<(BrowserProcess, String), String> {
+    spawn_devtools_with_timeout(exe, BROWSER_LAUNCH_TIMEOUT).await
+}
+
+async fn spawn_devtools_with_timeout(
     exe: &Path,
-) -> std::result::Result<(tokio::process::Child, String, tempfile::TempDir), String> {
+    timeout: std::time::Duration,
+) -> std::result::Result<(BrowserProcess, String), String> {
     let profile = tempfile::TempDir::new().map_err(|e| format!("profile dir: {e}"))?;
-    let mut child = tokio::process::Command::new(exe)
-        .args([
-            "--headless",
-            "--remote-debugging-port=0",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-gpu",
-            "--disable-extensions",
-            "--disable-background-networking",
-        ])
-        .arg(format!("--user-data-dir={}", profile.path().display()))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("spawn: {e}"))?;
-    let stderr = child.stderr.take().ok_or("no stderr pipe")?;
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args([
+        "--headless",
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+    ])
+    .arg(format!("--user-data-dir={}", profile.path().display()))
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let mut proc_guard = BrowserProcess::new(child, profile);
+    let stderr = proc_guard
+        .guard
+        .child_mut()
+        .and_then(|c| c.stderr.take())
+        .ok_or_else(|| "no stderr pipe".to_string())?;
     // Drain stderr for the life of the process: closing it early kills the
     // browser on SIGPIPE.
     let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
+    proc_guard.stderr_task = Some(tokio::spawn(async move {
         use tokio::io::AsyncBufReadExt;
         let mut lines = tokio::io::BufReader::new(stderr).lines();
         let mut tx = Some(tx);
@@ -4384,17 +4635,15 @@ async fn spawn_devtools(
                 let _ = tx.send(line[i + DEVTOOLS_PREFIX.len()..].trim().to_string());
             }
         }
-    });
-    match tokio::time::timeout(BROWSER_LAUNCH_TIMEOUT, rx).await {
-        Ok(Ok(ws)) if !ws.is_empty() => Ok((child, ws, profile)),
+    }));
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(ws)) if !ws.is_empty() => Ok((proc_guard, ws)),
         Ok(_) => Err("exited before reporting a DevTools endpoint".into()),
         Err(_) => Err("no DevTools endpoint within 10s".into()),
     }
 }
 
-async fn launch_browser_in(
-    dirs: &BrowserDirs,
-) -> Result<(tokio::process::Child, String, tempfile::TempDir)> {
+async fn launch_browser_in(dirs: &BrowserDirs) -> Result<(BrowserProcess, String)> {
     let candidates = browser_candidates(dirs);
     if candidates.is_empty() {
         return Err(FreedasError::Tool("no browser found on PATH".into()));
@@ -4416,29 +4665,45 @@ async fn launch_browser_in(
 /// `navigate` followed by `click`/`snapshot` sees the same DOM. Serialized by
 /// the async mutex; the mutex is never held by the UI.
 struct LiveBrowser {
-    child: tokio::process::Child,
     page: cdp::CdpPage,
-    _profile: tempfile::TempDir,
+    process: BrowserProcess,
+}
+
+impl LiveBrowser {
+    fn has_exited(&mut self) -> bool {
+        self.process
+            .guard
+            .child_mut()
+            .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))))
+    }
 }
 
 impl Drop for LiveBrowser {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        self.process.terminate_now();
     }
 }
 
-async fn connect_live(
+async fn connect_live(ws: &str, proc_guard: BrowserProcess) -> Result<LiveBrowser> {
+    connect_live_with_timeout(ws, proc_guard, BROWSER_LAUNCH_TIMEOUT).await
+}
+
+async fn connect_live_with_timeout(
     ws: &str,
-    child: tokio::process::Child,
-    profile: tempfile::TempDir,
+    proc_guard: BrowserProcess,
+    timeout: std::time::Duration,
 ) -> Result<LiveBrowser> {
-    let page = cdp::CdpPage::connect_new(ws)
-        .await
-        .map_err(FreedasError::Tool)?;
+    let page = match tokio::time::timeout(timeout, cdp::CdpPage::connect_new(ws)).await {
+        Ok(res) => res.map_err(FreedasError::Tool)?,
+        Err(_) => {
+            return Err(FreedasError::Tool(
+                "browser timed out connecting to DevTools".into(),
+            ));
+        }
+    };
     Ok(LiveBrowser {
-        child,
         page,
-        _profile: profile,
+        process: proc_guard,
     })
 }
 
@@ -4628,13 +4893,13 @@ impl Tool for BrowserTool {
         let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(30_000).max(1);
         let mut guard = self.live.lock().await;
         let dead = match guard.as_mut() {
-            Some(live) => matches!(live.child.try_wait(), Ok(Some(_))),
+            Some(live) => live.has_exited(),
             None => true,
         };
         if dead {
             *guard = None;
-            let (child, ws, profile) = launch_browser_in(&browser_dirs()).await?;
-            *guard = Some(connect_live(&ws, child, profile).await?);
+            let (proc_guard, ws) = launch_browser_in(&browser_dirs()).await?;
+            *guard = Some(connect_live(&ws, proc_guard).await?);
         }
         let Some(page) = guard.as_ref().map(|live| live.page.clone()) else {
             return Err(FreedasError::Tool("browser unavailable".into()));
@@ -5720,6 +5985,235 @@ mod tests {
             "expected Target.closeTarget after SSRF redirect, log={recorded:?}"
         );
     }
+
+    #[cfg(unix)]
+    fn unix_pid_alive(pid: i32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if pid <= 0 {
+            return false;
+        }
+        if unsafe { kill(pid, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+    }
+
+    #[cfg(unix)]
+    async fn wait_unix_pid_dead(pid: i32) -> bool {
+        for _ in 0..100 {
+            if !unix_pid_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        !unix_pid_alive(pid)
+    }
+
+    #[cfg(unix)]
+    async fn wait_marker_pids(path: &std::path::Path, expected: usize) -> Vec<i32> {
+        for _ in 0..300 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let pids: Vec<i32> = text
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<i32>().ok())
+                    .collect();
+                if pids.len() >= expected {
+                    return pids;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for marker file {}", path.display());
+    }
+
+    #[cfg(unix)]
+    struct CleanupPids(Vec<i32>);
+
+    #[cfg(unix)]
+    impl Drop for CleanupPids {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                if let Ok(pgid) = u32::try_from(pid) {
+                    kill_process_group_now(pgid);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_browser_drop_and_cancelled_launch_kill_group_and_abort_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        // 1. LiveBrowser::drop kills Chromium + grandchild process group, reaps child,
+        //    removes profile dir, and explicitly aborts stderr_task.
+        let (ws_url, _log) = crate::cdp::tests::start_mock_cdp(|method, _req, _ev| match method {
+            "Target.createTarget" => Ok(json!({"targetId": "tgt_live"})),
+            "Target.attachToTarget" => Ok(json!({"sessionId": "ses_live"})),
+            "Page.enable" | "Target.closeTarget" => Ok(json!({})),
+            _ => Ok(json!({})),
+        })
+        .await;
+
+        let live_marker = root.join("live_pids.txt");
+        let live_script = root.join("fake-chrome-live.sh");
+        write_executable_script(
+            &live_script,
+            &format!(
+                "#!/bin/sh\nsleep 30 &\ngrandchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$grandchild\" > \"{0}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\nprintf 'DevTools listening on {1}\\n' >&2\nwait\n",
+                live_marker.display(),
+                ws_url
+            ),
+        );
+
+        let (mut proc_guard, detected_ws) = spawn_devtools(&live_script).await.unwrap();
+        assert_eq!(detected_ws, ws_url);
+        let live_pids = wait_marker_pids(&live_marker, 2).await;
+        let _cleanup_live = CleanupPids(live_pids.clone());
+        let profile_path = proc_guard._profile.path().to_path_buf();
+        assert!(profile_path.exists());
+
+        // Replace stderr_task with a pending task after verifying spawn_devtools spawned one,
+        // so we prove Drop calls .abort() even without pipe EOF.
+        let orig_stderr_abort = proc_guard
+            .stderr_task
+            .take()
+            .expect("stderr_task must be retained")
+            .abort_handle();
+        orig_stderr_abort.abort();
+        let sentinel_dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sentinel_flag = sentinel_dropped.clone();
+        let pending_stderr = tokio::spawn(async move {
+            struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _flag = DropFlag(sentinel_flag);
+            std::future::pending::<()>().await;
+        });
+        let pending_abort = pending_stderr.abort_handle();
+        proc_guard.stderr_task = Some(pending_stderr);
+
+        let live = connect_live(&detected_ws, proc_guard).await.unwrap();
+        assert!(!pending_abort.is_finished());
+        assert!(unix_pid_alive(live_pids[0]));
+        assert!(unix_pid_alive(live_pids[1]));
+
+        drop(live);
+        for _ in 0..50 {
+            if pending_abort.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(pending_abort.is_finished(), "stderr_task was not aborted");
+        assert!(
+            sentinel_dropped.load(std::sync::atomic::Ordering::Acquire),
+            "aborted stderr_task did not drop cleanly"
+        );
+        assert!(
+            !profile_path.exists(),
+            "browser profile dir {} leaked on LiveBrowser::drop",
+            profile_path.display()
+        );
+        assert!(
+            wait_unix_pid_dead(live_pids[0]).await,
+            "browser parent pid {} survived LiveBrowser::drop",
+            live_pids[0]
+        );
+        assert!(
+            wait_unix_pid_dead(live_pids[1]).await,
+            "browser grandchild pid {} survived LiveBrowser::drop",
+            live_pids[1]
+        );
+
+        // 2. Cancelled spawn_devtools mid-launch kills child process group & cleans profile.
+        let cancel_marker = root.join("cancel_pids.txt");
+        let cancel_script = root.join("fake-chrome-hang.sh");
+        write_executable_script(
+            &cancel_script,
+            &format!(
+                "#!/bin/sh\nsleep 30 &\ngrandchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$grandchild\" > \"{0}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\nwait\n",
+                cancel_marker.display()
+            ),
+        );
+        let cancel_pids = {
+            let mut fut = Box::pin(spawn_devtools_with_timeout(
+                &cancel_script,
+                std::time::Duration::from_secs(30),
+            ));
+            tokio::select! {
+                biased;
+                res = &mut fut => panic!("expected spawn_devtools to stay pending, got {res:?}"),
+                pids = wait_marker_pids(&cancel_marker, 2) => pids,
+            }
+        };
+        let _cleanup_cancel = CleanupPids(cancel_pids.clone());
+        assert!(
+            wait_unix_pid_dead(cancel_pids[0]).await,
+            "hanging browser parent pid {} survived cancelled launch",
+            cancel_pids[0]
+        );
+        assert!(
+            wait_unix_pid_dead(cancel_pids[1]).await,
+            "hanging browser grandchild pid {} survived cancelled launch",
+            cancel_pids[1]
+        );
+
+        // 3. connect_live failure also kills child process group & aborts stderr task.
+        let fail_marker = root.join("fail_connect_pids.txt");
+        let fail_script = root.join("fake-chrome-bad-ws.sh");
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        write_executable_script(
+            &fail_script,
+            &format!(
+                "#!/bin/sh\nsleep 30 &\ngrandchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$grandchild\" > \"{0}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\nprintf 'DevTools listening on ws://{1}/devtools/browser/dead\\n' >&2\nwait\n",
+                fail_marker.display(),
+                dead_addr
+            ),
+        );
+        let (proc_fail, bad_ws) = spawn_devtools(&fail_script).await.unwrap();
+        let fail_pids = wait_marker_pids(&fail_marker, 2).await;
+        let _cleanup_fail = CleanupPids(fail_pids.clone());
+        let fail_abort = proc_fail
+            .stderr_task
+            .as_ref()
+            .expect("stderr_task")
+            .abort_handle();
+        let err = match connect_live(&bad_ws, proc_fail).await {
+            Ok(_) => panic!("expected connect_live to fail on closed port"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("browser connect"), "{err}");
+        for _ in 0..50 {
+            if fail_abort.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            fail_abort.is_finished(),
+            "stderr_task leaked on connect failure"
+        );
+        assert!(wait_unix_pid_dead(fail_pids[0]).await);
+        assert!(wait_unix_pid_dead(fail_pids[1]).await);
+    }
 }
 
 #[cfg(test)]
@@ -6694,6 +7188,122 @@ EOF\n";
             "bash timeout kill took {:?}, expected <500ms",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_execute_drop_kills_process_group_and_removes_private_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut c = ctx(&root);
+        c.auto = true;
+        c.sandbox = false;
+        c.config.sandbox.mode = "off".into();
+
+        let marker = root.join("bash_drop_marker.txt");
+        let cmd = format!(
+            "sleep 30 &\ngrandchild=$!\nprintf '%s\\n%s\\n%s\\n' \"$$\" \"$grandchild\" \"$TMPDIR\" > \"{0}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\nwait",
+            marker.display()
+        );
+
+        let input = json!({ "command": cmd, "timeout_ms": 30_000 });
+        let (shell_pid, grandchild_pid, private_tmp) = {
+            let mut fut = Box::pin(Bash.execute_inner(&input, &c, None, None));
+            let wait_marker = async {
+                for _ in 0..300 {
+                    if let Ok(text) = std::fs::read_to_string(&marker) {
+                        let lines: Vec<&str> = text.lines().collect();
+                        if lines.len() >= 3
+                            && let (Ok(p1), Ok(p2)) = (
+                                lines[0].trim().parse::<i32>(),
+                                lines[1].trim().parse::<i32>(),
+                            )
+                        {
+                            return (p1, p2, PathBuf::from(lines[2].trim()));
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("timed out waiting for bash marker {}", marker.display());
+            };
+            tokio::select! {
+                biased;
+                res = &mut fut => panic!("expected bash to block until dropped, got {res:?}"),
+                info = wait_marker => info,
+            }
+        };
+
+        struct CleanupGroup(i32, i32);
+        impl Drop for CleanupGroup {
+            fn drop(&mut self) {
+                if let Ok(p) = u32::try_from(self.0) {
+                    kill_process_group_now(p);
+                }
+                if let Ok(p) = u32::try_from(self.1) {
+                    kill_process_group_now(p);
+                }
+            }
+        }
+        let _cleanup = CleanupGroup(shell_pid, grandchild_pid);
+
+        assert!(
+            !private_tmp.exists(),
+            "private_tmp {} survived dropped bash future",
+            private_tmp.display()
+        );
+
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let is_alive = |pid: i32| -> bool {
+            if pid <= 0 {
+                return false;
+            }
+            if unsafe { kill(pid, 0) } == 0 {
+                return true;
+            }
+            std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+        };
+        for _ in 0..100 {
+            if !is_alive(shell_pid) && !is_alive(grandchild_pid) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !is_alive(shell_pid),
+            "bash shell pid {shell_pid} survived dropped future"
+        );
+        assert!(
+            !is_alive(grandchild_pid),
+            "bash grandchild pid {grandchild_pid} survived dropped future"
+        );
+
+        // Also verify BashExecutionGuard::drop aborts registered pipe tasks and cleans private_tmp.
+        let guard_tmp = root.join("guard_tmp");
+        std::fs::create_dir_all(&guard_tmp).unwrap();
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let task_abort = task.abort_handle();
+        let mut exec_guard = BashExecutionGuard::new(Some(guard_tmp.clone()), None);
+        exec_guard.attach_child(child);
+        exec_guard.push_task(task_abort.clone());
+        drop(exec_guard);
+        for _ in 0..50 {
+            if task_abort.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            task_abort.is_finished(),
+            "pipe task was not aborted on drop"
+        );
+        assert!(!guard_tmp.exists(), "guard_tmp was not removed on drop");
     }
 
     #[tokio::test]

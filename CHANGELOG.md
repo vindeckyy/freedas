@@ -163,8 +163,9 @@
   repair on read, centralized `read_capped_*`
   and `BUILTIN_COMMANDS` in `freedas-core`, isolated `freedas-git` environment
   variables and worktree/untracked paths with bounded `120s` shadow-git calls,
-  and closed background-shell, CDP, and multi-op patch conflicts in
-  `freedas-tools`.
+  closed background-shell, CDP, and multi-op patch conflicts, and added
+  `ProcessGroupGuard` / pipe-read bounds across `Bash::execute_inner`,
+  `LiveBrowser`/`spawn_devtools`, and `run_patch` in `freedas-tools`.
 
 ### Sessions, memory, sync, MCP, and plugins
 
@@ -190,8 +191,11 @@
   names, deferred tool loading (`tool_search`), MCP resource tools and
   elicitation forms, SHA-256 project server approval with atomic `0600`
   symlink-safe `trusted_mcp.json` persistence, parallelized server discovery,
-  `kill_on_drop(true)` on stdio transports, strict OAuth CSRF `state` checks on
-  loopback and manual callbacks, HTTPS/no-userinfo checks on discovery/auth/
+  `kill_on_drop(true)` and Unix `process_group(0)`/`ProcessGroupGuard` `killpg`
+  cleanup across stdio handshakes/calls/eviction/drop, `DEFAULT_HTTP_CONNECT_TIMEOUT_MS`
+  (`15s`) bounds on zero-timeout HTTP transports, `LOOPBACK_READ_TIMEOUT` (`5s`)
+  guards against stalled zero-byte OAuth preconnects, strict OAuth CSRF `state`
+  checks on loopback and manual callbacks, HTTPS/no-userinfo checks on discovery/auth/
   device/HTTP endpoints, non-blocking validated browser open, no-redirect
   timeout OAuth HTTP client, unified IPv6/IPv4 loopback validation, `1 MiB`
   capped OAuth HTTP reads, and `/favicon.ico` tolerance in loopback callbacks.

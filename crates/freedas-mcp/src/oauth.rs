@@ -10,6 +10,7 @@ use std::time::Duration;
 
 const MAX_OAUTH_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CALLBACK_REQ_BYTES: usize = 8 * 1024;
+const LOOPBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Discovery {
     pub authorization_endpoint: String,
@@ -522,34 +523,57 @@ fn open_browser(url: &str) {
         .spawn();
 }
 
-async fn accept_loopback(
-    listener: tokio::net::TcpListener,
-    expected_state: &str,
-) -> Result<String, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn read_loopback_request(
+    stream: &mut tokio::net::TcpStream,
+    read_timeout: Duration,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
 
-    loop {
-        let (mut stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("callback accept: {e}"))?;
+    let read_fut = async {
         let mut buf = Vec::with_capacity(1024);
         let mut chunk = [0u8; 1024];
         loop {
-            let n = stream
-                .read(&mut chunk)
-                .await
-                .map_err(|e| format!("callback read: {e}"))?;
-            if n == 0 {
-                break;
-            }
+            let n = match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => return None,
+            };
             let remaining = MAX_CALLBACK_REQ_BYTES.saturating_sub(buf.len());
             buf.extend_from_slice(&chunk[..n.min(remaining)]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_CALLBACK_REQ_BYTES {
                 break;
             }
         }
-        let request = String::from_utf8_lossy(&buf).to_string();
+        (!buf.is_empty()).then(|| String::from_utf8_lossy(&buf).into_owned())
+    };
+    tokio::time::timeout(read_timeout, read_fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn accept_loopback(
+    listener: tokio::net::TcpListener,
+    expected_state: &str,
+) -> Result<String, String> {
+    accept_loopback_with_read_timeout(listener, expected_state, LOOPBACK_READ_TIMEOUT).await
+}
+
+async fn accept_loopback_with_read_timeout(
+    listener: tokio::net::TcpListener,
+    expected_state: &str,
+    read_timeout: Duration,
+) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+
+    loop {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("callback accept: {e}"))?;
+        let Some(request) = read_loopback_request(&mut stream, read_timeout).await else {
+            continue;
+        };
         let Some(line) = request.lines().next().filter(|l| !l.trim().is_empty()) else {
             continue;
         };
@@ -1102,6 +1126,47 @@ mod tests {
         let code = accept_loopback(listener, "st-ok").await.unwrap();
         assert_eq!(code, "code-ok");
         let _ = sender.await;
+    }
+
+    #[tokio::test]
+    async fn accept_loopback_survives_stalled_zero_byte_preconnect() {
+        assert!(!LOOPBACK_READ_TIMEOUT.is_zero());
+        assert!(LOOPBACK_READ_TIMEOUT <= Duration::from_secs(10));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+
+        // 1. Open an idle 0-byte browser preconnect and hold it open without writing.
+        let _idle_preconnect = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // 2. Open and immediately drop a second 0-byte preconnect.
+        let _eof_preconnect = tokio::net::TcpStream::connect(addr).await.unwrap();
+        drop(_eof_preconnect);
+
+        // 3. Queue the real OAuth callback right behind the stalled preconnects.
+        let sender = tokio::spawn(async move {
+            let resp = reqwest::Client::new()
+                .get(format!(
+                    "http://127.0.0.1:{port}/callback?code=code-behind-preconnect&state=st-pre"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+        });
+
+        let started = tokio::time::Instant::now();
+        let code =
+            accept_loopback_with_read_timeout(listener, "st-pre", Duration::from_millis(150))
+                .await
+                .unwrap();
+        assert_eq!(code, "code-behind-preconnect");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "idle preconnect stalled accept_loopback for {:?}",
+            started.elapsed()
+        );
+        sender.await.unwrap();
     }
 
     #[tokio::test]
