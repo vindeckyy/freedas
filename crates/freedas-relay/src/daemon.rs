@@ -25,6 +25,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_BACKOFF_SECS: u64 = 30;
 /// How long a tool call waits for the dashboard to answer a permission prompt.
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+const APPROVAL_CANCEL_POLL: Duration = Duration::from_millis(25);
 const MAX_SHARE_BYTES: u64 = 256 * 1024;
 static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -36,32 +37,99 @@ pub struct DaemonOptions {
     pub paths: Paths,
 }
 
+#[derive(Debug)]
+struct PendingApproval {
+    session_id: String,
+    reply: std::sync::mpsc::Sender<String>,
+    cancel: CancellationToken,
+}
+
 /// Permission prompts in flight, plus their ids. Each entry records the
 /// session that raised the prompt so a reply for another session is dropped.
 #[derive(Debug, Default)]
 struct ApprovalState {
-    answers: Mutex<HashMap<String, (String, std::sync::mpsc::Sender<String>)>>,
+    answers: Mutex<HashMap<String, PendingApproval>>,
+}
+
+impl ApprovalState {
+    fn drain_session(&self, session_id: &str) {
+        let mut answers = self.answers.lock().expect("answers");
+        answers.retain(|_, pending| {
+            if pending.session_id == session_id {
+                pending.cancel.cancel();
+                let _ = pending.reply.send("reject".to_owned());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn drain_all(&self) {
+        let mut answers = self.answers.lock().expect("answers");
+        for (_, pending) in answers.drain() {
+            pending.cancel.cancel();
+            let _ = pending.reply.send("reject".to_owned());
+        }
+    }
+}
+
+fn wait_for_approval(
+    rx: std::sync::mpsc::Receiver<String>,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        match rx.recv_timeout(remaining.min(APPROVAL_CANCEL_POLL)) {
+            Ok(response) => return Some(response),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
 }
 
 /// Surfaces an `ask` to the dashboard as a `Permission` frame and blocks the
-/// runner until the dashboard's `PermissionReply` arrives.
+/// runner until the dashboard's `PermissionReply` arrives or the run cancels.
 #[derive(Debug)]
 struct RelayApprover {
     session_id: String,
     sender: mpsc::Sender<RelayFrame>,
     approvals: Arc<ApprovalState>,
+    cancel: CancellationToken,
 }
 
 impl PermissionApprover for RelayApprover {
     fn ask(&self, action: &str, resource: &str) -> PermissionReply {
+        if self.cancel.is_cancelled() {
+            return PermissionReply::Reject;
+        }
         // Unguessable id: a dashboard holder cannot guess another prompt's id.
         let permission_id = format!("perm_{}", ulid::Ulid::new());
         let (tx, rx) = std::sync::mpsc::channel();
-        self.approvals
-            .answers
-            .lock()
-            .expect("answers")
-            .insert(permission_id.clone(), (self.session_id.clone(), tx));
+        self.approvals.answers.lock().expect("answers").insert(
+            permission_id.clone(),
+            PendingApproval {
+                session_id: self.session_id.clone(),
+                reply: tx,
+                cancel: self.cancel.clone(),
+            },
+        );
+        if self.cancel.is_cancelled() {
+            self.approvals
+                .answers
+                .lock()
+                .expect("answers")
+                .remove(&permission_id);
+            return PermissionReply::Reject;
+        }
         let frame = RelayFrame::Permission {
             session_id: self.session_id.clone(),
             permission_id: permission_id.clone(),
@@ -76,21 +144,57 @@ impl PermissionApprover for RelayApprover {
                 .remove(&permission_id);
             return PermissionReply::Reject;
         }
-        match rx.recv_timeout(PERMISSION_TIMEOUT) {
-            Ok(response) => match response.as_str() {
+        let wait_reply = || wait_for_approval(rx, &self.cancel, PERMISSION_TIMEOUT);
+        let multi_thread = tokio::runtime::Handle::try_current()
+            .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            .unwrap_or(false);
+        let response = if multi_thread {
+            tokio::task::block_in_place(wait_reply)
+        } else {
+            wait_reply()
+        };
+        self.approvals
+            .answers
+            .lock()
+            .expect("answers")
+            .remove(&permission_id);
+        match response {
+            Some(response) if !self.cancel.is_cancelled() => match response.as_str() {
                 "once" | "allow_once" => PermissionReply::Once,
                 "always" | "allow_always" => PermissionReply::Always,
                 _ => PermissionReply::Reject,
             },
-            Err(_) => {
-                self.approvals
-                    .answers
-                    .lock()
-                    .expect("answers")
-                    .remove(&permission_id);
-                PermissionReply::Reject
-            }
+            _ => PermissionReply::Reject,
         }
+    }
+}
+
+fn abort_session(cancels: &CancelMap, approvals: &ApprovalState, session_id: &str) {
+    if let Some((_, token)) = cancels.lock().expect("cancels").remove(session_id) {
+        token.cancel();
+    }
+    approvals.drain_session(session_id);
+}
+
+fn cancel_all_and_drain(cancels: &CancelMap, approvals: &ApprovalState) {
+    let active: Vec<CancellationToken> = {
+        let mut map = cancels.lock().expect("cancels");
+        map.drain().map(|(_, (_, token))| token).collect()
+    };
+    for token in active {
+        token.cancel();
+    }
+    approvals.drain_all();
+}
+
+struct DaemonCleanupGuard {
+    cancels: CancelMap,
+    approvals: Arc<ApprovalState>,
+}
+
+impl Drop for DaemonCleanupGuard {
+    fn drop(&mut self) {
+        cancel_all_and_drain(&self.cancels, &self.approvals);
     }
 }
 
@@ -203,6 +307,10 @@ pub async fn start(opts: DaemonOptions) -> Result<(), String> {
     let mut backoff = 1u64;
     // Reconnects keep cursors, sequence numbers, and remembered rules.
     let mut state = DaemonState::default();
+    let _daemon_guard = DaemonCleanupGuard {
+        cancels: state.cancels.clone(),
+        approvals: state.approvals.clone(),
+    };
     while !shutdown.is_cancelled() {
         let share = read_share(&paths);
         let connected = tokio::select! {
@@ -224,6 +332,7 @@ pub async fn start(opts: DaemonOptions) -> Result<(), String> {
         }
         backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
     }
+    cancel_all_and_drain(&state.cancels, &state.approvals);
     let _ = std::fs::remove_file(&pid_path);
     Ok(())
 }
@@ -233,11 +342,29 @@ fn parse_daemon_pid(text: &str) -> Option<u32> {
     (pid > 1 && pid <= i32::MAX as u32).then_some(pid)
 }
 
-/// Stop a running daemon: SIGTERM its pid, then drop `relay.json` and the pid file.
+/// Only signal pids that still look like freedas; stale pid files from a
+/// reused pid must not kill an unrelated process.
+fn pid_is_freedas(pid: u32) -> bool {
+    let proc_cmd = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    if !proc_cmd.is_empty() {
+        return proc_cmd.contains("freedas");
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).contains("freedas"),
+        _ => false,
+    }
+}
+
+/// Stop a running daemon: SIGTERM its pid if it still belongs to freedas,
+/// then drop `relay.json` and the pid file.
 pub fn stop(paths: &Paths) -> Result<(), String> {
     let pid_path = paths.state_dir.join("relay.pid");
     if let Ok(text) = freedas_core::read_capped_utf8(&pid_path, 64, true)
         && let Some(pid) = parse_daemon_pid(&text)
+        && pid_is_freedas(pid)
     {
         let _ = std::process::Command::new("kill")
             .arg("-TERM")
@@ -256,6 +383,10 @@ async fn pump(
     shutdown: &CancellationToken,
     state: &mut DaemonState,
 ) -> Result<(), String> {
+    let _pump_guard = DaemonCleanupGuard {
+        cancels: state.cancels.clone(),
+        approvals: state.approvals.clone(),
+    };
     let sender = conn.sender();
     let db = Connection::open_with_flags(paths.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).ok();
     if let Some(db) = &db {
@@ -287,11 +418,7 @@ async fn pump(
                     if share.scope == "session" && !share.shared.contains(&session_id) {
                         continue;
                     }
-                    if let Some((_, token)) =
-                        state.cancels.lock().expect("cancels").remove(&session_id)
-                    {
-                        token.cancel();
-                    }
+                    abort_session(&state.cancels, &state.approvals, &session_id);
                 }
                 Some(RelayFrame::PermissionReply { session_id, permission_id, response }) => {
                     let answer = state
@@ -302,10 +429,10 @@ async fn pump(
                         .remove(&permission_id);
                     // Drop replies whose session does not match the prompt that
                     // raised them; otherwise one session could answer another's.
-                    if let Some((expected, answer)) = answer
-                        && expected == session_id
+                    if let Some(pending) = answer
+                        && pending.session_id == session_id
                     {
-                        let _ = answer.send(response);
+                        let _ = pending.reply.send(response);
                     }
                 }
                 Some(RelayFrame::Error { message }) => eprintln!("relay: {message}"),
@@ -620,6 +747,7 @@ fn spawn_prompt(
         session_id: session_id.clone(),
         sender: sender.clone(),
         approvals: approvals.clone(),
+        cancel: cancel.clone(),
     });
     // A dedicated thread keeps the blocking approver off the relay runtime.
     std::thread::spawn(move || {
@@ -1046,5 +1174,214 @@ mod tests {
         paths.project_root = other_project.clone();
         std::fs::write(paths.config_dir.join("freedas.json"), "{broken global").unwrap();
         assert!(load_prompt_config(&paths, &other_project, true).is_err());
+    }
+
+    #[test]
+    fn relay_approver_unblocks_immediately_on_cancel_and_drain() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let approvals = Arc::new(ApprovalState::default());
+
+        // 1. Direct run cancellation unblocks a parked ask immediately.
+        let cancel = CancellationToken::new();
+        let approver = Arc::new(RelayApprover {
+            session_id: "ses_cancel".into(),
+            sender: tx.clone(),
+            approvals: approvals.clone(),
+            cancel: cancel.clone(),
+        });
+        let handle = std::thread::spawn(move || approver.ask("bash", "echo hi"));
+        let frame = rx.blocking_recv().expect("permission frame");
+        assert!(matches!(frame, RelayFrame::Permission { .. }));
+        assert_eq!(approvals.answers.lock().unwrap().len(), 1);
+
+        let started = std::time::Instant::now();
+        cancel.cancel();
+        let reply = handle.join().expect("approver thread");
+        assert_eq!(reply, PermissionReply::Reject);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(approvals.answers.lock().unwrap().is_empty());
+
+        // 2. Session-scoped abort drains only that session; cancel_all_and_drain drains the rest.
+        let cancels: CancelMap = Default::default();
+        let tok_a = CancellationToken::new();
+        let tok_b = CancellationToken::new();
+        register_run_cancel(&cancels, "ses_a", tok_a.clone());
+        register_run_cancel(&cancels, "ses_b", tok_b.clone());
+
+        let app_a = Arc::new(RelayApprover {
+            session_id: "ses_a".into(),
+            sender: tx.clone(),
+            approvals: approvals.clone(),
+            cancel: tok_a.clone(),
+        });
+        let app_b = Arc::new(RelayApprover {
+            session_id: "ses_b".into(),
+            sender: tx,
+            approvals: approvals.clone(),
+            cancel: tok_b.clone(),
+        });
+        let h_a = std::thread::spawn(move || app_a.ask("edit", "a.rs"));
+        let h_b = std::thread::spawn(move || app_b.ask("edit", "b.rs"));
+        let _ = rx.blocking_recv().expect("perm frame 1");
+        let _ = rx.blocking_recv().expect("perm frame 2");
+        assert_eq!(approvals.answers.lock().unwrap().len(), 2);
+
+        let started_a = std::time::Instant::now();
+        abort_session(&cancels, &approvals, "ses_a");
+        assert_eq!(h_a.join().unwrap(), PermissionReply::Reject);
+        assert!(started_a.elapsed() < Duration::from_secs(2));
+        assert!(tok_a.is_cancelled());
+        assert!(!tok_b.is_cancelled());
+        assert_eq!(approvals.answers.lock().unwrap().len(), 1);
+
+        let started_b = std::time::Instant::now();
+        cancel_all_and_drain(&cancels, &approvals);
+        assert_eq!(h_b.join().unwrap(), PermissionReply::Reject);
+        assert!(started_b.elapsed() < Duration::from_secs(2));
+        assert!(tok_b.is_cancelled());
+        assert!(cancels.lock().unwrap().is_empty());
+        assert!(approvals.answers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pump_abort_and_exit_unblock_parked_approvals() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _hello = ws.next().await;
+            let _ = abort_rx.await;
+            let frame = RelayFrame::Abort {
+                session_id: "ses_one".into(),
+            };
+            let _ = ws.send(Message::Text(frame.to_json().into())).await;
+            // Keep socket open until client closes on shutdown.
+            while ws.next().await.is_some() {}
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let conn = connect_scoped(
+            &format!("ws://{addr}/ws"),
+            "tok",
+            "01AN4Z07BY79KA1307SR9X4MV3",
+            "machine",
+        )
+        .await
+        .unwrap();
+
+        let sender = conn.sender();
+        let shutdown = CancellationToken::new();
+        let mut state = DaemonState::default();
+
+        let tok_one = CancellationToken::new();
+        let tok_two = CancellationToken::new();
+        register_run_cancel(&state.cancels, "ses_one", tok_one.clone());
+        register_run_cancel(&state.cancels, "ses_two", tok_two.clone());
+
+        let app_one = Arc::new(RelayApprover {
+            session_id: "ses_one".into(),
+            sender: sender.clone(),
+            approvals: state.approvals.clone(),
+            cancel: tok_one.clone(),
+        });
+        let app_two = Arc::new(RelayApprover {
+            session_id: "ses_two".into(),
+            sender,
+            approvals: state.approvals.clone(),
+            cancel: tok_two.clone(),
+        });
+        let h_one = tokio::task::spawn_blocking(move || app_one.ask("bash", "sleep 1"));
+        let h_two = tokio::task::spawn_blocking(move || app_two.ask("bash", "sleep 2"));
+
+        let share = ShareState {
+            scope: "machine".into(),
+            shared: HashSet::new(),
+            mtime: None,
+        };
+        let shutdown_pump = shutdown.clone();
+        let pump_handle = tokio::spawn(async move {
+            let res = pump(conn, &paths, &share, &shutdown_pump, &mut state).await;
+            (res, state)
+        });
+
+        // Wait until both asks are registered in approvals before sending Abort.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = abort_tx.send(());
+
+        let reply_one = tokio::time::timeout(Duration::from_secs(2), h_one)
+            .await
+            .expect("abort must unblock ses_one promptly")
+            .unwrap();
+        assert_eq!(reply_one, PermissionReply::Reject);
+        assert!(tok_one.is_cancelled());
+        assert!(!tok_two.is_cancelled());
+
+        shutdown.cancel();
+        let reply_two = tokio::time::timeout(Duration::from_secs(2), h_two)
+            .await
+            .expect("pump exit must unblock ses_two promptly")
+            .unwrap();
+        assert_eq!(reply_two, PermissionReply::Reject);
+        assert!(tok_two.is_cancelled());
+
+        let (pump_res, final_state) = pump_handle.await.unwrap();
+        assert!(pump_res.is_ok());
+        assert!(final_state.cancels.lock().unwrap().is_empty());
+        assert!(final_state.approvals.answers.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_refuses_to_signal_non_freedas_pid_and_cleans_files() {
+        struct KillGuard(Option<std::process::Child>);
+        impl Drop for KillGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut guard = KillGuard(Some(child));
+
+        assert!(!pid_is_freedas(pid));
+        let pid_path = paths.state_dir.join("relay.pid");
+        let relay_json = paths.state_dir.join("relay.json");
+        std::fs::write(&pid_path, pid.to_string()).unwrap();
+        std::fs::write(&relay_json, r#"{"scope":"machine"}"#).unwrap();
+
+        stop(&paths).unwrap();
+        assert!(!pid_path.exists());
+        assert!(!relay_json.exists());
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "stop must not signal a non-freedas pid"
+        );
     }
 }

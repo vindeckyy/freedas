@@ -1,6 +1,7 @@
 //! Skills and commands: discovery, frontmatter, slash command registry.
 
 pub mod registry;
+pub use registry::unpack_tar_gz_safe;
 
 pub mod learner;
 use std::collections::HashMap;

@@ -36,11 +36,13 @@
   sessions out of `--continue`, parked permission route hints, usage totals,
   `server.lagged` / `server.gap` dropped-event alerts, idempotent HTTP read
   retries (never retrying prompts), cached no-redirect timeout clients, strict
-  HTTPS/loopback endpoint and `session_id` path validation, `4 MiB`
-  response/SSE buffer caps, validated release tags and no-downgrade/non-SSRF
-  redirect rules with `1 MiB` manifest / `128 MiB` archive bounds and
-  symlink-safe binary staging, and control-character stripping across CLI
-  listings.
+  HTTPS/loopback endpoint and `session_id` path validation, pre-push `4 MiB`
+  SSE byte-frame buffering and split multi-byte UTF-8 decoding in `attach`,
+  in-process `freedas_skill::unpack_tar_gz_safe` binary extraction (`512 MiB`
+  / `256`-entry caps, symlink/hardlink/traversal rejection) in `upgrade`
+  instead of spawning external `tar`, bounded `freedas_git` / `pr` / `bench`
+  process-group timeouts, `read_capped_utf8` `relay.json` reads, and
+  control-character stripping across CLI listings.
 
 ### Terminal UI and Web UI
 
@@ -178,8 +180,10 @@
   backtrack/resume/picker/export, overflow and single-turn compaction with
   tail retention, non-mutating `/undo`/`/redo` snapshots, `ChildGroupGuard`
   process-group cleanup on `prune_snapshot_history` git compaction timeouts/
-  drops, unknown-agent rejection on subagent spawns, and symlink-safe atomic
-  `hooks.json` / learned-skill handling in `freedas-session`.
+  drops, cancellable `run_hook_cancellable` hooks and non-blocking
+  skill-learner approval prompts (`ask_approval_blocking`), unknown-agent
+  rejection on subagent spawns, and symlink-safe atomic `hooks.json` /
+  learned-skill handling in `freedas-session`.
 - Enforced `freedas memory forget` tombstones across recall, distillation,
   import, and the agent `memory` tool, alongside secret-redacted writes.
 - Hardened `freedas-sync` and `freedas-skill`: shared `globset`/`ignore`
@@ -258,7 +262,8 @@
   `wss://` vs verified-loopback `ws://` URL validation, `15s` connect/handshake timeout,
   `1 MiB` frame cap, abort-on-drop socket tasks, validated `machine-id`,
   fail-closed `relay.json` share state and session config loading, PID-guarded
-  `relay stop`, cached `poll_db` queries, run cancel IDs, server-side `seq`
+  `relay stop` (`pid_is_freedas`), cancellable `RelayApprover::ask` and
+  `DaemonCleanupGuard` / `Abort` approval draining, cached `poll_db` queries,
   stamping, cross-machine session spoofing blocks, graceful `SIGINT`/`SIGTERM`
   shutdown, one-time SSE tickets (`/events/ticket`), and bounded FIFO eviction
   (`4,096` sessions / `512` per machine / `1,024` tickets).
@@ -279,9 +284,9 @@
   wallet release on upstream error or drop, recursive JSON schema char
   counting, and in-place SSE line scanning.
 - `freedas-review`: symlink rejection, disabled HTTP redirects (`Policy::none()`)
-  across async and blocking GitHub/review model clients, bounded HTTP/subprocess
-  reads (`2 MiB` JSON, `8 MiB` diff) with timeouts and process-group cleanup,
-  safe clone flags (`core.symlinks=false`, `protocol.file.allow=never`), strict
+  across async and blocking GitHub/review model clients, capped subprocess pipes
+  (`run_command_timeout_capped` for `8 MiB` diff / bounded stderr) and bounded
+  HTTP reads (`2 MiB` JSON) with timeouts and `killpg`/reap cleanup, safe clone
   GitHub repo URL validation, `u64` diff-line bounds, blocking-pool model calls,
   and redacted inline and 422 fallback PR review comments.
 - `freedas-sandbox-runner`: repo/branch validation, `-c core.symlinks=false` and

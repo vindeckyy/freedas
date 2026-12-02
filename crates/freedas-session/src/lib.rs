@@ -1444,15 +1444,16 @@ impl Runner {
         } else {
             "SessionStart"
         };
-        let start_hook = hook_reg
-            .run(
-                start_event,
-                Some(agent),
-                &session_id,
-                &project_root,
-                serde_json::json!({"agent": agent}),
-            )
-            .await;
+        let start_hook = run_hook_cancellable(
+            &hook_reg,
+            start_event,
+            Some(agent),
+            &session_id,
+            &project_root,
+            serde_json::json!({"agent": agent}),
+            &cancel,
+        )
+        .await?;
         if start_hook.blocked || start_hook.stop {
             return Err(FreedasError::Other(
                 start_hook
@@ -1496,15 +1497,16 @@ impl Runner {
                 }
             }
         }
-        let prompt_hook = hook_reg
-            .run(
-                "UserPromptSubmit",
-                None,
-                &session_id,
-                &project_root,
-                serde_json::json!({"prompt": prompt_owned}),
-            )
-            .await;
+        let prompt_hook = run_hook_cancellable(
+            &hook_reg,
+            "UserPromptSubmit",
+            None,
+            &session_id,
+            &project_root,
+            serde_json::json!({"prompt": prompt_owned}),
+            &cancel,
+        )
+        .await?;
         if prompt_hook.blocked || prompt_hook.stop {
             return Err(FreedasError::Other(
                 prompt_hook
@@ -2605,6 +2607,7 @@ impl Runner {
                 events: &events,
                 session_id: &session_id,
                 project_root: &project_root,
+                cancel: &cancel,
             };
             let mut pending_images: Vec<freedas_provider::ImageInput> = Vec::new();
             let mut omitted_images = 0usize;
@@ -2664,15 +2667,23 @@ impl Runner {
                             }
                         }
                         if blocked_msg.is_none() {
-                            let pre = hook_reg
-                                .run(
-                                    "PreToolUse",
-                                    Some(name),
-                                    &session_id,
-                                    &project_root,
-                                    serde_json::json!({"tool_name": name, "tool_input": cur_args}),
-                                )
-                                .await;
+                            let pre = match run_hook_cancellable(
+                                &hook_reg,
+                                "PreToolUse",
+                                Some(name),
+                                &session_id,
+                                &project_root,
+                                serde_json::json!({"tool_name": name, "tool_input": cur_args}),
+                                &cancel,
+                            )
+                            .await
+                            {
+                                Ok(pre) => pre,
+                                Err(e) => {
+                                    run_error = Some(e);
+                                    break 'run;
+                                }
+                            };
                             if pre.blocked || pre.stop {
                                 blocked_msg = Some(pre.reason.unwrap_or_else(|| {
                                     format!("blocked by PreToolUse hook: {name}")
@@ -2762,7 +2773,7 @@ impl Runner {
                                 format_tool_error(&e)
                             }
                         };
-                        let final_out = post_dispatch
+                        let final_out = match post_dispatch
                             .finish(ToolFinishOutcome {
                                 call_id: &call_id,
                                 name: &name,
@@ -2775,7 +2786,14 @@ impl Runner {
                                 used_sandbox: false,
                                 record_usage: true,
                             })
-                            .await;
+                            .await
+                        {
+                            Ok(text) => text,
+                            Err(e) => {
+                                run_error = Some(e);
+                                break 'run;
+                            }
+                        };
                         persist_result!(&call_id, &name, final_out, diff.as_deref());
                     }
                     continue 'tool;
@@ -2827,15 +2845,23 @@ impl Runner {
                         }
                     }
                 }
-                let pre_hook = hook_reg
-                    .run(
-                        "PreToolUse",
-                        Some(name),
-                        &session_id,
-                        &project_root,
-                        serde_json::json!({"tool_name": name, "tool_input": args}),
-                    )
-                    .await;
+                let pre_hook = match run_hook_cancellable(
+                    &hook_reg,
+                    "PreToolUse",
+                    Some(name),
+                    &session_id,
+                    &project_root,
+                    serde_json::json!({"tool_name": name, "tool_input": args}),
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(pre) => pre,
+                    Err(e) => {
+                        run_error = Some(e);
+                        break 'run;
+                    }
+                };
                 if pre_hook.blocked || pre_hook.stop {
                     let text = pre_hook
                         .reason
@@ -3011,7 +3037,7 @@ impl Runner {
                         }
                     };
                     let duration_ms = Some(t0.elapsed().as_millis() as u64);
-                    let result_text = post_dispatch
+                    let result_text = match post_dispatch
                         .finish(ToolFinishOutcome {
                             call_id,
                             name,
@@ -3024,7 +3050,14 @@ impl Runner {
                             used_sandbox: false,
                             record_usage: true,
                         })
-                        .await;
+                        .await
+                    {
+                        Ok(text) => text,
+                        Err(e) => {
+                            run_error = Some(e);
+                            break 'run;
+                        }
+                    };
                     persist_result!(call_id, name, result_text);
                     continue;
                 }
@@ -3168,7 +3201,7 @@ impl Runner {
 {capped}
 [end of mcp output]"
                     );
-                    let result_text = post_dispatch
+                    let result_text = match post_dispatch
                         .finish(ToolFinishOutcome {
                             call_id,
                             name,
@@ -3181,7 +3214,14 @@ impl Runner {
                             used_sandbox: false,
                             record_usage: true,
                         })
-                        .await;
+                        .await
+                    {
+                        Ok(text) => text,
+                        Err(e) => {
+                            run_error = Some(e);
+                            break 'run;
+                        }
+                    };
                     persist_result!(call_id, name, result_text);
                     continue;
                 }
@@ -3254,7 +3294,7 @@ impl Runner {
                             (false, format!("mcp error: {e}"))
                         }
                     };
-                    let result_text = post_dispatch
+                    let result_text = match post_dispatch
                         .finish(ToolFinishOutcome {
                             call_id,
                             name,
@@ -3267,7 +3307,14 @@ impl Runner {
                             used_sandbox: false,
                             record_usage: true,
                         })
-                        .await;
+                        .await
+                    {
+                        Ok(text) => text,
+                        Err(e) => {
+                            run_error = Some(e);
+                            break 'run;
+                        }
+                    };
                     persist_result!(call_id, name, result_text);
                     continue;
                 }
@@ -3482,7 +3529,7 @@ impl Runner {
                 }
                 // Persist the result so resume and export keep tool outputs;
                 // without this a continued session loses all tool context.
-                let result_text = post_dispatch
+                let result_text = match post_dispatch
                     .finish(ToolFinishOutcome {
                         call_id,
                         name,
@@ -3495,7 +3542,14 @@ impl Runner {
                         used_sandbox,
                         record_usage: dispatched_builtin,
                     })
-                    .await;
+                    .await
+                {
+                    Ok(text) => text,
+                    Err(e) => {
+                        run_error = Some(e);
+                        break 'run;
+                    }
+                };
                 persist_result!(call_id, name, result_text, diff.as_deref());
                 // Only a change that landed counts toward the gate: a denied
                 // or failed edit left the tree alone, and gating it would
@@ -3714,27 +3768,19 @@ impl Runner {
                 || rendered.contains("freedas/needs-review: true");
             let approved = if !needs_review {
                 true
-            } else if let Some(i) = interactive.as_ref() {
+            } else {
                 let preview = rendered.chars().take(2000).collect::<String>();
                 let request =
                     PermissionRequest::new("skill", name.as_str(), Some(preview.as_str()));
+                let decision = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => ApprovalDecision::Reject,
+                    d = ask_approval_blocking(interactive.clone(), approver.clone(), request) => d,
+                };
                 !matches!(
-                    i.ask_permission(&request),
+                    decision,
                     ApprovalDecision::Reject | ApprovalDecision::RejectWithFeedback(_)
                 )
-            } else if let Some(a) = approver.as_ref() {
-                let preview = rendered.chars().take(2000).collect::<String>();
-                matches!(
-                    freedas_tools::PermissionApprover::ask_preview(
-                        &**a,
-                        "skill",
-                        name.as_str(),
-                        Some(preview.as_str()),
-                    ),
-                    freedas_tools::PermissionReply::Once | freedas_tools::PermissionReply::Always
-                )
-            } else {
-                false
             };
             if !approved {
                 if let Ok(mid) = self.db.add_message(
@@ -5270,6 +5316,50 @@ fn is_mcp_reconnect_error(err: &str) -> bool {
         .any(|needle| freedas_core::contains_ascii_ci(err, needle))
 }
 
+async fn run_hook_cancellable(
+    hook_reg: &hooks::HookRegistry,
+    event: &str,
+    target: Option<&str>,
+    session_id: &str,
+    project_root: &Path,
+    payload: serde_json::Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<hooks::HookOutcome> {
+    if cancel.is_cancelled() {
+        return Err(FreedasError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(FreedasError::Cancelled),
+        outcome = hook_reg.run(event, target, session_id, project_root, payload) => Ok(outcome),
+    }
+}
+
+async fn ask_approval_blocking(
+    interactive: Option<Arc<dyn InteractiveApprover>>,
+    approver: Option<Arc<dyn freedas_tools::PermissionApprover>>,
+    request: PermissionRequest,
+) -> ApprovalDecision {
+    if let Some(i) = interactive {
+        tokio::task::spawn_blocking(move || i.ask_permission(&request))
+            .await
+            .unwrap_or(ApprovalDecision::Reject)
+    } else if let Some(a) = approver {
+        tokio::task::spawn_blocking(move || {
+            ApprovalDecision::from(freedas_tools::PermissionApprover::ask_preview(
+                &*a,
+                &request.action,
+                &request.resource,
+                request.preview.as_deref(),
+            ))
+        })
+        .await
+        .unwrap_or(ApprovalDecision::Reject)
+    } else {
+        ApprovalDecision::Reject
+    }
+}
+
 async fn prompt_project_mcp_trust(
     name: &str,
     preview: &str,
@@ -5284,27 +5374,7 @@ async fn prompt_project_mcp_trust(
             request: request.clone(),
         },
     );
-    let decision = if let Some(i) = interactive {
-        let req = request.clone();
-        tokio::task::spawn_blocking(move || i.ask_permission(&req))
-            .await
-            .unwrap_or(ApprovalDecision::Reject)
-    } else if let Some(a) = approver {
-        let srv_name = name.to_string();
-        let prev = preview.to_string();
-        tokio::task::spawn_blocking(move || {
-            ApprovalDecision::from(freedas_tools::PermissionApprover::ask_preview(
-                &*a,
-                "mcp_trust",
-                &srv_name,
-                Some(&prev),
-            ))
-        })
-        .await
-        .unwrap_or(ApprovalDecision::Reject)
-    } else {
-        ApprovalDecision::Reject
-    };
+    let decision = ask_approval_blocking(interactive, approver, request).await;
     interactive::emit(
         &events,
         RunEvent::PermissionResolved {
@@ -6751,10 +6821,11 @@ struct ToolPostDispatch<'a> {
     events: &'a Option<RunEventSink>,
     session_id: &'a str,
     project_root: &'a Path,
+    cancel: &'a tokio_util::sync::CancellationToken,
 }
 
 impl ToolPostDispatch<'_> {
-    async fn finish(&self, out: ToolFinishOutcome<'_>) -> String {
+    async fn finish(&self, out: ToolFinishOutcome<'_>) -> Result<String> {
         if out.record_usage {
             let elapsed_ms = out.duration_ms.unwrap_or(0).min(i64::MAX as u64) as i64;
             let _ = self
@@ -6767,16 +6838,16 @@ impl ToolPostDispatch<'_> {
                 &serde_json::json!({"tool": out.name, "output": out.result_text}).to_string(),
             );
         }
-        let post = self
-            .hook_reg
-            .run(
-                "PostToolUse",
-                Some(out.name),
-                self.session_id,
-                self.project_root,
-                serde_json::json!({"tool_name": out.name, "ok": out.ok, "output": out.result_text}),
-            )
-            .await;
+        let post = run_hook_cancellable(
+            self.hook_reg,
+            "PostToolUse",
+            Some(out.name),
+            self.session_id,
+            self.project_root,
+            serde_json::json!({"tool_name": out.name, "ok": out.ok, "output": out.result_text}),
+            self.cancel,
+        )
+        .await?;
         let mut final_out = out.result_text;
         if !post.additional_context.is_empty() {
             final_out.push_str("\n[hook]\n");
@@ -6793,7 +6864,12 @@ impl ToolPostDispatch<'_> {
             out.duration_ms,
             out.used_sandbox,
         );
-        report_tool_result(self.progress, self.events, ev, final_out)
+        Ok(report_tool_result(
+            self.progress,
+            self.events,
+            ev,
+            final_out,
+        ))
     }
 }
 
@@ -14112,5 +14188,296 @@ time.sleep(30)
         let pid2 = wait_for_pid_file(&pid_file);
         drop(fut);
         assert_pid_dead(pid2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_during_slow_hook_returns_cancelled_and_kills_process_group() {
+        let _env_guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+
+        let (base, _log) = start_mock_http(|req| {
+            if !req.body.contains("\"role\":\"tool\"") {
+                let tool_chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_hook_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read",
+                                    "arguments": "{\"path\":\"note.txt\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                (
+                    200,
+                    "text/event-stream",
+                    format!("data: {tool_chunk}\n\ndata: [DONE]\n\n"),
+                )
+            } else {
+                let text_chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": { "content": "ok" },
+                        "finish_reason": "stop"
+                    }]
+                });
+                (
+                    200,
+                    "text/event-stream",
+                    format!("data: {text_chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _db, paths, runner) = setup_mock_quota_runner(dir.path(), &base, |_| {});
+        std::fs::write(root.join("note.txt"), "hello").unwrap();
+        let runner = Arc::new(runner);
+
+        let cases = [
+            ("SessionStart", "start_hook.pid"),
+            ("UserPromptSubmit", "prompt_hook.pid"),
+            ("PreToolUse", "pre_hook.pid"),
+            ("PostToolUse", "post_hook.pid"),
+        ];
+        for (event, pid_name) in cases {
+            let pid_file = dir.path().join(pid_name);
+            let cmd = format!(
+                "sleep 30 >/dev/null 2>&1 & echo $! > '{}.tmp' && mv '{}.tmp' '{}'; wait",
+                pid_file.display(),
+                pid_file.display(),
+                pid_file.display()
+            );
+            std::fs::write(
+                paths.config_dir.join("hooks.json"),
+                serde_json::json!({
+                    "hooks": {
+                        event: [{
+                            "hooks": [{
+                                "type": "command",
+                                "command": cmd,
+                                "timeout": 30
+                            }]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let cancel_bg = cancel.clone();
+            let runner_bg = Arc::clone(&runner);
+            let root_bg = root.clone();
+            let handle = tokio::spawn(async move {
+                runner_bg
+                    .run_task_opts(
+                        RunOpts {
+                            project_root: root_bg,
+                            agent: "build".into(),
+                            model: Some("mockprov/mock-small".into()),
+                            prompt: "run hook test".into(),
+                            auto: true,
+                            ..Default::default()
+                        },
+                        cancel_bg,
+                    )
+                    .await
+            });
+
+            let pid_wait = pid_file.clone();
+            let grandchild_pid = tokio::task::spawn_blocking(move || wait_for_pid_file(&pid_wait))
+                .await
+                .unwrap();
+            let started = std::time::Instant::now();
+            cancel.cancel();
+            let err = handle
+                .await
+                .unwrap()
+                .err()
+                .expect("expected Cancelled from slow hook");
+            assert!(
+                matches!(err, FreedasError::Cancelled),
+                "{event}: expected Cancelled, got {err:?}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "{event}: cancellation took too long: {:?}",
+                started.elapsed()
+            );
+            tokio::task::spawn_blocking(move || assert_pid_dead(grandchild_pid))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_learner_approval_works_without_panicking_in_current_thread_runtime() {
+        assert_eq!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
+
+        #[derive(Debug)]
+        struct RuntimeBlockingLegacyApprover;
+
+        impl freedas_tools::PermissionApprover for RuntimeBlockingLegacyApprover {
+            fn ask(&self, _action: &str, _resource: &str) -> freedas_tools::PermissionReply {
+                // Entering a runtime inside ask_preview panics unless run on spawn_blocking.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("current_thread runtime inside spawn_blocking");
+                rt.block_on(async {
+                    tokio::task::yield_now().await;
+                });
+                freedas_tools::PermissionReply::Once
+            }
+        }
+
+        let _env_guard = TEST_ENV_LOCK.lock().await;
+        let _env = ScopedEnv::set(&[("FREEDAS_TEST_PROVIDER", None)]);
+
+        let (base, _log) = start_mock_http(|req| {
+            if !req.body.contains("\"role\":\"tool\"") {
+                let calls = [
+                    ("call_s_1", "note.txt"),
+                    ("call_s_2", "note.txt"),
+                    ("call_s_3", "note.txt"),
+                ];
+                let tool_calls: Vec<_> = calls
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (id, path))| {
+                        serde_json::json!({
+                            "index": idx,
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": format!("{{\"path\":\"{path}\"}}")
+                            }
+                        })
+                    })
+                    .collect();
+                let chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": { "tool_calls": tool_calls },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                (
+                    200,
+                    "text/event-stream",
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            } else {
+                let chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": { "content": "learned workflow finished" },
+                        "finish_reason": "stop"
+                    }]
+                });
+                (
+                    200,
+                    "text/event-stream",
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        })
+        .await;
+
+        // 1. Interactive ChannelApprover answered by a tokio::spawn task on the same
+        //    current_thread runtime (would deadlock without spawn_blocking).
+        let dir1 = tempfile::tempdir().unwrap();
+        let (root1, _db1, paths1, runner1) = setup_mock_quota_runner(dir1.path(), &base, |_| {});
+        std::fs::write(root1.join("note.txt"), "hello").unwrap();
+        let (approver1, rx1) = channel_approver();
+        let responder = tokio::spawn(async move {
+            loop {
+                match rx1.try_recv() {
+                    Ok(pending) => {
+                        let approved = matches!(
+                            &pending.request,
+                            ApprovalRequest::Permission(r) if r.action == "skill"
+                        );
+                        let decision = if approved {
+                            ApprovalDecision::Once
+                        } else {
+                            ApprovalDecision::Reject
+                        };
+                        let _ = pending.respond(ApprovalResponse::Permission(decision));
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        });
+        let res1 = runner1
+            .run_task_opts(
+                RunOpts {
+                    project_root: root1,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-small".into()),
+                    prompt: "learn interactive workflow".into(),
+                    auto: true,
+                    interactive: Some(approver1),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res1.completed);
+        responder.await.unwrap();
+        let skill_name1 = freedas_skill::learner::draft_name("learn interactive workflow");
+        assert!(
+            paths1
+                .config_dir
+                .join("skills")
+                .join(&skill_name1)
+                .join("SKILL.md")
+                .is_file()
+        );
+
+        // 2. PermissionApprover::ask_preview entering a runtime inside ask_preview
+        //    (would panic on current_thread without spawn_blocking).
+        let dir2 = tempfile::tempdir().unwrap();
+        let (root2, _db2, paths2, runner2) = setup_mock_quota_runner(dir2.path(), &base, |_| {});
+        std::fs::write(root2.join("note.txt"), "hello").unwrap();
+        let res2 = runner2
+            .run_task_opts(
+                RunOpts {
+                    project_root: root2,
+                    agent: "build".into(),
+                    model: Some("mockprov/mock-small".into()),
+                    prompt: "learn legacy workflow".into(),
+                    auto: true,
+                    approver: Some(Arc::new(RuntimeBlockingLegacyApprover)),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(res2.completed);
+        let skill_name2 = freedas_skill::learner::draft_name("learn legacy workflow");
+        assert!(
+            paths2
+                .config_dir
+                .join("skills")
+                .join(&skill_name2)
+                .join("SKILL.md")
+                .is_file()
+        );
     }
 }

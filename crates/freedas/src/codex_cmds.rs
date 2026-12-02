@@ -3,7 +3,7 @@
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use clap::CommandFactory;
 use freedas_core::config::{Config, ConfigLayerInfo};
@@ -1009,6 +1009,19 @@ pub fn combine_prompt_with_stdin(positional: Option<&str>, stdin_text: Option<&s
     }
 }
 
+const SYNC_GIT_QUICK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SYNC_GIT_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn run_git_sync(
+    cwd: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(cwd);
+    freedas_git::run_sync_git_with_timeout(cmd, timeout)
+}
+
 /// Fast check for whether `dir` is inside a git repository (including unborn HEAD repos).
 pub fn is_inside_git_repo(dir: &Path) -> bool {
     let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -1016,13 +1029,8 @@ pub fn is_inside_git_repo(dir: &Path) -> bool {
         return true;
     }
     if std::env::var_os("GIT_DIR").is_some() {
-        return Command::new("git")
-            .args(["rev-parse", "--git-dir"])
-            .current_dir(dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        return run_git_sync(dir, &["rev-parse", "--git-dir"], SYNC_GIT_QUICK_TIMEOUT)
+            .is_ok_and(|o| o.status.success());
     }
     false
 }
@@ -1375,17 +1383,18 @@ fn resolve_git_blob_sha(
 ) -> Option<String> {
     if let (Some(rg), Some(commit)) = (repo_git, snapshot_commit)
         && is_valid_git_rev(commit)
-        && let Ok(out) = Command::new("git")
-            .args([
+        && let Ok(out) = run_git_sync(
+            target_root,
+            &[
                 "--git-dir",
                 rg.to_string_lossy().as_ref(),
                 "rev-parse",
                 "--verify",
                 "-q",
                 &format!("{commit}:{rel_path}"),
-            ])
-            .current_dir(target_root)
-            .output()
+            ],
+            SYNC_GIT_QUICK_TIMEOUT,
+        )
         && out.status.success()
     {
         let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1393,11 +1402,11 @@ fn resolve_git_blob_sha(
             return Some(sha);
         }
     }
-    if let Ok(out) = Command::new("git")
-        .args(["rev-parse", "--verify", "-q", &format!("HEAD:{rel_path}")])
-        .current_dir(target_root)
-        .output()
-        && out.status.success()
+    if let Ok(out) = run_git_sync(
+        target_root,
+        &["rev-parse", "--verify", "-q", &format!("HEAD:{rel_path}")],
+        SYNC_GIT_QUICK_TIMEOUT,
+    ) && out.status.success()
     {
         let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !sha.is_empty() {
@@ -1502,17 +1511,19 @@ fn collect_diff_from_session_with_alt(
         .canonicalize()
         .unwrap_or_else(|_| session_dir.clone());
     if session_canon != target_canon && session_dir.is_dir() && is_inside_git_repo(&session_dir) {
-        let out = Command::new("git")
-            .args(["diff", "--no-color", "--no-ext-diff", "HEAD", "--"])
-            .current_dir(&session_dir)
-            .output()?;
+        let out = run_git_sync(
+            &session_dir,
+            &["diff", "--no-color", "--no-ext-diff", "HEAD", "--"],
+            SYNC_GIT_CMD_TIMEOUT,
+        )?;
         let mut combined = if out.status.success() {
             String::from_utf8_lossy(&out.stdout).to_string()
         } else {
-            let fallback = Command::new("git")
-                .args(["diff", "--no-color", "--no-ext-diff", "--"])
-                .current_dir(&session_dir)
-                .output()?;
+            let fallback = run_git_sync(
+                &session_dir,
+                &["diff", "--no-color", "--no-ext-diff", "--"],
+                SYNC_GIT_CMD_TIMEOUT,
+            )?;
             String::from_utf8_lossy(&fallback.stdout).to_string()
         };
         collect_untracked_diffs(&session_dir, &mut combined);
@@ -1546,8 +1557,9 @@ fn collect_diff_from_session_with_alt(
         }
         if snapshots.len() >= 2 {
             let last = &snapshots[snapshots.len() - 1].commit_sha;
-            let out = Command::new("git")
-                .args([
+            let out = run_git_sync(
+                target_root,
+                &[
                     "--git-dir",
                     repo_git.to_string_lossy().as_ref(),
                     "diff",
@@ -1555,9 +1567,9 @@ fn collect_diff_from_session_with_alt(
                     "--no-ext-diff",
                     first,
                     last,
-                ])
-                .current_dir(target_root)
-                .output()?;
+                ],
+                SYNC_GIT_CMD_TIMEOUT,
+            )?;
             if out.status.success() {
                 let diff = String::from_utf8_lossy(&out.stdout).to_string();
                 if !diff.trim().is_empty() {
@@ -1603,14 +1615,8 @@ fn run_git_apply(
     extra_args: &[&str],
     alt_objects: Option<&Path>,
 ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
-    use std::io::Write;
     let mut cmd = Command::new("git");
-    cmd.arg("apply")
-        .args(extra_args)
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.arg("apply").args(extra_args).current_dir(root);
     if let Some(obj_dir) = alt_objects
         && obj_dir.is_dir()
     {
@@ -1624,14 +1630,19 @@ fn run_git_apply(
         };
         cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", joined);
     }
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(diff.as_bytes())?;
-        if !diff.is_empty() && !diff.ends_with('\n') {
-            stdin.write_all(b"\n")?;
-        }
-    }
-    Ok(child.wait_with_output()?)
+    let input = if !diff.is_empty() && !diff.ends_with('\n') {
+        let mut buf = Vec::with_capacity(diff.len() + 1);
+        buf.extend_from_slice(diff.as_bytes());
+        buf.push(b'\n');
+        std::borrow::Cow::Owned(buf)
+    } else {
+        std::borrow::Cow::Borrowed(diff.as_bytes())
+    };
+    Ok(freedas_git::run_sync_git_with_input_timeout(
+        cmd,
+        Some(input.as_ref()),
+        SYNC_GIT_CMD_TIMEOUT,
+    )?)
 }
 
 /// Apply the latest session or worktree diff to `project_root` (`freedas apply`).
@@ -1813,10 +1824,11 @@ fn apply_resolved_diff(
 
 fn collect_untracked_diffs(project_root: &Path, combined: &mut String) {
     const MAX_UNTRACKED_BYTES: u64 = 64 * 1024;
-    let untracked = Command::new("git")
-        .args(["ls-files", "-z", "--others", "--exclude-standard"])
-        .current_dir(project_root)
-        .output();
+    let untracked = run_git_sync(
+        project_root,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+        SYNC_GIT_CMD_TIMEOUT,
+    );
     if let Ok(out) = untracked
         && out.status.success()
     {
@@ -1891,10 +1903,7 @@ pub fn build_review_prompt(
 ) -> Result<String, Box<dyn std::error::Error>> {
     const MAX_DIFF_BYTES: usize = 180_000;
     let git_out = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(project_root)
-            .output()?;
+        let out = run_git_sync(project_root, args, SYNC_GIT_CMD_TIMEOUT)?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(format!("git {} failed: {}", args.join(" "), err.trim()).into());

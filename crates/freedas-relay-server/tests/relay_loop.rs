@@ -278,8 +278,14 @@ async fn stop_signals_the_daemon_and_clears_state() {
         bin_dir: dir.path().join("bin"),
         project_root: dir.path().to_path_buf(),
     };
-    let mut child = tokio::process::Command::new("sleep")
-        .arg("30")
+    let mock_script = dir.path().join("freedas-mock-daemon.sh");
+    std::fs::write(
+        &mock_script,
+        "sleep 30 &\npid=$!\ntrap 'kill $pid 2>/dev/null; exit 143' TERM\nwait $pid\n",
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new("sh")
+        .arg(&mock_script)
         .spawn()
         .unwrap();
     std::fs::write(state_dir.join("relay.pid"), child.id().unwrap().to_string()).unwrap();

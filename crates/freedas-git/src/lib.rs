@@ -215,11 +215,15 @@ fn cmd_label(cmd: &std::process::Command) -> String {
     first.unwrap_or("").to_owned()
 }
 
-fn timeout_error_message(label: &str) -> String {
+fn timeout_error_message(program: &str, label: &str) -> String {
+    let prog = std::path::Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
     if label.is_empty() {
-        "git timed out".to_string()
+        format!("{prog} timed out")
     } else {
-        format!("git {label} timed out")
+        format!("{prog} {label} timed out")
     }
 }
 
@@ -294,6 +298,7 @@ async fn run_async_cmd_with_timeout(
         ));
     }
     let label = cmd_label(cmd.as_std());
+    let program = cmd.as_std().get_program().to_string_lossy().into_owned();
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -355,7 +360,7 @@ async fn run_async_cmd_with_timeout(
             _ = &mut sleep => {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    timeout_error_message(&label),
+                    timeout_error_message(&program, &label),
                 ))
             }
             res = &mut wait_and_drain => res,
@@ -379,6 +384,15 @@ async fn git_with_timeout(
     run_async_cmd_with_timeout(cmd, timeout, None, None, MAX_GIT_OUTPUT_BYTES).await
 }
 
+/// Run an async command inside its own Unix process group with capped stdout/stderr,
+/// bounded wall-clock timeout, and RAII group cleanup.
+pub async fn run_async_command_with_timeout(
+    cmd: tokio::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, std::io::Error> {
+    run_async_cmd_with_timeout(cmd, timeout, None, None, MAX_GIT_OUTPUT_BYTES).await
+}
+
 pub async fn git(args: &[&str], cwd: &Path) -> Result<std::process::Output, std::io::Error> {
     git_with_timeout(args, cwd, SNAPSHOT_CMD_TIMEOUT).await
 }
@@ -386,22 +400,40 @@ pub async fn git(args: &[&str], cwd: &Path) -> Result<std::process::Output, std:
 /// Run a synchronous git command inside its own Unix process group with a
 /// bounded wall-clock timeout and capped output. Kills the whole group and
 /// reaps boundedly on timeout or guard drop.
-fn run_sync_git_with_timeout(
+pub fn run_sync_git_with_timeout(
     cmd: std::process::Command,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, std::io::Error> {
-    run_sync_git_with_limits(cmd, timeout, MAX_GIT_OUTPUT_BYTES)
+    run_sync_git_with_input_timeout(cmd, None, timeout)
+}
+
+/// Run a synchronous git command inside its own Unix process group with
+/// optional piped stdin, a bounded wall-clock timeout, and capped output.
+/// Kills the whole group and reaps boundedly on timeout or guard drop.
+pub fn run_sync_git_with_input_timeout(
+    cmd: std::process::Command,
+    stdin_input: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, std::io::Error> {
+    run_sync_git_with_limits(cmd, stdin_input, timeout, MAX_GIT_OUTPUT_BYTES)
 }
 
 fn run_sync_git_with_limits(
     mut cmd: std::process::Command,
+    stdin_input: Option<&[u8]>,
     timeout: std::time::Duration,
     output_cap: usize,
 ) -> Result<std::process::Output, std::io::Error> {
     let label = cmd_label(&cmd);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let stdin_payload = stdin_input.map(|bytes| bytes.to_vec());
+    cmd.stdin(if stdin_payload.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -410,6 +442,21 @@ fn run_sync_git_with_limits(
 
     let child = cmd.spawn()?;
     let mut guard = ProcessGroupGuard::new_sync(child);
+    let in_thread = if let Some(payload) = stdin_payload {
+        let mut stdin_pipe = guard
+            .sync_child_mut()
+            .and_then(|c| c.stdin.take())
+            .ok_or_else(|| std::io::Error::other("git stdin unavailable"))?;
+        Some(std::thread::spawn(move || {
+            use std::io::Write;
+            let res = stdin_pipe.write_all(&payload);
+            let _ = stdin_pipe.flush();
+            drop(stdin_pipe);
+            res
+        }))
+    } else {
+        None
+    };
     let stdout_pipe = guard
         .sync_child_mut()
         .and_then(|c| c.stdout.take())
@@ -427,9 +474,13 @@ fn run_sync_git_with_limits(
     let mut poll_ms = 1u64;
 
     let cleanup_sync = |guard: &mut ProcessGroupGuard,
+                        in_t: Option<std::thread::JoinHandle<std::io::Result<()>>>,
                         out_t: std::thread::JoinHandle<Vec<u8>>,
                         err_t: std::thread::JoinHandle<Vec<u8>>| {
         guard.kill_and_reap_now();
+        if let Some(t) = in_t {
+            let _ = wait_thread_bounded(t, PROCESS_REAP_TIMEOUT);
+        }
         let _ = wait_thread_bounded(out_t, PROCESS_REAP_TIMEOUT);
         let _ = wait_thread_bounded(err_t, PROCESS_REAP_TIMEOUT);
     };
@@ -449,7 +500,7 @@ fn run_sync_git_with_limits(
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    cleanup_sync(&mut guard, out_thread, err_thread);
+                    cleanup_sync(&mut guard, in_thread, out_thread, err_thread);
                     return Err(err);
                 }
             }
@@ -458,8 +509,18 @@ fn run_sync_git_with_limits(
         if let Some(st) = status
             && out_thread.is_finished()
             && err_thread.is_finished()
+            && in_thread
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished)
         {
             guard.disarm_all();
+            if let Some(in_t) = in_thread
+                && let Ok(Err(err)) = in_t.join()
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+                && st.success()
+            {
+                return Err(err);
+            }
             let stdout = out_thread.join().unwrap_or_default();
             let stderr = err_thread.join().unwrap_or_default();
             return Ok(std::process::Output {
@@ -471,10 +532,10 @@ fn run_sync_git_with_limits(
 
         let now = std::time::Instant::now();
         if now >= deadline {
-            cleanup_sync(&mut guard, out_thread, err_thread);
+            cleanup_sync(&mut guard, in_thread, out_thread, err_thread);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                timeout_error_message(&label),
+                timeout_error_message(&program, &label),
             ));
         }
 
@@ -2032,7 +2093,8 @@ mod restore_tests {
         let mut sync_cmd = std::process::Command::new("/bin/sh");
         sync_cmd.args(["-c", cmd_str]);
         let sync_out =
-            run_sync_git_with_limits(sync_cmd, std::time::Duration::from_secs(5), 512).unwrap();
+            run_sync_git_with_limits(sync_cmd, None, std::time::Duration::from_secs(5), 512)
+                .unwrap();
         assert!(sync_out.status.success());
         assert_eq!(sync_out.stdout.len(), 512);
         assert_eq!(sync_out.stderr.len(), 512);
@@ -2055,5 +2117,51 @@ mod restore_tests {
         assert_eq!(async_out.stderr.len(), 512);
         assert!(async_out.stdout.iter().all(|&b| b == b'A'));
         assert!(async_out.stderr.iter().all(|&b| b == b'B'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_sync_git_with_input_timeout_feeds_stdin_and_kills_stalled_group() {
+        let cat_cmd = std::process::Command::new("/bin/cat");
+        let out = run_sync_git_with_input_timeout(
+            cat_cmd,
+            Some(b"hello patch\n"),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello patch\n");
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("stdin_stall.pids");
+        let script = dir.path().join("stdin_stall.sh");
+        write_stall_script(&script, &marker, false, true);
+
+        // Large payload (> pipe buffer) proves stdin writer thread never blocks the timeout.
+        let big_input = vec![b'x'; 512 * 1024];
+        let mut stall_cmd = std::process::Command::new(&script);
+        stall_cmd.current_dir(dir.path());
+        let started = std::time::Instant::now();
+        let err = run_sync_git_with_input_timeout(
+            stall_cmd,
+            Some(&big_input),
+            std::time::Duration::from_millis(800),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "run_sync_git_with_input_timeout wedged: {:?}",
+            started.elapsed()
+        );
+
+        let pids = wait_for_marker_sync(&marker, 2);
+        let _guard = TestPidGuard(pids.clone());
+        for pid in pids {
+            assert!(
+                wait_until_pid_dead_sync(pid),
+                "pid {pid} survived run_sync_git_with_input_timeout"
+            );
+        }
     }
 }

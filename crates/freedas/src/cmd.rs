@@ -2767,29 +2767,37 @@ pub async fn run(
                 return Err("PR number must be positive".into());
             }
             // Prefer `gh pr checkout`; fall back to a git fetch of the PR ref.
-            let gh = tokio::process::Command::new("gh")
-                .args(["pr", "checkout", &number.to_string()])
-                .current_dir(&project_root)
-                .output()
-                .await;
+            let num_str = number.to_string();
+            let gh = run_cli_cmd_with_timeout(
+                "gh",
+                &["pr", "checkout", &num_str],
+                Some(&project_root),
+                PR_CMD_TIMEOUT,
+            )
+            .await;
             let ok = gh.as_ref().map(|o| o.status.success()).unwrap_or(false);
             if ok {
                 println!("checked out PR #{number}");
             } else {
                 let branch = format!("pr-{number}");
-                let fetch = tokio::process::Command::new("git")
-                    .args(["fetch", "origin", &format!("pull/{number}/head:{branch}")])
-                    .current_dir(&project_root)
-                    .output()
-                    .await?;
+                let refspec = format!("pull/{number}/head:{branch}");
+                let fetch = run_cli_cmd_with_timeout(
+                    "git",
+                    &["fetch", "origin", &refspec],
+                    Some(&project_root),
+                    PR_CMD_TIMEOUT,
+                )
+                .await?;
                 if !fetch.status.success() {
                     return Err("failed to fetch PR ref (is `gh` installed? or set a token)".into());
                 }
-                let out = tokio::process::Command::new("git")
-                    .args(["checkout", "-B", &branch])
-                    .current_dir(&project_root)
-                    .output()
-                    .await?;
+                let out = run_cli_cmd_with_timeout(
+                    "git",
+                    &["checkout", "-B", &branch],
+                    Some(&project_root),
+                    PR_CMD_TIMEOUT,
+                )
+                .await?;
                 if !out.status.success() {
                     return Err(format!(
                         "git checkout failed: {}",
@@ -2912,9 +2920,7 @@ pub async fn run(
                     Ok(0)
                 }
                 crate::RelayCommands::Share { id } => {
-                    let mut v: serde_json::Value = std::fs::read_to_string(&state)
-                        .ok()
-                        .and_then(|t| serde_json::from_str(&t).ok())
+                    let mut v = read_relay_state(&state)?
                         .unwrap_or_else(|| serde_json::json!({"running": false}));
                     if !v["shared"].is_array() {
                         v["shared"] = serde_json::json!([]);
@@ -2932,8 +2938,7 @@ pub async fn run(
                     Ok(0)
                 }
                 crate::RelayCommands::Unshare { id } => {
-                    if let Ok(t) = std::fs::read_to_string(&state) {
-                        let mut v: serde_json::Value = serde_json::from_str(&t)?;
+                    if let Some(mut v) = read_relay_state(&state)? {
                         if let Some(arr) = v["shared"].as_array_mut() {
                             arr.retain(|s| s != &serde_json::json!(id));
                         }
@@ -2946,9 +2951,7 @@ pub async fn run(
                     Ok(0)
                 }
                 crate::RelayCommands::Status => {
-                    let v: serde_json::Value = std::fs::read_to_string(&state)
-                        .ok()
-                        .and_then(|t| serde_json::from_str(&t).ok())
+                    let v = read_relay_state(&state)?
                         .unwrap_or_else(|| serde_json::json!({"running": false}));
                     let running = v["running"].as_bool().unwrap_or(false);
                     println!("relay: {}", if running { "running" } else { "stopped" });
@@ -3026,8 +3029,10 @@ pub async fn run(
                             }
                             let dest = p.cache_dir.join("bench").join(&task.id);
                             if !dest.exists() {
-                                tokio::process::Command::new("git")
-                                    .args([
+                                let dest_str = dest.to_string_lossy().into_owned();
+                                let clone_res = run_cli_cmd_with_timeout(
+                                    "git",
+                                    &[
                                         "clone",
                                         "--depth",
                                         "1",
@@ -3035,10 +3040,28 @@ pub async fn run(
                                         &task.base_branch,
                                         "--",
                                         &task.repo,
-                                        &dest.to_string_lossy(),
-                                    ])
-                                    .output()
-                                    .await?;
+                                        &dest_str,
+                                    ],
+                                    None,
+                                    BENCH_CLONE_TIMEOUT,
+                                )
+                                .await;
+                                match clone_res {
+                                    Ok(out) if out.status.success() => {}
+                                    Ok(out) => {
+                                        let _ = std::fs::remove_dir_all(&dest);
+                                        return Err(format!(
+                                            "bench {} git clone failed: {}",
+                                            flat(&task.id),
+                                            String::from_utf8_lossy(&out.stderr).trim()
+                                        )
+                                        .into());
+                                    }
+                                    Err(err) => {
+                                        let _ = std::fs::remove_dir_all(&dest);
+                                        return Err(err.into());
+                                    }
+                                }
                             }
                             dest
                         };
@@ -3209,21 +3232,9 @@ pub async fn run(
                 }
             }
             let _cleanup = CleanupDir(tmpdir.clone());
-            let archive = tmpdir.join("freedas.tar.gz");
-            std::fs::write(&archive, &bytes)?;
-            let extract = tokio::process::Command::new("tar")
-                .args([
-                    "-xzf",
-                    &archive.to_string_lossy(),
-                    "-C",
-                    &tmpdir.to_string_lossy(),
-                ])
-                .output()
-                .await?;
-            if !extract.status.success() {
-                let stderr = String::from_utf8_lossy(&extract.stderr);
-                return Err(format!("failed to extract release archive: {stderr}").into());
-            }
+            unpack_upgrade_archive(bytes, &tmpdir)
+                .await
+                .map_err(|e| format!("failed to extract release archive: {e}"))?;
             let staged = tmpdir.join("freedas");
             let staged_meta = std::fs::symlink_metadata(&staged).ok();
             if !staged_meta.is_some_and(|m| m.is_file() && !m.file_type().is_symlink()) {
@@ -6014,7 +6025,98 @@ fn server_auth() -> Option<String> {
 
 const MAX_UPGRADE_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_UPGRADE_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_UPGRADE_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_UPGRADE_ARCHIVE_ENTRIES: usize = 256;
+const MAX_RELAY_STATE_BYTES: usize = 256 * 1024;
 const MAX_ATTACH_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const PR_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const BENCH_CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn read_relay_state(state_path: &Path) -> std::io::Result<Option<serde_json::Value>> {
+    match freedas_core::read_capped_utf8(state_path, MAX_RELAY_STATE_BYTES, true) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+async fn run_cli_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, std::io::Error> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    freedas_git::run_async_command_with_timeout(cmd, timeout).await
+}
+
+async fn unpack_upgrade_archive(bytes: Vec<u8>, dest: &Path) -> Result<(), String> {
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        freedas_skill::unpack_tar_gz_safe(
+            std::io::Cursor::new(&bytes),
+            &dest,
+            MAX_UPGRADE_UNPACKED_BYTES,
+            MAX_UPGRADE_ARCHIVE_ENTRIES,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn push_attach_sse_chunk(buffer: &mut Vec<u8>, chunk: &[u8]) -> Result<(), String> {
+    push_attach_sse_chunk_capped(buffer, chunk, MAX_ATTACH_SSE_BUFFER_BYTES)
+}
+
+fn push_attach_sse_chunk_capped(
+    buffer: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> Result<(), String> {
+    if buffer.len().saturating_add(chunk.len()) > max_bytes {
+        return Err("attach: SSE frame exceeded 4 MiB buffer limit".into());
+    }
+    buffer.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    for (i, &b) in buf.iter().enumerate() {
+        if b == b'\n' {
+            if buf[i..].starts_with(b"\n\r\n") {
+                return Some((i, 3));
+            }
+            if buf[i..].starts_with(b"\n\n") {
+                return Some((i, 2));
+            }
+        } else if b == b'\r' {
+            if buf[i..].starts_with(b"\r\n\r\n") {
+                return Some((i, 4));
+            }
+            if buf[i..].starts_with(b"\r\n\n") {
+                return Some((i, 3));
+            }
+        }
+    }
+    None
+}
+
+fn take_next_attach_sse_frame(buffer: &mut Vec<u8>) -> Result<Option<String>, String> {
+    let Some((idx, delim_len)) = find_sse_frame_delimiter(buffer) else {
+        return Ok(None);
+    };
+    let frame_bytes = buffer[..idx].to_vec();
+    buffer.drain(..idx + delim_len);
+    String::from_utf8(frame_bytes)
+        .map(Some)
+        .map_err(|_| "attach: SSE frame contains invalid UTF-8".to_string())
+}
 
 fn validate_upgrade_target(target: &str) -> Result<&str, String> {
     let trimmed = target.trim();
@@ -6364,7 +6466,7 @@ async fn attach_run_inner(
     let mut prompt_task = tokio::spawn(async move {
         freedas_server::client::request(&prompt_client, &prompt_url, "POST", Some(&body)).await
     });
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut streamed = String::new();
     let mut completed = false;
     let mut blocked: Vec<String> = Vec::new();
@@ -6412,13 +6514,8 @@ async fn attach_run_inner(
                 }
             }
         };
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        if buffer.len() > MAX_ATTACH_SSE_BUFFER_BYTES {
-            return Err("attach: SSE frame exceeded 4 MiB buffer limit".into());
-        }
-        while let Some(idx) = buffer.find("\n\n") {
-            let frame = buffer[..idx].to_string();
-            buffer.drain(..=idx + 1);
+        push_attach_sse_chunk(&mut buffer, &chunk)?;
+        while let Some(frame) = take_next_attach_sse_frame(&mut buffer)? {
             for line in frame.lines() {
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;
@@ -9803,5 +9900,321 @@ mod tests {
             handle_headless_run_error(err_json, true, "ses_1").unwrap(),
             4
         );
+    }
+
+    #[tokio::test]
+    async fn attach_sse_buffer_handles_split_utf8_crlf_and_pre_push_cap() {
+        // 1. Pre-push cap rejects oversized chunks BEFORE allocating or appending.
+        let mut empty_buf: Vec<u8> = Vec::new();
+        let oversized = vec![b'a'; MAX_ATTACH_SSE_BUFFER_BYTES + 1];
+        let err = push_attach_sse_chunk(&mut empty_buf, &oversized).unwrap_err();
+        assert!(err.contains("4 MiB buffer limit"), "{err}");
+        assert_eq!(empty_buf.len(), 0);
+        assert_eq!(empty_buf.capacity(), 0);
+
+        let mut near_cap = vec![b'a'; 10];
+        let err = push_attach_sse_chunk_capped(&mut near_cap, b"bc", 11).unwrap_err();
+        assert!(err.contains("4 MiB buffer limit"), "{err}");
+        assert_eq!(near_cap.len(), 10);
+
+        // 2. Multi-byte UTF-8 (`🚀` = F0 9F 9A 80, `é` = C3 A9) and `\r\n\r\n` split across chunks.
+        let mut buf: Vec<u8> = Vec::new();
+        push_attach_sse_chunk(&mut buf, b"data: {\"text\":\"\xF0\x9F").unwrap();
+        assert!(take_next_attach_sse_frame(&mut buf).unwrap().is_none());
+
+        push_attach_sse_chunk(&mut buf, b"\x9A\x80 \xC3").unwrap();
+        assert!(take_next_attach_sse_frame(&mut buf).unwrap().is_none());
+
+        push_attach_sse_chunk(&mut buf, b"\xA9\"}\r\n").unwrap();
+        assert!(take_next_attach_sse_frame(&mut buf).unwrap().is_none());
+
+        push_attach_sse_chunk(&mut buf, b"\r\ndata: {\"done\":true}\n\n").unwrap();
+        let first = take_next_attach_sse_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(first, "data: {\"text\":\"🚀 é\"}");
+        assert!(!first.contains('\u{FFFD}'));
+        let second = take_next_attach_sse_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(second, "data: {\"done\":true}");
+        assert!(take_next_attach_sse_frame(&mut buf).unwrap().is_none());
+
+        // 3. Invalid UTF-8 in a complete frame is rejected cleanly.
+        let mut bad_utf8: Vec<u8> = Vec::new();
+        push_attach_sse_chunk(&mut bad_utf8, b"data: \xFF\xFE\n\n").unwrap();
+        assert!(
+            take_next_attach_sse_frame(&mut bad_utf8)
+                .unwrap_err()
+                .contains("invalid UTF-8")
+        );
+
+        // 4. End-to-end attach_run_inner over chunked SSE with split `🚀` and `é`.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let prompt_seen = Arc::new(tokio::sync::Notify::new());
+        let prompt_seen_srv = prompt_seen.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let notify = prompt_seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let first_line = String::from_utf8_lossy(&req_buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if first_line.starts_with("GET /session/ses_utf8 ") {
+                        let body = r#"{"id":"ses_utf8"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("POST /session/ses_utf8/message ") {
+                        let body = r#"{"accepted":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        notify.notify_one();
+                    } else if first_line.starts_with("GET /event ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n",
+                            )
+                            .await;
+                        notify.notified().await;
+                        let part1 = b"data: {\"type\":\"message.part.updated\",\"sessionID\":\"ses_utf8\",\"text\":\"hi \xF0\x9F";
+                        let part2 = b"\x9A\x80 caf\xC3\xA9\",\"completed\":true}\r\n";
+                        let part3 =
+                            b"\r\ndata: {\"type\":\"session.idle\",\"sessionID\":\"ses_utf8\"}\n\n";
+                        let _ = sock.write_all(part1).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        let _ = sock.write_all(part2).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        let _ = sock.write_all(part3).await;
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+
+        let dir = temp_dir("attach-split-utf8");
+        let out_file = dir.join("last.txt");
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            attach_run_inner(
+                AttachRun {
+                    base: format!("http://{addr}"),
+                    task: "test".into(),
+                    session: Some("ses_utf8".into()),
+                    resume_latest: false,
+                    fork: false,
+                    auto: true,
+                    manual: false,
+                    format: "text".into(),
+                    output_last_message: Some(out_file.to_string_lossy().into_owned()),
+                    title: None,
+                    agent: None,
+                    model: None,
+                    variant: None,
+                },
+                false,
+            ),
+        )
+        .await
+        .expect("attach_run_inner timed out")
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "hi 🚀 café");
+        srv.abort();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unpack_upgrade_archive_enforces_safety_and_extracts_binary() {
+        let dir = temp_dir("upgrade-unpack");
+        let build_raw_tgz = |name: &str,
+                             data: &[u8],
+                             kind: u8,
+                             link: Option<&str>,
+                             size_override: Option<u64>|
+         -> Vec<u8> {
+            use std::io::Write;
+            let mut tar_buf = Vec::new();
+            let mut header = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            header[..name_bytes.len()].copy_from_slice(name_bytes);
+            header[100..108].copy_from_slice(b"0000755\0");
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size = size_override.unwrap_or(data.len() as u64);
+            let size_str = format!("{size:011o}\0");
+            header[124..136].copy_from_slice(size_str.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].copy_from_slice(b"        ");
+            header[156] = kind;
+            if let Some(target) = link {
+                let tb = target.as_bytes();
+                header[157..157 + tb.len()].copy_from_slice(tb);
+            }
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let cksum: u32 = header.iter().map(|&b| b as u32).sum();
+            let cksum_str = format!("{cksum:06o}\0 ");
+            header[148..156].copy_from_slice(cksum_str.as_bytes());
+            tar_buf.extend_from_slice(&header);
+            tar_buf.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            tar_buf.extend(std::iter::repeat_n(0u8, pad));
+            tar_buf.extend(std::iter::repeat_n(0u8, 1024));
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(&tar_buf).unwrap();
+            gz.finish().unwrap()
+        };
+
+        // Symlink ('2'), hardlink ('1'), traversal, and oversized header are rejected.
+        for (label, archive) in [
+            (
+                "symlink",
+                build_raw_tgz("freedas", b"", b'2', Some("/etc/passwd"), None),
+            ),
+            (
+                "hardlink",
+                build_raw_tgz("freedas", b"", b'1', Some("/etc/passwd"), None),
+            ),
+            (
+                "traversal",
+                build_raw_tgz("../freedas", b"bad", b'0', None, None),
+            ),
+            (
+                "bomb",
+                build_raw_tgz(
+                    "freedas",
+                    b"",
+                    b'0',
+                    None,
+                    Some(MAX_UPGRADE_UNPACKED_BYTES + 1),
+                ),
+            ),
+        ] {
+            let dest = dir.join(format!("bad-{label}"));
+            std::fs::create_dir_all(&dest).unwrap();
+            assert!(
+                unpack_upgrade_archive(archive, &dest).await.is_err(),
+                "{label} archive must be rejected"
+            );
+            assert!(!dest.join("freedas").exists(), "{label} wrote file");
+        }
+
+        let good = build_raw_tgz("freedas", b"binary-bytes", b'0', None, None);
+        let dest = dir.join("good");
+        std::fs::create_dir_all(&dest).unwrap();
+        unpack_upgrade_archive(good, &dest).await.unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("freedas")).unwrap(),
+            b"binary-bytes"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_relay_state_rejects_symlinks_and_oversized_files() {
+        let dir = temp_dir("relay-state-read");
+        let missing = dir.join("missing.json");
+        assert!(read_relay_state(&missing).unwrap().is_none());
+
+        let valid = dir.join("relay.json");
+        std::fs::write(&valid, r#"{"running":true,"shared":["ses_1"]}"#).unwrap();
+        let parsed = read_relay_state(&valid).unwrap().unwrap();
+        assert_eq!(parsed["running"], serde_json::json!(true));
+
+        let outside = dir.join("outside.json");
+        std::fs::write(&outside, r#"{"running":true}"#).unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let err = read_relay_state(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let huge = dir.join("huge.json");
+        std::fs::write(&huge, vec![b' '; MAX_RELAY_STATE_BYTES + 1]).unwrap();
+        let err = read_relay_state(&huge).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_cmd_with_timeout_kills_stalled_subprocess_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("cli-subproc-timeout");
+        let marker = dir.join("pids.txt");
+        let script = dir.join("stall.sh");
+        let body = format!(
+            "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nwait\n",
+            marker.display().to_string().replace('\'', "'\\''"),
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = run_cli_cmd_with_timeout(
+            script.to_str().unwrap(),
+            &[],
+            Some(&dir),
+            std::time::Duration::from_millis(800),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let mut pids = Vec::new();
+        for _ in 0..150 {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                pids = text
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<i32>().ok())
+                    .collect();
+                if pids.len() >= 2 {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(pids.len() >= 2, "missing marker pids");
+
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        for pid in pids {
+            let mut dead = false;
+            for _ in 0..100 {
+                if unsafe { kill(pid, 0) } != 0 {
+                    dead = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if !dead {
+                unsafe { kill(pid, 9) };
+            }
+            assert!(dead, "pid {pid} survived run_cli_cmd_with_timeout");
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -264,6 +264,7 @@ struct BoundedReader<R> {
     inner: R,
     remaining: u64,
     limit: u64,
+    label: &'static str,
 }
 
 impl<R: Read> Read for BoundedReader<R> {
@@ -271,12 +272,14 @@ impl<R: Read> Read for BoundedReader<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let max = buf.len().min(self.remaining.saturating_add(1) as usize);
+        let max = buf
+            .len()
+            .min(usize::try_from(self.remaining.saturating_add(1)).unwrap_or(usize::MAX));
         let n = self.inner.read(&mut buf[..max])?;
         if n as u64 > self.remaining {
             return Err(std::io::Error::other(format!(
-                "pull failed: unpacked size exceeds {} bytes",
-                self.limit
+                "{}: unpacked size exceeds {} bytes",
+                self.label, self.limit
             )));
         }
         self.remaining -= n as u64;
@@ -314,7 +317,7 @@ fn create_staging_dir(dest: &Path) -> Result<StagingGuard, String> {
     Ok(StagingGuard(staging))
 }
 
-fn merge_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
+fn merge_dir_contents(src: &Path, dst: &Path, label: &'static str) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -326,22 +329,107 @@ fn merge_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
                 && meta.file_type().is_symlink()
             {
                 return Err(format!(
-                    "pull failed: refusing symlink destination {}",
+                    "{label}: refusing symlink destination {}",
                     to.display()
                 ));
             }
-            merge_dir_contents(&from, &to)?;
+            merge_dir_contents(&from, &to, label)?;
         } else {
             if let Ok(meta) = std::fs::symlink_metadata(&to)
                 && (meta.file_type().is_symlink() || meta.is_dir())
             {
-                return Err(format!(
-                    "pull failed: conflicting destination {}",
-                    to.display()
-                ));
+                return Err(format!("{label}: conflicting destination {}", to.display()));
             }
             std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
         }
+    }
+    Ok(())
+}
+
+/// Safely unpack a `.tar.gz` stream into `dest` via atomic staging, enforcing
+/// a decompressed byte limit, entry count limit, path traversal rejection, and
+/// symlink/hardlink/special-entry rejection.
+pub fn unpack_tar_gz_safe<R: Read>(
+    reader: R,
+    dest: &Path,
+    max_unpacked: u64,
+    max_entries: usize,
+) -> Result<(), String> {
+    unpack_tar_gz_with_label(
+        reader,
+        dest,
+        max_unpacked,
+        max_entries,
+        "archive unpack failed",
+    )
+}
+
+fn unpack_tar_gz_with_label<R: Read>(
+    reader: R,
+    dest: &Path,
+    max_unpacked: u64,
+    max_entries: usize,
+    label: &'static str,
+) -> Result<(), String> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("{label}: refusing symlinked destination"));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("{label}: destination is not a directory"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let staging = create_staging_dir(dest)?;
+    let decoder = flate2::read::GzDecoder::new(reader);
+    let bounded = BoundedReader {
+        inner: decoder,
+        remaining: max_unpacked,
+        limit: max_unpacked,
+        label,
+    };
+    let mut archive = tar::Archive::new(bounded);
+    let mut count = 0usize;
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        count += 1;
+        if count > max_entries {
+            return Err(format!("{label}: more than {max_entries} entries"));
+        }
+        let kind = entry.header().entry_type();
+        // Only regular files and directories; reject symlinks, hard links,
+        // fifos, devices, and other special entries.
+        if !(kind.is_file() || kind.is_dir()) {
+            return Err(format!("{label}: refusing non-regular entry"));
+        }
+        if entry.header().size().map_err(|e| e.to_string())? > max_unpacked {
+            return Err(format!(
+                "{label}: unpacked size exceeds {max_unpacked} bytes"
+            ));
+        }
+        let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
+        if rel.is_absolute()
+            || rel.to_string_lossy().contains('\\')
+            || rel
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(format!("{label}: refusing escaping entry"));
+        }
+        if !rel.components().any(|c| matches!(c, Component::Normal(_))) {
+            if kind.is_dir() && rel.components().any(|c| matches!(c, Component::CurDir)) {
+                continue;
+            }
+            return Err(format!("{label}: refusing invalid entry path"));
+        }
+        entry.unpack_in(&staging.0).map_err(|e| e.to_string())?;
+    }
+    if !dest.exists() {
+        std::fs::rename(&staging.0, dest).map_err(|e| e.to_string())?;
+    } else {
+        merge_dir_contents(&staging.0, dest, label)?;
     }
     Ok(())
 }
@@ -352,48 +440,13 @@ fn install_tarball_safe(
     max_unpacked: u64,
     max_entries: usize,
 ) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(dest)
-        && meta.file_type().is_symlink()
-    {
-        return Err("pull failed: refusing symlinked destination".into());
-    }
-    let staging = create_staging_dir(dest)?;
-    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
-    let bounded = BoundedReader {
-        inner: decoder,
-        remaining: max_unpacked,
-        limit: max_unpacked,
-    };
-    let mut archive = tar::Archive::new(bounded);
-    let mut count = 0usize;
-    for entry in archive.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry.map_err(|e| e.to_string())?;
-        count += 1;
-        if count > max_entries {
-            return Err(format!("pull failed: more than {max_entries} entries"));
-        }
-        let kind = entry.header().entry_type();
-        // Only regular files and directories; reject symlinks, hard links,
-        // fifos, devices, and other special entries.
-        if !(kind.is_file() || kind.is_dir()) {
-            return Err("pull failed: refusing non-regular entry".into());
-        }
-        let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-        {
-            return Err("pull failed: refusing escaping entry".into());
-        }
-        entry.unpack_in(&staging.0).map_err(|e| e.to_string())?;
-    }
-    if !dest.exists() {
-        std::fs::rename(&staging.0, dest).map_err(|e| e.to_string())?;
-    } else {
-        merge_dir_contents(&staging.0, dest)?;
-    }
-    Ok(())
+    unpack_tar_gz_with_label(
+        std::io::Cursor::new(bytes),
+        dest,
+        max_unpacked,
+        max_entries,
+        "pull failed",
+    )
 }
 
 pub async fn pull_skill(
@@ -558,5 +611,85 @@ mod tests {
             }
         }
         assert!(res.unwrap_err().contains("not https"));
+    }
+
+    #[test]
+    fn unpack_tar_gz_safe_rejects_links_traversal_and_bombs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let symlink_tgz =
+            build_tgz(&[("freedas", b"", tar::EntryType::Symlink, Some("/etc/passwd"))]);
+        let err = unpack_tar_gz_safe(
+            std::io::Cursor::new(&symlink_tgz),
+            &dir.path().join("sym"),
+            MAX_PULL_UNPACKED,
+            MAX_PULL_ENTRIES,
+        )
+        .unwrap_err();
+        assert!(err.contains("non-regular"), "{err}");
+
+        let hardlink_tgz =
+            build_tgz(&[("freedas", b"", tar::EntryType::Link, Some("/etc/passwd"))]);
+        let err = unpack_tar_gz_safe(
+            std::io::Cursor::new(&hardlink_tgz),
+            &dir.path().join("hard"),
+            MAX_PULL_UNPACKED,
+            MAX_PULL_ENTRIES,
+        )
+        .unwrap_err();
+        assert!(err.contains("non-regular"), "{err}");
+
+        for bad_name in ["../escape", "sub/../../escape", "/abs/escape"] {
+            let traversal_tgz = build_tgz(&[(bad_name, b"x", tar::EntryType::Regular, None)]);
+            let err = unpack_tar_gz_safe(
+                std::io::Cursor::new(&traversal_tgz),
+                &dir.path().join("trav"),
+                MAX_PULL_UNPACKED,
+                MAX_PULL_ENTRIES,
+            )
+            .unwrap_err();
+            assert!(err.contains("escaping"), "{bad_name}: {err}");
+        }
+
+        let too_many_tgz = build_tgz(&[
+            ("a", b"1", tar::EntryType::Regular, None),
+            ("b", b"2", tar::EntryType::Regular, None),
+        ]);
+        let err = unpack_tar_gz_safe(
+            std::io::Cursor::new(&too_many_tgz),
+            &dir.path().join("many"),
+            MAX_PULL_UNPACKED,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.contains("more than 1 entries"), "{err}");
+
+        let bomb_tgz = build_tgz(&[("freedas", &[b'A'; 4096], tar::EntryType::Regular, None)]);
+        let err = unpack_tar_gz_safe(
+            std::io::Cursor::new(&bomb_tgz),
+            &dir.path().join("bomb"),
+            1024,
+            MAX_PULL_ENTRIES,
+        )
+        .unwrap_err();
+        assert!(err.contains("unpacked size exceeds"), "{err}");
+
+        let existing_dest = dir.path().join("upgrade-tmp");
+        std::fs::create_dir_all(&existing_dest).unwrap();
+        let valid_tgz = build_tgz(&[
+            ("./", b"", tar::EntryType::Directory, None),
+            ("./freedas", b"\x7fELF-bin", tar::EntryType::Regular, None),
+        ]);
+        unpack_tar_gz_safe(
+            std::io::Cursor::new(&valid_tgz),
+            &existing_dest,
+            MAX_PULL_UNPACKED,
+            MAX_PULL_ENTRIES,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(existing_dest.join("freedas")).unwrap(),
+            b"\x7fELF-bin"
+        );
     }
 }

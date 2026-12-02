@@ -390,11 +390,12 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(feature = "worker")]
 pub(crate) const MAX_GITHUB_JSON_BYTES: usize = 2 * 1024 * 1024;
-#[cfg(feature = "worker")]
 pub(crate) const MAX_GITHUB_ERROR_BYTES: usize = 64 * 1024;
 #[cfg(not(feature = "worker"))]
 const MAX_GITHUB_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_GITHUB_DIFF_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CMD_STDERR_BYTES: usize = MAX_GITHUB_ERROR_BYTES;
+const PROCESS_REAP_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub(crate) fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -433,28 +434,86 @@ pub(crate) async fn read_response_capped(
     Ok(buf)
 }
 
-struct ChildGroupGuard(Option<u32>);
+struct ChildGroupGuard {
+    child: Option<tokio::process::Child>,
+    pgid: Option<u32>,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
 
 impl ChildGroupGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
+    fn new(child: tokio::process::Child) -> Self {
+        let pgid = child.id();
+        Self {
+            child: Some(child),
+            pgid,
+            tasks: Vec::new(),
+        }
     }
 
-    fn kill_now(&mut self) {
-        if let Some(pid) = self.0.take() {
+    fn child_mut(&mut self) -> Option<&mut tokio::process::Child> {
+        self.child.as_mut()
+    }
+
+    fn push_task(&mut self, handle: tokio::task::AbortHandle) {
+        self.tasks.push(handle);
+    }
+
+    /// Disarm the child handle after `wait()` has reaped it, keeping `pgid`
+    /// and pipe reader handles armed until pipes finish draining.
+    fn disarm_child_only(&mut self) {
+        self.child = None;
+    }
+
+    fn disarm_all(&mut self) {
+        self.tasks.clear();
+        self.pgid = None;
+        self.child = None;
+    }
+
+    fn kill_and_reap_now(&mut self) {
+        for handle in self.tasks.drain(..) {
+            handle.abort();
+        }
+        let pid = self
+            .pgid
+            .take()
+            .or_else(|| self.child.as_ref().and_then(tokio::process::Child::id));
+        if let Some(pid) = pid {
             #[cfg(unix)]
-            unsafe {
-                killpg(pid as i32, 9);
+            if let Ok(pgid) = i32::try_from(pid)
+                && pgid > 0
+            {
+                unsafe {
+                    killpg(pgid, 9);
+                }
             }
             #[cfg(not(unix))]
             let _ = pid;
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            reap_child_bounded(&mut child, PROCESS_REAP_TIMEOUT);
         }
     }
 }
 
 impl Drop for ChildGroupGuard {
     fn drop(&mut self) {
-        self.kill_now();
+        self.kill_and_reap_now();
+    }
+}
+
+/// Poll `try_wait()` up to `timeout` so killed processes do not linger as zombies.
+fn reap_child_bounded(child: &mut tokio::process::Child, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(None) => return,
+        }
     }
 }
 
@@ -463,11 +522,42 @@ unsafe extern "C" {
     fn killpg(pgrp: i32, sig: i32) -> i32;
 }
 
+/// Drain an async pipe to EOF while retaining at most `cap` bytes.
+async fn read_pipe_capped<R>(reader: &mut R, cap: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if out.len() < cap {
+            let room = cap - out.len();
+            out.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
+    out
+}
+
 async fn run_command_timeout(
-    mut cmd: tokio::process::Command,
+    cmd: tokio::process::Command,
     timeout: Duration,
 ) -> Result<Result<std::process::Output, std::io::Error>, &'static str> {
+    run_command_timeout_capped(cmd, timeout, MAX_GITHUB_DIFF_BYTES, MAX_CMD_STDERR_BYTES).await
+}
+
+async fn run_command_timeout_capped(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> Result<Result<std::process::Output, std::io::Error>, &'static str> {
     cmd.kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     #[cfg(unix)]
@@ -476,14 +566,44 @@ async fn run_command_timeout(
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
     };
-    let mut guard = ChildGroupGuard(child.id());
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    let mut guard = ChildGroupGuard::new(child);
+    let Some(mut stdout_pipe) = guard.child_mut().and_then(|c| c.stdout.take()) else {
+        return Ok(Err(std::io::Error::other("stdout unavailable")));
+    };
+    let Some(mut stderr_pipe) = guard.child_mut().and_then(|c| c.stderr.take()) else {
+        return Ok(Err(std::io::Error::other("stderr unavailable")));
+    };
+    let out_task =
+        tokio::spawn(async move { read_pipe_capped(&mut stdout_pipe, stdout_cap).await });
+    guard.push_task(out_task.abort_handle());
+    let err_task =
+        tokio::spawn(async move { read_pipe_capped(&mut stderr_pipe, stderr_cap).await });
+    guard.push_task(err_task.abort_handle());
+
+    let wait_and_drain = async {
+        let status = match guard.child_mut() {
+            Some(c) => c.wait().await?,
+            None => return Err(std::io::Error::other("child unavailable")),
+        };
+        guard.disarm_child_only();
+        let (out_res, err_res) = tokio::join!(out_task, err_task);
+        guard.disarm_all();
+        Ok(std::process::Output {
+            status,
+            stdout: out_res.unwrap_or_default(),
+            stderr: err_res.unwrap_or_default(),
+        })
+    };
+
+    match tokio::time::timeout(timeout, wait_and_drain).await {
         Ok(res) => {
-            guard.disarm();
+            if res.is_err() {
+                guard.kill_and_reap_now();
+            }
             Ok(res)
         }
         Err(_) => {
-            guard.kill_now();
+            guard.kill_and_reap_now();
             Err("timed out")
         }
     }
@@ -2702,5 +2822,109 @@ mod tests {
         assert_eq!(post_resp.status().as_u16(), 307);
 
         assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_timeout_caps_oversized_output_and_reaps_grandchild() {
+        let cmd_str =
+            "head -c 65536 /dev/zero | tr '\\0' 'A'; head -c 65536 /dev/zero | tr '\\0' 'B' >&2";
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", cmd_str]);
+        let out = run_command_timeout_capped(cmd, Duration::from_secs(5), 512, 256)
+            .await
+            .expect("capped command should not time out")
+            .expect("capped command should spawn");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 512);
+        assert_eq!(out.stderr.len(), 256);
+        assert!(out.stdout.iter().all(|&b| b == b'A'));
+        assert!(out.stderr.iter().all(|&b| b == b'B'));
+
+        let wait_for_pid = |pid_file: &Path| -> i32 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if let Ok(raw) = std::fs::read_to_string(pid_file)
+                    && let Ok(pid) = raw.trim().parse::<i32>()
+                {
+                    return pid;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            panic!("timed out waiting for pid file {}", pid_file.display());
+        };
+        let assert_dead = |pid: i32| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let probe = || {
+                std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
+            while std::time::Instant::now() < deadline {
+                if !probe() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!probe(), "grandchild pid {pid} survived timeout/drop");
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Parent waiting on slow grandchild times out and kills the whole process group.
+        let pid_file1 = dir.path().join("wait.pid");
+        let mut cmd1 = tokio::process::Command::new("/bin/sh");
+        cmd1.args([
+            "-c",
+            &format!(
+                "sleep 30 >/dev/null 2>&1 & echo $! > '{p}.tmp' && mv '{p}.tmp' '{p}'; wait",
+                p = pid_file1.display()
+            ),
+        ]);
+        let started = std::time::Instant::now();
+        let err = run_command_timeout(cmd1, Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "timed out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_dead(wait_for_pid(&pid_file1));
+
+        // 2. Parent exits while grandchild keeps stdout open: timeout still kills grandchild.
+        let pid_file2 = dir.path().join("stdout_holder.pid");
+        let mut cmd2 = tokio::process::Command::new("/bin/sh");
+        cmd2.args([
+            "-c",
+            &format!(
+                "sleep 30 & echo $! > '{p}.tmp' && mv '{p}.tmp' '{p}'",
+                p = pid_file2.display()
+            ),
+        ]);
+        let err2 = run_command_timeout(cmd2, Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert_eq!(err2, "timed out");
+        assert_dead(wait_for_pid(&pid_file2));
+
+        // 3. Dropping the future mid-flight kills the process group and reaps synchronously.
+        let pid_file3 = dir.path().join("drop.pid");
+        let mut cmd3 = tokio::process::Command::new("/bin/sh");
+        cmd3.args([
+            "-c",
+            &format!(
+                "sleep 30 >/dev/null 2>&1 & echo $! > '{p}.tmp' && mv '{p}.tmp' '{p}'; wait",
+                p = pid_file3.display()
+            ),
+        ]);
+        let mut fut = Box::pin(run_command_timeout(cmd3, Duration::from_secs(30)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !pid_file3.exists() && std::time::Instant::now() < deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(20), fut.as_mut()).await;
+        }
+        let pid3 = wait_for_pid(&pid_file3);
+        drop(fut);
+        assert_dead(pid3);
     }
 }
