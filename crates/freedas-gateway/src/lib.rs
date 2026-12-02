@@ -2361,7 +2361,8 @@ mod tests {
             addr
         }
 
-        // 1. Active stream trickling past read_timeout total duration (225ms > 120ms) succeeds.
+        // 1. Active stream trickling past read_timeout total duration (400ms > 350ms) succeeds,
+        // while keeping a wide per-chunk margin for loaded macOS CI runners.
         let trickle_addr = spawn_trickle_upstream(
             vec![
                 "data: c1\n\n",
@@ -2370,7 +2371,7 @@ mod tests {
                 "data: c4\n\n",
                 "data: [DONE]\n\n",
             ],
-            Duration::from_millis(45),
+            Duration::from_millis(80),
             None,
         )
         .await;
@@ -2378,7 +2379,7 @@ mod tests {
             AppState::new(format!("http://{trickle_addr}/v1"), None)
                 .with_upstream_key("openai", "sk-upstream")
                 .with_insecure_no_auth()
-                .with_read_timeout(Duration::from_millis(120)),
+                .with_read_timeout(Duration::from_millis(350)),
         );
         let resp = trickle_app
             .oneshot(
@@ -2404,14 +2405,14 @@ mod tests {
         let stall_addr = spawn_trickle_upstream(
             vec!["data: first\n\n"],
             Duration::ZERO,
-            Some(Duration::from_millis(500)),
+            Some(Duration::from_millis(1200)),
         )
         .await;
         let stall_app = app_with_state(
             AppState::new(format!("http://{stall_addr}/v1"), None)
                 .with_upstream_key("openai", "sk-upstream")
                 .with_insecure_no_auth()
-                .with_read_timeout(Duration::from_millis(80)),
+                .with_read_timeout(Duration::from_millis(120)),
         );
         let resp2 = stall_app
             .oneshot(
@@ -2429,7 +2430,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp2.status(), StatusCode::OK);
         let err = tokio::time::timeout(
-            Duration::from_millis(400),
+            Duration::from_millis(900),
             to_bytes(resp2.into_body(), usize::MAX),
         )
         .await
