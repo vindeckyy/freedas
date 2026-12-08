@@ -26,7 +26,7 @@ type ApiResult = Result<Json<Value>, ApiError>;
 fn internal(error: impl std::fmt::Display) -> ApiError {
     // Detail stays server-side behind a correlation id; internals never
     // reach the client.
-    let id = ulid::Ulid::new().to_string();
+    let id = ulid::Ulid::generate().to_string();
     eprintln!("freedas server: [{id}] {error}");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -769,7 +769,7 @@ impl freedas_session::InteractiveApprover for SseApprover {
         &self,
         request: &freedas_session::PermissionRequest,
     ) -> freedas_session::ApprovalDecision {
-        let perm_id = format!("perm_{}", ulid::Ulid::new());
+        let perm_id = format!("perm_{}", ulid::Ulid::generate());
         let (tx, rx) = std::sync::mpsc::channel();
         // Assign the event id before the ask goes out: the parked entry
         // carries it so a client that connects later knows whether it already
@@ -831,7 +831,7 @@ impl freedas_session::InteractiveApprover for SseApprover {
     }
 
     fn ask_question(&self, prompt: &freedas_tools::QuestionPrompt) -> freedas_tools::QuestionReply {
-        let qid = format!("qst_{}", ulid::Ulid::new());
+        let qid = format!("qst_{}", ulid::Ulid::generate());
         let (tx, rx) = std::sync::mpsc::channel();
         let event = self
             .events

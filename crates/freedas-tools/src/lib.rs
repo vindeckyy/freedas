@@ -668,7 +668,7 @@ pub(crate) async fn atomic_write(abs: &Path, bytes: &[u8], ctx: &ToolContext) ->
         .ok_or_else(|| FreedasError::Tool("path has no parent directory".into()))?;
     tokio::fs::create_dir_all(parent).await?;
     let name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = parent.join(format!(".{name}.freedas-tmp-{}", ulid::Ulid::new()));
+    let tmp = parent.join(format!(".{name}.freedas-tmp-{}", ulid::Ulid::generate()));
     let result = async {
         tokio::fs::write(&tmp, bytes).await?;
         if let Ok(meta) = tokio::fs::metadata(abs).await {
@@ -3880,7 +3880,7 @@ impl Tool for TodoTool {
             "add" => {
                 let text = content_of()
                     .ok_or_else(|| FreedasError::Tool("add needs a `content` field".into()))?;
-                let id = id_of().unwrap_or_else(|| format!("todo_{}", ulid::Ulid::new()));
+                let id = id_of().unwrap_or_else(|| format!("todo_{}", ulid::Ulid::generate()));
                 let status = input
                     .get("status")
                     .and_then(|v| v.as_str())

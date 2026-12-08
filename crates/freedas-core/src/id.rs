@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 fn prefix_new(prefix: &str) -> String {
-    format!("{prefix}_{}", ulid::Ulid::new())
+    format!("{prefix}_{}", ulid::Ulid::generate())
 }
 
 macro_rules! id_type {

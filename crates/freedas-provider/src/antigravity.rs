@@ -58,6 +58,27 @@ fn configure_process_group(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
+/// ETXTBSY: the executable is still open for write. Fresh scripts and a
+/// binary that was just replaced both hit this. A short retry is enough.
+async fn spawn_retrying_text_busy(cmd: &mut Command) -> Result<Child, std::io::Error> {
+    const ATTEMPTS: u32 = 8;
+    let mut last = None;
+    for attempt in 0..ATTEMPTS {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < ATTEMPTS =>
+            {
+                last = Some(err);
+                tokio::time::sleep(Duration::from_millis(40 * u64::from(attempt + 1))).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last.expect("text-file-busy error was recorded"))
+}
+
 fn reap_child_bounded(child: &mut Child, timeout: Duration) {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -345,8 +366,8 @@ impl AcpProbeConn {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_process_group(&mut cmd);
-        let child = cmd
-            .spawn()
+        let child = spawn_retrying_text_busy(&mut cmd)
+            .await
             .map_err(|e| format!("failed to launch `{}` acp --stdio: {e}", bin.display()))?;
         let mut guard = ChildGroupGuard::new(child);
         let stdin = guard
@@ -595,8 +616,8 @@ async fn login_via_terminal_subprocess_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_process_group(&mut cmd);
-    let child = cmd
-        .spawn()
+    let child = spawn_retrying_text_busy(&mut cmd)
+        .await
         .map_err(|e| format!("failed to launch `{}` acp --login: {e}", bin.display()))?;
     let mut guard = ChildGroupGuard::new(child);
     let mut stdin = guard
@@ -1153,7 +1174,11 @@ if sys.argv[1:] == ["acp", "--stdio"]:
 "#,
             state = state_file.to_string_lossy()
         );
-        std::fs::write(&mock_bin, script).unwrap();
+        {
+            let mut file = std::fs::File::create(&mock_bin).unwrap();
+            std::io::Write::write_all(&mut file, script.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
         std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let prev = std::env::var_os("FREEDAS_AGY_BIN");
@@ -1280,7 +1305,11 @@ elif sys.argv[1:] == ["acp", "--login"]:
             pid_file = pid_file.to_string_lossy(),
             mode_file = mode_file.to_string_lossy(),
         );
-        std::fs::write(&mock_bin, script).unwrap();
+        {
+            let mut file = std::fs::File::create(&mock_bin).unwrap();
+            std::io::Write::write_all(&mut file, script.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
         std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // 1. AcpProbeConn::rpc timeout + finish() kills forked grandchild holding stderr.

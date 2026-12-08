@@ -3223,7 +3223,7 @@ pub async fn run(
                 return Err(format!("checksum mismatch: expected {expected}, got {actual}").into());
             }
             let tmpdir =
-                std::env::temp_dir().join(format!("freedas-upgrade-{}", ulid::Ulid::new()));
+                std::env::temp_dir().join(format!("freedas-upgrade-{}", ulid::Ulid::generate()));
             std::fs::create_dir_all(&tmpdir)?;
             struct CleanupDir(PathBuf);
             impl Drop for CleanupDir {
@@ -3249,7 +3249,7 @@ pub async fn run(
                 .ok_or("cannot locate the installed binary")?;
             // Stage beside the target so the final rename stays on one
             // filesystem (atomic), then keep the old binary as `.previous`.
-            let staged_path = parent.join(format!(".freedas-new-{}", ulid::Ulid::new()));
+            let staged_path = parent.join(format!(".freedas-new-{}", ulid::Ulid::generate()));
             std::fs::copy(&staged, &staged_path)?;
             if let Ok(meta) = std::fs::metadata(&current_exe) {
                 let _ = std::fs::set_permissions(&staged_path, meta.permissions());
@@ -6861,7 +6861,7 @@ fn sync_apply(action: &str) -> Result<bool, Box<dyn std::error::Error>> {
 }
 
 fn default_worktree_name() -> String {
-    format!("s{}", ulid::Ulid::new())
+    format!("s{}", ulid::Ulid::generate())
 }
 
 /// Numbered provider picker for `providers login`. The gateway is selection
@@ -7095,7 +7095,8 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("freedas-cmd-{tag}-{}", ulid::Ulid::new()));
+        let dir =
+            std::env::temp_dir().join(format!("freedas-cmd-{tag}-{}", ulid::Ulid::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

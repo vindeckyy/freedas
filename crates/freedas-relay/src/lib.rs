@@ -111,7 +111,7 @@ pub fn machine_id_in(dir: &Path) -> String {
             return id.to_owned();
         }
     }
-    let id = ulid::Ulid::new().to_string();
+    let id = ulid::Ulid::generate().to_string();
     let _ = freedas_core::write_atomic_0600(&path, id.as_bytes());
     id
 }

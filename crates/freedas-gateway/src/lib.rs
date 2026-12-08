@@ -1085,7 +1085,7 @@ async fn record_usage(
     cost: f64,
     reservation: Option<&Reservation>,
 ) -> Result<(), sqlx::Error> {
-    let event_id = format!("use_{}", ulid::Ulid::new());
+    let event_id = format!("use_{}", ulid::Ulid::generate());
     let provider = model.split_once('/').map(|(p, _)| p).unwrap_or("unknown");
     // Sub-half-microdollar costs round to zero and would ride free; clamp any
     // nonzero metered cost to the ledger's smallest representable debit.
@@ -1131,7 +1131,7 @@ async fn record_usage(
                 "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, ref, created_at)
                  VALUES ($1, $2, $3::numeric, 'reservation_reconcile', $4, $5)",
             )
-            .bind(format!("led_{}", ulid::Ulid::new()))
+            .bind(format!("led_{}", ulid::Ulid::generate()))
             .bind(workspace_id)
             .bind(format!("{adjustment:.6}"))
             .bind(&reservation.id)
@@ -1144,7 +1144,7 @@ async fn record_usage(
             "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, ref, created_at)
              VALUES ($1, $2, $3::numeric, $4, NULL, $5)",
         )
-        .bind(format!("led_{}", ulid::Ulid::new()))
+        .bind(format!("led_{}", ulid::Ulid::generate()))
         .bind(workspace_id)
         .bind(format!("{:.6}", -cost))
         .bind(format!("model_usage:{event_id}"))
@@ -1227,7 +1227,7 @@ async fn release_reservation(pool: Option<&PgPool>, reservation: Option<Reservat
         "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, ref, created_at)
          VALUES ($1, $2, $3::numeric, 'reservation_release', $4, $5)",
     )
-    .bind(format!("led_{}", ulid::Ulid::new()))
+    .bind(format!("led_{}", ulid::Ulid::generate()))
     .bind(&reservation.workspace_id)
     .bind(format!("{:.6}", reservation.amount))
     .bind(&reservation.id)
@@ -1381,12 +1381,12 @@ async fn reserve_budget(
         return Err(payment_required());
     }
 
-    let id = format!("rsv_{}", ulid::Ulid::new());
+    let id = format!("rsv_{}", ulid::Ulid::generate());
     sqlx::query(
         "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, ref, created_at)
          VALUES ($1, $2, $3::numeric, 'reservation', $4, $5)",
     )
-    .bind(format!("led_{}", ulid::Ulid::new()))
+    .bind(format!("led_{}", ulid::Ulid::generate()))
     .bind(workspace_id)
     .bind(format!("{:.6}", -est_cost.max(1e-6)))
     .bind(&id)
@@ -1732,8 +1732,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let workspace = format!("ws_{}", ulid::Ulid::new());
-        let token = format!("gateway-test-{}", ulid::Ulid::new());
+        let workspace = format!("ws_{}", ulid::Ulid::generate());
+        let token = format!("gateway-test-{}", ulid::Ulid::generate());
         sqlx::query(
             "INSERT INTO workspaces (id, slug, name, kind, created_at)
              VALUES ($1, $1, 'Gateway Test', 'organization', 1)",
@@ -1746,7 +1746,7 @@ mod tests {
             "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, ref, created_at)
              VALUES ($1, $2, 10.0, 'credit', $3, 1)",
         )
-        .bind(format!("led_{}", ulid::Ulid::new()))
+        .bind(format!("led_{}", ulid::Ulid::generate()))
         .bind(&workspace)
         .bind(&workspace)
         .execute(&pool)
@@ -1756,7 +1756,7 @@ mod tests {
             "INSERT INTO api_tokens (id, user_id, workspace_id, token_hash, scopes, created_at)
              VALUES ($1, NULL, $2, $3, '{model}', 1)",
         )
-        .bind(format!("tok_{}", ulid::Ulid::new()))
+        .bind(format!("tok_{}", ulid::Ulid::generate()))
         .bind(&workspace)
         .bind(hash_token(&token))
         .execute(&pool)

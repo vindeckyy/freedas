@@ -405,7 +405,7 @@ fn now_ms() -> i64 {
 pub const MAX_MONEY_USD: f64 = 999_999.999999;
 
 fn new_id(prefix: &str) -> String {
-    format!("{prefix}_{}", ulid::Ulid::new())
+    format!("{prefix}_{}", ulid::Ulid::generate())
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -5289,7 +5289,7 @@ mod api_tests {
         };
         // Both migrations create the same fresh table: without the lock they
         // race on the catalog and one of them dies.
-        let table = format!("migrate_race_{}", ulid::Ulid::new());
+        let table = format!("migrate_race_{}", ulid::Ulid::generate());
         let ddl = format!("CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY)");
         let statements = [ddl.as_str()];
         let (first, second) =
@@ -5304,8 +5304,8 @@ mod api_tests {
     /// Seed a user, an organization workspace, and an owner token.
     async fn seed(pool: &PgPool) -> (String, String, String) {
         let now = now_ms();
-        let user = format!("usr_{}", ulid::Ulid::new());
-        let ws = format!("ws_{}", ulid::Ulid::new());
+        let user = format!("usr_{}", ulid::Ulid::generate());
+        let ws = format!("ws_{}", ulid::Ulid::generate());
         let token = random_hex(16);
         sqlx::query("INSERT INTO users (id, email, name, created_at) VALUES ($1, $2, 'T', $3)")
             .bind(&user)
@@ -5331,7 +5331,7 @@ mod api_tests {
         .await
         .unwrap();
         sqlx::query("INSERT INTO api_tokens (id, user_id, workspace_id, token_hash, scopes, created_at) VALUES ($1, $2, $3, $4, '{}', $5)")
-            .bind(format!("tok_{}", ulid::Ulid::new()))
+            .bind(format!("tok_{}", ulid::Ulid::generate()))
             .bind(&user)
             .bind(&ws)
             .bind(hash_token(&token))
@@ -5346,7 +5346,7 @@ mod api_tests {
     /// workspace-scoped token.
     async fn add_member_token(pool: &PgPool, ws: &str, role: &str) -> (String, String, String) {
         let now = now_ms();
-        let user = format!("usr_{}", ulid::Ulid::new());
+        let user = format!("usr_{}", ulid::Ulid::generate());
         let email = format!("{user}@example.com");
         let token = random_hex(16);
         sqlx::query("INSERT INTO users (id, email, name, created_at) VALUES ($1, $2, 'M', $3)")
@@ -5364,7 +5364,7 @@ mod api_tests {
             .await
             .unwrap();
         sqlx::query("INSERT INTO api_tokens (id, user_id, workspace_id, token_hash, scopes, created_at) VALUES ($1, $2, $3, $4, '{}', $5)")
-            .bind(format!("tok_{}", ulid::Ulid::new()))
+            .bind(format!("tok_{}", ulid::Ulid::generate()))
             .bind(&user)
             .bind(ws)
             .bind(hash_token(&token))
@@ -5454,8 +5454,8 @@ mod api_tests {
         let _guard = SCHEMA_LOCK.lock().await;
         let _ = migrate(&pool, SCHEMA).await;
         let now = now_ms();
-        let user = format!("usr_{}", ulid::Ulid::new());
-        let ws = format!("ws_{}", ulid::Ulid::new());
+        let user = format!("usr_{}", ulid::Ulid::generate());
+        let ws = format!("ws_{}", ulid::Ulid::generate());
         let token = random_hex(16);
         sqlx::query("INSERT INTO users (id, email, name, created_at) VALUES ($1, $2, 'T', $3)")
             .bind(&user)
@@ -5481,7 +5481,7 @@ mod api_tests {
         .await
         .unwrap();
         sqlx::query("INSERT INTO api_tokens (id, user_id, workspace_id, token_hash, scopes, created_at) VALUES ($1, $2, $3, $4, '{}', $5)")
-            .bind(format!("tok_{}", ulid::Ulid::new()))
+            .bind(format!("tok_{}", ulid::Ulid::generate()))
             .bind(&user)
             .bind(&ws)
             .bind(hash_token(&token))
@@ -5490,7 +5490,7 @@ mod api_tests {
             .await
             .unwrap();
         sqlx::query("INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, created_at) VALUES ($1, $2, 10.0, 'credit', $3)")
-            .bind(format!("led_{}", ulid::Ulid::new()))
+            .bind(format!("led_{}", ulid::Ulid::generate()))
             .bind(&ws)
             .bind(now)
             .execute(&pool)
@@ -5608,7 +5608,7 @@ mod api_tests {
         let _ = migrate(&pool, SCHEMA).await;
         let (_user, ws, workspace_token) = seed(&pool).await;
         let now = now_ms();
-        let sandbox = format!("sbx_{}", ulid::Ulid::new());
+        let sandbox = format!("sbx_{}", ulid::Ulid::generate());
         sqlx::query(
             "INSERT INTO sandboxes (id, workspace_id, repo, base_branch, task, status, created_at, updated_at)
              VALUES ($1, $2, 'acme/api', 'main', 'add tests', 'running', $3, $3)",
@@ -5702,7 +5702,7 @@ mod api_tests {
         let _ = migrate(&pool, SCHEMA).await;
         let (_user, ws, workspace_token) = seed(&pool).await;
         let now = now_ms();
-        let sandbox = format!("sbx_{}", ulid::Ulid::new());
+        let sandbox = format!("sbx_{}", ulid::Ulid::generate());
         sqlx::query(
             "INSERT INTO sandboxes (id, workspace_id, repo, base_branch, task, status, created_at, updated_at)
              VALUES ($1, $2, 'acme/api', 'main', 'add tests', 'running', $3, $3)",
@@ -5790,8 +5790,8 @@ mod api_tests {
             .await
             .unwrap();
         let now = now_ms();
-        let stale = format!("sbx_{}", ulid::Ulid::new());
-        let fresh = format!("sbx_{}", ulid::Ulid::new());
+        let stale = format!("sbx_{}", ulid::Ulid::generate());
+        let fresh = format!("sbx_{}", ulid::Ulid::generate());
         for (id, updated_at) in [(&stale, now - 120_000), (&fresh, now)] {
             sqlx::query(
                 "INSERT INTO sandboxes
@@ -5844,7 +5844,7 @@ mod api_tests {
         let _ = migrate(&pool, SCHEMA).await;
         let (_user, ws, token) = seed(&pool).await;
         let now = now_ms();
-        let id = format!("tok_{}", ulid::Ulid::new());
+        let id = format!("tok_{}", ulid::Ulid::generate());
         sqlx::query(
             "INSERT INTO api_tokens
                (id, user_id, workspace_id, token_hash, scopes, created_at, expires_at, revoked_at, last_used_at)
@@ -5952,7 +5952,7 @@ mod api_tests {
         let app = app(pool.clone(), "http://localhost".into());
 
         // Adding a member requires an existing account, matched by email.
-        let member = format!("usr_{}", ulid::Ulid::new());
+        let member = format!("usr_{}", ulid::Ulid::generate());
         let member_email = format!("{member}@example.com");
         sqlx::query("INSERT INTO users (id, email, name, created_at) VALUES ($1, $2, 'M', $3)")
             .bind(&member)
@@ -5986,7 +5986,7 @@ mod api_tests {
         // A plain member can read the roster but cannot grant roles.
         let member_token = random_hex(16);
         sqlx::query("INSERT INTO api_tokens (id, user_id, workspace_id, token_hash, scopes, created_at) VALUES ($1, $2, $3, $4, '{}', $5)")
-            .bind(format!("tok_{}", ulid::Ulid::new()))
+            .bind(format!("tok_{}", ulid::Ulid::generate()))
             .bind(&member)
             .bind(&ws)
             .bind(hash_token(&member_token))
@@ -6103,7 +6103,7 @@ mod api_tests {
         assert_eq!(body["spentUsd"].as_f64().unwrap(), 0.0);
 
         sqlx::query("INSERT INTO usage_events (id, workspace_id, kind, provider, model, input_tokens, output_tokens, cost_usd, created_at) VALUES ($1, $2, 'primary', 'test', 'm', 100, 50, 1.5::numeric, $3)")
-            .bind(format!("use_{}", ulid::Ulid::new()))
+            .bind(format!("use_{}", ulid::Ulid::generate()))
             .bind(&ws)
             .bind(now_ms())
             .execute(&pool)
@@ -6125,14 +6125,14 @@ mod api_tests {
         // Invoicing aggregates the previous calendar month only.
         let (prev_start, _) = previous_month_range();
         sqlx::query("INSERT INTO usage_events (id, workspace_id, kind, provider, model, input_tokens, output_tokens, cost_usd, created_at) VALUES ($1, $2, 'primary', 'test', 'old-model', 1000, 500, 2.0::numeric, $3)")
-            .bind(format!("use_{}", ulid::Ulid::new()))
+            .bind(format!("use_{}", ulid::Ulid::generate()))
             .bind(&ws)
             .bind(prev_start + 1000)
             .execute(&pool)
             .await
             .unwrap();
         sqlx::query("INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, created_at) VALUES ($1, $2, -0.5::numeric, 'compute:sandbox', $3)")
-            .bind(format!("led_{}", ulid::Ulid::new()))
+            .bind(format!("led_{}", ulid::Ulid::generate()))
             .bind(&ws)
             .bind(prev_start + 2000)
             .execute(&pool)
@@ -6570,8 +6570,8 @@ mod api_tests {
             .expect("hash")
             .to_string();
         let now = now_ms();
-        let user = format!("usr_{}", ulid::Ulid::new());
-        let ws = format!("ws_{}", ulid::Ulid::new());
+        let user = format!("usr_{}", ulid::Ulid::generate());
+        let ws = format!("ws_{}", ulid::Ulid::generate());
         let slug = format!("slug-{}", &ws[3..]);
         let email = format!("{user}@example.com");
         sqlx::query(
@@ -6759,8 +6759,8 @@ mod api_tests {
         let _guard = SCHEMA_LOCK.lock().await;
         let _ = migrate(&pool, SCHEMA).await;
         let now = now_ms();
-        let user = format!("usr_{}", ulid::Ulid::new());
-        let ws = format!("ws_{}", ulid::Ulid::new());
+        let user = format!("usr_{}", ulid::Ulid::generate());
+        let ws = format!("ws_{}", ulid::Ulid::generate());
         let token = random_hex(16);
         sqlx::query(
             "INSERT INTO users (id, email, name, password_hash, oidc_sub, created_at)
@@ -6789,7 +6789,7 @@ mod api_tests {
         .await
         .unwrap();
         sqlx::query("INSERT INTO api_tokens (id, user_id, workspace_id, token_hash, scopes, created_at) VALUES ($1, $2, $3, $4, '{}', $5)")
-            .bind(format!("tok_{}", ulid::Ulid::new()))
+            .bind(format!("tok_{}", ulid::Ulid::generate()))
             .bind(&user)
             .bind(&ws)
             .bind(hash_token(&token))
@@ -6921,7 +6921,7 @@ mod api_tests {
                     created_at, updated_at)
                  VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $12)",
             )
-            .bind(format!("rev_{}", ulid::Ulid::new()))
+            .bind(format!("rev_{}", ulid::Ulid::generate()))
             .bind(&ws)
             .bind(*repo)
             .bind(index as i64)
@@ -6945,7 +6945,7 @@ mod api_tests {
                 created_at, updated_at)
              VALUES ($1, $2, 1, 'o/other', 0, $3, 'completed', 'carol', 5, $4::jsonb, 9.0, 0, $5, $5)",
         )
-        .bind(format!("rev_{}", ulid::Ulid::new()))
+        .bind(format!("rev_{}", ulid::Ulid::generate()))
         .bind(&other_ws)
         .bind(format!("{other_ws}-sha"))
         .bind(r#"[{"severity":"blocker"}]"#)
@@ -7000,7 +7000,7 @@ mod api_tests {
         let _ = migrate(&pool, SCHEMA).await;
         let (user, ws, token) = seed(&pool).await;
         let (_other_user, _other_ws, other_token) = seed(&pool).await;
-        let installation = (ulid::Ulid::new().0 % (1 << 62)) as i64;
+        let installation = (ulid::Ulid::generate().0 % (1 << 62)) as i64;
         sqlx::query(
             "INSERT INTO github_installations
                (id, workspace_id, account_login, account_type, repository_selection, created_at)
@@ -7099,7 +7099,7 @@ mod api_tests {
              VALUES ($1, $2, 1, 'acme/api', 7, 'sha-7', 'completed',
                      'alice', 4.5, 1.5, $3, 0.5, 0.25, $4, $4)",
         )
-        .bind(format!("rev_{}", ulid::Ulid::new()))
+        .bind(format!("rev_{}", ulid::Ulid::generate()))
         .bind(&ws)
         .bind(url)
         .bind(now)
@@ -7112,7 +7112,7 @@ mod api_tests {
                 created_at, updated_at)
              VALUES ($1, $2, 1, 'acme/api', 8, 'sha-8', 'queued', $3, $3)",
         )
-        .bind(format!("rev_{}", ulid::Ulid::new()))
+        .bind(format!("rev_{}", ulid::Ulid::generate()))
         .bind(&ws)
         .bind(now - 1)
         .execute(&pool)
@@ -7150,7 +7150,7 @@ mod api_tests {
         let (_user, ws, token) = seed(&pool).await;
         let (_other_user, _other_ws, other_token) = seed(&pool).await;
         let app = app(pool.clone(), "http://localhost".into());
-        let session = format!("ses_{}", ulid::Ulid::new());
+        let session = format!("ses_{}", ulid::Ulid::generate());
 
         let (status, body) = call(
             &app,
@@ -7209,7 +7209,7 @@ mod api_tests {
         .await;
         assert_eq!(status, 200);
 
-        let newest = format!("ses_{}", ulid::Ulid::new());
+        let newest = format!("ses_{}", ulid::Ulid::generate());
         let (status, _) = call(
             &app,
             "POST",
@@ -7225,7 +7225,9 @@ mod api_tests {
             "POST",
             "/sessions",
             &other_token,
-            Some(json!({"sessionID": format!("ses_{}", ulid::Ulid::new()), "startedAt": 4000})),
+            Some(
+                json!({"sessionID": format!("ses_{}", ulid::Ulid::generate()), "startedAt": 4000}),
+            ),
         )
         .await;
         assert_eq!(status, 200);
@@ -7498,7 +7500,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
         let _schema = SCHEMA_LOCK.lock().await;
         let _ = migrate(&pool, SCHEMA).await;
         let (_user, ws, token) = seed(&pool).await;
-        let installation = (ulid::Ulid::new().0 % (1 << 62)) as i64;
+        let installation = (ulid::Ulid::generate().0 % (1 << 62)) as i64;
         let repo = format!("o/n-{ws}");
         sqlx::query(
             "INSERT INTO github_installations
@@ -7660,7 +7662,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
         // A service token bound to the workspace may still mint for it.
         let service = random_hex(16);
         sqlx::query("INSERT INTO api_tokens (id, user_id, workspace_id, token_hash, scopes, created_at) VALUES ($1, NULL, $2, $3, '{}', $4)")
-            .bind(format!("tok_{}", ulid::Ulid::new()))
+            .bind(format!("tok_{}", ulid::Ulid::generate()))
             .bind(&ws)
             .bind(hash_token(&service))
             .bind(now_ms())
@@ -7683,8 +7685,8 @@ VYzfNgnqS52tKDQJ3zToKgMz
         let _ = migrate(&pool, SCHEMA).await;
         let (_user, ws, _token) = seed(&pool).await;
         let now = now_ms();
-        let sandbox = format!("sbx_{}", ulid::Ulid::new());
-        let other = format!("sbx_{}", ulid::Ulid::new());
+        let sandbox = format!("sbx_{}", ulid::Ulid::generate());
+        let other = format!("sbx_{}", ulid::Ulid::generate());
         for id in [&sandbox, &other] {
             sqlx::query(
                 "INSERT INTO sandboxes
@@ -7700,7 +7702,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
         }
         let sandbox_token = random_hex(16);
         sqlx::query("INSERT INTO api_tokens (id, user_id, workspace_id, token_hash, scopes, created_at) VALUES ($1, NULL, $2, $3, $4, $5)")
-            .bind(format!("tok_{}", ulid::Ulid::new()))
+            .bind(format!("tok_{}", ulid::Ulid::generate()))
             .bind(&ws)
             .bind(hash_token(&sandbox_token))
             .bind(format!("{{sandbox:{sandbox}}}"))
@@ -7789,7 +7791,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
         let (_owner, ws, token) = seed(&pool).await;
         let (_other_owner, _other_ws, other_token) = seed(&pool).await;
         let app = app(pool.clone(), "http://localhost".into());
-        let installation = (ulid::Ulid::new().0 % (1 << 62)) as i64;
+        let installation = (ulid::Ulid::generate().0 % (1 << 62)) as i64;
         let body = |selection: &str| {
             json!({
                 "id": installation, "accountLogin": "acme",
@@ -7915,7 +7917,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
         let (_owner, ws, token) = seed(&pool).await;
         let (_member, _email, member_token) = add_member_token(&pool, &ws, "member").await;
         let app = app(pool.clone(), "http://localhost".into());
-        let session = format!("ses_{}", ulid::Ulid::new());
+        let session = format!("ses_{}", ulid::Ulid::generate());
         let body = |cost: f64| json!({"sessionID": session, "costUsd": cost, "startedAt": 1});
 
         let (status, _) = call(&app, "POST", "/sessions", &token, Some(body(1.0))).await;
@@ -7953,7 +7955,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
             "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, created_at)
              VALUES ($1, $2, 10.0, 'credit', $3)",
         )
-        .bind(format!("led_{}", ulid::Ulid::new()))
+        .bind(format!("led_{}", ulid::Ulid::generate()))
         .bind(&ws)
         .bind(now)
         .execute(&pool)
@@ -7965,7 +7967,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
                (id, workspace_id, kind, provider, model, input_tokens, output_tokens, cost_usd, created_at)
              VALUES ($1, $2, 'primary', 'test', 'm', 100, 50, 1.0::numeric, $3)",
         )
-        .bind(format!("use_{}", ulid::Ulid::new()))
+        .bind(format!("use_{}", ulid::Ulid::generate()))
         .bind(&ws)
         .bind(now)
         .execute(&pool)
@@ -7975,7 +7977,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
             "INSERT INTO wallet_ledger (id, workspace_id, delta_usd, reason, created_at)
              VALUES ($1, $2, -0.5::numeric, 'compute', $3)",
         )
-        .bind(format!("led_{}", ulid::Ulid::new()))
+        .bind(format!("led_{}", ulid::Ulid::generate()))
         .bind(&ws)
         .bind(now)
         .execute(&pool)
@@ -8070,10 +8072,10 @@ VYzfNgnqS52tKDQJ3zToKgMz
         let _schema = SCHEMA_LOCK.lock().await;
         let _ = migrate(&pool, SCHEMA).await;
         let (_owner, ws, _token) = seed(&pool).await;
-        let installation = ((ulid::Ulid::new().0 % ((1 << 62) - 1)) + 1) as i64;
+        let installation = ((ulid::Ulid::generate().0 % ((1 << 62) - 1)) + 1) as i64;
         let unlinked_installation = -installation;
         let repo = format!("acme/hook-{ws}");
-        let head_sha = format!("sha-{}", ulid::Ulid::new());
+        let head_sha = format!("sha-{}", ulid::Ulid::generate());
         let now = now_ms();
 
         sqlx::query(
@@ -8127,7 +8129,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
         };
 
         // 1. Linked installation + opened PR inserts a queued review inside tx.
-        let delivery_queued = format!("del_{}", ulid::Ulid::new());
+        let delivery_queued = format!("del_{}", ulid::Ulid::generate());
         let payload_opened = json!({
             "action": "opened",
             "installation": { "id": installation },
@@ -8161,7 +8163,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
 
         // 3. Unlinked installation is ignored cleanly without deadlocking.
         let (status, body) = post_webhook(
-            &format!("del_{}", ulid::Ulid::new()),
+            &format!("del_{}", ulid::Ulid::generate()),
             json!({
                 "action": "opened",
                 "installation": { "id": unlinked_installation },
@@ -8175,7 +8177,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
 
         // 4. Non-triggering action under the workspace policy is ignored cleanly.
         let (status, body) = post_webhook(
-            &format!("del_{}", ulid::Ulid::new()),
+            &format!("del_{}", ulid::Ulid::generate()),
             json!({
                 "action": "synchronize",
                 "installation": { "id": installation },
@@ -8188,7 +8190,7 @@ VYzfNgnqS52tKDQJ3zToKgMz
         assert_eq!(body["status"], "ignored");
 
         // 5. Non-PR event commits delivery dedupe cleanly.
-        let ping_delivery = format!("del_{}", ulid::Ulid::new());
+        let ping_delivery = format!("del_{}", ulid::Ulid::generate());
         let (status, body) = post_webhook(&ping_delivery, json!({"zen": "keep it simple"})).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["ok"], true);

@@ -112,7 +112,7 @@ impl PermissionApprover for RelayApprover {
             return PermissionReply::Reject;
         }
         // Unguessable id: a dashboard holder cannot guess another prompt's id.
-        let permission_id = format!("perm_{}", ulid::Ulid::new());
+        let permission_id = format!("perm_{}", ulid::Ulid::generate());
         let (tx, rx) = std::sync::mpsc::channel();
         self.approvals.answers.lock().expect("answers").insert(
             permission_id.clone(),

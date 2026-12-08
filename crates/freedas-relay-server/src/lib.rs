@@ -175,7 +175,7 @@ impl RelayState {
     /// Mint a one-time ticket for `GET /events?ticket=`; the SSE handshake
     /// consumes it so tickets cannot be replayed.
     fn mint_ticket(&self) -> String {
-        let ticket = ulid::Ulid::new().to_string();
+        let ticket = ulid::Ulid::generate().to_string();
         let mut tickets = self.tickets.lock().expect("tickets lock poisoned");
         tickets.retain(|_, at| at.elapsed() < TICKET_TTL);
         while tickets.len() >= MAX_TICKETS {

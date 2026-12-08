@@ -1079,6 +1079,7 @@ pub async fn docker_stop(client: &Docker, name: &str) -> Result<(), String> {
     client
         .stop_container(name, Some(options))
         .await
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
@@ -1831,7 +1832,7 @@ fn now_ms() -> i64 {
 }
 
 fn new_id(prefix: &str) -> String {
-    format!("{prefix}_{}", ulid::Ulid::new())
+    format!("{prefix}_{}", ulid::Ulid::generate())
 }
 
 #[cfg(test)]
@@ -3015,8 +3016,9 @@ mod tests {
             }
         }
 
-        let dir =
-            TestDir(std::env::temp_dir().join(format!("freedas-sbx-test-{}", ulid::Ulid::new())));
+        let dir = TestDir(
+            std::env::temp_dir().join(format!("freedas-sbx-test-{}", ulid::Ulid::generate())),
+        );
         std::fs::create_dir_all(&dir.0).unwrap();
         let work_dir = dir.0.join("work");
         let workspace = work_dir.join("sbx_01");
