@@ -473,7 +473,7 @@ impl Db {
         commit_sha: &str,
     ) -> Result<String> {
         super::check_commit_sha(commit_sha)?;
-        let id = format!("snp_{}", ulid::Ulid::new());
+        let id = format!("snp_{}", ulid::Ulid::generate());
         let now = freedas_core::paths::now_ms();
         self.lock().execute(
             "INSERT INTO snapshots (id, session_id, message_id, commit_sha, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -623,7 +623,7 @@ impl Db {
         cwd: Option<&str>,
         interactive: bool,
     ) -> Result<String> {
-        let id = format!("ses_{}", ulid::Ulid::new());
+        let id = format!("ses_{}", ulid::Ulid::generate());
         let now = freedas_core::paths::now_ms();
         let cwd_clean = cwd.map(str::trim).filter(|s| !s.is_empty());
         self.lock().execute(
@@ -1184,7 +1184,7 @@ fn fork_insert(
     parent_id: Option<&str>,
     payload: ForkPayload,
 ) -> Result<String> {
-    let new_id = format!("ses_{}", ulid::Ulid::new());
+    let new_id = format!("ses_{}", ulid::Ulid::generate());
     let now = freedas_core::paths::now_ms();
     tx.execute(
         "INSERT INTO sessions (id, project_id, parent_id, title, agent, workspace_id, status, cwd, metadata, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?8, ?9, ?9)",
@@ -1203,7 +1203,7 @@ fn fork_insert(
     let mut msg_map: HashMap<String, String> = HashMap::with_capacity(payload.messages.len());
     let mut new_mids: Vec<String> = Vec::with_capacity(payload.messages.len());
     for (old_id, ..) in &payload.messages {
-        let new_msg = format!("msg_{}", ulid::Ulid::new());
+        let new_msg = format!("msg_{}", ulid::Ulid::generate());
         msg_map.insert(old_id.clone(), new_msg.clone());
         new_mids.push(new_msg);
     }
@@ -1225,7 +1225,7 @@ fn fork_insert(
             ],
         )?;
         for (idx, kind, data, part_at) in parts {
-            let new_part = format!("prt_{}", ulid::Ulid::new());
+            let new_part = format!("prt_{}", ulid::Ulid::generate());
             tx.execute(
                 "INSERT INTO parts (id, session_id, message_id, idx, kind, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![new_part, new_id, new_msg, idx, kind, data, part_at],
@@ -1238,7 +1238,7 @@ fn fork_insert(
         tx.execute(
             "INSERT INTO usage (id, session_id, workspace_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
-                format!("usg_{}", ulid::Ulid::new()),
+                format!("usg_{}", ulid::Ulid::generate()),
                 new_id,
                 ws,
                 provider,
@@ -1260,7 +1260,7 @@ fn fork_insert(
             tx.execute(
                 "INSERT INTO snapshots (id, session_id, message_id, commit_sha, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
-                    format!("snp_{}", ulid::Ulid::new()),
+                    format!("snp_{}", ulid::Ulid::generate()),
                     new_id,
                     new_mid,
                     commit_sha,
@@ -1275,7 +1275,7 @@ fn fork_insert(
         tx.execute(
             "INSERT INTO permissions (id, session_id, action, resource, effect, scope, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'session', ?6)",
             params![
-                format!("prm_{}", ulid::Ulid::new()),
+                format!("prm_{}", ulid::Ulid::generate()),
                 new_id,
                 action,
                 resource,

@@ -444,7 +444,7 @@ impl Db {
         conn.prepare_cached(
             "INSERT OR IGNORE INTO projects (id, root, canonical, created_at) VALUES (?1, ?2, ?3, ?4)",
         )?
-        .execute(params![format!("prj_{}", ulid::Ulid::new()), root_str, canonical, now])?;
+        .execute(params![format!("prj_{}", ulid::Ulid::generate()), root_str, canonical, now])?;
         Ok(conn
             .prepare_cached("SELECT id FROM projects WHERE canonical = ?1")?
             .query_row(params![canonical], |r| r.get(0))?)
@@ -457,7 +457,7 @@ impl Db {
         title: &str,
         workspace: Option<&str>,
     ) -> Result<String> {
-        let id = format!("ses_{}", ulid::Ulid::new());
+        let id = format!("ses_{}", ulid::Ulid::generate());
         let now = freedas_core::paths::now_ms();
         self.lock()
             .prepare_cached(
@@ -943,7 +943,7 @@ impl Db {
         role: &str,
         metadata: &serde_json::Value,
     ) -> Result<String> {
-        let id = format!("msg_{}", ulid::Ulid::new());
+        let id = format!("msg_{}", ulid::Ulid::generate());
         let now = freedas_core::paths::now_ms();
         self.lock()
             .prepare_cached("INSERT INTO messages (id, session_id, role, metadata, created_at) VALUES (?1, ?2, ?3, ?4, ?5)")?
@@ -959,7 +959,7 @@ impl Db {
         kind: &str,
         data: &serde_json::Value,
     ) -> Result<String> {
-        let id = format!("prt_{}", ulid::Ulid::new());
+        let id = format!("prt_{}", ulid::Ulid::generate());
         let now = freedas_core::paths::now_ms();
         self.lock()
             .prepare_cached("INSERT INTO parts (id, session_id, message_id, idx, kind, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
@@ -1083,7 +1083,7 @@ impl Db {
         cost: f64,
         kind: &str,
     ) -> Result<()> {
-        let id = format!("usg_{}", ulid::Ulid::new());
+        let id = format!("usg_{}", ulid::Ulid::generate());
         let now = freedas_core::paths::now_ms();
         self.lock()
             .prepare_cached("INSERT INTO usage (id, session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?
@@ -1092,7 +1092,7 @@ impl Db {
     }
 
     pub fn record_tool_usage(&self, session_id: &str, tool: &str, duration_ms: i64) -> Result<()> {
-        let id = format!("tls_{}", ulid::Ulid::new());
+        let id = format!("tls_{}", ulid::Ulid::generate());
         let now = freedas_core::paths::now_ms();
         self.lock()
             .prepare_cached("INSERT INTO tool_usage (id, session_id, tool, calls, duration_ms, created_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)")?
@@ -1319,7 +1319,7 @@ impl Db {
         text: &str,
         confidence: f32,
     ) -> Result<String> {
-        let id = format!("mem_{}", ulid::Ulid::new());
+        let id = format!("mem_{}", ulid::Ulid::generate());
         let now = freedas_core::paths::now_ms();
         let conn = self.lock();
         self.ensure_memories_fts_schema(&conn)?;
@@ -1952,7 +1952,7 @@ impl Db {
             if !wanted.is_empty() {
                 remapped += 1;
             }
-            format!("ses_{}", ulid::Ulid::new())
+            format!("ses_{}", ulid::Ulid::generate())
         } else {
             wanted.to_string()
         };
@@ -2009,7 +2009,7 @@ impl Db {
                 if !wanted_mid.is_empty() {
                     remapped += 1;
                 }
-                format!("msg_{}", ulid::Ulid::new())
+                format!("msg_{}", ulid::Ulid::generate())
             } else {
                 wanted_mid.to_string()
             };
@@ -2055,7 +2055,7 @@ impl Db {
                     if !wanted_pid.is_empty() {
                         remapped += 1;
                     }
-                    format!("prt_{}", ulid::Ulid::new())
+                    format!("prt_{}", ulid::Ulid::generate())
                 } else {
                     wanted_pid.to_string()
                 };
@@ -2086,7 +2086,7 @@ impl Db {
                 if !wanted.is_empty() {
                     remapped += 1;
                 }
-                format!("usg_{}", ulid::Ulid::new())
+                format!("usg_{}", ulid::Ulid::generate())
             } else {
                 wanted.to_string()
             };
@@ -2121,7 +2121,7 @@ impl Db {
                 if !wanted.is_empty() {
                     remapped += 1;
                 }
-                format!("snp_{}", ulid::Ulid::new())
+                format!("snp_{}", ulid::Ulid::generate())
             } else {
                 wanted.to_string()
             };
@@ -2157,7 +2157,7 @@ impl Db {
         {
             let id = match t.get("id").and_then(|x| x.as_str()) {
                 Some(id) if !id.is_empty() => id.to_string(),
-                _ => format!("todo_{}", ulid::Ulid::new()),
+                _ => format!("todo_{}", ulid::Ulid::generate()),
             };
             tx.prepare_cached(
                 "INSERT OR REPLACE INTO todos (session_id, id, content, status, priority) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2188,7 +2188,7 @@ impl Db {
                 if !wanted.is_empty() {
                     remapped += 1;
                 }
-                format!("prm_{}", ulid::Ulid::new())
+                format!("prm_{}", ulid::Ulid::generate())
             } else {
                 wanted.to_string()
             };
@@ -4334,7 +4334,7 @@ mod tests {
         created_at: i64,
     ) {
         let (input, output, cache_read, cost) = metrics;
-        let id = format!("u_{}", ulid::Ulid::new());
+        let id = format!("u_{}", ulid::Ulid::generate());
         db.lock()
             .execute(
                 "INSERT INTO usage (id, session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, kind, created_at) \
