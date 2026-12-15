@@ -2157,8 +2157,37 @@ pub fn check_model(model: &str) -> Result<(), FreedasError> {
     validate(model)
 }
 
+/// Map a retired model id onto its replacement. Other ids pass through.
+///
+/// Meta retires `muse-spark-1.3-contributor` on 2026-12-16; saved configs and
+/// session pins that still name it resolve to standard `muse-spark-1.3`.
+pub fn canonical_model_id(id: &str) -> &str {
+    match id {
+        "muse-spark-1.3-contributor" => "muse-spark-1.3",
+        other => other,
+    }
+}
+
+/// Rewrite a bare id or `provider/id` that still uses a retired model id.
+pub fn canonicalize_model_ref(model: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = model.trim();
+    if let Some((provider, id)) = trimmed.split_once('/') {
+        let canonical = canonical_model_id(id);
+        if canonical != id && !provider.is_empty() {
+            return std::borrow::Cow::Owned(format!("{provider}/{canonical}"));
+        }
+    } else {
+        let canonical = canonical_model_id(trimmed);
+        if canonical != trimmed {
+            return std::borrow::Cow::Owned(canonical.to_string());
+        }
+    }
+    std::borrow::Cow::Borrowed(trimmed)
+}
+
 /// Expand shorthand auto-routing model aliases (`auto`, `default`, `auto-cheap`)
 /// into canonical `freedas/auto*` identifiers while trimming whitespace.
+/// Retired model ids are rewritten onto their replacements.
 pub fn normalize_model_alias(model: &str) -> std::borrow::Cow<'_, str> {
     let trimmed = model.trim();
     if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("default") {
@@ -2166,7 +2195,7 @@ pub fn normalize_model_alias(model: &str) -> std::borrow::Cow<'_, str> {
     } else if trimmed.eq_ignore_ascii_case("auto-cheap") {
         std::borrow::Cow::Borrowed("freedas/auto-cheap")
     } else {
-        std::borrow::Cow::Borrowed(trimmed)
+        canonicalize_model_ref(trimmed)
     }
 }
 
@@ -3012,6 +3041,22 @@ mod tests {
             "freedas/auto-cheap"
         );
         assert_eq!(normalize_model_alias(" openai/o3 ").as_ref(), "openai/o3");
+        assert_eq!(
+            normalize_model_alias("meta/muse-spark-1.3-contributor").as_ref(),
+            "meta/muse-spark-1.3"
+        );
+        assert_eq!(
+            normalize_model_alias(" muse-spark-1.3-contributor ").as_ref(),
+            "muse-spark-1.3"
+        );
+        assert_eq!(
+            canonicalize_model_ref("opencode-go/muse-spark-1.3-contributor").as_ref(),
+            "opencode-go/muse-spark-1.3"
+        );
+        assert_eq!(
+            normalize_model_alias("meta/muse-spark-1.3").as_ref(),
+            "meta/muse-spark-1.3"
+        );
     }
 
     #[test]
@@ -4007,6 +4052,41 @@ mod tests {
         unsafe { std::env::set_var("FREEDAS_MODEL", "auto-cheap") };
         let (env_cfg, _) = load_detailed_strict(&paths, &LoadOptions::default()).unwrap();
         assert_eq!(env_cfg.model.as_deref(), Some("freedas/auto-cheap"));
+    }
+
+    #[test]
+    fn retired_muse_spark_contributor_config_resolves_to_standard_id() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+
+        std::fs::write(
+            paths.config_dir.join("freedas.jsonc"),
+            r#"{
+                "model": "meta/muse-spark-1.3-contributor",
+                "small_model": " meta/muse-spark-1.3-contributor ",
+                "profiles": {
+                    "old": { "model": "meta/muse-spark-1.3-contributor" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let (cfg, _) = load_detailed_strict(&paths, &LoadOptions::default()).unwrap();
+        assert_eq!(cfg.model.as_deref(), Some("meta/muse-spark-1.3"));
+        assert_eq!(cfg.small_model.as_deref(), Some("meta/muse-spark-1.3"));
+
+        let (profile_cfg, _) = load_detailed_strict(
+            &paths,
+            &LoadOptions {
+                profile: Some("old".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(profile_cfg.model.as_deref(), Some("meta/muse-spark-1.3"));
     }
 
     #[test]

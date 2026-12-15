@@ -121,6 +121,11 @@
   same-host/no-downgrade HTTP redirects on `freedas_provider::http_client()`,
   symlink-safe capped `credentials.json` reads (`4 MiB`), strict browser-launch
   URI checks, strict OAuth/custom-endpoint HTTPS/loopback validation, safe browser launch and polling lifetime guards across OAuth flows, symlink-safe mode `0600` repaired `4 MiB` `oauth.json` reads, path-segment validation on Z.ai and Cloud Code Assist LRO polling, `4 MiB` capped control-plane/OAuth/`models`/provider error and retry reads, `SseSanitizedByteStream` (stripping split UTF-8 BOMs, failing fast on invalid UTF-8, and enforcing an `8 MiB` SSE event frame cap), and `.read_timeout` on `freedas-gateway` upstream requests so active streams stay alive past 300s.
+- Switched the Meta Muse Spark catalog entry off the retiring
+  `muse-spark-1.3-contributor` id onto standard `muse-spark-1.3` pricing
+  (input 1.25, output 4.25, cache read 0.15 per 1M tokens, mid tier). Saved
+  configs, session pins, and gateway requests that still name the contributor
+  id resolve to `muse-spark-1.3`.
 - Unified `auto`/`default` (`freedas/auto`) and `auto-cheap`
   (`freedas/auto-cheap`) normalization across config, CLI, TUI, and server, and
   retained active catalog/session-history/custom models with discovered

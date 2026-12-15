@@ -4398,9 +4398,15 @@ fn actionable_provider_error(provider_id: &str, e: &ProviderError) -> String {
 
 fn split_model(full: &str) -> (String, String) {
     if let Some((p, m)) = full.split_once('/') {
-        (p.to_string(), m.to_string())
+        (
+            p.to_string(),
+            freedas_core::config::canonical_model_id(m).to_string(),
+        )
     } else {
-        ("fake".into(), full.to_string())
+        (
+            "fake".into(),
+            freedas_core::config::canonical_model_id(full).to_string(),
+        )
     }
 }
 
