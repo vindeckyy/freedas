@@ -113,6 +113,8 @@ Every top-level key, with its type and default:
 `model`/`small_model` validation accepts `freedas/auto`, `freedas/auto-cheap`,
 or a string with exactly one `/`. Anything else fails config load with
 `invalid model ...: expected provider/model or freedas/auto`.
+`meta/muse-spark-1.3-contributor` (retired 2026-12-16) loads as
+`meta/muse-spark-1.3`.
 
 
 ## Lifecycle hooks

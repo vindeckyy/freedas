@@ -3038,6 +3038,7 @@ fn activate_session_state(ctx: SessionSwitchCtx<'_>, sid: &str, restore: Session
             && let (Some(prov), Some(id)) =
                 (meta.model_provider.as_deref(), meta.model_id.as_deref())
         {
+            let id = freedas_core::config::canonical_model_id(id);
             let candidate = format!("{prov}/{id}");
             if freedas_core::config::check_model(&candidate).is_ok() {
                 if let Some(prev) = ctx.model.as_deref()

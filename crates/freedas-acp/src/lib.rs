@@ -505,6 +505,7 @@ impl AcpServer {
                                     | (None, _)
                                     | (_, None) => None,
                                     (Some(p), Some(m)) if !p.is_empty() && !m.is_empty() => {
+                                        let m = config::canonical_model_id(m);
                                         Some(format!("{p}/{m}"))
                                     }
                                     _ => None,

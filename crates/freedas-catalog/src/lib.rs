@@ -60,7 +60,7 @@ impl ModelInfo {
         let Some((p, id)) = full_id.split_once('/') else {
             return false;
         };
-        self.provider == p && self.id == id
+        self.provider == p && self.id == freedas_core::config::canonical_model_id(id)
     }
 
     /// Eligible for automatic routing: tool-capable, not a client-locked free
@@ -361,19 +361,19 @@ fn build_builtin() -> Vec<ModelInfo> {
         // a placeholder prior (no public benchmark data yet).
         ModelInfo {
             provider: Cow::Borrowed("meta"),
-            id: Cow::Borrowed("muse-spark-1.3-contributor"),
+            id: Cow::Borrowed("muse-spark-1.3"),
             name: Cow::Borrowed("Muse Spark 1.3"),
             context: 1_048_576,
             max_output: 131_072,
-            cost_input: 0.10,
-            cost_output: 0.20,
-            cost_cache_read: 0.002,
-            cost_cache_write: 0.125,
+            cost_input: 1.25,
+            cost_output: 4.25,
+            cost_cache_read: 0.15,
+            cost_cache_write: 0.0,
             tools: true,
             reasoning: true,
             vision: true,
             quality: 0.85,
-            tier: Cow::Borrowed("cheap"),
+            tier: Cow::Borrowed("mid"),
             variants: Cow::Borrowed(REASONING_VARIANTS),
         },
     ]);
@@ -825,7 +825,7 @@ pub fn get_model_parts<'a>(
 ) -> Option<&'a ModelInfo> {
     catalog
         .iter()
-        .find(|m| m.provider == provider && m.id == id)
+        .find(|m| m.provider == provider && m.id == freedas_core::config::canonical_model_id(id))
 }
 
 /// Build a [`ModelInfo`] entry for a dynamically discovered local or custom model.
@@ -1110,6 +1110,34 @@ mod tests {
             "the catalog must be cached, not rebuilt per call"
         );
         assert_eq!(first.len(), builtin_catalog().len());
+    }
+
+    #[test]
+    fn meta_muse_spark_uses_standard_pricing_and_retired_id_resolves() {
+        let catalog = builtin();
+        let spark = get_model(catalog, "meta/muse-spark-1.3").unwrap();
+        assert_eq!(spark.name, "Muse Spark 1.3");
+        assert_eq!(spark.context, 1_048_576);
+        assert_eq!(spark.max_output, 131_072);
+        assert_eq!(spark.cost_input, 1.25);
+        assert_eq!(spark.cost_output, 4.25);
+        assert_eq!(spark.cost_cache_read, 0.15);
+        assert_eq!(spark.cost_cache_write, 0.0);
+        assert_eq!(spark.tier, "mid");
+        assert!(catalog.iter().all(|m| m.id != "muse-spark-1.3-contributor"));
+
+        let aliased = get_model(catalog, "meta/muse-spark-1.3-contributor").unwrap();
+        assert!(std::ptr::eq(spark, aliased));
+        assert_eq!(
+            get_model_parts(catalog, "meta", "muse-spark-1.3-contributor").map(|m| m.id.as_ref()),
+            Some("muse-spark-1.3")
+        );
+
+        let opencode = get_model(catalog, "opencode-go/muse-spark-1.3").unwrap();
+        assert_eq!(opencode.cost_input, spark.cost_input);
+        assert_eq!(opencode.cost_output, spark.cost_output);
+        assert_eq!(opencode.cost_cache_read, spark.cost_cache_read);
+        assert_eq!(opencode.cost_cache_write, spark.cost_cache_write);
     }
 
     #[test]

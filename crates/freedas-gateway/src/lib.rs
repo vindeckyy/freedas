@@ -326,18 +326,23 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> ApiResult 
 }
 
 fn parse_model_request(body: &[u8]) -> Result<(Value, String), ApiError> {
-    let request: Value =
+    let mut request: Value =
         serde_json::from_slice(body).map_err(|_| bad_request("request body must be JSON"))?;
     if !request.is_object() {
         return Err(bad_request("request body must be a JSON object"));
     }
-    let model = request
+    let raw = request
         .get("model")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if model.is_empty() {
+        .unwrap_or_default();
+    if raw.is_empty() {
         return Err(bad_request("model is required"));
+    }
+    let model = freedas_core::config::canonicalize_model_ref(raw).into_owned();
+    if model != raw
+        && let Some(obj) = request.as_object_mut()
+    {
+        obj.insert("model".into(), json!(model));
     }
     Ok((request, model))
 }
@@ -2267,6 +2272,12 @@ mod tests {
         let (_, model) =
             parse_model_request(br#"{"model":"openai/gpt-4o-mini","messages":[]}"#).unwrap();
         assert_eq!(model, "openai/gpt-4o-mini");
+
+        let (body, model) =
+            parse_model_request(br#"{"model":"meta/muse-spark-1.3-contributor","messages":[]}"#)
+                .unwrap();
+        assert_eq!(model, "meta/muse-spark-1.3");
+        assert_eq!(body["model"], "meta/muse-spark-1.3");
     }
 
     #[test]
