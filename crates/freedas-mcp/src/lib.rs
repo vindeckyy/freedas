@@ -5,8 +5,9 @@ pub mod oauth;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, ElicitRequestParams,
-    ElicitResult, GetPromptRequestParams, GetPromptResult, Implementation, ListToolsResult,
-    PaginatedRequestParams, PromptArgument, ProtocolVersion, ReadResourceRequestParams, Role,
+    ElicitResult, ElicitationCapability, FormElicitationCapability, GetPromptRequestParams,
+    GetPromptResult, Implementation, ListToolsResult, PaginatedRequestParams, PromptArgument,
+    ProtocolVersion, ReadResourceRequestParams, Role, UrlElicitationCapability,
 };
 use rmcp::service::{
     ClientLifecycleMode, RequestContext, RoleClient, RunningService, serve_client_with_lifecycle,
@@ -531,14 +532,27 @@ pub struct FreedasClientHandler {
 impl FreedasClientHandler {
     pub fn new(server_name: impl Into<String>, elicitation: Option<ElicitationHandler>) -> Self {
         let caps = if elicitation.is_some() {
-            ClientCapabilities::builder().enable_elicitation().build()
+            // rmcp >= 3.16 rejects elicitation modes not declared here;
+            // the handler below serves both form and URL requests.
+            let mut builder = ClientCapabilities::builder().enable_elicitation();
+            builder.elicitation = Some(
+                ElicitationCapability::new()
+                    .with_form(FormElicitationCapability::new())
+                    .with_url(UrlElicitationCapability::new()),
+            );
+            builder.build()
         } else {
             ClientCapabilities::default()
         };
+        // Both transports use the initialize handshake, so advertise the
+        // newest version that still has one. The default (LATEST,
+        // 2026-07-28) has no initialize and no server-to-client requests:
+        // rmcp >= 3.16 rejects elicitation/create on it outright.
         let info = ClientConfig::new(
             caps,
             Implementation::new("freedas", env!("CARGO_PKG_VERSION")),
-        );
+        )
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
         Self {
             server_name: server_name.into(),
             info,
@@ -1633,7 +1647,9 @@ fn sanitize_component(s: &str) -> String {
 }
 
 pub fn protocol_version() -> ProtocolVersion {
-    ProtocolVersion::LATEST
+    // Matches what the initialize handshake advertises (see
+    // FreedasClientHandler::new); LATEST has no initialize lifecycle.
+    ProtocolVersion::LATEST_WITH_INITIALIZE
 }
 
 #[cfg(test)]
@@ -1908,6 +1924,20 @@ for line in sys.stdin:
         };
         assert_eq!(credential_for(&other_paths, "srv"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_handler_advertises_initialize_version_and_elicitation_modes() {
+        let handler: ElicitationHandler =
+            std::sync::Arc::new(|_| Box::pin(async { ElicitationResponse::decline() }));
+        let info = FreedasClientHandler::new("x", Some(handler)).get_info();
+        assert_eq!(
+            info.protocol_version,
+            ProtocolVersion::LATEST_WITH_INITIALIZE
+        );
+        let elicitation = info.capabilities.elicitation.unwrap();
+        assert!(elicitation.supports_form());
+        assert!(elicitation.supports_url());
     }
 
     #[tokio::test]
